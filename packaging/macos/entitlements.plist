@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Hardened-runtime entitlements for the BoxCraft programs written in Rust. Deliberately empty:
+     they load no unsigned code, need no JIT, and are not sandboxed. The virtualization helper
+     (boxcraft-vz) is signed with crates/host/native/apple.entitlements instead, which grants
+     com.apple.security.virtualization to that one program. -->
+<plist version="1.0">
+<dict>
+</dict>
+</plist>

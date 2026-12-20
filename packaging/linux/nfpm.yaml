@@ -1,0 +1,84 @@
+# .deb and .rpm packages (nfpm: https://nfpm.goreleaser.com). Run by package.sh, which stages
+# the file tree, substitutes its path for ${STAGE} (nfpm doesn't expand env vars in `src`) and
+# exports VERSION, RELEASE and NFPM_ARCH.
+name: boxcraft
+arch: ${NFPM_ARCH}
+platform: linux
+version: ${VERSION}
+# semver: 0.2.0-rc.1 becomes 0.2.0~rc.1 in deb/rpm, so pre-releases sort before the release.
+version_schema: semver
+# 1 for releases; 1.<label> for a labelled local build (BOXCRAFT_BUILD_LABEL).
+release: ${RELEASE}
+section: admin
+priority: optional
+maintainer: ${BOXCRAFT_MAINTAINER}
+vendor: Learning Machines LLC
+homepage: https://github.com/storytold/boxcraft
+license: MIT OR Apache-2.0
+description: |-
+  Open-source, native virtual machine manager: create, install, run and
+  snapshot guests on the host's own hypervisor, from a desktop app, a
+  command line and a local MCP server.
+
+# Windowing (X11/Wayland, xkbcommon) and the GPU (Vulkan, EGL/GL) are loaded at runtime. The
+# manager runs without a hypervisor; booting a guest needs QEMU with KVM, so those are
+# recommendations and the app reports what is missing (README.md lists what each one is for).
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.35)
+      - libgcc-s1
+      - libxkbcommon0
+      - libvulkan1 | libegl1
+    recommends:
+      - qemu-system-x86
+      - qemu-utils
+      - seabios
+      - ovmf
+      - xorriso
+      - openssl
+      - libwayland-client0
+      - libx11-6
+      - libxcursor1
+      - libxi6
+      - libxrandr2
+      - mesa-vulkan-drivers
+      - xdg-desktop-portal
+  rpm:
+    # Library sonames rather than package names, so the same requirements resolve on Fedora/RHEL
+    # and openSUSE.
+    depends:
+      - libc.so.6()(64bit)
+      - libgcc_s.so.1()(64bit)
+      - libxkbcommon.so.0()(64bit)
+      - (libvulkan.so.1()(64bit) or libEGL.so.1()(64bit))
+    recommends:
+      - qemu-system-x86
+      - qemu-img
+      - xorriso
+      - openssl
+      - libwayland-client
+      - libX11
+      - mesa-vulkan-drivers
+      - xdg-desktop-portal
+
+contents:
+  - src: ${STAGE}/usr/lib/boxcraft/
+    dst: /usr/lib/boxcraft/
+    type: tree
+  - src: /usr/lib/boxcraft/boxcraft
+    dst: /usr/bin/boxcraft
+    type: symlink
+  - src: /usr/lib/boxcraft/boxcraft-cli
+    dst: /usr/bin/boxcraft-cli
+    type: symlink
+  - src: /usr/lib/boxcraft/boxcraft-server
+    dst: /usr/bin/boxcraft-server
+    type: symlink
+  - src: ${STAGE}/usr/share/
+    dst: /usr/share/
+    type: tree
+
+scripts:
+  postinstall: packaging/linux/postinst.sh
+  postremove: packaging/linux/postinst.sh

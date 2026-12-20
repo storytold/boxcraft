@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=BoxCraft
+GenericName=Virtual Machine Manager
+Comment=Create, install and run virtual machines
+Exec=boxcraft
+TryExec=boxcraft
+Icon=ai.storyteller.boxcraft
+Terminal=false
+StartupNotify=true
+StartupWMClass=ai.storyteller.boxcraft
+Categories=System;Emulator;
+Keywords=virtual machine;vm;virtualization;kvm;qemu;iso;

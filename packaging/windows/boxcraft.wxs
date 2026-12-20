@@ -1,0 +1,117 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  BoxCraft MSI (WiX Toolset v5: `dotnet tool install -g wix`). Built by package.ps1:
+
+    wix build boxcraft.wxs installer-ui.wxs -arch x64 -d Version=1.2.3 -d BinDir=... -d IconPath=... -d OsinfoArchive=... -o out.msi
+
+  Per-machine install into Program Files, a Start Menu shortcut, a desktop shortcut (on by default,
+  optional, and an update keeps it only if it is still there) and an App Paths entry. It installs
+  boxcraft.exe, boxcraft-cli.exe, boxcraft-server.exe and the pinned osinfo-db snapshot beside them.
+  The installer changes no Windows feature: Hyper-V stays as the host has it, and BoxCraft
+  reports what the host can run.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="BoxCraft"
+      Manufacturer="Learning Machines LLC"
+      Version="$(var.Version)"
+      UpgradeCode="D7ABFFF5-6680-4BA0-95EA-BAE19B43F736"
+      Scope="perMachine"
+      Compressed="yes"
+      Language="1033">
+    <SummaryInformation Description="BoxCraft virtual machine manager" Manufacturer="Learning Machines LLC" />
+    <!-- HKLM registrations must never point into a per-user installation. Allow removal
+         of an existing installation even if an older MSI let it install per-user. -->
+    <Launch Condition="ALLUSERS = 1 OR (Installed AND REMOVE = &quot;ALL&quot;)"
+        Message="BoxCraft must be installed for all users. Run setup with administrator privileges and ALLUSERS=1; per-user installation is not supported." />
+    <!-- Same-version upgrades let successive pre-releases of one X.Y.Z replace each other
+         (MSI versions are numeric, so 1.2.3-rc.1 and 1.2.3-rc.2 are both 1.2.3). -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+        DowngradeErrorMessage="A newer version of BoxCraft is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Windows Installer requires an Icon id ending in .ico or .exe, or advertised shortcuts and
+         Add/Remove Programs show a blank icon. -->
+    <Icon Id="BoxcraftIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="BoxcraftIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/storytold/boxcraft" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/storytold/boxcraft/releases" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/storytold/boxcraft/issues" />
+    <!-- Desktop shortcut: on by default for a first install, a checkbox in the full-UI
+         welcome dialog, and INSTALLDESKTOPSHORTCUT=0 on the msiexec command line for unattended
+         installs. Secure, so the choice made in the (unelevated) UI reaches the elevated install.
+         An update keeps the shortcut only if it is still on the desktop: the launcher
+         updates with /passive and no properties, so deleting the shortcut is the only way its
+         users can say no. A value given on the command line wins. -->
+    <Property Id="INSTALLDESKTOPSHORTCUT" Secure="yes" />
+    <Property Id="EXISTINGDESKTOPSHORTCUT">
+      <DirectorySearch Id="DesktopSearch" Path="[DesktopFolder]" Depth="0">
+        <FileSearch Name="BoxCraft.lnk" />
+      </DirectorySearch>
+    </Property>
+    <SetProperty Id="INSTALLDESKTOPSHORTCUT" Value="1" After="AppSearch" Sequence="first"
+        Condition="NOT INSTALLDESKTOPSHORTCUT AND (NOT WIX_UPGRADE_DETECTED OR EXISTINGDESKTOPSHORTCUT)" />
+    <UIRef Id="BoxcraftInstallerUI" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="BoxCraft">
+        <!-- crates/io reads the snapshot from osinfo-db beside the program. -->
+        <Directory Id="OsinfoFolder" Name="osinfo-db" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+
+    <Feature Id="Main" Title="BoxCraft" Level="1">
+      <ComponentGroupRef Id="BoxcraftFiles" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="BoxcraftFiles" Directory="INSTALLFOLDER">
+      <Component Id="BoxcraftApp" Guid="C68BC709-7E6C-49BA-B5B0-916317FF13E4">
+        <File Id="BoxcraftExe" Source="$(var.BinDir)\boxcraft.exe" KeyPath="yes" />
+        <!-- App Paths lets Win+R and the shell start boxcraft.exe by name. -->
+        <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\boxcraft.exe" Value="[#BoxcraftExe]" Type="string" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\Applications\boxcraft.exe" Name="FriendlyAppName" Value="BoxCraft" Type="string" />
+      </Component>
+
+      <!-- Shortcuts are plain links to boxcraft.exe, not advertised MSI shortcuts: advertised
+           ones point at a Windows Installer descriptor rather than the program. Each has its own
+           component with an HKLM key path, so Windows Installer removes it on uninstall; in this
+           per-machine package both folders are the all-users ones. -->
+      <Component Id="BoxcraftStartMenuShortcut" Directory="ProgramMenuFolder" Guid="87AFB7BD-8C56-4951-B64D-AB68B023299B">
+        <Shortcut Id="StartMenuShortcut" Name="BoxCraft" Description="BoxCraft virtual machine manager"
+            Target="[#BoxcraftExe]" WorkingDirectory="INSTALLFOLDER" Icon="BoxcraftIcon.ico" IconIndex="0" />
+        <RegistryValue Root="HKLM" Key="Software\BoxCraft\Shortcuts" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+
+      <Component Id="BoxcraftDesktopShortcut" Directory="DesktopFolder" Guid="533BFEFD-FC9F-454C-84F4-DF595169DFA2"
+          Condition="INSTALLDESKTOPSHORTCUT = 1">
+        <Shortcut Id="DesktopShortcut" Name="BoxCraft" Description="BoxCraft virtual machine manager"
+            Target="[#BoxcraftExe]" WorkingDirectory="INSTALLFOLDER" Icon="BoxcraftIcon.ico" IconIndex="0" />
+        <RegistryValue Root="HKLM" Key="Software\BoxCraft\Shortcuts" Name="Desktop" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+
+      <!-- The project licences travel with the binary. -->
+      <Component Id="BoxcraftMitLicense">
+        <File Id="BoxcraftMitLicenseFile" Source="$(var.BinDir)\LICENSE-MIT" KeyPath="yes" />
+      </Component>
+      <Component Id="BoxcraftApacheLicense">
+        <File Id="BoxcraftApacheLicenseFile" Source="$(var.BinDir)\LICENSE-APACHE" KeyPath="yes" />
+      </Component>
+      <Component Id="BoxcraftAttribution">
+        <File Id="BoxcraftAttributionFile" Source="$(var.BinDir)\ATTRIBUTION.md" KeyPath="yes" />
+      </Component>
+      <Component Id="BoxcraftCli">
+        <File Id="BoxcraftCliExe" Source="$(var.BinDir)\boxcraft-cli.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="BoxcraftServer">
+        <File Id="BoxcraftServerExe" Source="$(var.BinDir)\boxcraft-server.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="BoxcraftOsinfo" Directory="OsinfoFolder">
+        <File Id="BoxcraftOsinfoArchive" Source="$(var.OsinfoArchive)" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

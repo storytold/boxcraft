@@ -1,0 +1,84 @@
+# From-source Flatpak manifest for BoxCraft.
+#
+# Flatpak builds run offline, so the crate sources must be vendored first. From the repo root:
+#
+#   curl -fsSLO https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/master/cargo/flatpak-cargo-generator.py
+#   python3 flatpak-cargo-generator.py Cargo.lock -o packaging/linux/flatpak/cargo-sources.json
+#   flatpak-builder --user --install --force-clean build-flatpak packaging/linux/flatpak/ai.storyteller.boxcraft.yml
+#   flatpak run ai.storyteller.boxcraft
+#
+# The release's .flatpak bundles are built from ai.storyteller.boxcraft.bundle.yml instead (it
+# repackages the Linux tarball); keep runtime-version and finish-args identical in both.
+#
+# What works in the sandbox as scaffolded: the manager window, the machine library, creating and
+# editing definitions, inspecting an ISO or appliance, the installer catalog and its verified
+# downloads, the CLI's and MCP server's read-only tools.
+#
+# What does not work yet, because nothing below bundles it and the freedesktop runtime has none
+# of it (the app reports each as missing instead of pretending):
+#   - booting any guest: no qemu-system-x86_64; and the firmware search in crates/host and
+#     crates/io reads /usr/share/OVMF and /usr/share/edk2, which are runtime paths in a sandbox,
+#     so UEFI needs a search path under /app as well as the files
+#   - disk creation, import, export, clones and snapshots: no qemu-img
+#   - the TPM option: no swtpm
+#   - shared folders: no virtiofsd
+#   - guided setup: no xorriso (openssl is in the runtime)
+# Each needs a module here and in the other manifest. QEMU and xorriso are GPL programs, so their
+# licences go on the suite's licence standard before a module is added.
+id: ai.storyteller.boxcraft
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: boxcraft
+finish-args:
+  # Display: Wayland first; X11 only when no Wayland compositor is running.
+  - --socket=wayland
+  - --socket=fallback-x11
+  # X11 shared memory (MIT-SHM). Without it the X11 fallback is slow or fails.
+  - --share=ipc
+  # GPU access for the wgpu renderer (Vulkan, or GL as a fallback).
+  - --device=dri
+  # /dev/kvm, for a hypervisor process inside the sandbox. Nothing uses it until QEMU is bundled.
+  - --device=kvm
+  # Verified installer downloads from the catalog, and guest networking once guests run.
+  - --share=network
+  # Deliberately absent: host or home filesystem access, and org.freedesktop.Flatpak
+  # (flatpak-spawn --host), which would run the host's QEMU outside the sandbox. The machine
+  # library, downloaded media and disks live in the app's own data directory
+  # (~/.var/app/ai.storyteller.boxcraft/data); an ISO the user picks arrives through the
+  # file-chooser portal. BoxCraft has no in-app updater, so the suite's updater permissions
+  # are not requested either.
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+modules:
+  - name: boxcraft
+    buildsystem: simple
+    build-options:
+      env:
+        CARGO_HOME: /run/build/boxcraft/cargo
+        CARGO_NET_OFFLINE: 'true'
+    build-commands:
+      - cargo --offline build --release --locked -p boxcraft -p boxcraft-cli -p boxcraft-server
+      # The programs and the osinfo-db snapshot sit together; bin/ holds links.
+      - install -d /app/bin /app/lib/boxcraft/osinfo-db
+      - for exe in boxcraft boxcraft-cli boxcraft-server; do install -m755 "target/release/$exe" /app/lib/boxcraft/ && ln -s "../lib/boxcraft/$exe" "/app/bin/$exe"; done
+      - install -m644 crates/io/assets/osinfo-db/*.tar.xz /app/lib/boxcraft/osinfo-db/
+      - install -Dm644 -t /app/share/doc/boxcraft LICENSE-MIT LICENSE-APACHE ATTRIBUTION.md
+      - install -Dm644 packaging/linux/ai.storyteller.boxcraft.desktop /app/share/applications/ai.storyteller.boxcraft.desktop
+      - mkdir -p /app/share/icons && cp -R assets/app-icon/hicolor /app/share/icons/
+      - >-
+        version=$(awk '/^\[/{p=($0=="[workspace.package]");next} p&&$1=="version"{gsub(/[" ]/,"",$3);print $3;exit}' Cargo.toml);
+        install -d /app/share/metainfo;
+        sed -e "s/@VERSION@/$version/" -e "s/@DATE@/$(date -u +%Y-%m-%d)/"
+        packaging/linux/ai.storyteller.boxcraft.metainfo.xml.in > /app/share/metainfo/ai.storyteller.boxcraft.metainfo.xml
+    sources:
+      - type: dir
+        path: ../../..
+        skip:
+          - target
+          - dist
+          - build-flatpak
+          - .flatpak-builder
+      - cargo-sources.json

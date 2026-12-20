@@ -1,0 +1,62 @@
+# Flatpak manifest for the single-file bundle attached to every GitHub release
+# (boxcraft-<version>-linux-<arch>.flatpak). Build it with packaging/linux/flatpak-bundle.sh.
+#
+# It repackages the release's own Linux tarball (built on Ubuntu 22.04 by package.sh) instead of
+# compiling Rust inside flatpak-builder, so it is the same binary as the AppImage, deb and rpm.
+# The script unpacks the tarball into `stage/` next to a copy of this file.
+#
+# ai.storyteller.boxcraft.yml (same directory) is the from-source manifest. Keep runtime-version
+# and finish-args identical in both (packaging-lint and crates/ui-egui/tests/it check this).
+#
+# What works in the sandbox as scaffolded: the manager window, the machine library, creating and
+# editing definitions, inspecting an ISO or appliance, the installer catalog and its verified
+# downloads, the CLI's and MCP server's read-only tools.
+#
+# What does not work yet, because nothing below bundles it and the freedesktop runtime has none
+# of it (the app reports each as missing instead of pretending):
+#   - booting any guest: no qemu-system-x86_64; and the firmware search in crates/host and
+#     crates/io reads /usr/share/OVMF and /usr/share/edk2, which are runtime paths in a sandbox,
+#     so UEFI needs a search path under /app as well as the files
+#   - disk creation, import, export, clones and snapshots: no qemu-img
+#   - the TPM option: no swtpm
+#   - shared folders: no virtiofsd
+#   - guided setup: no xorriso (openssl is in the runtime)
+# Each needs a module here and in the other manifest. QEMU and xorriso are GPL programs, so their
+# licences go on the suite's licence standard before a module is added.
+id: ai.storyteller.boxcraft
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+command: boxcraft
+finish-args:
+  # Display: Wayland first; X11 only when no Wayland compositor is running.
+  - --socket=wayland
+  - --socket=fallback-x11
+  # X11 shared memory (MIT-SHM). Without it the X11 fallback is slow or fails.
+  - --share=ipc
+  # GPU access for the wgpu renderer (Vulkan, or GL as a fallback).
+  - --device=dri
+  # /dev/kvm, for a hypervisor process inside the sandbox. Nothing uses it until QEMU is bundled.
+  - --device=kvm
+  # Verified installer downloads from the catalog, and guest networking once guests run.
+  - --share=network
+  # Deliberately absent: host or home filesystem access, and org.freedesktop.Flatpak
+  # (flatpak-spawn --host), which would run the host's QEMU outside the sandbox. The machine
+  # library, downloaded media and disks live in the app's own data directory
+  # (~/.var/app/ai.storyteller.boxcraft/data); an ISO the user picks arrives through the
+  # file-chooser portal. BoxCraft has no in-app updater, so the suite's updater permissions
+  # are not requested either.
+modules:
+  - name: boxcraft
+    buildsystem: simple
+    build-commands:
+      # bin/ holds links into lib/boxcraft, where the programs and the osinfo-db snapshot sit.
+      - mkdir -p /app/bin /app/lib /app/share
+      - cp -a lib/boxcraft /app/lib/
+      - cp -a bin/. /app/bin/
+      # The desktop entry, the AppStream metadata (version and date already substituted by
+      # package.sh), the icons and the licences.
+      - cp -a share/. /app/share/
+    sources:
+      - type: dir
+        path: stage

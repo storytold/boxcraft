@@ -1,80 +1,43 @@
-name: Rust
-on: [push, pull_request]
+name: CI
+
+# Quality gates for every push to main and every pull request, through the suite's shared gate
+# workflow in craft-common-actions. scripts/ci.sh holds the checks, so they run the same way here
+# and on a contributor's machine.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
 permissions:
   contents: read
 
-jobs:
-  check:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - run: rustup component add rustfmt clippy
-      - run: cargo fmt --all --check
-      - run: cargo build --locked -p boxcraft-cli -p boxcraft-server
-      - name: Install QEMU disk tools, OVMF firmware and the Wayland headers the desktop clipboard links
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-utils ovmf libwayland-dev pkg-config
-      - name: Verify independent provider sessions and managed guest lifetime
-        run: |
-          if [[ -c /dev/kvm ]]; then
-            sudo apt-get install -y --no-install-recommends qemu-system-x86 seabios
-            sudo udevadm settle --timeout=15
-            stat -c 'KVM device: %A %U:%G' /dev/kvm
-            # Run as the unprivileged job user with its runner-only KVM group.
-            sudo usermod -aG kvm "$(id -un)"
-            sg kvm -c 'python3 scripts/smoke-provider.py target/debug/boxcraft-cli target/debug/boxcraft-server --skip-no-kvm'
-          else
-            python3 scripts/smoke-provider.py target/debug/boxcraft-cli target/debug/boxcraft-server --skip-no-kvm
-          fi
-      - name: Send real requests to the local REST API and drive a guest with it
-        run: |
-          if [[ -c /dev/kvm ]]; then
-            sg kvm -c 'python3 scripts/smoke-rest.py target/debug/boxcraft-cli --skip-no-kvm'
-          else
-            python3 scripts/smoke-rest.py target/debug/boxcraft-cli --skip-no-kvm
-          fi
-      - name: Compare imported OVA and OVF disk contents
-        run: python3 scripts/smoke-appliance.py target/debug/boxcraft-cli
-      - name: Verify standalone VDI import
-        run: python3 scripts/smoke-vdi-import.py target/debug/boxcraft-cli
-      - name: Compare standalone VHD imports and reject unsafe variants
-        run: python3 scripts/smoke-vhd-import.py target/debug/boxcraft-cli
-      - name: Verify managed disk removal and Trash safeguards
-        run: cargo test --locked -p boxcraft-engine --test it managed_disk_trash_preserves_owned_data_and_refuses_collisions -- --ignored
-      - run: cargo build --locked --workspace
-      - run: cargo xtask layers
-      - run: cargo xtask parity
-      - name: Verify standalone sparse VMDK import
-        run: python3 scripts/smoke-vmdk-import.py target/debug/boxcraft-cli
-      - name: Verify cold native VirtualBox machine import
-        run: python3 scripts/smoke-vbox-import.py target/debug/boxcraft-cli
-      - name: Verify cold VMware machine import and its refusals
-        run: python3 scripts/smoke-vmware-import.py target/debug/boxcraft-cli
-      - name: Compare VDI, VHD and VMDK disk exports
-        run: python3 scripts/smoke-disk-export.py target/debug/boxcraft-cli
-      - name: Round-trip a cold OVA export and check its sectors
-        run: python3 scripts/smoke-ova-export.py target/debug/boxcraft-cli
-      - name: Round-trip a cold loose OVF export and check its sectors
-        run: python3 scripts/smoke-ova-export.py target/debug/boxcraft-cli --loose-ovf
-      - run: cargo test --locked --workspace
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+# A newer push to a PR branch cancels its older run; every push to main runs to the end.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-  # The Linux job cannot see Windows-only or macOS-only breaks: a test that used a Unix call,
-  # a Linux-only test dependency and a CLI stack overflow on Windows all reached main unnoticed.
-  portable:
-    name: Lint and test on ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - run: rustup component add clippy
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+jobs:
+  gate:
+    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      # Linux runs the provider, import and export smoke tests. Windows and macOS lint and test,
+      # for the breaks the Linux leg cannot see (a Unix-only call in a test, a Linux-only test
+      # dependency, a CLI stack overflow on Windows).
+      os: '["ubuntu-24.04","windows-latest","macos-latest"]'
+      timeout-minutes: 90
+      # QEMU disk tools, the system emulator and its firmware for the smoke tests, and the Wayland
+      # headers the desktop clipboard links.
+      packages: >-
+        qemu-utils qemu-system-x86 seabios ovmf libwayland-dev pkg-config
+      # No test runner beyond `cargo test`, and no wasm build.
+      tools: ""
+      targets: ""
+      # Keep the repository's own dev profile (debug = 0).
+      dev-debug: ""
+      # The lint leg runs beside the test leg on every runner.
+      lint-command: |
+        cargo fmt --all --check
+        cargo clippy --locked --workspace --all-targets -- -D warnings
+      command: scripts/ci.sh
