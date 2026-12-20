@@ -34,6 +34,12 @@ pub struct Activity {
     pub state: String,
     pub cpus: usize,
     pub memory_bytes: u64,
+    /// What the balloon currently leaves the guest of `memory_bytes`. Absent in a session without a balloon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balloon_bytes: Option<u64>,
+    /// Memory the guest's balloon driver reports as available to programs. Absent until the driver reports.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_available_bytes: Option<u64>,
     pub nat: bool,
     pub optical_media: bool,
     pub read_bytes: u64,

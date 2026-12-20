@@ -158,7 +158,7 @@ impl Running {
             match done.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {}
                 message => {
-                    self.info = message.unwrap_or_else(|_| "The file transfer stopped unexpectedly".into());
+                    self.info = message.unwrap_or_else(|_| "The request stopped unexpectedly".into());
                     self.sending = None;
                 }
             }
@@ -270,8 +270,32 @@ impl Running {
         }
     }
 
-    fn menu_choice(&mut self, choice: Choice, view: &mut View, command: &mut Option<Command>) {
+    fn menu_choice(
+        &mut self,
+        choice: Choice,
+        view: &mut View,
+        command: &mut Option<Command>,
+        library: &Path,
+        ctx: &Context,
+    ) {
         match choice {
+            Choice::Memory(percent) => {
+                let (sender, done) = mpsc::channel();
+                let (library, id, ctx) = (library.to_owned(), self.id, ctx.clone());
+                std::thread::spawn(move || {
+                    let result = Manager::open(Some(library)).map_err(|e| e.to_string()).and_then(|manager| {
+                        let size = manager.get(id).map_err(|e| e.to_string())?.config.memory_mib;
+                        // At most 16777216 MiB, so the product fits.
+                        let target = (size * percent / 100).max(boxcraft_engine::balloon_floor_mib(size));
+                        manager.set_memory(id, target).map(|actual| {
+                            format!("Guest memory target {target} MiB. The guest holds {actual} MiB now and follows over the next seconds if it has the virtio balloon driver.")
+                        })
+                    });
+                    let _ = sender.send(result.unwrap_or_else(|e| e));
+                    ctx.request_repaint();
+                });
+                self.sending = Some(done);
+            }
             Choice::Host(cmd) => *command = Some(cmd),
             Choice::Fit => view.set_size(false),
             Choice::Actual | Choice::Center => view.set_size(true),
@@ -351,6 +375,7 @@ impl Running {
             blocked: self.confirm.is_some() || self.closing || self.stopping.is_some() || self.transfer.is_some(),
             optical: self.session.can_eject(),
             network: self.session.has_network(),
+            balloon: self.session.has_balloon() && self.sending.is_none(),
             paste: self.session.clipboard().to_guest,
             copy: self.session.clipboard().to_host,
             copied: self.guest_text.is_some(),
@@ -401,7 +426,7 @@ impl Running {
                         self.release();
                     }
                     if let Some(choice) = choice {
-                        self.menu_choice(choice, view, &mut command);
+                        self.menu_choice(choice, view, &mut command, library, ui.ctx());
                     }
                 });
                 ui.add_space(5.);

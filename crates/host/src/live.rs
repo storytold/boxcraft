@@ -108,6 +108,14 @@ impl LiveSession {
             Process::Managed(r) => r.network,
         }
     }
+    /// The guest has a memory balloon whose target can be set while it runs.
+    pub fn has_balloon(&self) -> bool {
+        match &self.process {
+            Process::Local(_) => false,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Process::Managed(r) => r.balloon,
+        }
+    }
     /// Clipboard directions this session was started with. Off without an embedded disk guest.
     pub fn clipboard(&self) -> boxcraft_model::Clipboard {
         match &self.process {

@@ -79,6 +79,10 @@ mod linux {
         pub fn activity(&self, id: MachineId) -> Result<crate::Activity, String> {
             self.instance(id)?.activity()
         }
+        /// Set a running guest's memory target through its balloon. Returns the MiB the guest holds right after.
+        pub fn set_memory(&self, id: MachineId, mib: u32) -> Result<u64, String> {
+            self.instance(id)?.set_memory(mib)
+        }
         /// A read-only display connection leaves the interactive console in place.
         pub fn capture(&self, id: MachineId) -> Result<super::Frame, String> {
             self.instance(id)?.capture()
@@ -345,6 +349,9 @@ mod unsupported {
     impl Manager {
         pub fn activity(&self, _: MachineId) -> Result<crate::Activity, String> {
             unavailable()
+        }
+        pub fn set_memory(&self, _: MachineId, _: u32) -> Result<u64, String> {
+            Err("The memory balloon requires a Linux x86-64 host.".into())
         }
         pub fn capture(&self, _: MachineId) -> Result<super::Frame, String> {
             unavailable()

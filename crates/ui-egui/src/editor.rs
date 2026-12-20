@@ -81,6 +81,8 @@ pub struct Editor {
     processor: Processor,
     serial: Serial,
     sound: bool,
+    balloon: bool,
+    overcommit: bool,
     notes: String,
     group: String,
     favorite: bool,
@@ -144,6 +146,8 @@ impl Editor {
             processor: config.processor,
             serial: config.serial,
             sound: config.sound,
+            balloon: config.balloon,
+            overcommit: config.overcommit,
             notes: config.notes,
             group: config.group,
             favorite: config.favorite,
@@ -218,6 +222,8 @@ impl Editor {
             },
             serial: self.serial,
             sound: self.sound,
+            balloon: self.balloon,
+            overcommit: self.overcommit,
             notes: self.notes.trim().to_owned(),
             group: self.group.trim().to_owned(),
             favorite: self.favorite,
@@ -440,6 +446,23 @@ impl Editor {
             }
             SettingsPage::Hardware => {
                 self.hardware(ui);
+                // Only a QEMU disk boot has the balloon and the host memory check.
+                if super::PERSISTENT_HOST {
+                    ui.add_space(14.);
+                    super::section(ui, "Memory management");
+                    Checkbox::new(Bind::bound(&mut self.balloon)).label("Add a memory balloon").show(ui);
+                    caption(
+                        ui,
+                        "Off by default. At the next disk boot the console's Devices menu can lower the running guest's memory to as little as a quarter, 256 MiB at least, and give it back. The guest needs the virtio balloon driver, which Linux includes; a guest without it keeps all its memory.",
+                    );
+                    Checkbox::new(Bind::bound(&mut self.overcommit))
+                        .label("Allow starting without enough free host memory")
+                        .show(ui);
+                    caption(
+                        ui,
+                        "Off by default. A start is refused when the memory above exceeds what this computer has available, because the computer would swap or the kernel would stop programs.",
+                    );
+                }
                 // swtpm runs beside QEMU only. Other hosts keep a saved choice and refuse to start it.
                 if super::PERSISTENT_HOST {
                     ui.add_space(14.);

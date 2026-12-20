@@ -208,6 +208,9 @@ enum Command {
     SerialSocket { id: MachineId },
     /// Read CPU count, memory, disk I/O counters and device presence for the current boot.
     Activity { id: MachineId },
+    /// Set the memory target in MiB of a running Linux disk guest started with --balloon true, between a quarter
+    /// of its memory (256 MiB at least) and all of it. Prints what the guest holds right after; `activity` follows it.
+    Memory { id: MachineId, mib: u32 },
     /// Show or replace local NAT port rules. Repeat --rule tcp:2222:22 to set multiple rules.
     Forward {
         id: MachineId,
@@ -396,6 +399,13 @@ struct Options {
     /// true or false. Give a Linux disk guest a playback-only sound card through PulseAudio or PipeWire. No microphone.
     #[arg(long)]
     sound: Option<bool>,
+    /// true or false. Give a Linux disk guest a virtio memory balloon, so `memory` can lower its memory while it runs.
+    /// A guest without the virtio balloon driver ignores it.
+    #[arg(long)]
+    balloon: Option<bool>,
+    /// true or false. Start a Linux disk guest even when the host has less memory available than the guest is given.
+    #[arg(long)]
+    overcommit: Option<bool>,
     /// Free-text description of up to 2000 characters. Pass an empty string to clear it.
     #[arg(long)]
     notes: Option<String>,
@@ -426,6 +436,8 @@ impl Options {
             },
             serial: self.serial.unwrap_or(current.serial),
             sound: self.sound.unwrap_or(current.sound),
+            balloon: self.balloon.unwrap_or(current.balloon),
+            overcommit: self.overcommit.unwrap_or(current.overcommit),
             clipboard: boxcraft_engine::Clipboard {
                 to_guest: self.clipboard_to_guest.unwrap_or(current.clipboard.to_guest),
                 to_host: self.clipboard_to_host.unwrap_or(current.clipboard.to_host),
@@ -594,6 +606,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!({"id":id,"listening":manager.is_running(id) && socket.exists(),"socket":socket})
         }
         Command::Activity { id } => json!({"id":id,"activity":open()?.activity(id)?}),
+        Command::Memory { id, mib } => json!({"id":id,"target_mib":mib,"actual_mib":open()?.set_memory(id, mib)?}),
         Command::Status { id } => {
             let manager = open()?;
             json!({"id":id,"state":manager.machine_state(id)?,"install":manager.install_state(id),"disk":manager.get(id)?.disk,"disk_bytes_on_host":manager.disk_usage(id).ok().map(|usage| usage.1)})

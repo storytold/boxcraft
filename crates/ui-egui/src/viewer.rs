@@ -21,6 +21,8 @@ pub(super) enum Choice {
     Center,
     Eject,
     Network(bool),
+    /// Set the guest's memory target to this percentage of its configured memory.
+    Memory(u32),
     Paste,
     Copy,
 }
@@ -59,7 +61,7 @@ impl View {
                 }
             }),
         ];
-        if options.optical || options.network || options.paste || options.copy {
+        if options.optical || options.network || options.balloon || options.paste || options.copy {
             titles.push(MenuTitle::new("Devices", |ui| {
                 if options.optical
                     && MenuItem::new("Eject installer ISO").enabled(options.active && !options.blocked).show(ui).ran
@@ -70,6 +72,18 @@ impl View {
                     for (label, on) in [("Connect network", true), ("Disconnect network", false)] {
                         if MenuItem::new(label).enabled(options.active && !options.blocked).show(ui).ran {
                             pick.set(Some(Choice::Network(on)));
+                        }
+                    }
+                }
+                if options.balloon {
+                    for (label, percent) in [
+                        ("Guest memory: all", 100),
+                        ("Guest memory: three quarters", 75),
+                        ("Guest memory: half", 50),
+                        ("Guest memory: a quarter", 25),
+                    ] {
+                        if MenuItem::new(label).enabled(options.active && !options.blocked).show(ui).ran {
+                            pick.set(Some(Choice::Memory(percent)));
                         }
                     }
                 }

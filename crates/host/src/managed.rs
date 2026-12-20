@@ -70,6 +70,9 @@ pub struct Instance {
     pub live: bool,
     #[serde(default)]
     pub emulated: bool,
+    /// This QEMU process has a memory balloon device.
+    #[serde(default)]
+    pub balloon: bool,
 }
 
 fn text(err: impl std::fmt::Display) -> String {
@@ -294,7 +297,33 @@ impl Instance {
         let memory = query("query-memory-size-summary")?;
         let blocks = query("query-block")?;
         let counters = query("query-blockstats")?;
-        sample(self.network, &status, &cpus, &memory, &blocks, &counters)
+        let balloon = if self.balloon {
+            let stats = json!({"execute":"qom-get","arguments":{"path":BALLOON_PATH,"property":"guest-stats"}});
+            Some((query("query-balloon")?, execute(&mut stream, stats).map_err(text)?))
+        } else {
+            None
+        };
+        sample(self.network, &status, &cpus, &memory, &blocks, &counters, balloon.as_ref())
+    }
+    /// Ask the guest's balloon driver to leave the guest `mib` MiB. Returns what the guest holds right
+    /// after the request; a guest gives memory back over seconds, and one without the driver never does.
+    pub fn set_memory(&self, mib: u32) -> Result<u64, String> {
+        if !self.balloon {
+            return Err("This session has no memory balloon. Turn on the memory balloon in Settings → Hardware (edit --balloon true), then start the machine from disk again.".into());
+        }
+        let _lock = lock(&self.dir, "command.lock")?;
+        let mut stream = self.monitor("commands").map_err(text)?;
+        let size = request(&mut stream, "query-memory-size-summary").map_err(text)?["base-memory"]
+            .as_u64()
+            .ok_or("QEMU did not report the guest's memory size")?
+            >> 20;
+        let floor = boxcraft_model::balloon_floor_mib(u32::try_from(size).unwrap_or(u32::MAX));
+        if !(u64::from(floor)..=size).contains(&u64::from(mib)) {
+            return Err(format!("Choose a memory target of {floor}–{size} MiB for this guest."));
+        }
+        execute(&mut stream, json!({"execute":"balloon","arguments":{"value":u64::from(mib) << 20}})).map_err(text)?;
+        let actual = request(&mut stream, "query-balloon").map_err(text)?["actual"].as_u64();
+        Ok(actual.ok_or("QEMU did not report the balloon size")? >> 20)
     }
     /// Snapshots on the running guest's system disk, and whether each also holds memory.
     pub fn snapshots(&self) -> Result<Vec<(String, bool)>, String> {
@@ -542,7 +571,40 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
             || std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("pulse/native").exists());
         sound_backend(&String::from_utf8_lossy(&[out.stdout, out.stderr].concat()), server)?;
     }
-    Ok(())
+    memory_fits(cfg, fs::read_to_string("/proc/meminfo").ok().as_deref())
+}
+
+// The stats need the guest's driver. Polling costs the guest one small virtqueue message every five seconds.
+const BALLOON: [&str; 2] = ["-device", "virtio-balloon-pci,id=balloon0,guest-stats-polling-interval=5"];
+const BALLOON_PATH: &str = "/machine/peripheral/balloon0";
+
+/// Refuse a guest larger than the memory the host kernel says it can hand out without swapping.
+/// An unreadable `/proc/meminfo` refuses nothing.
+fn memory_fits(cfg: &Definition, meminfo: Option<&str>) -> Result<(), String> {
+    let available = meminfo
+        .and_then(|text| text.lines().find_map(|line| line.strip_prefix("MemAvailable:")))
+        .and_then(|rest| rest.trim().strip_suffix("kB")?.trim().parse::<u64>().ok())
+        .map(|kib| kib / 1024);
+    match available {
+        Some(available) if !cfg.overcommit && u64::from(cfg.memory_mib) > available => Err(format!(
+            "This machine is set to {} MiB of memory and this computer has {available} MiB available. Starting it could push the computer into swap or make the kernel stop programs. Lower the memory in Settings → Hardware, close other programs, or allow starting without enough free memory there (edit --overcommit true).",
+            cfg.memory_mib
+        )),
+        _ => Ok(()),
+    }
+}
+
+#[test]
+fn a_guest_larger_than_available_host_memory_is_refused_unless_allowed() {
+    let meminfo = "MemTotal:       16000000 kB\nMemFree:          100000 kB\nMemAvailable:    4194304 kB\n";
+    let guest = |memory_mib, overcommit| Definition { memory_mib, overcommit, ..Default::default() };
+    assert_eq!(memory_fits(&guest(4096, false), Some(meminfo)), Ok(()));
+    let refused = memory_fits(&guest(4097, false), Some(meminfo)).unwrap_err();
+    assert!(refused.contains("4097 MiB") && refused.contains("4096 MiB available"), "{refused}");
+    assert_eq!(memory_fits(&guest(4097, true), Some(meminfo)), Ok(()));
+    // Without a readable figure nothing is refused.
+    assert_eq!(memory_fits(&guest(4097, false), None), Ok(()));
+    assert_eq!(memory_fits(&guest(4097, false), Some("MemAvailable: lots\n")), Ok(()));
 }
 
 // Playback only: the codec has no input and `in.voices=0` keeps QEMU from opening a capture stream.
@@ -713,6 +775,9 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     if cfg.sound && plan.setup.is_none() {
         cmd.args(SOUND);
     }
+    if run.balloon {
+        cmd.args(BALLOON);
+    }
     if run.network {
         let netdev = match (plan.setup.is_some(), cfg.network) {
             (true, _) => nat(&[], false)?,
@@ -763,6 +828,7 @@ pub fn preview(plan: &Boot<'_>) -> Result<Vec<String>, String> {
         clipboard: plan.config.clipboard,
         live: false,
         emulated: false,
+        balloon: plan.config.balloon,
     };
     let cmd = command(plan, &run)?;
     let token = run.name();
@@ -788,6 +854,7 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
         clipboard: if plan.setup.is_some() { Clipboard::default() } else { cfg.clipboard },
         live: false,
         emulated: false,
+        balloon: cfg.balloon && plan.setup.is_none(),
     };
     let mut cmd = command(&plan, &run)?;
     if run.guided {
@@ -960,6 +1027,7 @@ pub(crate) fn headless(mut cmd: Command, dir: &Path, id: MachineId, emulated: bo
         clipboard: Default::default(),
         live: true,
         emulated,
+        balloon: false,
     };
     session_args(&mut cmd, &run);
     let _guard = register(&run)?;
@@ -1167,6 +1235,7 @@ fn sample(
     memory: &Value,
     blocks: &Value,
     counters: &Value,
+    balloon: Option<&(Value, Value)>,
 ) -> Result<crate::Activity, String> {
     let invalid = "QEMU returned an incomplete activity sample";
     // A live ISO session has no system disk and reports no disk traffic.
@@ -1178,6 +1247,11 @@ fn sample(
         state: status["status"].as_str().ok_or(invalid)?.to_owned(),
         cpus: cpus.as_array().ok_or(invalid)?.len(),
         memory_bytes: memory["base-memory"].as_u64().ok_or(invalid)?,
+        balloon_bytes: balloon.map(|(size, _)| size["actual"].as_u64().ok_or(invalid)).transpose()?,
+        // QEMU reports all ones until the guest's driver sends its first statistics.
+        guest_available_bytes: balloon
+            .and_then(|(_, stats)| stats["stats"]["stat-available-memory"].as_u64())
+            .filter(|bytes| *bytes != u64::MAX),
         nat,
         optical_media,
         read_bytes: bytes("rd_bytes")?,
@@ -1195,6 +1269,7 @@ fn activity_uses_only_the_system_disk_and_excludes_private_paths() {
             &json!({"base-memory": 536870912}),
             &json!([{"removable":true,"inserted":{"file":"/private/path.iso"}}]),
             counters,
+            None,
         )
     };
     let data = probe(&json!([
@@ -1208,6 +1283,34 @@ fn activity_uses_only_the_system_disk_and_excludes_private_paths() {
     let live = probe(&json!([{"node-name":"cdrom","stats":{"rd_bytes":99,"wr_bytes":99}}])).unwrap();
     assert_eq!((live.read_bytes, live.written_bytes), (0, 0));
     assert!(probe(&json!([{"node-name":"system","stats":{"rd_bytes":1}}])).is_err());
+    // No balloon, no balloon fields: the sample of an untouched guest is unchanged.
+    assert!(!serde_json::to_string(&data).unwrap().contains("balloon"));
+}
+
+#[test]
+fn activity_reports_the_balloon_and_guest_memory_only_once_the_driver_answers() {
+    let probe = |balloon: &(Value, Value)| {
+        sample(
+            false,
+            &json!({"status":"running"}),
+            &json!([{}]),
+            &json!({"base-memory": 2u64 << 30}),
+            &json!([]),
+            &json!([]),
+            Some(balloon),
+        )
+    };
+    let silent =
+        probe(&(json!({"actual": 2u64 << 30}), json!({"stats":{"stat-available-memory":u64::MAX},"last-update":0})));
+    let silent = silent.unwrap();
+    assert_eq!((silent.balloon_bytes, silent.guest_available_bytes), (Some(2 << 30), None));
+    let shrunk =
+        probe(&(json!({"actual": 1u64 << 30}), json!({"stats":{"stat-available-memory":700u64 << 20}}))).unwrap();
+    assert_eq!(
+        (shrunk.memory_bytes, shrunk.balloon_bytes, shrunk.guest_available_bytes),
+        (2 << 30, Some(1 << 30), Some(700 << 20))
+    );
+    assert!(probe(&(json!({}), json!({}))).is_err());
 }
 
 #[test]
@@ -1336,6 +1439,7 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
             clipboard: Default::default(),
             live: false,
             emulated: false,
+            balloon: setup.is_none(),
         };
         let plan = Boot {
             id: run.id,
@@ -1365,6 +1469,9 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     assert!(has(&disk, "-audiodev", "pa,id=sound,in.voices=0") && has(&disk, "-device", "hda-output,audiodev=sound"));
     assert!(!disk.iter().any(|arg| arg.contains("hda-duplex") || arg.contains("hda-micro")));
     assert!(!argv(Network::Nat, Some(true)).iter().any(|arg| arg.contains("audiodev") || arg.contains("hda")));
+    // Only a session started with a balloon has the device.
+    assert!(has(&disk, BALLOON[0], BALLOON[1]));
+    assert!(!argv(Network::Nat, Some(true)).iter().any(|arg| arg.contains("balloon")));
     let offline = argv(Network::Nat, Some(false));
     assert!(has(&offline, "-nic", "none") && !offline.iter().any(|arg| arg == "-netdev"));
     let online = argv(Network::Nat, Some(true));

@@ -198,6 +198,12 @@ pub struct Definition {
     /// A playback-only sound card on a Linux disk boot. The guest never gets a microphone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sound: bool,
+    /// A virtio memory balloon on a Linux disk boot, so the guest's memory can be lowered while it runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub balloon: bool,
+    /// Start even when the host reports less available memory than the guest is given.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overcommit: bool,
     // Organisation only, never read by a hypervisor. Each is left out while empty, so an untouched library stays byte-identical.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
@@ -206,6 +212,11 @@ pub struct Definition {
     pub group: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub favorite: bool,
+}
+
+/// The least memory a balloon may leave a guest configured with `memory_mib`: a quarter, and never under 256 MiB.
+pub fn balloon_floor_mib(memory_mib: u32) -> u32 {
+    (memory_mib / 4).max(256).min(memory_mib)
 }
 
 fn is_zero(count: &u8) -> bool {
@@ -230,6 +241,8 @@ impl Default for Definition {
             processor: Processor::default(),
             serial: Serial::default(),
             sound: false,
+            balloon: false,
+            overcommit: false,
             notes: String::new(),
             group: String::new(),
             favorite: false,
@@ -608,6 +621,18 @@ mod tests {
         assert!(saved.contains("\"sound\":true"), "{saved}");
         assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
         assert!(serde_json::from_str::<Definition>(&untouched.replacen('{', "{\"sound\":\"ac97\",", 1)).is_err());
+    }
+
+    #[test]
+    fn memory_options_are_off_and_absent_until_chosen() {
+        let mut config = Definition::default();
+        let untouched = serde_json::to_string(&config).unwrap();
+        assert!(!untouched.contains("balloon") && !untouched.contains("overcommit"), "{untouched}");
+        (config.balloon, config.overcommit) = (true, true);
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(saved.contains("\"balloon\":true") && saved.contains("\"overcommit\":true"), "{saved}");
+        assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+        assert_eq!((balloon_floor_mib(4096), balloon_floor_mib(512), balloon_floor_mib(128)), (1024, 256, 128));
     }
 
     #[test]
