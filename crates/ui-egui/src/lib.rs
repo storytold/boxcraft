@@ -111,6 +111,8 @@ pub struct Desktop {
     about: bool,
     /// Shown in place of About: the scope, the gathered bundle and its preview or the error.
     support: Option<(Option<MachineId>, Option<boxcraft_engine::SupportBundle>, String)>,
+    /// Shown in place of About: the bundled third-party software and the licence text being read.
+    notices: Option<(boxcraft_engine::third_party::ThirdParty, Option<(String, String)>)>,
     page: Option<drives::Page>,
     job: Option<drives::Job>,
     background: std::collections::HashSet<MachineId>,
@@ -189,6 +191,7 @@ impl Desktop {
             selected_devices: Passthrough::default(),
             about: false,
             support: None,
+            notices: None,
             page: None,
             job: None,
             background: Default::default(),
@@ -234,6 +237,7 @@ impl Desktop {
         self.selected_devices = Passthrough::default();
         self.catalog = None;
         self.about = false;
+        self.notices = None;
         self.confirm_remove = false;
         self.confirm_disk_trash = None;
         self.confirm_power = None;
@@ -390,6 +394,9 @@ impl Desktop {
         });
         if let Some(detail) = &detail {
             caption(ui, detail);
+        }
+        if let Some(qemu) = &self.host.qemu {
+            caption(ui, &qemu.summary());
         }
         // The reasons come from crates/host/native/hyper-v.ps1.
         let setup = detail.as_deref().and_then(|reason| {
@@ -565,6 +572,49 @@ impl Desktop {
         self.about = true;
     }
 
+    fn notices_page(&mut self, ui: &mut Ui) {
+        heading(ui, "Third-party software");
+        if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
+            self.notices = None;
+            return;
+        }
+        let Some((notices, open)) = &mut self.notices else { return };
+        caption(ui, &notices.note);
+        match &self.host.qemu {
+            Some(qemu) => {
+                Text::new(format!("In use: {}", qemu.summary())).show(ui);
+                ui.add(egui::Label::new(egui::RichText::new(qemu.path.display().to_string()).monospace()).wrap());
+            }
+            None => {
+                Text::new("In use: no QEMU was found.").show(ui);
+            }
+        }
+        let Some(bundle) = &notices.bundle else { return };
+        section(ui, "Components");
+        for c in &bundle.components {
+            Text::new(format!("{} {}   ·   {}", c.name, c.version, c.license)).show(ui);
+            if !c.source.is_empty() {
+                caption(ui, &c.source);
+            }
+        }
+        section(ui, "Source code");
+        ui.label(egui::RichText::new(&bundle.source_offer).monospace());
+        section(ui, "Licence texts");
+        ui.horizontal_wrapped(|ui| {
+            for name in &bundle.licenses {
+                if Button::new(name.clone()).icon(IconId::new("info")).variant(Variant::SECONDARY).show(ui).clicked() {
+                    let text = boxcraft_engine::third_party::license_text(bundle, name).unwrap_or_else(|e| e);
+                    *open = Some((name.clone(), text));
+                }
+            }
+        });
+        if let Some((name, text)) = open {
+            ui.separator();
+            Text::new(name.clone()).show(ui);
+            ui.label(egui::RichText::new(text.as_str()).monospace());
+        }
+    }
+
     fn support_page(&mut self, ui: &mut Ui) {
         let Some((scope, bundle, text)) = &self.support else { return };
         let scope = *scope;
@@ -634,6 +684,8 @@ impl Desktop {
             }
         } else if self.about && self.support.is_some() {
             self.support_page(ui);
+        } else if self.about && self.notices.is_some() {
+            self.notices_page(ui);
         } else if self.about {
             heading(ui, "About BoxCraft");
             caption(ui, "Rust desktop virtualization   ·   Experimental build");
@@ -646,9 +698,17 @@ impl Desktop {
                 ui,
                 "In the manager, Ctrl+N creates a machine, Ctrl+S opens settings, Ctrl+D downloads an ISO and Ctrl+I inspects an appliance.",
             );
-            if action(ui, "Back", "arrow_left_fixed", Variant::SECONDARY) {
-                self.about = false;
+            if let Some(qemu) = &self.host.qemu {
+                caption(ui, &qemu.summary());
             }
+            ui.horizontal_wrapped(|ui| {
+                if action(ui, "Back", "arrow_left_fixed", Variant::SECONDARY) {
+                    self.about = false;
+                }
+                if action(ui, "Third-party software", "info", Variant::SECONDARY) {
+                    self.notices = Some((boxcraft_engine::third_party::third_party(), None));
+                }
+            });
         } else if let Some(preview) = &mut self.preview {
             if preview.show(ui, self.manager.path(), self.session.is_none()) {
                 self.preview = None;

@@ -31,10 +31,10 @@ Run `scripts/smoke-disk.sh` for writable disk boot and recovery checks and `scri
 
 BoxCraft starts QEMU's system emulators (`qemu-system-x86_64`, `qemu-system-i386`, `qemu-system-aarch64`), `qemu-img`, `swtpm`, `virtiofsd` and `xorriso` as separate programs. On every host each is looked up the same way, in this order:
 
-1. The copy that ships with BoxCraft, in a fixed folder relative to the running executable: `bin/` under `Contents/Resources/qemu` in the macOS app, under `/app` in the Flatpak, and under a `qemu` folder beside the executable otherwise (the Windows install folder, or the private `lib/boxcraft` folder of a tarball, AppImage or Linux package). QEMU's data, firmware and firmware descriptors sit in `share/qemu` beside `bin/`. A bundled program is used only when it is a regular file, not a link, and it and every folder up to the bundle folder belong to root or to the owner of the BoxCraft executable and cannot be written by group or others. On Windows only the link check applies; the install folder's permissions are the installer's.
+1. The copy that ships with BoxCraft, in a fixed folder relative to the running executable: `bin/` under `Contents/Resources/qemu` in the macOS app, and under a `qemu` folder beside the executable otherwise: the Windows install folder, or the private `lib/boxcraft` folder of a tarball, AppImage, Linux package or Flatpak. What a bundle holds, its licences and its source are in [bundled software](BUNDLED-SOFTWARE.md). QEMU's data, firmware and firmware descriptors sit in `share/qemu` beside `bin/`. A bundled program is used only when it is a regular file, not a link, and it and every folder up to the bundle folder belong to root or to the owner of the BoxCraft executable and cannot be written by group or others. On Windows only the link check applies; the install folder's permissions are the installer's.
 2. The system's copy: the absolute folders on `PATH`, and on macOS also `/opt/homebrew/bin`, `/usr/local/bin` and `/opt/local/bin`, which apps started from Finder do not have on `PATH`.
 
-The current folder and relative `PATH` entries are never searched. An explicit choice still names its program directly: `--emulate-with` runs the QEMU it is given, and `BOXCRAFT_UEFI_CODE` and `BOXCRAFT_UEFI_VARS` come before every firmware search. A package without a bundle behaves as before.
+The current folder and relative `PATH` entries are never searched. The host information in the desktop and `boxcraft-cli host` name the QEMU system emulator for this computer's architecture that BoxCraft would start, its version and whether it is the bundled or the system copy. An explicit choice still names its program directly: `--emulate-with` runs the QEMU it is given, and `BOXCRAFT_UEFI_CODE` and `BOXCRAFT_UEFI_VARS` come before every firmware search. A package without a bundle behaves as before.
 
 ### UEFI firmware
 
@@ -68,7 +68,7 @@ When every function is on vfio-pci, selecting the GPU passes all functions of th
 
 The default providers stay hardware accelerated. An explicit `live --emulate-with` path uses [QEMU's TCG accelerator](https://www.qemu.org/docs/master/system/introduction.html#virtualisation-accelerators) instead. Software CPU emulation is slower than native virtualization, but can run a 32-bit or 64-bit x86 BIOS guest on an Arm host. It is not a fallback when a native VM fails.
 
-Use a current, trusted installation of QEMU with its x86 system emulator. Linux x86-64 needs VNC support and no display front end. macOS needs the Cocoa display and Windows needs SDL. BoxCraft does not install, bundle or elevate QEMU. On a scratch library, select a trusted BIOS ISO such as FreeDOS:
+Use a current, trusted installation of QEMU with its x86 system emulator. Linux x86-64 needs VNC support and no display front end. macOS needs the Cocoa display and Windows needs SDL. BoxCraft does not install or elevate QEMU, and a bundled QEMU has no window front end, so this preview needs the system's on macOS and Windows. On a scratch library, select a trusted BIOS ISO such as FreeDOS:
 
 ```sh
 boxcraft-cli --library ./scratch.json create FreeDOS --architecture x86 --firmware bios

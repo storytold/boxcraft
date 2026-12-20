@@ -66,8 +66,14 @@ enum Command {
         #[arg(long, requires = "machine")]
         allow_input: bool,
     },
-    /// Report the native virtualization backend and its availability.
+    /// Report the native virtualization backend and its availability, and which QEMU is in use.
     Host,
+    /// List the third-party software bundled with BoxCraft, its licences and where its source is.
+    Licenses {
+        /// Print one licence file the list names.
+        #[arg(long, value_name = "FILE")]
+        show: Option<String>,
+    },
     /// Create and immediately release an empty VM. No guest code is run.
     Check,
     /// Suggest editable hardware and guest settings from a local ISO.
@@ -610,6 +616,13 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             return Ok(None);
         }
         Command::Host => json!(Host::probe()),
+        Command::Licenses { show: None } => json!(boxcraft_engine::third_party::third_party()),
+        Command::Licenses { show: Some(name) } => {
+            let notices = boxcraft_engine::third_party::third_party();
+            let bundle = notices.bundle.ok_or(boxcraft_engine::third_party::NO_BUNDLE)?;
+            print!("{}", boxcraft_engine::third_party::license_text(&bundle, &name)?);
+            return Ok(None);
+        }
         Command::Check => {
             check_vm_creation()?;
             json!({"empty_vm_created_and_released": true})
