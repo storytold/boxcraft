@@ -638,6 +638,8 @@ impl Desktop {
             .unwrap_or_default();
         let paused = background && self.meter.paused();
         let running = self.session.as_ref().filter(|s| s.id == id);
+        // A Hyper-V guest reports through its console instead of an agent socket.
+        let agent = agent.or_else(|| running.and_then(|s| s.guest.clone()).map(Ok));
         ui.horizontal_wrapped(|ui| {
             heading(ui, &cfg.name);
             Badge::new(self.status(id)).show(ui);
@@ -891,8 +893,8 @@ impl Desktop {
                 if let Some(remote) = &remote {
                     group(ui, "Remote display", "monitor", &[("VNC", remote)]);
                 }
-                // These packages only apply to the QEMU path.
-                if PERSISTENT_HOST {
+                // The engine names QEMU's packages or Hyper-V's daemons for this host. Apple guests have neither.
+                if PERSISTENT_HOST || HYPERV_MANAGED_HOST {
                     guest_tools::show(ui, &cfg.guest, agent.as_ref());
                 }
             });

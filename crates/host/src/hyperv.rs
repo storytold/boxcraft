@@ -93,12 +93,54 @@ fn read(stdout: ChildStdout, slot: &Mutex<Option<Frame>>, notices: &mpsc::Sender
             Some("E") => {
                 let _ = notices.send(Notice::Error(line[1..].trim().to_owned()));
             }
+            Some("G") => {
+                let _ = notices.send(Notice::Guest(guest(line.get(2..).unwrap_or_default())));
+            }
             Some("M") => {
                 let _ = notices.send(Notice::Message(line[1..].trim().to_owned()));
             }
             _ => {}
         }
     }
+}
+
+/// The OS name, release, host name and address lists the guest's key-value daemon gave Hyper-V,
+/// separated by tabs. The guest writes all of it.
+fn guest(line: &str) -> crate::GuestInfo {
+    let clean = |field: &str| field.chars().filter(|c| !c.is_control()).take(120).collect::<String>().trim().to_owned();
+    let mut fields = line.trim_end_matches(['\r', '\n']).split('\t');
+    let mut next = || fields.next().unwrap_or_default();
+    let (name, release) = (clean(next()), clean(next()));
+    // Windows names its edition. Linux daemons put the distribution release in the next field.
+    let os = if name.starts_with("Windows") { name } else { format!("{name} {release}").trim().to_owned() };
+    let hostname = clean(next());
+    let addresses = [next(), next()]
+        .iter()
+        .flat_map(|list| list.split(';'))
+        .filter_map(|address| address.trim().parse::<std::net::IpAddr>().ok())
+        .filter(|ip| match ip {
+            std::net::IpAddr::V4(ip) => !ip.is_loopback() && !ip.is_link_local(),
+            std::net::IpAddr::V6(ip) => !ip.is_loopback() && ip.segments()[0] & 0xffc0 != 0xfe80,
+        })
+        .take(16)
+        .map(|ip| ip.to_string())
+        .collect();
+    crate::GuestInfo { os, hostname, addresses }
+}
+
+#[test]
+fn guest_report_keeps_routable_addresses_and_drops_what_is_not_text_or_an_address() {
+    // As an Alpine 3.25 guest reported through hv_kvp_daemon.
+    let alpine = guest("Alpine Linux\t3.25.1\tlocalhost\t172.26.239.30\tfe80::5054:ff:fea4:ecf4\n");
+    assert_eq!(alpine.os, "Alpine Linux 3.25.1");
+    assert_eq!(alpine.hostname, "localhost");
+    assert_eq!(alpine.addresses, ["172.26.239.30"]);
+    let several = guest("Debian GNU/Linux\t13\tdebian\t127.0.0.1;10.0.0.5;not an address\t::1;fd00::2");
+    assert_eq!(several.addresses, ["10.0.0.5", "fd00::2"]);
+    assert_eq!(guest("Windows 11 Pro\t10\tpc\t\t").os, "Windows 11 Pro");
+    let hostile = guest(&format!("{}\u{1b}[2J\t\t\t", "x".repeat(500)));
+    assert_eq!(hostile.os.len(), 120);
+    assert_eq!(guest(""), crate::GuestInfo::default());
 }
 
 /// RGB565 rows, after the four-byte length WMI puts before the image.

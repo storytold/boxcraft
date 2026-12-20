@@ -49,7 +49,7 @@ pub struct Activity {
     pub remote_display: Option<String>,
 }
 
-/// What the QEMU guest agent in a running guest reports. The guest writes every field.
+/// What the QEMU guest agent or Hyper-V's key-value daemon in a running guest reports. The guest writes every field.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct GuestInfo {
     pub os: String,

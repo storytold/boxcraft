@@ -30,6 +30,8 @@ pub enum Notice {
     Message(String),
     /// Text the guest copied. The client decides whether it reaches the host clipboard.
     Clipboard(String),
+    /// What the guest reports about itself, when it changed.
+    Guest(crate::GuestInfo),
 }
 #[derive(Default, Clone)]
 pub struct Frame {

@@ -18,6 +18,8 @@ pub(super) struct Running {
     pub meter: activity::Meter,
     /// Where other VNC clients can reach this guest, while its remote display listens.
     pub exposed: Option<String>,
+    /// What the guest last reported through the console's own channel, which Hyper-V has.
+    pub guest: Option<boxcraft_engine::GuestInfo>,
     frame: Option<Frame>,
     status: &'static str,
     pressed: BTreeSet<u32>,
@@ -118,6 +120,7 @@ impl Running {
             texture: None,
             meter: Default::default(),
             exposed: None,
+            guest: None,
             frame: None,
             status: if visible { "Starting" } else { "External console" },
             pressed: BTreeSet::new(),
@@ -196,6 +199,7 @@ impl Running {
                     self.info.clear();
                 }
                 Notice::Message(m) | Notice::Error(m) => self.info = m,
+                Notice::Guest(info) => self.guest = Some(info),
                 Notice::Clipboard(text) => {
                     self.info = format!(
                         "The guest copied {} characters. Devices → Copy guest clipboard text to host.",

@@ -99,6 +99,7 @@ try {
         Where-Object VirtualSystemType -eq 'Microsoft:Hyper-V:System:Realized'
     $keyboard = Get-CimAssociatedInstance $system -ResultClassName Msvm_Keyboard
     $mouse = Get-CimAssociatedInstance $system -ResultClassName Msvm_SyntheticMouse
+    $kvp = Get-CimAssociatedInstance $system -ResultClassName Msvm_KvpExchangeComponent
     $out = [Console]::OpenStandardOutput()
     function Say($text) { $b = [Text.Encoding]::ASCII.GetBytes($text + "`n"); $out.Write($b, 0, $b.Length); $out.Flush() }
     $queue = [Collections.Concurrent.ConcurrentQueue[string]]::new()
@@ -182,6 +183,19 @@ try {
                     Where-Object { $_.SystemName -eq $guid -and $_.CurrentHorizontalResolution -gt 0 } |
                     Sort-Object { $_.EnabledState -ne 2 } | Select-Object -First 1
                 if ($head) { $width = $head.CurrentHorizontalResolution; $height = $head.CurrentVerticalResolution }
+                # What the guest's key-value daemon reports, when it runs one. Read only, and sent when it changes.
+                if ($kvp -and ($tick % 30) -eq 1) {
+                    try {
+                        $pair = @{}
+                        foreach ($item in (Get-CimInstance -InputObject $kvp).GuestIntrinsicExchangeItems) {
+                            $fields = ([xml]$item).INSTANCE.PROPERTY
+                            $pair[[string]($fields | Where-Object NAME -eq 'Name').VALUE] = [string]($fields | Where-Object NAME -eq 'Data').VALUE
+                        }
+                        $guest = 'G ' + (@('OSName','OSMajorVersion','FullyQualifiedDomainName','NetworkAddressIPv4','NetworkAddressIPv6' |
+                            ForEach-Object { "$($pair[$_])" -replace '[\x00-\x1f]', ' ' }) -join "`t")
+                        if ($pair['OSName'] -and $guest -ne $told) { $told = $guest; Say $guest }
+                    } catch { }
+                }
             }
             if ($width -gt 0 -and -not $paused) {
                 $image = (Invoke-CimMethod -InputObject $service -MethodName GetVirtualSystemThumbnailImage -Arguments @{
