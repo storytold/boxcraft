@@ -23,7 +23,8 @@ fn resolve(mut share: Share) -> Result<Share, Error> {
     Ok(share)
 }
 
-#[cfg(test)]
+// Uses a Unix symlink, and shares only launch on Linux.
+#[cfg(all(test, unix))]
 mod tests {
     use super::{Manager, Share};
     use crate::Definition;
