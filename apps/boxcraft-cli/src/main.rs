@@ -265,6 +265,22 @@ enum Command {
     /// Copy one host file of up to 64 MiB to a new path in a running disk guest.
     /// The guest must run qemu-guest-agent.
     SendFile { id: MachineId, file: PathBuf, guest_path: String },
+    /// Copy one guest file of up to 64 MiB from a running disk guest to a new host path.
+    /// The guest must run qemu-guest-agent.
+    FetchFile { id: MachineId, guest_path: String, file: PathBuf },
+    /// Ask qemu-guest-agent in a running disk guest for its OS, hostname and IP addresses.
+    /// Fails within a few seconds when no agent answers.
+    GuestInfo { id: MachineId },
+    /// Run one command in a running disk guest through qemu-guest-agent and print its exit code and
+    /// up to 1 MiB of each output stream. Waits up to 60 seconds. Put the command after `--`.
+    GuestExec {
+        id: MachineId,
+        /// Acknowledge that the command runs as the guest agent's user, usually root.
+        #[arg(long)]
+        as_agent_user: bool,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
     /// Work with BIOS disk snapshots, or on Windows full copies of a powered-off disk with either firmware. On a running Linux guest they include memory. Restore and delete require --confirm. Rename takes --to and a powered-off guest.
     Snapshot {
         id: MachineId,
@@ -668,6 +684,19 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::SendFile { id, file, guest_path } => {
             json!({"bytes": open()?.send_file(id, &file, &guest_path)?, "guest_path": guest_path})
+        }
+        Command::FetchFile { id, guest_path, file } => {
+            json!({"bytes": open()?.fetch_file(id, &guest_path, &file)?, "file": file})
+        }
+        Command::GuestInfo { id } => json!(open()?.guest_info(id)?),
+        Command::GuestExec { id, as_agent_user, command } => {
+            if !as_agent_user {
+                return Err(
+                    "This runs the command as the guest agent's user, usually root. Add --as-agent-user to continue."
+                        .into(),
+                );
+            }
+            json!(open()?.guest_exec(id, &command)?)
         }
         Command::Snapshot { id, action, name, to, confirm } => {
             let manager = open()?;

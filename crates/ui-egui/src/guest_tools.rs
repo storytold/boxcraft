@@ -1,13 +1,39 @@
-//! Install hints only. The text comes from the engine so the CLI says the same thing.
+//! Install hints, and what a running guest's agent answered. The text comes from the engine so the CLI says the same thing.
 use super::*;
-use boxcraft_engine::{GUEST_PACKAGES, GUEST_TOOLS_SCOPE, guest_tools};
+use boxcraft_engine::{GUEST_PACKAGES, GUEST_TOOLS_SCOPE, NO_GUEST_AGENT, guest_tools};
 
-pub(super) fn show(ui: &mut Ui, guest: &str) {
+/// The rows for a running guest. A session without an agent channel, or a busy channel, shows none.
+fn agent_rows(agent: Option<&activity::Guest>) -> Vec<(&'static str, String)> {
+    match agent {
+        Some(Ok(info)) => [
+            ("Guest agent", "Detected".to_owned()),
+            ("Reported OS", info.os.clone()),
+            ("Hostname", info.hostname.clone()),
+            ("IP addresses", info.addresses.join(", ")),
+        ]
+        .into_iter()
+        .filter(|(_, value)| !value.is_empty())
+        .collect(),
+        Some(Err(error)) if error == NO_GUEST_AGENT => vec![("Guest agent", "Not answering".to_owned())],
+        _ => Vec::new(),
+    }
+}
+
+pub(super) fn show(ui: &mut Ui, guest: &str, agent: Option<&activity::Guest>) {
     ui.separator();
     ui.horizontal(|ui| {
         Icon::new(IconId::new("cube").into()).show(ui);
         Text::new("Guest tools").role(TypeRole::Title).show(ui);
     });
+    for (key, value) in agent_rows(agent) {
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(118.);
+                caption(ui, key);
+            });
+            Text::new(value).show(ui);
+        });
+    }
     for (name, purpose) in GUEST_PACKAGES {
         caption(ui, &format!("{name} {purpose}."));
     }
@@ -30,4 +56,24 @@ pub(super) fn show(ui: &mut Ui, guest: &str) {
         ),
     }
     caption(ui, GUEST_TOOLS_SCOPE);
+}
+
+#[test]
+fn only_a_silent_agent_is_called_not_answering() {
+    let info = boxcraft_engine::GuestInfo {
+        os: "Test 1".into(),
+        hostname: String::new(),
+        addresses: vec!["10.0.2.15".into()],
+    };
+    assert_eq!(
+        agent_rows(Some(&Ok(info))),
+        [
+            ("Guest agent", "Detected".to_owned()),
+            ("Reported OS", "Test 1".into()),
+            ("IP addresses", "10.0.2.15".into())
+        ]
+    );
+    assert_eq!(agent_rows(Some(&Err(NO_GUEST_AGENT.into()))), [("Guest agent", "Not answering".to_owned())]);
+    assert!(agent_rows(Some(&Err("This session has no guest agent channel.".into()))).is_empty());
+    assert!(agent_rows(None).is_empty());
 }

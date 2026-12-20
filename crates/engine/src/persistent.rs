@@ -183,6 +183,18 @@ mod linux {
         pub fn send_file(&self, id: MachineId, source: &Path, guest_path: &str) -> Result<u64, String> {
             self.instance(id)?.send_file(source, guest_path)
         }
+        /// What the guest agent reports. An answer means qemu-guest-agent runs in the guest.
+        pub fn guest_info(&self, id: MachineId) -> Result<crate::GuestInfo, String> {
+            self.instance(id)?.guest_info()
+        }
+        /// Copies one guest file of up to 64 MiB to a new host path. Returns the bytes copied.
+        pub fn fetch_file(&self, id: MachineId, guest_path: &str, dest: &Path) -> Result<u64, String> {
+            self.instance(id)?.fetch_file(guest_path, dest)
+        }
+        /// Runs one command as the guest agent's user, usually root. Local callers only.
+        pub fn guest_exec(&self, id: MachineId, command: &[String]) -> Result<crate::GuestExec, String> {
+            self.instance(id)?.guest_exec(command)
+        }
         pub fn install_finished(&self, id: MachineId) -> bool {
             self.instance(id).is_ok_and(|r| r.guided && !r.running() && r.installed())
         }
@@ -394,6 +406,15 @@ mod unsupported {
         }
         pub fn send_file(&self, _: MachineId, _: &Path, _: &str) -> Result<u64, String> {
             Err("Sending a file to a guest requires a Linux x86-64 host.".into())
+        }
+        pub fn guest_info(&self, _: MachineId) -> Result<crate::GuestInfo, String> {
+            Err("Guest agent operations require a Linux x86-64 host.".into())
+        }
+        pub fn fetch_file(&self, _: MachineId, _: &str, _: &Path) -> Result<u64, String> {
+            Err("Guest agent operations require a Linux x86-64 host.".into())
+        }
+        pub fn guest_exec(&self, _: MachineId, _: &[String]) -> Result<crate::GuestExec, String> {
+            Err("Guest agent operations require a Linux x86-64 host.".into())
         }
         pub fn reconnect(&self, _: MachineId) -> Result<LiveSession, String> {
             unavailable()

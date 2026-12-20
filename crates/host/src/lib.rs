@@ -40,6 +40,28 @@ pub struct Activity {
     pub written_bytes: u64,
 }
 
+/// What the QEMU guest agent in a running guest reports. The guest writes every field.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct GuestInfo {
+    pub os: String,
+    pub hostname: String,
+    /// Without loopback and link-local addresses.
+    pub addresses: Vec<String>,
+}
+
+/// One finished guest command. Each output stream holds at most 1 MiB.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct GuestExec {
+    pub exit_code: Option<i64>,
+    pub signal: Option<i64>,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+}
+
+pub const NO_GUEST_AGENT: &str =
+    "The guest agent did not answer. Install and start qemu-guest-agent in the running guest, then try again.";
+
 #[derive(Debug, Serialize)]
 pub struct Host {
     pub os: &'static str,

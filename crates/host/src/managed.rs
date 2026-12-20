@@ -109,7 +109,12 @@ fn lock(dir: &Path, name: &str) -> Result<File, String> {
         .map_err(text)?;
     // A periodic activity sample should not make a simultaneous power request fail.
     // Only wait for the short command channel, never the interactive console.
-    let attempts = if name == "command.lock" { 25 } else { 0 };
+    // The desktop asks the guest agent every few seconds, which must not refuse a file copy.
+    let attempts = match name {
+        "command.lock" => 25,
+        "agent.lock" => 150,
+        _ => 0,
+    };
     for attempt in 0..=attempts {
         match file.try_lock() {
             Ok(()) => return Ok(file),
@@ -150,8 +155,11 @@ impl Drop for Writer {
 type Monitor = BufReader<UnixStream>;
 
 fn read_message(reader: &mut Monitor) -> io::Result<Value> {
+    read_limited(reader, 1024 * 1024)
+}
+fn read_limited(reader: &mut Monitor, limit: u64) -> io::Result<Value> {
     let mut bytes = Vec::new();
-    reader.take(1024 * 1024).read_until(b'\n', &mut bytes)?;
+    reader.take(limit).read_until(b'\n', &mut bytes)?;
     if bytes.is_empty() {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
@@ -165,14 +173,17 @@ fn request(reader: &mut Monitor, name: &str) -> io::Result<Value> {
     execute(reader, json!({"execute":name}))
 }
 fn execute(reader: &mut Monitor, body: Value) -> io::Result<Value> {
+    execute_limited(reader, body, 1024 * 1024)
+}
+fn execute_limited(reader: &mut Monitor, body: Value, limit: u64) -> io::Result<Value> {
     writeln!(reader.get_mut(), "{body}")?;
     loop {
-        let msg = read_message(reader)?;
+        let mut msg = read_limited(reader, limit)?;
         if let Some(err) = msg["error"]["desc"].as_str() {
             return Err(io::Error::other(err.to_owned()));
         }
-        if let Some(value) = msg.get("return") {
-            return Ok(value.clone());
+        if let Some(value) = msg.get_mut("return") {
+            return Ok(value.take());
         }
     }
 }
@@ -378,9 +389,7 @@ impl Instance {
     }
     /// Copies one host file to a new guest path through the QEMU guest agent.
     pub fn send_file(&self, source: &Path, guest: &str) -> Result<u64, String> {
-        if guest.is_empty() || guest.len() > 4096 || guest.chars().any(char::is_control) {
-            return Err("Enter the guest path for the file".into());
-        }
+        guest_path(guest)?;
         if !source.metadata().map_err(text)?.is_file() {
             return Err("Choose a regular file to send".into());
         }
@@ -389,13 +398,44 @@ impl Instance {
         if data.len() as u64 > SEND_FILE_LIMIT {
             return Err(format!("Files over {} MiB cannot be sent", SEND_FILE_LIMIT >> 20));
         }
-        let _lock = lock(&self.dir, "agent.lock")?;
+        let (_lock, mut stream) = self.agent_channel()?;
+        transfer(&mut stream, &data, guest)
+    }
+    fn agent_channel(&self) -> Result<(File, Monitor), String> {
+        let lock = lock(&self.dir, "agent.lock")?;
         if !self.running() {
             return Err("Machine is not running".into());
         }
         let stream = socket(&self.dir, "agent")
             .map_err(|_| "This session has no guest agent channel. Power the machine off and start it again.")?;
-        transfer(&mut BufReader::new(stream), &data, guest)
+        Ok((lock, BufReader::new(stream)))
+    }
+    /// Asks the guest agent for the guest's OS, hostname and addresses. An answer also proves the agent runs.
+    pub fn guest_info(&self) -> Result<crate::GuestInfo, String> {
+        let (_lock, mut stream) = self.agent_channel()?;
+        info(&mut stream)
+    }
+    /// Copies one guest file of up to 64 MiB to a new host path through the QEMU guest agent.
+    pub fn fetch_file(&self, guest: &str, dest: &Path) -> Result<u64, String> {
+        guest_path(guest)?;
+        if dest.symlink_metadata().is_ok() {
+            return Err("That host path already exists. Choose a new name.".into());
+        }
+        let data = {
+            let (_lock, mut stream) = self.agent_channel()?;
+            fetch(&mut stream, guest)?
+        };
+        let mut file = File::options().write(true).create_new(true).open(dest).map_err(text)?;
+        file.write_all(&data).map_err(|e| {
+            let _ = fs::remove_file(dest);
+            text(e)
+        })?;
+        Ok(data.len() as u64)
+    }
+    /// Runs one command as the guest agent's user, usually root, and waits up to a minute for it.
+    pub fn guest_exec(&self, command: &[String]) -> Result<crate::GuestExec, String> {
+        let (_lock, mut stream) = self.agent_channel()?;
+        exec(&mut stream, command, Duration::from_secs(60))
     }
     pub fn attach(self) -> Result<LiveSession, String> {
         let guard = lock(&self.dir, "console.lock")?;
@@ -417,8 +457,37 @@ impl Instance {
 
 /// Largest host file `Instance::send_file` accepts. The whole file is held in memory.
 pub const SEND_FILE_LIMIT: u64 = 64 * 1024 * 1024;
-const NO_AGENT: &str =
-    "The guest agent did not answer. Install and start qemu-guest-agent in the running guest, then try again.";
+const NO_AGENT: &str = crate::NO_GUEST_AGENT;
+const UNREADABLE: &str = "The guest agent sent an unreadable answer";
+
+fn guest_path(guest: &str) -> Result<(), String> {
+    if guest.is_empty() || guest.len() > 4096 || guest.chars().any(char::is_control) {
+        return Err("Enter the guest path for the file".into());
+    }
+    Ok(())
+}
+
+fn unbase64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut n, mut bits) = (0u32, 0);
+    for b in text.bytes().filter(|b| *b != b'=') {
+        let value = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        n = n << 6 | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((n >> bits) as u8);
+        }
+    }
+    Some(out)
+}
 
 fn base64(data: &[u8]) -> String {
     const SET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -434,13 +503,17 @@ fn base64(data: &[u8]) -> String {
 
 // The guest writes the answers, so only bounded text from them reaches the user.
 fn agent(stream: &mut Monitor, name: &str, arguments: Value) -> Result<Value, String> {
-    execute(stream, json!({"execute":name,"arguments":arguments})).map_err(|e| match e.kind() {
+    agent_limited(stream, name, arguments, 1024 * 1024)
+}
+fn agent_limited(stream: &mut Monitor, name: &str, arguments: Value, limit: u64) -> Result<Value, String> {
+    execute_limited(stream, json!({"execute":name,"arguments":arguments}), limit).map_err(|e| match e.kind() {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::UnexpectedEof => NO_AGENT.into(),
         _ => format!("Guest agent: {}", e.to_string().chars().take(200).collect::<String>()),
     })
 }
 
-fn transfer(stream: &mut Monitor, data: &[u8], guest: &str) -> Result<u64, String> {
+/// An answer to this proves a guest agent is running.
+fn sync(stream: &mut Monitor) -> Result<(), String> {
     // Answers to an earlier client's requests may still be queued, so match the id.
     let sync = MachineId::new_v4().as_u128() as u32;
     writeln!(stream.get_mut(), "{}", json!({"execute":"guest-sync","arguments":{"id":sync}})).map_err(|_| NO_AGENT)?;
@@ -451,9 +524,107 @@ fn transfer(stream: &mut Monitor, data: &[u8], guest: &str) -> Result<u64, Strin
             break;
         }
     }
-    if !answered {
-        return Err(NO_AGENT.into());
+    if answered { Ok(()) } else { Err(NO_AGENT.into()) }
+}
+
+fn info(stream: &mut Monitor) -> Result<crate::GuestInfo, String> {
+    sync(stream)?;
+    // An agent may lack or block any one of these, which leaves that field empty.
+    let ask = |stream: &mut Monitor, name: &str| match agent(stream, name, json!({})) {
+        Err(silent) if silent == NO_AGENT => Err(silent),
+        answer => Ok(answer.unwrap_or_default()),
+    };
+    let clean = |value: &Value| -> String {
+        value.as_str().unwrap_or_default().chars().filter(|c| !c.is_control()).take(120).collect()
+    };
+    let os = ask(stream, "guest-get-osinfo")?;
+    let os = match clean(&os["pretty-name"]) {
+        name if name.is_empty() => format!("{} {}", clean(&os["name"]), clean(&os["version"])).trim().to_owned(),
+        name => name,
+    };
+    let hostname = clean(&ask(stream, "guest-get-host-name")?["host-name"]);
+    let interfaces = ask(stream, "guest-network-get-interfaces")?;
+    let addresses = interfaces
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|interface| interface["ip-addresses"].as_array().into_iter().flatten())
+        .filter_map(|address| address["ip-address"].as_str()?.parse::<std::net::IpAddr>().ok())
+        .filter(|ip| match ip {
+            std::net::IpAddr::V4(ip) => !ip.is_loopback() && !ip.is_link_local(),
+            std::net::IpAddr::V6(ip) => !ip.is_loopback() && ip.segments()[0] & 0xffc0 != 0xfe80,
+        })
+        .take(16)
+        .map(|ip| ip.to_string())
+        .collect();
+    Ok(crate::GuestInfo { os, hostname, addresses })
+}
+
+fn fetch(stream: &mut Monitor, guest: &str) -> Result<Vec<u8>, String> {
+    sync(stream)?;
+    stream.get_ref().set_read_timeout(Some(Duration::from_secs(30))).map_err(text)?;
+    let handle = agent(stream, "guest-file-open", json!({"path":guest,"mode":"rb"}))?;
+    let mut data = Vec::new();
+    let read = loop {
+        let part = match agent(stream, "guest-file-read", json!({"handle":handle,"count":48 * 1024})) {
+            Ok(part) => part,
+            Err(error) => break Err(error),
+        };
+        let Some(bytes) = part["buf-b64"].as_str().and_then(unbase64) else { break Err(UNREADABLE.to_owned()) };
+        data.extend_from_slice(&bytes);
+        if data.len() as u64 > SEND_FILE_LIMIT {
+            break Err(format!("Files over {} MiB cannot be copied", SEND_FILE_LIMIT >> 20));
+        }
+        if part["eof"] == true || bytes.is_empty() {
+            break Ok(());
+        }
+    };
+    let _ = agent(stream, "guest-file-close", json!({"handle":handle}));
+    read.map(|()| data)
+}
+
+const EXEC_OUTPUT_LIMIT: usize = 1024 * 1024;
+
+fn exec(stream: &mut Monitor, command: &[String], wait: Duration) -> Result<crate::GuestExec, String> {
+    let [path, args @ ..] = command else { return Err("Enter the command to run in the guest".into()) };
+    sync(stream)?;
+    let started = agent(stream, "guest-exec", json!({"path":path,"arg":args,"capture-output":true}))?;
+    let pid = started["pid"].as_i64().ok_or(UNREADABLE)?;
+    let start = std::time::Instant::now();
+    loop {
+        // The agent keeps up to 16 MiB of each stream and answers with both in base64 on one line.
+        let status = agent_limited(stream, "guest-exec-status", json!({"pid":pid}), 48 * 1024 * 1024)?;
+        if status["exited"] == true {
+            let mut truncated = status["out-truncated"] == true || status["err-truncated"] == true;
+            let mut output = |key: &str| {
+                let mut bytes = status[key].as_str().and_then(unbase64).unwrap_or_default();
+                if bytes.len() > EXEC_OUTPUT_LIMIT {
+                    bytes.truncate(EXEC_OUTPUT_LIMIT);
+                    truncated = true;
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+            let (stdout, stderr) = (output("out-data"), output("err-data"));
+            return Ok(crate::GuestExec {
+                exit_code: status["exitcode"].as_i64(),
+                signal: status["signal"].as_i64(),
+                stdout,
+                stderr,
+                truncated,
+            });
+        }
+        if start.elapsed() > wait {
+            return Err(format!(
+                "The command is still running in the guest as process {pid} after {} seconds. BoxCraft does not stop it and cannot return its output.",
+                wait.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+fn transfer(stream: &mut Monitor, data: &[u8], guest: &str) -> Result<u64, String> {
+    sync(stream)?;
     // A guest may take a while to flush a chunk to a slow disk.
     stream.get_ref().set_read_timeout(Some(Duration::from_secs(30))).map_err(text)?;
     if let Ok(handle) = agent(stream, "guest-file-open", json!({"path":guest,"mode":"r"})) {
@@ -514,6 +685,68 @@ fn a_file_reaches_the_guest_agent_and_a_silent_guest_is_reported() {
     );
     let (mut host, _guest) = pair();
     assert_eq!(transfer(&mut host, b"abc", "/tmp/a").unwrap_err(), NO_AGENT);
+}
+
+#[test]
+fn guest_information_a_guest_file_and_a_command_come_back_through_the_agent() {
+    for data in [&b""[..], b"f", b"fo", b"foo", b"\0\xff\xfe bytes"] {
+        assert_eq!(unbase64(&base64(data)).unwrap(), data);
+    }
+    assert_eq!(unbase64("not base64!"), None);
+    let (host, guest) = UnixStream::pair().unwrap();
+    host.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    let (mut host, mut guest) = (BufReader::new(host), BufReader::new(guest));
+    let big = "x".repeat(EXEC_OUTPUT_LIMIT + 5);
+    let fake = std::thread::spawn(move || {
+        let (mut reads, mut polls) = (0, 0);
+        while let Ok(call) = read_message(&mut guest) {
+            let args = &call["arguments"];
+            let answer = match call["execute"].as_str().unwrap() {
+                "guest-sync" => json!({"return":args["id"]}),
+                "guest-get-osinfo" => json!({"return":{"pretty-name":"Test\u{7} Linux 1","name":"ignored"}}),
+                "guest-get-host-name" => json!({"error":{"class":"CommandNotFound","desc":"blocked"}}),
+                "guest-network-get-interfaces" => json!({"return":[
+                    {"name":"lo","ip-addresses":[{"ip-address":"127.0.0.1"},{"ip-address":"::1"}]},
+                    {"name":"eth0","ip-addresses":[{"ip-address":"10.0.2.15"},{"ip-address":"fe80::1"},
+                        {"ip-address":"fec0::5054:ff:fe12:3456"},{"ip-address":"<b>not an address</b>"}]}]}),
+                "guest-file-open" if args["path"] == "/missing" => {
+                    json!({"error":{"class":"GenericError","desc":"no such file"}})
+                }
+                "guest-file-open" => json!({"return":7}),
+                "guest-file-read" => {
+                    reads += 1;
+                    json!({"return":{"count":3,"buf-b64":base64(b"abc"),"eof":reads == 2}})
+                }
+                "guest-exec" => json!({"return":{"pid":41}}),
+                "guest-exec-status" => {
+                    polls += 1;
+                    if polls == 1 {
+                        json!({"return":{"exited":false}})
+                    } else {
+                        json!({"return":{"exited":true,"exitcode":3,"out-data":base64(big.as_bytes()),"err-data":base64(b"oops")}})
+                    }
+                }
+                _ => json!({"return":{}}),
+            };
+            writeln!(guest.get_mut(), "{answer}").unwrap();
+        }
+    });
+    let seen = info(&mut host).unwrap();
+    assert_eq!((seen.os.as_str(), seen.hostname.as_str()), ("Test Linux 1", ""));
+    assert_eq!(seen.addresses, ["10.0.2.15", "fec0::5054:ff:fe12:3456"]);
+    assert_eq!(fetch(&mut host, "/etc/hostname").unwrap(), b"abcabc");
+    assert_eq!(fetch(&mut host, "/missing").unwrap_err(), "Guest agent: no such file");
+    let done = exec(&mut host, &["/bin/false".into(), "x".into()], Duration::from_secs(5)).unwrap();
+    assert_eq!((done.exit_code, done.signal, done.stderr.as_str()), (Some(3), None, "oops"));
+    assert!(done.truncated && done.stdout.len() == EXEC_OUTPUT_LIMIT);
+    assert_eq!(exec(&mut host, &[], Duration::ZERO).unwrap_err(), "Enter the command to run in the guest");
+    drop(host);
+    fake.join().unwrap();
+    let (host, _silent) = UnixStream::pair().unwrap();
+    host.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let mut host = BufReader::new(host);
+    assert_eq!(info(&mut host).unwrap_err(), NO_AGENT);
+    assert_eq!(exec(&mut host, &["/bin/true".into()], Duration::ZERO).unwrap_err(), NO_AGENT);
 }
 
 const BRIDGED: &str = "Bridged networking needs a host bridge and a privileged helper, which BoxCraft does not set up. Choose another network mode before starting a disk guest";

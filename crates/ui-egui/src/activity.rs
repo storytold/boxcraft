@@ -1,15 +1,24 @@
 //! The sampler belongs to a single attached console. Discard its inbox when the view changes.
 use super::*;
-use boxcraft_engine::Activity;
+use boxcraft_engine::{Activity, GuestInfo};
 use std::{sync::mpsc, time::Instant};
 
 const INTERVAL: Duration = Duration::from_secs(3);
 
+pub(super) type Guest = Result<GuestInfo, String>;
+
+enum Sample {
+    Activity(Option<Activity>),
+    // Sent after the activity, since a guest without the agent takes two seconds to not answer.
+    Guest(Guest),
+}
+
 #[derive(Default)]
 pub(super) struct Meter {
-    pending: Option<mpsc::Receiver<Option<Activity>>>,
+    pending: Option<mpsc::Receiver<Sample>>,
     next: Option<Instant>,
     last: Option<Activity>,
+    guest: Option<Guest>,
 }
 
 impl Meter {
@@ -23,8 +32,16 @@ impl Meter {
             self.pending = Some(rx);
             self.next = Some(now + INTERVAL);
             std::thread::spawn(move || {
-                let result = Manager::open(Some(path)).ok().and_then(|m| m.activity(id).ok());
-                if tx.send(result).is_ok() {
+                let manager = Manager::open(Some(path)).ok();
+                let result = manager.as_ref().and_then(|m| m.activity(id).ok());
+                let running = result.as_ref().is_some_and(|sample| sample.state == "running");
+                if tx.send(Sample::Activity(result)).is_ok() {
+                    wake.request_repaint();
+                }
+                // A paused guest cannot answer, and asking it would only queue requests.
+                if let Some(manager) = manager.filter(|_| running)
+                    && tx.send(Sample::Guest(manager.guest_info(id))).is_ok()
+                {
                     wake.request_repaint();
                 }
             });
@@ -37,14 +54,24 @@ impl Meter {
         self.last.as_ref().is_some_and(|sample| sample.state == "paused")
     }
 
+    /// The guest agent's last answer, or why there was none. Absent until asked and while paused.
+    pub fn guest(&self) -> Option<&Guest> {
+        self.guest.as_ref()
+    }
+
     fn receive(&mut self) {
-        if let Some(rx) = &self.pending {
-            self.last = match rx.try_recv() {
+        while let Some(rx) = &self.pending {
+            match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => None,
-                Ok(sample) => sample,
-            };
-            self.pending = None;
+                Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
+                Ok(Sample::Activity(sample)) => {
+                    if sample.as_ref().is_none_or(|sample| sample.state != "running") {
+                        self.guest = None;
+                    }
+                    self.last = sample;
+                }
+                Ok(Sample::Guest(guest)) => self.guest = Some(guest),
+            }
         }
     }
 }
@@ -88,7 +115,7 @@ mod tests {
         meter.receive();
         assert!(meter.pending.is_some());
         meter = Meter::default();
-        assert!(tx.send(None).is_err());
+        assert!(tx.send(Sample::Activity(None)).is_err());
         assert!(meter.last.is_none());
     }
 }

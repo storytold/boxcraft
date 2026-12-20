@@ -49,7 +49,7 @@ For example, run `boxcraft-cli mcp --machine UUID --allow-capture` to let a clie
 | `power` | `id`, `action` | Request `pause`, `resume` or `shutdown`. Forced `off` and `reset` require `"confirm": true`. Poll `machine_status` for the result |
 | `snapshot` | `id`, `name`, `action` | `create` a BIOS disk snapshot. On a running guest it includes memory and `restore` resumes from it. Both `restore` and `delete` require `"confirm": true` |
 
-The engine enforces the same host, disk and VM checks as the CLI. A grant does not enable unsupported backends. Tool arguments cannot switch libraries, supply host paths, attach media or host devices, type arbitrary text or provide credentials.
+The engine enforces the same host, disk and VM checks as the CLI. A grant does not enable unsupported backends. Tool arguments cannot switch libraries, supply host paths, attach media or host devices, type arbitrary text or provide credentials. No tool reaches the guest agent: guest information, guest file copies and guest commands stay in the local CLI and desktop because no grant covers them.
 
 ## Navigate a guest menu
 

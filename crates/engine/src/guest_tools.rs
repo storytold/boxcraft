@@ -11,7 +11,7 @@ pub const PACKAGES: &[(&str, &str)] = &[
 ];
 
 /// Shown wherever the commands are shown, so no client implies more than this.
-pub const SCOPE: &str = "BoxCraft does not detect whether these are installed. A feature that needs one also needs its channel on the virtual machine.";
+pub const SCOPE: &str = "BoxCraft only detects a qemu-guest-agent that answers in a running disk guest, and never spice-vdagent. A feature that needs one also needs its channel on the virtual machine.";
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct GuestTools {

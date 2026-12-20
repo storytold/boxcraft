@@ -599,15 +599,14 @@ impl Desktop {
         let attached = m.disk.is_some();
         let snapshots = snapshots_supported(m);
         let background = self.background.contains(&id);
-        let sample = if background && PERSISTENT_HOST {
-            self.meter.sample(ui.ctx(), &self.manager, id).cloned()
+        let meter = if background && PERSISTENT_HOST {
+            Some(&mut self.meter)
         } else {
-            self.session
-                .as_mut()
-                .filter(|s| s.id == id && s.session.persistent() && !s.visible)
-                .and_then(|s| s.meter.sample(ui.ctx(), &self.manager, id))
-                .cloned()
+            self.session.as_mut().filter(|s| s.id == id && s.session.persistent() && !s.visible).map(|s| &mut s.meter)
         };
+        let (sample, agent) = meter
+            .map(|meter| (meter.sample(ui.ctx(), &self.manager, id).cloned(), meter.guest().cloned()))
+            .unwrap_or_default();
         let paused = background && self.meter.paused();
         let running = self.session.as_ref().filter(|s| s.id == id);
         ui.horizontal_wrapped(|ui| {
@@ -852,7 +851,7 @@ impl Desktop {
                 }
                 // These packages only apply to the QEMU path.
                 if PERSISTENT_HOST {
-                    guest_tools::show(ui, &cfg.guest);
+                    guest_tools::show(ui, &cfg.guest, agent.as_ref());
                 }
             });
             if width >= 570. {
