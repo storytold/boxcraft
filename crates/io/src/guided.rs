@@ -27,6 +27,7 @@ recipes!(
     ubuntu_2610,
     ubuntu_desktop,
     ubuntu_desktop_2604,
+    ubuntu_desktop_2610,
     debian,
     alpine,
     leap,
