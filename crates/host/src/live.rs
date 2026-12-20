@@ -178,6 +178,8 @@ fn nat_adapter_address_is_stable_per_machine_and_the_hyperv_script_leaves_the_ho
     // The script may attach to the Default Switch. It must not make or change switches, NAT or firewall rules.
     let script = include_str!("../native/hyper-v.ps1").to_ascii_lowercase();
     assert!(script.contains("c08cb7b8-9b3c-408e-8e30-5e16a3aeb444"));
+    // Stop-VM -Force cuts the power of a guest without the shutdown service, so only the cleanup may call it.
+    assert_eq!(script.matches("stop-vm").count(), script.matches("-turnoff").count());
     for verb in ["new-", "set-", "remove-", "add-", "enable-", "disable-", "rename-"] {
         for noun in ["vmswitch", "netnat", "netfirewall", "netipaddress", "netadapter ", "netipinterface", "netroute"] {
             assert!(!script.contains(&format!("{verb}{noun}")), "{verb}{noun}");

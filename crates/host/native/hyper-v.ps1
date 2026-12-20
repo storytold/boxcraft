@@ -12,6 +12,32 @@ if ((Get-Service vmms).Status -ne 'Running') { throw 'Start the Hyper-V manageme
 if ($env:BOXCRAFT_ACTION -eq 'probe') { return }
 if ($env:BOXCRAFT_ACTION -notin 'check','live','console') { throw 'Unknown BoxCraft operation.' }
 
+# A temporary VM has no saved boot entries, so its firmware starts only \EFI\BOOT\BOOTX64.EFI. Debian and
+# others install their loader under \EFI\<name> alone. Copy that one loader folder to the fallback path.
+function Add-FallbackLoader($path) {
+    foreach ($write in $false, $true) {
+        $mounted = Mount-VHD -Path $path -NoDriveLetter -ReadOnly:(-not $write) -Passthru
+        try {
+            $esp = $mounted | Get-Disk | Get-Partition | Where-Object GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' | Select-Object -First 1
+            $efi = if ($esp) { ($esp | Get-Volume).Path + 'EFI' }
+            if (-not $efi -or -not (Test-Path -LiteralPath $efi) -or (Test-Path -LiteralPath "$efi\BOOT\BOOTX64.EFI")) { return }
+            $found = @(foreach ($folder in Get-ChildItem -LiteralPath $efi -Directory) {
+                'shimx64.efi', 'grubx64.efi', 'systemd-bootx64.efi' | ForEach-Object { Join-Path $folder.FullName $_ } |
+                    Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+            })
+            # Two installed systems would need a choice. Leave such a disk as it is.
+            if ($found.Count -ne 1) { return }
+            if ($write) {
+                $null = New-Item -ItemType Directory -Force -Path "$efi\BOOT"
+                # shim's fallback program would re-register the entry and restart the guest on every boot.
+                Get-ChildItem -LiteralPath (Split-Path $found[0]) -File | Where-Object Name -notmatch '^fb|\.csv$' |
+                    Copy-Item -Destination "$efi\BOOT"
+                Copy-Item -LiteralPath $found[0] -Destination "$efi\BOOT\BOOTX64.EFI"
+            }
+        } finally { Dismount-VHD -Path $path }
+    }
+}
+
 $name = 'BoxCraft-' + [guid]::NewGuid().ToString('N')
 $machine = $null
 try {
@@ -27,6 +53,7 @@ try {
         if ($vhd.VhdFormat -ne 'VHDX' -or $vhd.VhdType -ne 'Dynamic' -or $vhd.ParentPath -or $vhd.Size -ne [int64]$env:BOXCRAFT_GIB * 1GB) {
             throw 'This disk is not the one BoxCraft created for this machine.'
         }
+        if (-not $legacy -and -not $env:BOXCRAFT_ISO) { Add-FallbackLoader $disk }
     }
     $nat = $disk -and $env:BOXCRAFT_NAT -eq '1'
     if ($nat) {
@@ -49,7 +76,7 @@ try {
         else { Add-VMDvdDrive -VM $machine -Path $env:BOXCRAFT_ISO }
         Set-VMBios -VM $machine -StartupOrder @('CD','IDE','LegacyNetworkAdapter','Floppy')
     } else {
-        # A temporary VM has fresh firmware variables, so a disk boots through its fallback loader.
+        # A temporary VM has fresh firmware variables, so a disk boots through its fallback loader (Add-FallbackLoader).
         $boot = if ($disk) { Add-VMHardDiskDrive -VM $machine -Path $disk -Passthru }
         if ($env:BOXCRAFT_ISO) { $boot = Add-VMDvdDrive -VM $machine -Path $env:BOXCRAFT_ISO -Passthru }
         Set-VMFirmware -VM $machine -FirstBootDevice $boot -EnableSecureBoot Off
@@ -128,7 +155,13 @@ try {
                         else { Disconnect-VMNetworkAdapter -VMNetworkAdapter $nic; Say 'M Network disconnected' }
                     }
                     'reset' { Restart-VM -VM $machine -Force -Confirm:$false }
-                    'shutdown' { Stop-VM -VM $machine -Force -Confirm:$false }
+                    'shutdown' {
+                        # A forced stop cuts the power of a guest without the shutdown service. Ask the service itself.
+                        $guest = Get-CimAssociatedInstance $system -ResultClassName Msvm_ShutdownComponent
+                        if (-not $guest -or $guest.OperationalStatus[0] -ne 2) { throw 'No shutdown service.' }
+                        $asked = Invoke-CimMethod -InputObject $guest -MethodName InitiateShutdown -Arguments @{ Force = $true; Reason = 'BoxCraft' }
+                        if ($asked.ReturnValue -notin 0, 4096) { throw 'The guest refused.' }
+                    }
                     { $_ -in 'off','quit' } { break session }
                 }
             } catch {
@@ -142,8 +175,10 @@ try {
                 # Enabled (2) once a guest driver opens the synthetic mouse. Firmware and DOS never do.
                 $ready = (Get-CimInstance -InputObject $mouse).EnabledState -eq 2
                 if ($ready -and $warned) { $warned = $false; if (-not $paused) { Say 'N running' } }
+                # A Generation 1 VM has two heads. The emulated one keeps its last size after the guest leaves it.
                 $head = Get-CimInstance -Namespace $ns -ClassName Msvm_VideoHead |
-                    Where-Object { $_.SystemName -eq $guid -and $_.CurrentHorizontalResolution -gt 0 } | Select-Object -First 1
+                    Where-Object { $_.SystemName -eq $guid -and $_.CurrentHorizontalResolution -gt 0 } |
+                    Sort-Object { $_.EnabledState -ne 2 } | Select-Object -First 1
                 if ($head) { $width = $head.CurrentHorizontalResolution; $height = $head.CurrentVerticalResolution }
             }
             if ($width -gt 0 -and -not $paused) {
