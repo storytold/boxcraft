@@ -28,8 +28,8 @@ Never included
 - Guest disk contents, firmware variables, snapshots, screenshots, serial
   output, the clipboard, installer media and passwords.
 
-Machine names, guest labels, share tags and port forwards are included as
-saved. QEMU messages in a log can name host devices.
+Machine names, guest labels, share tags, port forwards and the remote
+display port and address are included as saved. QEMU messages in a log can name host devices.
 ";
 
 // Only the Linux host runs these. Hyper-V and Virtualization.framework come with the OS.

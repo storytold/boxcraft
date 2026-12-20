@@ -114,6 +114,9 @@ host; the [Status](#status) table says what Windows and macOS can do.
   Choose **Show console** to return. On Linux, with a disk guest you can also choose **Keep
   running** when closing the app, then **Reconnect** after reopening it, or pause, shut down or
   power off the background guest from the manager.
+- **A remote display, off by default.** On Linux, **Machine → Remote display** can let another VNC
+  client view and control a running disk guest. It is weakly protected, so read
+  [its limits](docs/CONSOLE.md#remote-display) first.
 - **Managed disks** keep changes between boots. On Linux x86-64, BoxCraft uses sparse QCOW2,
   supports BIOS snapshots, with memory when the guest is running, and full clones, can grow a disk
   and add data disks, and can take an opt-in automatic snapshot before each start. On Windows a

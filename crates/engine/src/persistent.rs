@@ -67,7 +67,7 @@ mod linux {
                 let _ = std::fs::remove_dir_all(dir);
             }
         }
-        fn instance(&self, id: MachineId) -> Result<Instance, String> {
+        pub(crate) fn instance(&self, id: MachineId) -> Result<Instance, String> {
             if let Some(live) = self.live_instance(id) {
                 return Ok(live);
             }

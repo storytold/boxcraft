@@ -21,6 +21,7 @@ pub(super) enum Page {
     /// What the guest wrote to its serial port. Reached from the troubleshooting log.
     Serial(Result<String, String>),
     Raw(crate::raw::Raw),
+    RemoteDisplay(crate::remote_display::Page),
 }
 
 pub(super) enum Request {
@@ -78,6 +79,8 @@ pub(super) struct Job {
     phase: Arc<Mutex<String>>,
     cancel: Option<Arc<AtomicBool>>,
     result: Receiver<ResultOfJob>,
+    /// A start from disk, after which a saved remote display asks for its password.
+    start: bool,
 }
 
 impl Job {
@@ -101,6 +104,7 @@ impl Job {
         };
         let phase = Arc::new(Mutex::new(text.to_owned()));
         let cancel = matches!(request, Request::Install { .. }).then(|| Arc::new(AtomicBool::new(false)));
+        let start = matches!(request, Request::Start { .. });
         let (sender, result) = mpsc::channel();
         let message = Arc::clone(&phase);
         let stop = cancel.clone();
@@ -115,7 +119,7 @@ impl Job {
             let result = run(&expected, &library, request, update);
             let _ = sender.send(result);
         });
-        Self { machine, phase, cancel, result }
+        Self { machine, phase, cancel, result, start }
     }
 
     pub fn show(&self, ui: &mut Ui) {
@@ -294,6 +298,7 @@ impl Desktop {
             }
             Some(Page::Serial(log)) => log_view(ui, log, &m.config.name, None),
             Some(Page::Raw(raw)) => raw.show(ui, &m.config.name),
+            Some(Page::RemoteDisplay(page)) => page.show(ui, m),
             None => return,
         };
         match response {
@@ -346,8 +351,47 @@ impl Desktop {
             }
             Response::SerialLog => self.page = Some(Page::Serial(self.manager.serial_log(id))),
             Response::Run(request) => self.begin(id, request),
-            Response::Back => self.select(Some(id)),
+            Response::RemoteDisplay(action) => {
+                use crate::remote_display::Action;
+                let result = match action {
+                    Action::On { setting, password, exposure_confirmed } => {
+                        self.manager.set_remote_display(id, Some(setting)).map_err(|e| e.to_string()).and_then(|()| {
+                            if !self.manager.is_running(id) {
+                                return Ok("Remote display saved. BoxCraft asks for the password after the next start from disk.".into());
+                            }
+                            let opened = self.manager.open_remote_display(id, &password, exposure_confirmed);
+                            opened.map(|address| {
+                                format!("Remote display listening on {address}. The password was not saved.")
+                            })
+                        })
+                    }
+                    Action::Off => self.manager.turn_off_remote_display(id).map(|()| {
+                        "Remote display turned off. Nothing listens and its clients were disconnected.".into()
+                    }),
+                };
+                match (result, &mut self.page) {
+                    (Ok(message), _) => {
+                        self.leave_page(id);
+                        self.message = message;
+                    }
+                    (Err(error), Some(Page::RemoteDisplay(page))) => {
+                        page.listening = self.manager.remote_display(id).ok().flatten();
+                        page.error = error;
+                    }
+                    (Err(error), _) => self.message = error,
+                }
+            }
+            Response::Back => self.leave_page(id),
             Response::None => {}
+        }
+    }
+
+    /// Close the page. One that interrupted a start continues to the console.
+    fn leave_page(&mut self, id: MachineId) {
+        let resume = matches!(&self.page, Some(Page::RemoteDisplay(page)) if page.at_start);
+        self.select(Some(id));
+        if resume && let Some(running) = &mut self.session {
+            running.visible = running.session.console().is_some();
         }
     }
 
@@ -365,6 +409,7 @@ impl Desktop {
             };
             let id = job.machine.id;
             let name = job.machine.config.name.clone();
+            let started = job.start;
             self.job = None;
             let reload = self.manager.reload();
             self.next_probe = None;
@@ -390,7 +435,20 @@ impl Desktop {
                 }
                 Ok(Outcome::Console(session)) => {
                     self.starts = self.manager.last_starts();
-                    self.session = Some(Running::new(id, name, session));
+                    // A saved remote display stays closed until its password is given for this session.
+                    let ask = started && PERSISTENT_HOST && session.persistent() && !session.installing();
+                    let mut running = Running::new(id, name, session);
+                    if ask
+                        && self.selection == Some(id)
+                        && let Ok(machine) = self.manager.get(id)
+                        && machine.config.remote_display.is_some()
+                    {
+                        let mut page = crate::remote_display::Page::new(machine, true, None);
+                        page.at_start = true;
+                        self.page = Some(Page::RemoteDisplay(page));
+                        running.visible = false;
+                    }
+                    self.session = Some(running);
                     String::new()
                 }
                 Ok(Outcome::Snapshots(names)) => {
@@ -449,6 +507,7 @@ pub(super) enum Response {
     SaveRaw(String),
     SaveLog,
     SerialLog,
+    RemoteDisplay(crate::remote_display::Action),
     Run(Request),
     None,
 }

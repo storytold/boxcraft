@@ -240,6 +240,27 @@ enum Command {
     /// Set the memory target in MiB of a running Linux disk guest started with --balloon true, between a quarter
     /// of its memory (256 MiB at least) and all of it. Prints what the guest holds right after; `activity` follows it.
     Memory { id: MachineId, mib: u32 },
+    /// Show, set or turn off the remote display of a Linux disk guest: a VNC listener for other clients.
+    /// VNC's password is weak (8 characters) and the traffic is not encrypted, so keep 127.0.0.1 and use an SSH
+    /// tunnel. --port saves the setting and opens nothing. --password-stdin opens it on a running guest with one
+    /// 8-character line from a pipe, and is needed again after each start: the password is never saved.
+    RemoteDisplay {
+        id: MachineId,
+        /// Host port from 1024 to 65535.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1024..))]
+        port: Option<u16>,
+        /// Listen on this IP address instead of 127.0.0.1. Opening it then needs --expose-to-network every time.
+        #[arg(long, requires = "port")]
+        address: Option<std::net::IpAddr>,
+        /// Accept that other computers can reach the guest's screen and keyboard at the saved address.
+        #[arg(long, requires = "password_stdin")]
+        expose_to_network: bool,
+        #[arg(long)]
+        password_stdin: bool,
+        /// Stop listening, disconnect the clients and clear the setting.
+        #[arg(long, conflicts_with_all = ["port", "password_stdin"])]
+        off: bool,
+    },
     /// Show or replace local NAT port rules. Repeat --rule tcp:2222:22 to set multiple rules.
     Forward {
         id: MachineId,
@@ -518,6 +539,7 @@ impl Options {
             balloon: self.balloon.unwrap_or(current.balloon),
             overcommit: self.overcommit.unwrap_or(current.overcommit),
             network_delay_ms: self.network_delay_ms.unwrap_or(current.network_delay_ms),
+            remote_display: current.remote_display,
             clipboard: boxcraft_engine::Clipboard {
                 to_guest: self.clipboard_to_guest.unwrap_or(current.clipboard.to_guest),
                 to_host: self.clipboard_to_host.unwrap_or(current.clipboard.to_host),
@@ -738,6 +760,26 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Status { id } => {
             let manager = open()?;
             json!({"id":id,"state":manager.machine_state(id)?,"install":manager.install_state(id),"disk":manager.get(id)?.disk,"disk_bytes_on_host":manager.disk_usage(id).ok().map(|usage| usage.1)})
+        }
+        Command::RemoteDisplay { id, port, address, expose_to_network, password_stdin, off } => {
+            let mut manager = open()?;
+            if off {
+                manager.turn_off_remote_display(id)?;
+            }
+            if let Some(port) = port {
+                manager.set_remote_display(id, Some(boxcraft_engine::RemoteDisplay { port, address }))?;
+            }
+            if password_stdin {
+                if std::io::stdin().is_terminal() {
+                    return Err("Supply the 8-character password as one line through a pipe".into());
+                }
+                let mut password = Zeroizing::new(String::new());
+                std::io::stdin().lock().take(11).read_to_string(&mut password)?;
+                let line = password.strip_suffix("\r\n").or_else(|| password.strip_suffix('\n')).unwrap_or(&password);
+                manager.open_remote_display(id, line, expose_to_network)?;
+            }
+            // The saved setting, and where QEMU listens right now.
+            json!({"id":id,"remote_display":manager.get(id)?.config.remote_display,"listening":manager.remote_display(id).ok().flatten()})
         }
         Command::Forward { id, rule, clear } => {
             let mut manager = open()?;

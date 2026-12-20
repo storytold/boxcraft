@@ -44,6 +44,9 @@ pub struct Activity {
     pub optical_media: bool,
     pub read_bytes: u64,
     pub written_bytes: u64,
+    /// The address and port where other VNC clients can reach this guest. Absent while the remote display is closed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_display: Option<String>,
 }
 
 /// What the QEMU guest agent in a running guest reports. The guest writes every field.

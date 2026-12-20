@@ -84,6 +84,8 @@ pub struct Editor {
     balloon: bool,
     overcommit: bool,
     network_delay: String,
+    /// Carried through unchanged. It is edited on the Remote display page.
+    remote_display: Option<boxcraft_engine::RemoteDisplay>,
     notes: String,
     group: String,
     favorite: bool,
@@ -153,6 +155,7 @@ impl Editor {
             balloon: config.balloon,
             overcommit: config.overcommit,
             network_delay: config.network_delay_ms.to_string(),
+            remote_display: config.remote_display,
             notes: config.notes,
             group: config.group,
             favorite: config.favorite,
@@ -237,6 +240,7 @@ impl Editor {
                 .trim()
                 .parse()
                 .map_err(|_| "Enter the packet delay in whole milliseconds")?,
+            remote_display: self.remote_display,
             notes: self.notes.trim().to_owned(),
             group: self.group.trim().to_owned(),
             favorite: self.favorite,

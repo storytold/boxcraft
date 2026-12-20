@@ -1,8 +1,10 @@
 //! Host-independent VM intent and explicit managed disk identities.
 pub mod firmware;
 mod network;
+mod remote;
 mod share;
 pub use network::{Forward, Transport};
+pub use remote::RemoteDisplay;
 pub use share::Share;
 use std::collections::HashSet;
 
@@ -216,6 +218,9 @@ pub struct Definition {
     /// Hold the adapter's packets and release them together every this many milliseconds on a Linux disk boot. 0 is off.
     #[serde(default, skip_serializing_if = "no_delay")]
     pub network_delay_ms: u16,
+    /// A password-protected VNC listener for other clients while a Linux disk guest runs. Left out while off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_display: Option<RemoteDisplay>,
     // Organisation only, never read by a hypervisor. Each is left out while empty, so an untouched library stays byte-identical.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
@@ -269,6 +274,7 @@ impl Default for Definition {
             balloon: false,
             overcommit: false,
             network_delay_ms: 0,
+            remote_display: None,
             notes: String::new(),
             group: String::new(),
             favorite: false,
@@ -311,6 +317,8 @@ pub enum Invalid {
     ForwardPorts,
     #[error("Choose up to 32 port forwards per machine")]
     ForwardLimit,
+    #[error("Choose a remote display port from 1024 to 65535")]
+    RemotePort,
     #[error("Multiple rules use {0} host port {1}")]
     ForwardConflict(Transport, u16),
     #[error("{0}")]
@@ -356,6 +364,9 @@ impl Definition {
         }
         if self.network_delay_ms > Self::MAX_NETWORK_DELAY_MS {
             return Err(Invalid::NetworkDelay);
+        }
+        if let Some(remote) = &self.remote_display {
+            remote.validate()?;
         }
         Ok(())
     }

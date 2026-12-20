@@ -65,11 +65,32 @@ These controls are available with the Apple backend on macOS 13 and later. The e
 
 ## Transport and scope
 
-On Linux the desktop displays one embedded guest at a time. For a disposable live boot, QEMU starts stopped. BoxCraft negotiates [QMP](https://www.qemu.org/docs/master/interop/qmp-spec.html) over child stdio and a private [RFB 3.8](https://www.rfc-editor.org/rfc/rfc6143.html) display connection, then resumes the CPUs. The display socket is inside a mode-0700 temporary directory. Persistent guests use private Unix sockets for the display and QMP, with separate monitor and command connections. The control and display protocols open no TCP listeners. The raw display reader bounds dimensions, validates rectangles and replaces the previous frame.
+On Linux the desktop displays one embedded guest at a time. For a disposable live boot, QEMU starts stopped. BoxCraft negotiates [QMP](https://www.qemu.org/docs/master/interop/qmp-spec.html) over child stdio and a private [RFB 3.8](https://www.rfc-editor.org/rfc/rfc6143.html) display connection, then resumes the CPUs. The display socket is inside a mode-0700 temporary directory. Persistent guests use private Unix sockets for the display and QMP, with separate monitor and command connections. The control and display protocols open no TCP listeners. A [remote display](#remote-display) you turn on is the only exception. The raw display reader bounds dimensions, validates rectangles and replaces the previous frame.
 
 QEMU is always started with `-display none`. A live guest started by `boxcraft-cli live` is a child of the CLI and keeps the same private display and QMP sockets as a persistent guest in a `UUID.live` folder beside the machine folders. The desktop lists it as **In background** and **Reconnect** opens it in the embedded console. `capture`, `send-key`, `power` and `status` reach it by machine ID. The folder is removed when the CLI sees the guest stop. After Ctrl+C it keeps only stale session files, which the next live boot replaces and removing the machine deletes. On Windows the live CLI still opens VMConnect and on macOS a native window. The macOS desktop reads frames from the Apple helper over a private socket pair. Embedded input targets a US keyboard. USB tablet input is enabled for modern guests. Legacy pointer behavior depends on guest drivers. With a clipboard direction allowed, the guest gets a virtio-serial port for spice-vdagent and QEMU relays text between that agent and the display connection. Additional keyboard layouts, relative pointer games, automatic clipboard sync, clipboard images and files, and saving running memory to disk remain future work.
 
 On Windows the desktop console sends the pointer to Hyper-V's synthetic mouse: absolute position, left, middle and right buttons pressed and released separately so drags work, and one wheel step per notch. Frames and input share one loop, so only the latest position before a click, key or frame is sent. A guest that has not loaded a Hyper-V mouse driver has no pointer. That covers boot menus, FreeDOS and older systems in a Generation 1 VM. The first click there says "No pointer" in the status line, and the keyboard still works.
+
+## Remote display
+
+On Linux, **Machine → Remote display…** lets another VNC client see and control a disk guest while it runs. It is off for every machine until you turn it on, and the menu item is not shown on Windows or macOS.
+
+The protection is weak. VNC's password check uses 8 characters at most, a recorded sign-in can be cracked offline, nothing slows down guessing and the connection is not encrypted. Keep the address `127.0.0.1`, which only programs on this computer can reach, and connect from another computer through an SSH tunnel such as `ssh -L 5901:127.0.0.1:5901 you@this-computer`. Any other address needs a tick box on the page, or `--expose-to-network`, every time the listener is opened.
+
+- Choose a port from 1024 to 65535 and a password of exactly 8 letters, digits or symbols. **Turn on** opens the listener on a running guest at once. For a machine that is off, **Save** keeps the port and address, and after the next start from disk BoxCraft asks for the password before showing the console. **Continue without it** leaves the listener closed for that session.
+- The password is never saved. BoxCraft asks again after each start.
+- While the guest listens, the machine overview shows **Remote display** with the address and port, and the console's status line starts with a warning and the same address. Both come from QEMU, not from the saved setting.
+- A port another program uses is refused with a message, and nothing listens.
+- **Turn off** closes the listener, disconnects its clients and clears the setting. **Apply** with a new port or password does the same before listening again. The listener also ends when the guest stops. A guest left running when BoxCraft closes keeps listening.
+- BoxCraft's own console keeps working while other clients are connected. All of them share one screen, keyboard and pointer.
+- Guided installs and live ISO sessions never listen. A guest started by an older BoxCraft must be powered off and started again first.
+
+```sh
+"$cli" remote-display "$id" --port 5901                    # save, opens nothing
+printf '%s\n' "$password" | "$cli" remote-display "$id" --password-stdin   # open on the running guest
+"$cli" remote-display "$id"                                # the setting and where QEMU listens now
+"$cli" remote-display "$id" --off                          # close, disconnect clients, clear
+```
 
 ## Guest resolution
 

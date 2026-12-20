@@ -9,6 +9,8 @@ mod organize;
 pub(crate) use organize::now;
 mod persistent;
 mod raw;
+mod remote_display;
+pub use boxcraft_model::RemoteDisplay;
 mod setup;
 mod shares;
 mod storage;

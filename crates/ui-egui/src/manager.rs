@@ -23,6 +23,7 @@ enum Command {
     Encryption,
     Forwarding,
     Shares,
+    RemoteDisplay,
     RawConfig,
     Connect,
     Detach,
@@ -45,7 +46,7 @@ impl Command {
         use Command::*;
         match self {
             Start | StartDisk | Install | Connect | Console | Pause | Shutdown | Reset | PowerOff => 1,
-            Settings | Media | Eject | Forwarding | Shares | RawConfig => 2,
+            Settings | Media | Eject | Forwarding | Shares | RemoteDisplay | RawConfig => 2,
             Snapshots | Clone | Encryption | Reveal | Log => 3,
             Remove => 4,
             _ => 0,
@@ -105,7 +106,7 @@ impl ToolbarState {
         }
     }
 
-    fn machine_items(self) -> [(&'static str, &'static str, Command, bool); 22] {
+    fn machine_items(self) -> Vec<(&'static str, &'static str, Command, bool)> {
         use Command::*;
         let Self { available, idle, disk, media, console, start, manage, snapshots, connect, paused, .. } = self;
         [
@@ -136,6 +137,8 @@ impl ToolbarState {
             ("boxcraft.eject", "Clear ISO", Eject, idle && media),
             ("boxcraft.forwarding", "Port forwarding…", Forwarding, idle && PERSISTENT_HOST),
             ("boxcraft.shares", "Shared folders…", Shares, idle && SHARES_HOST),
+            // Works on a running guest too. Other hosts have no remote display, so they do not list it.
+            ("boxcraft.remote-display", "Remote display…", RemoteDisplay, available && disk && PERSISTENT_HOST),
             ("boxcraft.raw-config", "Edit configuration…", RawConfig, idle),
             ("boxcraft.snapshots", "Snapshots…", Snapshots, (manage || connect) && snapshots),
             ("boxcraft.clone", "Clone…", Clone, manage && disk && DISK_COPY_HOST),
@@ -144,6 +147,9 @@ impl ToolbarState {
             ("boxcraft.log", "Troubleshooting log…", Log, available && disk && PERSISTENT_HOST),
             ("boxcraft.remove", "Remove…", Remove, idle),
         ]
+        .into_iter()
+        .filter(|item| PERSISTENT_HOST || item.2 != RemoteDisplay)
+        .collect()
     }
 
     fn context_items(self) -> impl Iterator<Item = (&'static str, Command)> {
@@ -231,6 +237,15 @@ impl Desktop {
                     && let Ok(m) = self.manager.get(id)
                 {
                     self.page = Some(drives::Page::Shares(shares::Folders::new(&m.shares)));
+                }
+            }
+            Command::RemoteDisplay => {
+                if let Some(id) = selected
+                    && let Ok(m) = self.manager.get(id)
+                {
+                    let listening = self.manager.remote_display(id).ok().flatten();
+                    let page = crate::remote_display::Page::new(m, self.manager.is_running(id), listening);
+                    self.page = Some(drives::Page::RemoteDisplay(page));
                 }
             }
             Command::RawConfig => {
@@ -788,6 +803,16 @@ impl Desktop {
             let noun = if m.forwards.len() == 1 { "rule" } else { "rules" };
             format!("{}   ·   {} {noun}", cfg.network.label(), m.forwards.len())
         };
+        // What QEMU reports wins over the saved setting, and a running guest is never called closed before it answers.
+        let listening = sample.as_ref().map(|sample| sample.remote_display.as_deref());
+        let saved = cfg.remote_display.map(|s| std::net::SocketAddr::new(s.address(), s.port));
+        let remote = match (listening, saved, background || running.is_some()) {
+            (Some(Some(address)), ..) => Some(format!("Listening on {address}   ·   Weak password, not encrypted")),
+            (Some(None), Some(saved), _) => Some(format!("Not listening   ·   Set to {saved}")),
+            (None, Some(saved), true) => Some(format!("Checking…   ·   Set to {saved}")),
+            (None, Some(saved), false) => Some(format!("Off until started   ·   {saved}")),
+            _ => None,
+        };
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(column);
@@ -860,6 +885,9 @@ impl Desktop {
                         "network",
                         &[("Planned mode", &network), ("Live session", "Offline   ·   Rules inactive")],
                     );
+                }
+                if let Some(remote) = &remote {
+                    group(ui, "Remote display", "monitor", &[("VNC", remote)]);
                 }
                 // These packages only apply to the QEMU path.
                 if PERSISTENT_HOST {

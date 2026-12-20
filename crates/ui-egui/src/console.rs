@@ -16,6 +16,8 @@ pub(super) struct Running {
     pub visible: bool,
     pub texture: Option<TextureHandle>,
     pub meter: activity::Meter,
+    /// Where other VNC clients can reach this guest, while its remote display listens.
+    pub exposed: Option<String>,
     frame: Option<Frame>,
     status: &'static str,
     pressed: BTreeSet<u32>,
@@ -78,6 +80,7 @@ impl Running {
             visible,
             texture: None,
             meter: Default::default(),
+            exposed: None,
             frame: None,
             status: if visible { "Starting" } else { "External console" },
             pressed: BTreeSet::new(),
@@ -520,6 +523,11 @@ impl Running {
             egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let width = ui.available_width();
+                    if let Some(address) = &self.exposed {
+                        Icon::new(IconId::new("warning").into()).show(ui);
+                        Text::new(format!("Remote display on {address}")).show(ui);
+                        ui.separator();
+                    }
                     Icon::new(IconId::new("keyboard").into()).show(ui);
                     let hint = if self.confirm.is_some() || self.closing || self.transfer.is_some() {
                         "Esc to cancel"

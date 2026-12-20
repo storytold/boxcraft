@@ -14,6 +14,7 @@ mod manager;
 mod network;
 mod raw;
 mod remote;
+mod remote_display;
 mod shares;
 #[cfg(test)]
 mod shots;
@@ -781,7 +782,13 @@ impl ShellApp for Desktop {
         if let Some(running) = &mut self.session
             && running.visible
         {
-            running.meter = Default::default();
+            if PERSISTENT_HOST && running.session.persistent() {
+                // Keep sampling while the console shows, so its status line can say when the guest is exposed.
+                let sample = running.meter.sample(ui.ctx(), &self.manager, running.id);
+                running.exposed = sample.and_then(|sample| sample.remote_display.clone());
+            } else {
+                running.meter = Default::default();
+            }
             let view = self.views.entry(running.id).or_default();
             running.show(ui, self.manager.path(), view);
             return;

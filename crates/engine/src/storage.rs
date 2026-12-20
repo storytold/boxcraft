@@ -123,6 +123,7 @@ impl Manager {
         machine.created = super::now();
         // A clone has its own network identity and must not inherit host listeners.
         machine.forwards.clear();
+        machine.config.remote_display = None;
         // Host folder access is granted per machine, never copied.
         machine.shares.clear();
         machine.disk = Some(Disk { id: MachineId::new_v4(), ..source.disk.clone() });

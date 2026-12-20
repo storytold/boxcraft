@@ -327,13 +327,16 @@ impl Instance {
         let memory = query("query-memory-size-summary")?;
         let blocks = query("query-block")?;
         let counters = query("query-blockstats")?;
+        let remote = query("query-vnc-servers").ok().and_then(|servers| remote::listening(&servers));
         let balloon = if self.balloon {
             let stats = json!({"execute":"qom-get","arguments":{"path":BALLOON_PATH,"property":"guest-stats"}});
             Some((query("query-balloon")?, execute(&mut stream, stats).map_err(text)?))
         } else {
             None
         };
-        sample(self.network, &status, &cpus, &memory, &blocks, &counters, balloon.as_ref())
+        let mut activity = sample(self.network, &status, &cpus, &memory, &blocks, &counters, balloon.as_ref())?;
+        activity.remote_display = remote.map(|address| address.to_string());
+        Ok(activity)
     }
     /// Ask the guest's balloon driver to leave the guest `mib` MiB. Returns what the guest holds right
     /// after the request; a guest gives memory back over seconds, and one without the driver never does.
@@ -941,6 +944,7 @@ fn optical(cmd: &mut Command, path: &Path, index: u8) -> Result<(), String> {
 }
 
 pub mod log;
+pub mod remote;
 pub mod serial;
 
 pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
@@ -984,6 +988,11 @@ pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
 fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     let cfg = plan.config;
     let mut cmd = Command::new("qemu-system-x86_64");
+    // A disk boot gets the closed remote display, ahead of BoxCraft's own display: QEMU's
+    // display-update acts on the display created first. Guided setup never has one.
+    if plan.setup.is_none() {
+        cmd.args(remote::ARGS);
+    }
     let legacy = cfg.architecture.resolved() == Architecture::X86;
     let (cpu, smp) = super::live::processor_args(cfg, crate::nested_virtualization().ok());
     cmd.current_dir(plan.dir)
@@ -1587,6 +1596,7 @@ fn sample(
         optical_media,
         read_bytes: bytes("rd_bytes")?,
         written_bytes: bytes("wr_bytes")?,
+        remote_display: None,
     })
 }
 
@@ -1821,6 +1831,15 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     let filter = r#"{"id":"delay0","interval":50000,"netdev":"nat0","position":"head","qom-type":"filter-buffer","queue":"all"}"#;
     assert!(has(&disk, "-object", filter));
     assert!(!argv(Network::Nat, Some(true)).iter().any(|arg| arg.contains("filter-buffer")));
+    // A disk boot has the closed, password-only remote display, created before BoxCraft's own display,
+    // and nothing in the arguments names an address or a password. Guided setup has no such display.
+    let vnc: Vec<_> = disk.iter().filter(|arg| arg.contains("unix:display") || arg.contains("id=remote")).collect();
+    assert_eq!(vnc, ["none,id=remote,password=on", "unix:display"]);
+    assert_eq!(disk.iter().filter(|arg| *arg == "-vnc").count(), 2);
+    for setup in [false, true] {
+        let install = argv(Network::Nat, Some(setup));
+        assert!(has(&install, "-vnc", "unix:display") && install.iter().filter(|arg| *arg == "-vnc").count() == 1);
+    }
     let offline = argv(Network::Nat, Some(false));
     assert!(has(&offline, "-nic", "none") && !offline.iter().any(|arg| arg == "-netdev"));
     let online = argv(Network::Nat, Some(true));
