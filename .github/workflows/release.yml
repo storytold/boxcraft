@@ -32,7 +32,9 @@ concurrency:
 
 jobs:
   release:
-    if: github.event_name != 'release' && inputs.flatpak-oci-tag == ''
+    # The shared workflow's StepSecurity-maintained actions refuse to run in a private repository
+    # without a StepSecurity subscription, so nothing builds until BoxCraft is public.
+    if: ${{ !github.event.repository.private && github.event_name != 'release' && inputs.flatpak-oci-tag == '' }}
     permissions:
       # The reusable release workflow tags and uploads the draft release.
       contents: write

@@ -25,7 +25,9 @@ jobs:
       # Linux runs the provider, import and export smoke tests. Windows and macOS lint and test,
       # for the breaks the Linux leg cannot see (a Unix-only call in a test, a Linux-only test
       # dependency, a CLI stack overflow on Windows).
-      os: '["ubuntu-24.04","windows-latest","macos-latest"]'
+      # Ubuntu 26.04, not the suite's usual 24.04: the smoke tests use qemu-img options that
+      # QEMU 8.2 on 24.04 does not have.
+      os: '["ubuntu-26.04","windows-latest","macos-latest"]'
       timeout-minutes: 90
       # QEMU disk tools, the system emulator and its firmware for the smoke tests, and the Wayland
       # headers the desktop clipboard links.
