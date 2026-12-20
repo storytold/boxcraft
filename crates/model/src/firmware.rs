@@ -231,6 +231,7 @@ mod tests {
         put(root, &format!("usr/share/qemu/firmware/{name}"), text.as_bytes());
     }
 
+    // Folder names here differ by more than case: macOS and Windows would merge OVMF and ovmf.
     fn find(root: &Path) -> Vec<Pair> {
         pairs_in(root, None, None, None).unwrap()
     }
@@ -259,8 +260,8 @@ mod tests {
         describe(root, "41-wrong-format.json", "fw/code.fd", "fw/vars.fd", "qcow2", "");
         put(root, "usr/share/qemu/firmware/42-broken.json", b"{");
         let known = Pair {
-            code: raw(root, "usr/share/OVMF/OVMF_CODE.fd", 1920),
-            vars: raw(root, "usr/share/OVMF/OVMF_VARS.fd", 128),
+            code: raw(root, "usr/share/edk2/ovmf/OVMF_CODE.fd", 1920),
+            vars: raw(root, "usr/share/edk2/ovmf/OVMF_VARS.fd", 128),
         };
         let found = find(root);
         assert_eq!(found, [Pair { code, vars }, known]);
@@ -307,8 +308,8 @@ mod tests {
     fn the_override_comes_first_and_is_refused_when_incomplete_missing_or_mismatched() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        raw(root, "usr/share/OVMF/OVMF_CODE.fd", 1920);
-        raw(root, "usr/share/OVMF/OVMF_VARS.fd", 128);
+        raw(root, "usr/share/edk2/ovmf/OVMF_CODE.fd", 1920);
+        raw(root, "usr/share/edk2/ovmf/OVMF_VARS.fd", 128);
         let code = raw(root, "mine/code.fd", 3568);
         let vars = raw(root, "mine/vars.fd", 528);
         let find =
@@ -319,7 +320,9 @@ mod tests {
         assert!(find(Some(&code), None).unwrap_err().contains("both"));
         assert!(find(Some(&code), Some(&root.join("mine/none.fd"))).unwrap_err().contains("not a file"));
         assert!(find(Some(&vars), Some(&code)).unwrap_err().contains("not a code file"));
-        assert!(find(Some(&code), Some(&root.join("usr/share/OVMF/OVMF_VARS.fd"))).unwrap_err().contains("not a code"));
+        assert!(
+            find(Some(&code), Some(&root.join("usr/share/edk2/ovmf/OVMF_VARS.fd"))).unwrap_err().contains("not a code")
+        );
         assert!(find(Some(Path::new("code.fd")), Some(&vars)).unwrap_err().contains("absolute"));
     }
 
