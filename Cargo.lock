@@ -627,6 +627,7 @@ dependencies = [
  "boxcraft-host",
  "boxcraft-io",
  "boxcraft-model",
+ "craft-zip",
  "serde",
  "serde_json",
  "tempfile",

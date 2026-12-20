@@ -53,6 +53,7 @@ enum Pick {
     SharedFolder,
     /// The log text shown when Save was chosen, so the file matches what the user read.
     Log(String),
+    SupportBundle,
 }
 
 pub struct Desktop {
@@ -80,6 +81,8 @@ pub struct Desktop {
     devices: Option<Vec<Device>>,
     selected_devices: Passthrough,
     about: bool,
+    /// Shown in place of About: the scope, the gathered bundle and its preview or the error.
+    support: Option<(Option<MachineId>, Option<boxcraft_engine::SupportBundle>, String)>,
     page: Option<drives::Page>,
     job: Option<drives::Job>,
     background: std::collections::HashSet<MachineId>,
@@ -129,6 +132,7 @@ impl Desktop {
             devices: None,
             selected_devices: Passthrough::default(),
             about: false,
+            support: None,
             page: None,
             job: None,
             background: Default::default(),
@@ -404,6 +408,61 @@ impl Desktop {
         Ok(())
     }
 
+    /// Gather a support bundle for one machine or the whole library and show it. Nothing is written yet.
+    fn show_support(&mut self, scope: Option<MachineId>) {
+        // shortcut: gathers on the UI thread (four tool version calls), move to a job if it ever stalls a frame.
+        let (bundle, text) = match self.manager.support_bundle(scope) {
+            Ok(bundle) => {
+                let text = bundle.preview();
+                (Some(bundle), text)
+            }
+            Err(error) => (None, error),
+        };
+        self.support = Some((scope, bundle, text));
+        self.about = true;
+    }
+
+    fn support_page(&mut self, ui: &mut Ui) {
+        let Some((scope, bundle, text)) = &self.support else { return };
+        let scope = *scope;
+        let name = scope.and_then(|id| self.manager.get(id).ok()).map_or("Whole library", |m| m.config.name.as_str());
+        heading(ui, &format!("Support bundle   ·   {name}"));
+        caption(
+            ui,
+            "BoxCraft sends nothing anywhere. Save writes one ZIP file holding exactly the text below, for you to \
+             review and share yourself. Your home folder, the library folder, shared-folder paths and MAC addresses \
+             are replaced. Machine names are kept. Disk contents, screenshots, serial output, the clipboard and \
+             installer media are never included.",
+        );
+        ui.add_space(12.);
+        let (mut back, mut save, mut whole) = (false, false, false);
+        ui.horizontal_wrapped(|ui| {
+            back = action(ui, "Back", "arrow_left_fixed", Variant::GHOST);
+            save = bundle.is_some() && action(ui, "Save bundle…", "save", Variant::SECONDARY);
+            whole = scope.is_some() && action(ui, "Include whole library", "folder", Variant::SECONDARY);
+        });
+        ui.separator();
+        if bundle.is_some() {
+            ui.label(egui::RichText::new(text).monospace());
+        } else {
+            Text::new(text.clone()).show(ui);
+        }
+        if back {
+            self.about = false;
+            self.support = None;
+        } else if save {
+            self.dialogs.ask(
+                FileDialog::save()
+                    .title("Save support bundle")
+                    .file_name("BoxCraft support bundle.zip")
+                    .filter("ZIP archive", &["zip"]),
+                Pick::SupportBundle,
+            );
+        } else if whole {
+            self.show_support(None);
+        }
+    }
+
     fn body(&mut self, ui: &mut Ui) {
         // Each page chooses a reading width; the catalog has a wider grid layout.
         if self.catalog.is_none() || self.page.is_some() || self.job.is_some() {
@@ -430,6 +489,8 @@ impl Desktop {
                 }
                 None => {}
             }
+        } else if self.about && self.support.is_some() {
+            self.support_page(ui);
         } else if self.about {
             heading(ui, "About BoxCraft");
             caption(ui, "Rust desktop virtualization   ·   Experimental build");
@@ -506,6 +567,15 @@ impl ShellApp for Desktop {
                                     Ok(()) => format!("Log saved to {}", path.display()),
                                     Err(error) => format!("Could not save the log. {error}"),
                                 };
+                            }
+                            Pick::SupportBundle => {
+                                // The save dialog already asked before replacing a file.
+                                if let Some((_, Some(bundle), _)) = &self.support {
+                                    self.message = match bundle.save(&path, true) {
+                                        Ok(()) => format!("Support bundle saved to {}", path.display()),
+                                        Err(error) => format!("Could not save the support bundle. {error}"),
+                                    };
+                                }
                             }
                             Pick::SharedFolder => {
                                 if let Some(drives::Page::Shares(folders)) = &mut self.page {

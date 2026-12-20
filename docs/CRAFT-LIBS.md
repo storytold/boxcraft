@@ -14,7 +14,7 @@ Use [storytold/craft-libs at the workspace revision](https://github.com/storytol
 | craft-tar | OVA first member listing and bounded descriptor location, no extraction |
 | craft-jsonrpc | Line framing, request validation, error envelopes and batches for the read-only CLI endpoint |
 | craft-mcp-server | [Local MCP](MCP.md) negotiation, bounded stdio, typed tool schemas, resources and PNG image results, following the DeckCraft and CADCraft server pattern |
-| craft-zip | Read the named ISO from the verified FreeDOS archive with an output size limit |
+| craft-zip | Read the named ISO from the verified FreeDOS archive with an output size limit. Write the support bundle |
 | craft-png | Save a guest framebuffer as a full-resolution RGBA screenshot |
 | craft-xtask | Workspace metadata, layer checks and shared tooling conventions |
 

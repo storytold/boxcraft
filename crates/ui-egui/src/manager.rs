@@ -35,6 +35,7 @@ enum Command {
     PowerOff,
     Reveal,
     Log,
+    Support,
 }
 
 impl Command {
@@ -151,6 +152,7 @@ impl Desktop {
     fn execute(&mut self, cmd: Command) {
         let selected = self.selection;
         self.about = false;
+        self.support = None;
         self.preview = None;
         self.confirm_remove = false;
         self.confirm_disk_trash = None;
@@ -166,6 +168,7 @@ impl Desktop {
             Command::Home => self.select(None),
             Command::Reload => self.reload(),
             Command::About => self.about = true,
+            Command::Support => self.show_support(selected),
             Command::Remove => self.confirm_remove = true,
             Command::Console => {
                 if let Some(r) = &mut self.session {
@@ -431,7 +434,10 @@ impl Desktop {
                                 item(ui, label, command, enabled);
                             }
                         }),
-                        MenuTitle::new("&Help", |ui| item(ui, "About and keyboard shortcuts", About, available)),
+                        MenuTitle::new("&Help", |ui| {
+                            item(ui, "About and keyboard shortcuts", About, available);
+                            item(ui, "Support bundle…", Support, available);
+                        }),
                     ],
                 )
                 .show(ui);
@@ -1016,6 +1022,7 @@ impl Desktop {
             "boxcraft.inspect" if !blocked => Some(Inspect),
             "boxcraft.reload" if !blocked => Some(Reload),
             "boxcraft.about" | "boxcraft.help" if !blocked => Some(About),
+            "boxcraft.support" if !blocked => Some(Support),
             id => state
                 .machine_items()
                 .into_iter()
@@ -1060,7 +1067,11 @@ fn native_layout(state: ToolbarState) -> craft_menu::Layout {
             }
             nodes
         }),
-        Menu::new("Help", vec![item("boxcraft.help", "Keyboard Shortcuts")]).role(MenuRole::Help),
+        Menu::new(
+            "Help",
+            vec![item("boxcraft.help", "Keyboard Shortcuts"), item("boxcraft.support", "Support Bundle…")],
+        )
+        .role(MenuRole::Help),
     ]);
     mac_layout(&bar, &LayoutOptions::new("BoxCraft"))
 }

@@ -167,6 +167,18 @@ enum Command {
     Status { id: MachineId },
     /// Print the troubleshooting log of a disk guest: start, stop and failure lines and QEMU startup messages.
     Log { id: MachineId },
+    /// Write a redacted support bundle (ZIP) for the whole library or one machine. Nothing is sent anywhere.
+    /// --dry-run prints every entry in full and writes nothing.
+    SupportBundle {
+        /// New file to write. An existing file is never replaced.
+        #[arg(required_unless_present = "dry_run")]
+        file: Option<PathBuf>,
+        /// Include only this machine.
+        #[arg(long)]
+        machine: Option<MachineId>,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Read CPU count, memory, disk I/O counters and device presence for the current boot.
     Activity { id: MachineId },
     /// Show or replace local NAT port rules. Repeat --rule tcp:2222:22 to set multiple rules.
@@ -457,6 +469,27 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Log { id } => {
             let log = open()?.launch_log(id)?;
             json!({"id":id,"lines":log.lines().collect::<Vec<_>>()})
+        }
+        Command::SupportBundle { file, machine, dry_run } => {
+            let bundle = open()?.support_bundle(machine)?;
+            let files: Vec<_> = bundle
+                .files()
+                .iter()
+                .map(|(name, text)| {
+                    if dry_run {
+                        json!({"name": name, "bytes": text.len(), "text": text})
+                    } else {
+                        json!({"name": name, "bytes": text.len()})
+                    }
+                })
+                .collect();
+            match file.filter(|_| !dry_run) {
+                Some(file) => {
+                    bundle.save(&file, false)?;
+                    json!({"file": file, "files": files})
+                }
+                None => json!({"dry_run": true, "files": files}),
+            }
         }
         Command::Activity { id } => json!({"id":id,"activity":open()?.activity(id)?}),
         Command::Status { id } => {

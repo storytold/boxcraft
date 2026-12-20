@@ -10,11 +10,13 @@ mod raw;
 mod setup;
 mod shares;
 mod storage;
+mod support;
 pub use boxcraft_io::storage::{DiskLease, SnapshotAction, is_automatic as is_automatic_snapshot};
 pub use boxcraft_model::{Disk, Forward, Share, Transport};
 pub use setup::{SetupPlan, plan_install};
 use std::path::{Path, PathBuf};
 pub use storage::DiskRemoval;
+pub use support::SupportBundle;
 use thiserror::Error;
 
 pub use boxcraft_host::{

@@ -1,0 +1,343 @@
+//! A redacted support bundle: a ZIP of text files describing this installation and the chosen
+//! machines. BoxCraft only writes the file. Every entry is text, so the preview is the content.
+use crate::{Host, MachineId, Manager};
+use serde_json::{Value, json};
+use std::{fs, io::Write, path::Path, process::Command};
+
+const README: &str = "BoxCraft support bundle
+
+BoxCraft wrote this file on your computer and sent it nowhere.
+Read it before you share it.
+
+Included
+- installation.json: BoxCraft version, host OS and architecture, the
+  hypervisor probe and its reason, versions of the tools BoxCraft runs,
+  and the GPU passthrough readiness report where the host has one.
+- machines/N/machine.json: the definition with its name and guest label
+  as you typed them, and the names and sizes of the files in the machine
+  folder.
+- machines/N/boxcraft.log: the troubleshooting log, where the host keeps
+  one.
+
+Removed or replaced
+- Your home folder, the library folder and shared-folder paths.
+- MAC addresses, and the part of each machine ID the MAC address is
+  derived from.
+
+Never included
+- Guest disk contents, firmware variables, snapshots, screenshots, serial
+  output, the clipboard, installer media and passwords.
+
+Machine names, guest labels, share tags and port forwards are included as
+saved. QEMU messages in a log can name host devices.
+";
+
+// Only the Linux host runs these. Hyper-V and Virtualization.framework come with the OS.
+const TOOLS: &[(&str, &str)] = if cfg!(target_os = "linux") {
+    &[("qemu-system-x86_64", "--version"), ("qemu-img", "--version"), ("xorriso", "-version"), ("openssl", "version")]
+} else {
+    &[]
+};
+const MAX_FOLDER_ENTRIES: usize = 1000;
+
+/// What a bundle holds, as (archive name, text). Nothing is written until save.
+pub struct SupportBundle {
+    files: Vec<(String, String)>,
+}
+
+impl SupportBundle {
+    pub fn files(&self) -> &[(String, String)] {
+        &self.files
+    }
+
+    /// Every entry in full, in archive order.
+    pub fn preview(&self) -> String {
+        self.files.iter().map(|(name, text)| format!("=== {name} ({} bytes) ===\n{text}\n", text.len())).collect()
+    }
+
+    /// Write the archive to a new file. An existing file is replaced only when asked.
+    pub fn save(&self, destination: &Path, replace: bool) -> Result<(), String> {
+        let mut zip = craft_zip::Writer::new();
+        for (name, text) in &self.files {
+            zip.add(name, text.as_bytes(), craft_zip::Compression::Deflated).map_err(|e| e.to_string())?;
+        }
+        let bytes = zip.finish().map_err(|e| e.to_string())?;
+        let mut file = fs::File::options()
+            .write(true)
+            .create_new(!replace)
+            .create(replace)
+            .truncate(replace)
+            .open(destination)
+            .map_err(|e| format!("Could not create {}. {e}", destination.display()))?;
+        file.write_all(&bytes).and_then(|()| file.sync_all()).map_err(|e| e.to_string())
+    }
+}
+
+/// Text replacements, longest first so a library inside the home folder keeps its own label.
+struct Redactor(Vec<(String, String)>);
+
+impl Redactor {
+    fn text(&self, text: &str) -> String {
+        let mut text = text.to_owned();
+        for (secret, label) in &self.0 {
+            text = text.replace(secret, label);
+        }
+        mask_macs(&text)
+    }
+
+    fn value(&self, value: &mut Value) {
+        match value {
+            Value::String(text) => *text = self.text(text),
+            Value::Array(items) => items.iter_mut().for_each(|item| self.value(item)),
+            Value::Object(map) => {
+                for (key, item) in map.iter_mut() {
+                    let key = key.to_ascii_lowercase();
+                    if ["password", "secret", "token", "credential"].iter().any(|word| key.contains(word)) {
+                        *item = json!("<removed>");
+                    } else {
+                        self.value(item);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Six hex pairs joined by colons or hyphens.
+fn mask_macs(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let is_mac = |w: &[u8]| {
+        matches!(w[2], b':' | b'-')
+            && w.iter().enumerate().all(|(i, c)| if i % 3 == 2 { *c == w[2] } else { c.is_ascii_hexdigit() })
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(c) = text[at..].chars().next() {
+        if bytes.len() - at >= 17 && is_mac(&bytes[at..at + 17]) {
+            out.push_str("<mac address>");
+            at += 17;
+        } else {
+            out.push(c);
+            at += c.len_utf8();
+        }
+    }
+    out
+}
+
+fn tool_version(program: &str, flag: &str) -> String {
+    match Command::new(program).arg(flag).stdin(std::process::Stdio::null()).output() {
+        Ok(out) => String::from_utf8_lossy(&[out.stdout, out.stderr].concat())
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .map_or_else(|| "no version printed".into(), |line| line.trim().chars().take(200).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "not found on PATH".into(),
+        Err(e) => format!("could not run ({:?})", e.kind()),
+    }
+}
+
+/// Names, kinds and sizes only. No file in the machine folder is opened.
+fn folder(dir: &Path) -> Value {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return json!("no machine folder"),
+        Err(e) => return json!(format!("could not list ({:?})", e.kind())),
+    };
+    let mut list: Vec<_> = entries
+        .filter_map(Result::ok)
+        .take(MAX_FOLDER_ENTRIES)
+        .map(|entry| {
+            // DirEntry metadata does not follow links.
+            let (kind, bytes) = match entry.metadata() {
+                Ok(md) if md.is_file() => ("file", Some(md.len())),
+                Ok(md) if md.is_dir() => ("folder", None),
+                _ => ("other", None),
+            };
+            (entry.file_name().to_string_lossy().into_owned(), kind, bytes)
+        })
+        .collect();
+    list.sort();
+    json!(
+        list.into_iter()
+            .map(|(name, kind, bytes)| json!({"name": name, "kind": kind, "bytes": bytes}))
+            .collect::<Vec<_>>()
+    )
+}
+
+fn pretty(value: &Value) -> String {
+    serde_json::to_string_pretty(value).expect("JSON values serialize") + "\n"
+}
+
+impl Manager {
+    /// Gather the bundle for one machine or, with None, the whole library. Reads only: nothing
+    /// is written, started or sent. Show it to the user before saving.
+    pub fn support_bundle(&self, machine: Option<MachineId>) -> Result<SupportBundle, String> {
+        let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok();
+        self.support_bundle_for(machine, home.as_deref())
+    }
+
+    fn support_bundle_for(&self, only: Option<MachineId>, home: Option<&str>) -> Result<SupportBundle, String> {
+        let machines = match only {
+            Some(id) => vec![self.get(id).map_err(|e| e.to_string())?],
+            None => self.machines().iter().collect(),
+        };
+        let mut hide = Vec::new();
+        if let Some(home) = home.filter(|home| home.trim_matches(['/', '\\']).len() > 1) {
+            hide.push((home.to_owned(), "<home>".to_owned()));
+        }
+        if let Some(parent) = std::path::absolute(&self.path).ok().and_then(|path| Some(path.parent()?.to_owned()))
+            && parent.parent().is_some()
+        {
+            hide.push((parent.to_string_lossy().into_owned(), "<library folder>".to_owned()));
+        }
+        for machine in self.machines() {
+            // The NAT adapter's MAC address is the end of the machine ID.
+            let id = machine.id.to_string();
+            hide.push((id.clone(), format!("{}-<rest removed>", &id[..8])));
+            hide.extend(machine.shares.iter().map(|share| (share.path.clone(), "<shared folder>".to_owned())));
+        }
+        hide.sort_by_key(|(secret, _)| std::cmp::Reverse(secret.len()));
+        let redactor = Redactor(hide);
+
+        let gpu = crate::gpu_readiness();
+        let tools: serde_json::Map<_, _> =
+            TOOLS.iter().map(|(program, flag)| ((*program).to_owned(), json!(tool_version(program, flag)))).collect();
+        let mut installation = json!({
+            "boxcraft": env!("CARGO_PKG_VERSION"),
+            "host": Host::probe(),
+            "tools": tools,
+            "gpu_readiness": if gpu.supported { json!(gpu) } else { json!("not available on this host") },
+            "library": {"machines": self.machines().len(), "included": machines.len()},
+        });
+        redactor.value(&mut installation);
+        let mut files =
+            vec![("README.txt".to_owned(), README.to_owned()), ("installation.json".to_owned(), pretty(&installation))];
+
+        for (index, machine) in machines.into_iter().enumerate() {
+            let mut definition = json!(machine);
+            for share in definition["shares"].as_array_mut().into_iter().flatten() {
+                share["path"] = json!("<shared folder>");
+            }
+            let log = self.launch_log(machine.id);
+            let mut entry = json!({
+                "definition": definition,
+                "folder": match self.disk_dir(machine.id) {
+                    Ok(dir) => folder(&dir),
+                    Err(error) => json!(error),
+                },
+                "troubleshooting_log": match &log {
+                    Ok(_) => "boxcraft.log".to_owned(),
+                    Err(error) => format!("not included: {error}"),
+                },
+            });
+            redactor.value(&mut entry);
+            let prefix = format!("machines/{}", index + 1);
+            files.push((format!("{prefix}/machine.json"), pretty(&entry)));
+            if let Ok(log) = log {
+                files.push((format!("{prefix}/boxcraft.log"), redactor.text(&log)));
+            }
+        }
+        Ok(SupportBundle { files })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Definition, Share};
+
+    #[test]
+    fn redaction_hides_paths_macs_and_credential_keys() {
+        let redactor = Redactor(vec![("/home/alice".into(), "<home>".into())]);
+        assert_eq!(
+            redactor.text("open /home/alice/vm at 08:32:01Z nic 52:54:00:A1:b2:c3, 52-54-00-a1-b2-c3 é"),
+            "open <home>/vm at 08:32:01Z nic <mac address>, <mac address> é"
+        );
+        let mut value = json!({"a": [{"Password": "hunter2", "note": "/home/alice/x"}], "api_token": 7});
+        redactor.value(&mut value);
+        assert_eq!(value, json!({"a": [{"Password": "<removed>", "note": "<home>/x"}], "api_token": "<removed>"}));
+    }
+
+    #[test]
+    fn bundle_keeps_names_and_sizes_and_leaves_out_paths_macs_and_disk_contents() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = Manager::open(Some(root.path().join("lab.json"))).unwrap();
+        let id = manager.create(Definition { name: "QA desktop".into(), ..Definition::default() }).unwrap();
+        manager.create(Definition { name: "Unselected VM".into(), ..Definition::default() }).unwrap();
+        let share = "/home/alice/Private Docs";
+        // Shares and a disk are set in memory: saving would resolve and allocate on this host.
+        let machine = &mut manager.library.machines[0];
+        machine.shares.push(Share { tag: "docs".into(), path: share.into(), read_only: true });
+        machine.disk = Some(crate::Disk {
+            id: MachineId::new_v4(),
+            gib: machine.config.disk_gib,
+            architecture: crate::Architecture::X86_64,
+            firmware: crate::Firmware::Bios,
+        });
+        let listed = manager.disk_dir(id).is_ok_and(|dir| {
+            fs::create_dir_all(&dir).unwrap();
+            #[cfg(unix)]
+            for part in [dir.parent().unwrap(), &dir] {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(part, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            fs::write(dir.join("disk.qcow2"), "GUEST-DISK-CONTENT").unwrap();
+            fs::write(
+                dir.join("boxcraft.log"),
+                "2026-01-01 00:00:00Z Start failed. nic 52:54:00:a1:b2:c3 /home/alice/a.iso\n",
+            )
+            .unwrap();
+            true
+        });
+
+        let bundle = manager.support_bundle_for(Some(id), Some("/home/alice")).unwrap();
+        let file = root.path().join("bundle.zip");
+        bundle.save(&file, false).unwrap();
+        assert!(bundle.save(&file, false).is_err(), "an existing file is kept");
+        let bytes = fs::read(&file).unwrap();
+        let mut zip =
+            craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 16, max_total_bytes: 1 << 20 }).unwrap();
+        let names: Vec<String> = zip.names().map(|name| name.into_owned()).collect();
+        let mut all = String::new();
+        for name in &names {
+            all += &String::from_utf8(zip.read(name, 1 << 20).unwrap().unwrap()).unwrap();
+        }
+        assert_eq!(
+            all,
+            bundle.files().iter().map(|(_, text)| text.as_str()).collect::<String>(),
+            "the preview is the file"
+        );
+        assert_eq!(names[..3], ["README.txt", "installation.json", "machines/1/machine.json"]);
+
+        let derived_mac = &id.to_string()[30..];
+        for secret in [
+            "/home/alice",
+            "alice",
+            share,
+            "Private Docs",
+            "52:54:00",
+            derived_mac,
+            &root.path().to_string_lossy(),
+            "GUEST-DISK-CONTENT",
+            "Unselected VM",
+        ] {
+            assert!(!all.contains(secret), "{secret} in {all}");
+        }
+        for kept in
+            ["\"name\": \"QA desktop\"", "\"tag\": \"docs\"", "<shared folder>", &id.to_string()[..8], "\"boxcraft\""]
+        {
+            assert!(all.contains(kept), "{kept} missing from {all}");
+        }
+        if listed {
+            assert!(all.contains("\"name\": \"disk.qcow2\"") && all.contains("\"bytes\": 18"), "{all}");
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert!(
+            names.contains(&"machines/1/boxcraft.log".to_owned()) && all.contains("Start failed. nic <mac address> ")
+        );
+
+        let whole = manager.support_bundle_for(None, None).unwrap();
+        assert!(whole.preview().contains("=== machines/2/machine.json") && whole.preview().contains("Unselected VM"));
+        assert!(manager.support_bundle_for(Some(MachineId::new_v4()), None).is_err());
+    }
+}

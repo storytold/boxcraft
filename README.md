@@ -98,6 +98,9 @@ For a manual install on Linux, use a new machine and replace the UUID below. The
 "$cli" status UUID
 "$cli" activity UUID
 "$cli" log UUID
+# Preview a redacted support bundle, then write it. Nothing is sent anywhere.
+"$cli" support-bundle --machine UUID --dry-run
+"$cli" support-bundle --machine UUID bundle.zip
 "$cli" capture UUID installer.png
 # Once installation has finished and the guest has powered off
 "$cli" snapshot UUID create Clean
