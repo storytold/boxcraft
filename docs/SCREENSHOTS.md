@@ -62,6 +62,6 @@ Always name a scratch library. The steps file has one step per line:
 | `size W H`, `wait MS` | Resize the window, or let a running guest draw. |
 | `iso PATH` | Attach an ISO to the selected machine, as **Choose ISO…** would. |
 | `menu ID` | macOS only, where the main menu is the system menu bar and cannot be clicked: run a menu item by its ID, such as `menu boxcraft.support`, `menu boxcraft.help` or `menu boxcraft.raw-config`. An item that is disabled is listed in log.txt. |
-| `host disabled`, `host denied`, `host ready` | Show the Hyper-V setup steps for a feature that is off or an account without permission, or probe the host again. |
+| `host disabled`, `host denied`, `host no-whpx`, `host ready` | Show the Hyper-V setup steps for a feature that is off or an account without permission, the Windows Hypervisor Platform steps shown while Hyper-V runs the guests, or probe the host again. |
 
 `click Start VM` starts a real guest on a host that can run one, and the console is drawn with its frames. The guest is powered off when the test ends. File dialogs and the window frame are not drawn. On macOS the test cannot install the system menu bar, so an empty row is drawn where Linux and Windows show File, Machine and Help. The real app has no such row.

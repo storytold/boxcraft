@@ -276,7 +276,7 @@ pub fn boot_headless(
         Some(qemu) => super::emulation::prepare(config, iso, qemu, true)?,
         #[cfg(target_os = "macos")]
         None => return Err("On a Mac only QEMU runs headless. Apple guests use their own helper.".into()),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         None => {
             let (iso, firmware) = checked(config, iso, devices)?;
             prepare(config, &iso, firmware, devices)?
@@ -294,10 +294,16 @@ fn launch(
     config: &Definition,
     iso: &Path,
     firmware: Firmware,
-    _: &Passthrough,
+    _devices: &Passthrough,
     embedded: bool,
 ) -> Result<LiveSession, String> {
     use std::process::Stdio;
+    // QEMU with the Windows Hypervisor Platform comes first. Hyper-V runs the guest when it cannot.
+    #[cfg(target_os = "windows")]
+    if embedded && super::windows::ready().is_ok() {
+        return super::console::qemu::launch(prepare(config, iso, firmware, _devices)?)
+            .map_err(|e| format!("Cannot start QEMU ({e})"));
+    }
     let path = iso.to_str().ok_or("Expected a Unicode image path")?;
     #[cfg(target_os = "windows")]
     let path = path.strip_prefix(r"\\?\").unwrap_or(path);
@@ -554,10 +560,41 @@ fn prepare(
     Ok(cmd)
 }
 
+/// The same machine as on Linux, run by QEMU for Windows with the Windows Hypervisor Platform.
+#[cfg(target_os = "windows")]
+fn prepare(
+    config: &Definition,
+    iso: &Path,
+    firmware: Firmware,
+    devices: &Passthrough,
+) -> Result<std::process::Command, String> {
+    if !devices.is_empty() {
+        return Err("Device passthrough needs a Linux host".into());
+    }
+    if config.processor.nested == Some(true) {
+        return Err("The Windows Hypervisor Platform gives QEMU guests no nested virtualization. Turn it off in Settings → Hardware.".into());
+    }
+    let qemu = super::windows::ready()?;
+    let path = iso.to_str().ok_or("Expected a Unicode image path")?;
+    let mut cmd =
+        command_with(std::process::Command::new(&qemu), "whpx", config, path.strip_prefix(r"\\?\").unwrap_or(path));
+    if firmware == Firmware::Uefi {
+        cmd.arg("-drive").arg(crate::pflash(0, &super::windows::uefi_code(&qemu)?, "readonly=on")?);
+    }
+    if config.architecture.resolved() != Architecture::X86 {
+        cmd.args(["-device", "qemu-xhci,id=pointer", "-device", "usb-tablet,bus=pointer.0"]);
+    }
+    Ok(cmd)
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn command(config: &Definition, path: &str) -> std::process::Command {
+    command_with(boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuX86_64), "kvm", config, path)
+}
+
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "windows"))]
+fn command_with(mut cmd: std::process::Command, accel: &str, config: &Definition, path: &str) -> std::process::Command {
     use std::process::Stdio;
-    let mut cmd = boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuX86_64);
     // QEMU parses commas in -drive even when the OS passes one argument.
     // Explicit raw + an absolute local path prevent format and URI probing.
     let media = format!("media=cdrom,readonly=on,format=raw,file={}", path.replace(',', ",,"));
@@ -571,7 +608,7 @@ fn command(config: &Definition, path: &str) -> std::process::Command {
         "-machine",
         if legacy { "pc" } else { "q35" },
         "-accel",
-        "kvm",
+        accel,
         "-cpu",
         &cpu,
         // BoxCraft draws the guest from a private display socket. QEMU opens no window.

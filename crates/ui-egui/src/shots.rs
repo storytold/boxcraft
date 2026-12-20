@@ -133,6 +133,14 @@ fn walk_the_desktop_offscreen() {
                     if !reason.is_empty() {
                         desktop.host.status = Status::Unavailable { reason: reason.into() };
                     }
+                    if rest == "no-whpx" {
+                        desktop.host.backend = "Hyper-V";
+                        desktop.host.status = Status::NativeReady;
+                        desktop.host.fallback = Some(format!(
+                            "Guests run in Hyper-V. {}",
+                            "Windows Hypervisor Platform is not turned on. Turn on the Windows Hypervisor Platform feature, then restart."
+                        ));
+                    }
                 }
                 fixture.settle();
             }

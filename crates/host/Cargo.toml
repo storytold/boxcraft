@@ -24,6 +24,13 @@ serde_json.workspace = true
 tempfile.workspace = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+uds_windows = "1.2"
+win32job = "2.1"
+
 # Tests on every host use temporary folders; the Linux build also needs it at run time.
 [dev-dependencies]
 tempfile.workspace = true

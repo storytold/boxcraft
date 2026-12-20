@@ -21,7 +21,11 @@ impl Manager {
 }
 
 /// Live ISO sessions that QEMU runs headless, for the CLI and for Reconnect in the desktop.
-#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "windows", target_arch = "x86_64")
+))]
 mod headless {
     use super::{LiveSession, MachineId, Manager, Passthrough, Path};
     use boxcraft_host::managed::Instance;
@@ -43,7 +47,6 @@ mod headless {
             devices: &Passthrough,
             emulator: Option<&Path>,
         ) -> Result<LiveSession, String> {
-            use std::os::unix::fs::DirBuilderExt;
             if self.is_running(id) {
                 return Err("This machine is running. Reconnect to it instead.".into());
             }
@@ -60,8 +63,20 @@ mod headless {
             };
             #[cfg(target_os = "macos")]
             let emulator = emulator.or(found.as_deref());
+            // Hyper-V runs the guest, in its own window, when QEMU cannot.
+            #[cfg(target_os = "windows")]
+            if emulator.is_none() && boxcraft_host::qemu_engine().is_err() {
+                return boxcraft_host::boot_with_devices(config, iso, devices);
+            }
             let dir = self.live_dir(id)?;
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+                .create(&dir)
+                .map_err(|e| e.to_string())?;
+            #[cfg(windows)]
+            std::fs::create_dir_all(dir.parent().unwrap_or(&dir))
+                .and_then(|()| boxcraft_host::private_dir(&dir))
+                .map_err(|e| e.to_string())?;
             // The parent may be new. Check again that it is private before QEMU listens there.
             self.live_dir(id)?;
             let session = boxcraft_host::boot_headless(config, iso, devices, emulator, id, &dir);
@@ -81,15 +96,16 @@ mod headless {
     }
 }
 
-/// On a Mac only an emulated live session runs in QEMU, so these reach that session alone.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+/// On a Mac only an emulated live session runs in QEMU, and on Windows only a live session does, so these
+/// reach that session alone.
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "windows", target_arch = "x86_64")))]
 mod mac_live {
     use super::{Control, LiveSession, MachineId, Manager};
     use boxcraft_host::managed::Instance;
 
     impl Manager {
         fn live_session(&self, id: MachineId) -> Result<Instance, String> {
-            self.live_instance(id).ok_or_else(|| "No live session under software emulation is running for this machine. Use the console of an Apple guest in the desktop.".into())
+            self.live_instance(id).ok_or_else(|| "No live QEMU session is running for this machine. Start one with boxcraft-cli live, or use the guest's console in the desktop.".into())
         }
         pub fn activity(&self, id: MachineId) -> Result<crate::Activity, String> {
             self.live_session(id)?.activity()
@@ -504,14 +520,20 @@ mod unsupported {
         Err("BoxCraft offers this on Linux x86-64 hosts only. On Windows and macOS, use the console of a running guest in the desktop.".into())
     }
     impl Manager {
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        #[cfg(not(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "windows", target_arch = "x86_64")
+        )))]
         pub fn activity(&self, _: MachineId) -> Result<crate::Activity, String> {
             unavailable()
         }
         pub fn set_memory(&self, _: MachineId, _: u32) -> Result<u64, String> {
             Err("The memory balloon requires a Linux x86-64 host.".into())
         }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        #[cfg(not(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "windows", target_arch = "x86_64")
+        )))]
         pub fn capture(&self, _: MachineId) -> Result<super::Frame, String> {
             unavailable()
         }
@@ -554,7 +576,10 @@ mod unsupported {
             use boxcraft_io::storage::apple_disk_busy as disk_busy;
             #[cfg(target_os = "windows")]
             use boxcraft_io::storage::disk_busy;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(
+                all(target_os = "macos", target_arch = "aarch64"),
+                all(target_os = "windows", target_arch = "x86_64")
+            ))]
             if let Some(live) = self.live_instance(id) {
                 return live.state();
             }
@@ -568,11 +593,17 @@ mod unsupported {
         pub fn install_state(&self, _: MachineId) -> Option<String> {
             None
         }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        #[cfg(not(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "windows", target_arch = "x86_64")
+        )))]
         pub fn send_key(&self, _: MachineId, _: crate::GuestKey, _: bool) -> Result<(), String> {
             unavailable()
         }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        #[cfg(not(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "windows", target_arch = "x86_64")
+        )))]
         pub fn control(&self, _: MachineId, _: super::Control) -> Result<(), String> {
             unavailable()
         }
@@ -600,12 +631,18 @@ mod unsupported {
         pub fn sync_time(&self, _: MachineId) -> Result<(), String> {
             Err("Setting a guest's clock requires a Linux x86-64 host.".into())
         }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        #[cfg(not(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "windows", target_arch = "x86_64")
+        )))]
         pub fn reconnect(&self, _: MachineId) -> Result<LiveSession, String> {
             unavailable()
         }
         /// Boot a disposable ISO for the CLI. These hosts still open the provider's own console.
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        #[cfg(not(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "windows", target_arch = "x86_64")
+        )))]
         pub fn live(
             &self,
             id: MachineId,
@@ -619,7 +656,10 @@ mod unsupported {
                 None => boxcraft_host::boot_with_devices(config, iso, devices),
             }
         }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        #[cfg(not(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "windows", target_arch = "x86_64")
+        )))]
         pub fn end_live(&self, _: MachineId) {}
         pub fn start_encrypted(
             &self,

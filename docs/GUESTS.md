@@ -12,6 +12,24 @@ What was actually booted, on which host, and how far it got. Each section is one
 
 In the columns, **yes** means seen working, **no** means seen failing and **–** means not checked.
 
+## Windows host, QEMU
+
+Tested on 2026-12-20 on Windows 11 Pro with an Intel Xeon E3-1245 v5, QEMU 11.2.0 from the 2026-12-18 installer for Windows and the Windows Hypervisor Platform (`-accel whpx`), as [live ISOs](HOSTS.md#windows): read-only media, no disk and no network. Each guest ran through the same code the desktop's embedded console uses, driven by a test harness that sent keys and pointer events and saved the frames, which were then read. FreeDOS and Alpine also ran from `boxcraft-cli live` and were checked with `capture`, `send-key`, `power`, `status` and `activity`. 64-bit guests got 2 CPUs on Q35 with a USB tablet. 32-bit guests got 1 CPU on the legacy PC, whose only pointer is a PS/2 mouse. Downloads came from each project's own site and matched the published SHA-256 unless the notes say otherwise.
+
+| Guest | Media | Firmware | Result | Display | Keys | Pointer | Shutdown | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| FreeDOS 1.4 | `FD14LIVE.iso` | BIOS, 32-bit | Works | yes | yes | – | – | Boot menu, then the live shell. `ver` typed after a reconnect to the CLI session. Powered off from the CLI. |
+| Alpine Linux 3.25.1 | `alpine-standard-3.25.1-x86_64.iso` | BIOS | Works | yes | yes | – | yes, `poweroff` | Root login. `/proc/cpuinfo` names the host CPU and `nproc` says 2. Text console. |
+| Alpine Linux 3.25.1 | same | UEFI | Works | yes | yes | – | yes, `poweroff` | `/sys/firmware/efi` exists. Also run from the CLI, where killing the CLI ended QEMU. |
+| Debian 13.8 | `debian-13.8.0-amd64-netinst.iso` | BIOS | Works | yes | yes | – | – | Graphical installer's language list. Arrow keys moved the selection. |
+| Debian 13.8 | same | UEFI | Works | yes | yes | yes | – | UEFI installer menu, then the graphical installer. A click selected a language row. |
+| ReactOS 0.4.16 | `ReactOS-0.4.16-i386.iso` from `ReactOS-0.4.16-i386.zip` | BIOS, 32-bit | Works | yes | yes | no | – | LiveCD language page, and Enter went on to Run or Install. The PS/2 mouse moved by the console's pointer motion but not to the console's pointer position. |
+| Haiku R1/beta6 | `haiku-r1beta6-x86_64-anyboot.iso` | BIOS | Works | yes | – | yes | – | **Welcome to Haiku!** after about 90 seconds. A click on **Try Haiku** opened the desktop. |
+| KolibriOS 0.7.7.0-9282 | `kolibrios-0.7.7.0-9282-g2a21165b-en_US.iso` | BIOS, 32-bit | Works | yes | yes | – | – | Boot settings screen, then Enter reached the desktop. No checksum is published for these builds. A click without pointer motion does not move a PS/2 mouse, and motion was not tried. |
+| Windows 11 Setup | `Windows11_Client_x64_en-us_26300_9457.iso` | UEFI, 4 GiB | Partial | yes | yes | yes | – | Enter at "Press any key to boot from CD or DVD", then **Select language settings** after about two minutes. A click on **Next** opened the keyboard page. Not taken further: the machine has no TPM or Secure Boot, which Setup checks later. |
+
+Not tested on this host: installing to a disk, which QEMU on Windows does not offer yet, networking, sound and Arm guests.
+
 ## macOS on Apple silicon
 
 Tested on 2026-12-20 at commit 2d117cd on macOS 27.4, Apple silicon, with Apple Virtualization.framework. Every guest had 2 CPUs, 2 GiB of memory (4 GiB for openSUSE and Rocky), a 30 GiB managed disk made by `boxcraft-cli disk` and NAT. The guests ran in the helper's `disk-console` mode, which is the one the desktop's embedded console uses: frames were saved as PNG and read, and keys, pointer events and power commands were sent over the same channel by a test driver. The desktop window itself was not looked at. Downloads came from each project's own site and matched the published SHA-256 or SHA-512 unless the notes say otherwise.

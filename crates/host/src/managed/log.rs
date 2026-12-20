@@ -6,7 +6,6 @@ use super::{Instance, checked_path};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -61,7 +60,11 @@ fn append(dir: &Path, entry: &str) -> io::Result<()> {
     if path.metadata().is_ok_and(|m| m.len() + entry.len() as u64 > CAP) {
         fs::rename(&path, checked_path(dir, OLD, false)?)?;
     }
-    File::options().append(true).create(true).mode(0o600).open(path)?.write_all(entry.as_bytes())
+    let mut options = File::options();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(entry.as_bytes())
 }
 
 /// Best effort. A full disk or odd directory must never block a guest operation.
@@ -104,6 +107,7 @@ pub fn read(dir: &Path, id: boxcraft_model::MachineId) -> Result<String, String>
     text(dir).map_err(|e| e.to_string())
 }
 
+#[cfg(unix)]
 #[test]
 fn log_hides_outside_paths_rotates_and_notes_an_observed_stop() {
     let home = tempfile::tempdir().unwrap();

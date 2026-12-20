@@ -22,7 +22,12 @@ pub use live::{boot_with_devices, compatibility};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 #[path = "native.rs"]
 mod platform;
+#[cfg(target_os = "windows")]
+mod windows;
 pub use live::LiveSession;
+/// The QEMU that runs guests with the Windows Hypervisor Platform, or why Hyper-V runs them instead.
+#[cfg(target_os = "windows")]
+pub use windows::{private_dir, ready as qemu_engine};
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod vz;
 use std::env::consts::{ARCH, OS};
@@ -81,6 +86,9 @@ pub struct Host {
     /// The QEMU system emulator for this host's architecture that BoxCraft would start. Absent when none is found.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qemu: Option<Qemu>,
+    /// Why guests use `backend` rather than QEMU, on a host where QEMU is the first choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
 }
 
 /// Which QEMU is in use and where it came from.
@@ -94,8 +102,14 @@ pub struct Qemu {
 
 impl Qemu {
     pub fn probe() -> Option<Self> {
+        #[cfg(target_os = "windows")]
+        let found = windows::qemu().ok()?;
+        #[cfg(not(target_os = "windows"))]
         let found = boxcraft_model::tools::find(boxcraft_model::tools::Tool::native_qemu())?;
-        let version = std::process::Command::new(&found.path)
+        let mut command = std::process::Command::new(&found.path);
+        #[cfg(target_os = "windows")]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, windows::CREATE_NO_WINDOW);
+        let version = command
             .arg("--version")
             .stdin(std::process::Stdio::null())
             .output()
@@ -141,7 +155,17 @@ pub enum Status {
 
 impl Host {
     pub fn probe() -> Self {
+        #[cfg(target_os = "windows")]
+        let fallback = match windows::ready() {
+            Ok(_) => return Self::with("QEMU with Windows Hypervisor Platform", Status::NativeReady, None),
+            Err(reason) => Some(format!("Guests run in Hyper-V. {reason}")),
+        };
+        #[cfg(not(target_os = "windows"))]
+        let fallback = None;
         let (backend, status) = platform::probe();
+        Self::with(backend, status, fallback)
+    }
+    fn with(backend: &'static str, status: Status, fallback: Option<String>) -> Self {
         Self {
             os: OS,
             arch: ARCH,
@@ -149,6 +173,7 @@ impl Host {
             parallelism: std::thread::available_parallelism().ok().map(usize::from),
             status,
             qemu: Qemu::probe(),
+            fallback,
         }
     }
 }

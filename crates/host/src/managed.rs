@@ -9,18 +9,21 @@ use boxcraft_model::tools::{self, Tool};
 use boxcraft_model::{Architecture, Clipboard, Clock, Definition, Forward, MachineId, Network, Share};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::{
+    fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
+    net::UnixStream,
+    process::ExitStatusExt,
+};
 use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
-    os::unix::{
-        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
-        net::UnixStream,
-        process::ExitStatusExt,
-    },
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[cfg(windows)]
+use {std::os::windows::process::ExitStatusExt, uds_windows::UnixStream};
 
 pub struct Setup<'a> {
     /// None boots the installer disc's own loader.
@@ -98,8 +101,7 @@ fn checked_path(dir: &Path, name: &str, socket: bool) -> io::Result<PathBuf> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
         Ok(md) => {
-            let kind_ok = if socket { md.file_type().is_socket() } else { md.is_file() };
-            if !kind_ok || md.uid() != dir.metadata()?.uid() || md.nlink() != 1 {
+            if !expected(&md, socket, dir)? {
                 return Err(io::Error::other(format!("Unexpected session entry {name}. Check the machine directory.")));
             }
         }
@@ -107,14 +109,25 @@ fn checked_path(dir: &Path, name: &str, socket: bool) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+#[cfg(unix)]
+fn expected(md: &fs::Metadata, socket: bool, dir: &Path) -> io::Result<bool> {
+    let kind_ok = if socket { md.file_type().is_socket() } else { md.is_file() };
+    Ok(kind_ok && md.uid() == dir.metadata()?.uid() && md.nlink() == 1)
+}
+
+// The folder's access list keeps other accounts out. A Windows socket is a reparse point that is not a link.
+#[cfg(windows)]
+fn expected(md: &fs::Metadata, socket: bool, _: &Path) -> io::Result<bool> {
+    let reparse = std::os::windows::fs::MetadataExt::file_attributes(md) & 0x400 != 0;
+    Ok(md.is_file() && reparse == socket)
+}
+
 fn lock(dir: &Path, name: &str) -> Result<File, String> {
-    let file = File::options()
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .truncate(false)
-        .open(checked_path(dir, name, false).map_err(text)?)
-        .map_err(text)?;
+    let mut options = File::options();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options.open(checked_path(dir, name, false).map_err(text)?).map_err(text)?;
     // A periodic activity sample should not make a simultaneous power request fail.
     // Only wait for the short command channel, never the interactive console.
     // The desktop asks the guest agent every few seconds, which must not refuse a file copy.
@@ -154,6 +167,12 @@ fn connect(dir: &Path, name: &str) -> io::Result<UnixStream> {
     let short = tempfile::Builder::new().prefix("bc").tempdir()?;
     std::os::unix::fs::symlink(&path, short.path().join("s"))?;
     UnixStream::connect(short.path().join("s"))
+}
+
+// A Windows socket path holds 108 bytes, enough for a library in the user's profile folder.
+#[cfg(windows)]
+fn connect(dir: &Path, name: &str) -> io::Result<UnixStream> {
+    UnixStream::connect(dir.join(name))
 }
 
 fn socket(dir: &Path, name: &str) -> io::Result<UnixStream> {
@@ -259,8 +278,15 @@ impl Instance {
             return false;
         }
         let Some(pid) = fs::read_to_string(pid).ok().and_then(|s| s.trim().parse::<u32>().ok()) else { return false };
-        let name = self.name();
-        arguments(pid).is_some_and(|args| args.iter().any(|arg| arg == name.as_bytes()))
+        // Windows shows no other process's arguments. QEMU answering on this private folder's display
+        // socket shows it runs, and every control request then checks the session name over QMP.
+        #[cfg(windows)]
+        return pid > 0 && socket(&self.dir, "display").is_ok();
+        #[cfg(unix)]
+        {
+            let name = self.name();
+            arguments(pid).is_some_and(|args| args.iter().any(|arg| arg == name.as_bytes()))
+        }
     }
     pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
         if self.running() {
@@ -269,7 +295,11 @@ impl Instance {
         // QEMU removes the pid file on orderly termination. A stale file
         // (e.g. a killed process) cannot confirm a clean guest shutdown.
         let interrupted = self.dir.join("qemu.pid").try_exists()?;
-        Ok(Some(ExitStatus::from_raw(i32::from(interrupted) << 8)))
+        #[cfg(unix)]
+        let code = i32::from(interrupted) << 8;
+        #[cfg(windows)]
+        let code = u32::from(interrupted);
+        Ok(Some(ExitStatus::from_raw(code)))
     }
     fn monitor(&self, channel: &str) -> io::Result<Monitor> {
         if !self.running() {
@@ -569,6 +599,8 @@ impl Instance {
             disk: None,
             emulated: false,
             hypervisor: false,
+            #[cfg(target_os = "windows")]
+            _disk_lock: None,
         })
     }
 }
@@ -1013,6 +1045,8 @@ fn optical(cmd: &mut Command, path: &Path, index: u8) -> Result<(), String> {
     Ok(())
 }
 
+// It copies through a FIFO and a shell helper, which Windows lacks.
+#[cfg(unix)]
 pub mod capture;
 pub mod log;
 pub mod remote;
@@ -1379,8 +1413,14 @@ fn wants_tpm(plan: &Boot<'_>) -> bool {
     plan.config.tpm && plan.setup.is_none()
 }
 
+#[cfg(windows)]
+fn start_tpm(_: &Path) -> Result<(), String> {
+    crate::tpm_available()
+}
+
 /// Run swtpm in the machine folder on a private control socket. It creates its state on first
 /// use, locks it, and exits when QEMU closes the socket. The caller holds the startup lease.
+#[cfg(unix)]
 fn start_tpm(dir: &Path) -> Result<(), String> {
     let state = dir.join(TPM_STATE);
     match fs::DirBuilder::new().mode(0o700).create(&state) {
@@ -1411,6 +1451,7 @@ fn start_tpm(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
     let root = tempfile::tempdir().unwrap();
@@ -1505,7 +1546,15 @@ pub(crate) fn headless(mut cmd: Command, dir: &Path, id: MachineId, emulated: bo
     };
     session_args(&mut cmd, &run);
     let _guard = register(&run)?;
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, crate::windows::CREATE_NO_WINDOW);
     let mut child = cmd.spawn().map_err(|e| format!("Cannot start QEMU. Install qemu-system-x86_64 ({e})"))?;
+    // Like a Linux child, QEMU ends with this process, however this process ends.
+    #[cfg(windows)]
+    if let Err(e) = crate::windows::job(&child).map(std::mem::forget) {
+        let _ = child.kill();
+        return Err(format!("Cannot tie QEMU to this process ({e})"));
+    }
     // Hold the startup lease until the pid file names this QEMU, so a second start cannot replace its sockets.
     for _ in 0..500 {
         if run.running() {
@@ -1531,11 +1580,12 @@ fn a_headless_session_is_named_and_reachable_only_through_private_sockets() {
     session_args(&mut cmd, &run);
     let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
     let name = format!("BoxCraft-{id}");
+    let pid = Path::new("/x").join("qemu.pid");
     assert_eq!(
         args,
         [
             "-pidfile",
-            "/x/qemu.pid",
+            pid.to_str().unwrap(),
             "-name",
             name.as_str(),
             "-qmp",
@@ -1608,6 +1658,7 @@ fn virtfs(share: &Share, index: usize) -> Result<String, String> {
     ))
 }
 
+#[cfg(unix)]
 #[test]
 fn shared_folders_are_read_only_unless_asked_and_must_still_be_the_saved_folder() {
     let root = tempfile::tempdir().unwrap();
@@ -1650,6 +1701,7 @@ fn forwarding_only_listens_on_loopback() {
     assert!(preflight(&bridged, false).unwrap_err().contains("Bridged"));
 }
 
+#[cfg(unix)]
 #[test]
 fn session_files_reject_links_and_unexpected_socket_targets() {
     let root = tempfile::tempdir().unwrap();
@@ -1665,6 +1717,7 @@ fn session_files_reject_links_and_unexpected_socket_targets() {
     assert_eq!(fs::read_to_string(original).unwrap(), "preserve me");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_socket_path_longer_than_sockaddr_un_allows_is_still_reached() {
     let root = tempfile::tempdir().unwrap();
@@ -1677,12 +1730,33 @@ fn a_socket_path_longer_than_sockaddr_un_allows_is_still_reached() {
     listener.accept().unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "started by a_running_process_is_found_by_its_session_name"]
 fn a_process_that_waits() {
     std::thread::sleep(Duration::from_secs(30));
 }
 
+#[cfg(windows)]
+#[test]
+fn a_session_runs_while_its_display_socket_answers() {
+    let root = tempfile::tempdir().unwrap();
+    let id = MachineId::new_v4();
+    let run = Instance {
+        dir: root.path().into(),
+        ..serde_json::from_value(json!({"id":id,"token":id,"guided":false,"optical":false})).unwrap()
+    };
+    fs::write(root.path().join("qemu.pid"), "4242").unwrap();
+    assert!(!run.running());
+    let listener = uds_windows::UnixListener::bind(root.path().join("display")).unwrap();
+    assert!(run.running());
+    // A crashed QEMU leaves its socket file behind, and nothing answers there.
+    drop(listener);
+    assert!(!run.running());
+}
+
+// Windows shows no process's arguments, so `running` asks the display socket instead.
+#[cfg(unix)]
 #[test]
 fn a_running_process_is_found_by_its_session_name() {
     let root = tempfile::tempdir().unwrap();

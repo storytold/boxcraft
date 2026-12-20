@@ -3,9 +3,10 @@ use super::{Console, Control, Frame, Notice};
 use crate::live::LiveSession;
 use boxcraft_model::Clipboard;
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
-    os::unix::net::UnixStream,
     path::Path,
     process::{Command, Stdio},
     sync::{
@@ -16,23 +17,60 @@ use std::{
     thread,
     time::Duration,
 };
+#[cfg(windows)]
+use uds_windows::UnixStream;
 
 pub(crate) fn launch(mut cmd: Command) -> io::Result<LiveSession> {
+    #[cfg(unix)]
     let dir = tempfile::Builder::new()
         .prefix("boxcraft-")
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
         .tempdir_in("/tmp")?;
+    #[cfg(windows)]
+    let dir = crate::windows::TempDir::new()?;
     let socket = dir.path().join("screen");
-    let mut child = cmd
-        .args(["-S", "-qmp", "stdio", "-vnc"])
-        .arg(format!("unix:{}", socket.display()))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let input = child.stdin.take().expect("piped");
-    let output = child.stdout.take().expect("piped");
-    let console = attach(input, output, move || connect(&socket), None, dir, None, Clipboard::default());
-    Ok(LiveSession::local(child, Some(console)))
+    #[cfg(unix)]
+    {
+        let mut child = cmd
+            .args(["-S", "-qmp", "stdio", "-vnc"])
+            .arg(format!("unix:{}", socket.display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let input = child.stdin.take().expect("piped");
+        let output = child.stdout.take().expect("piped");
+        let console = attach(input, output, move || connect(&socket), None, dir, None, Clipboard::default());
+        Ok(LiveSession::local(child, Some(console)))
+    }
+    // QEMU for Windows misreads QMP from a pipe, so its monitor is a second socket in the same private folder.
+    #[cfg(windows)]
+    {
+        let monitor = dir.path().join("monitor");
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, crate::windows::CREATE_NO_WINDOW);
+        let mut child = cmd
+            .args(["-S", "-qmp"])
+            .arg(format!("unix:{},server=on,wait=off", monitor.display()))
+            .arg("-vnc")
+            .arg(format!("unix:{}", socket.display()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()?;
+        // Windows ends QEMU with this job: when the console's writer lets go of it, or when this process dies.
+        let opened = crate::windows::job(&child).and_then(|job| {
+            let output = connect(&monitor)?;
+            output.set_read_timeout(None)?;
+            Ok((job, output.try_clone()?, output))
+        });
+        let (job, input, output) = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                let _ = child.kill();
+                return Err(e);
+            }
+        };
+        let console = attach(input, output, move || connect(&socket), None, (job, dir), None, Clipboard::default());
+        Ok(LiveSession::local(child, Some(console)))
+    }
 }
 
 /// Which guest monitor the console shows, each monitor's size as width << 16 | height, and whether the

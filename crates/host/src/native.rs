@@ -8,7 +8,7 @@ const BACKEND: &str = "Hyper-V";
 const BACKEND: &str = "Virtualization.framework";
 
 #[cfg(target_os = "windows")]
-fn powershell(script: &str) -> Result<Command, String> {
+pub(crate) fn powershell(script: &str) -> Result<Command, String> {
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
     let root = std::env::var_os("SystemRoot").ok_or("SystemRoot is unavailable")?;

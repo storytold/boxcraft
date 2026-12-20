@@ -6,7 +6,6 @@ use boxcraft_model::Serial;
 use std::{
     fs::{self, File},
     io::{self, Read},
-    os::unix::{fs::FileTypeExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -42,7 +41,8 @@ pub(super) fn prepare(dir: &Path, port: Serial) -> Result<Option<File>, String> 
     let text = |e: io::Error| e.to_string();
     let fifo = dir.join(FIFO);
     match fifo.symlink_metadata() {
-        Ok(md) if md.file_type().is_fifo() => fs::remove_file(&fifo).map_err(text)?,
+        #[cfg(unix)]
+        Ok(md) if std::os::unix::fs::FileTypeExt::is_fifo(&md.file_type()) => fs::remove_file(&fifo).map_err(text)?,
         Ok(_) => return Err(format!("Unexpected session entry {FIFO}. Check the machine directory.")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(text(e)),
@@ -59,6 +59,9 @@ pub(super) fn prepare(dir: &Path, port: Serial) -> Result<Option<File>, String> 
     if log.metadata().is_ok_and(|md| md.len() > 0) {
         fs::rename(&log, old).map_err(text)?;
     }
+    if cfg!(windows) {
+        return Err("A serial log needs a Linux or macOS host. Choose a socket or turn the serial port off.".into());
+    }
     let made = Command::new("mkfifo").args(["-m", "600", FIFO]).current_dir(dir).output().map_err(text)?;
     if !made.status.success() {
         return Err(format!("Cannot create the serial log pipe. {}", String::from_utf8_lossy(&made.stderr).trim()));
@@ -72,14 +75,16 @@ pub(super) fn prepare(dir: &Path, port: Serial) -> Result<Option<File>, String> 
 
 /// Start the helper that copies the FIFO into the capped log. It outlives this process.
 pub(super) fn drain(dir: &Path, pipe: File) -> io::Result<()> {
-    let status = Command::new("sh")
+    let mut sh = Command::new("sh");
+    // Ctrl+C in the terminal that started the guest must not stop its log.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut sh, 0);
+    let status = sh
         .args(["-c", DRAIN])
         .current_dir(dir)
         .stdin(Stdio::from(pipe))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // Ctrl+C in the terminal that started the guest must not stop its log.
-        .process_group(0)
         .status()?;
     if status.success() { Ok(()) } else { Err(io::Error::other(format!("The serial log helper stopped ({status})"))) }
 }
@@ -115,6 +120,7 @@ fn each_target_stays_in_the_machine_folder_and_none_listens_on_the_network() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn the_log_is_capped_keeps_the_previous_boot_and_strips_terminal_control() {
     use std::io::Write;

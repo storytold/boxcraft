@@ -398,9 +398,23 @@ impl Desktop {
         if let Some(qemu) = &self.host.qemu {
             caption(ui, &qemu.summary());
         }
-        // The reasons come from crates/host/native/hyper-v.ps1.
-        let setup = detail.as_deref().and_then(|reason| {
-            if reason.contains("Hyper-V is not enabled") {
+        // Why guests run in Hyper-V rather than QEMU. Its steps come first: QEMU needs only that feature.
+        let fallback = self.host.fallback.clone();
+        if let Some(fallback) = &fallback {
+            caption(ui, fallback);
+        }
+        // The reasons come from crates/host/native/hyper-v.ps1 and crates/host/src/windows.rs.
+        let setup = [fallback.as_deref(), detail.as_deref()].into_iter().flatten().find_map(|reason| {
+            if reason.contains("Windows Hypervisor Platform is not turned on") {
+                Some((
+                    "Windows Features",
+                    [
+                        "1. Open Windows Features and approve the prompt.",
+                        "2. Tick Windows Hypervisor Platform, then choose OK.",
+                        "3. Restart Windows and reopen BoxCraft.",
+                    ],
+                ))
+            } else if reason.contains("Hyper-V is not enabled") {
                 Some((
                     // "Open Windows Features" does not fit the side panel.
                     "Windows Features",
@@ -427,8 +441,10 @@ impl Desktop {
             for step in steps {
                 Text::new(step).show(ui);
             }
+            // The fallback's steps can come first, so name the tool by the steps shown, not by `detail`.
+            let reason = if button == "Users and Groups" { "Hyper-V Administrators" } else { "Windows Features" };
             if action(ui, button, "settings", Variant::PRIMARY)
-                && let Err(error) = boxcraft_engine::open_hypervisor_setup(detail.as_deref().unwrap_or_default())
+                && let Err(error) = boxcraft_engine::open_hypervisor_setup(reason)
             {
                 self.message = error;
             }
