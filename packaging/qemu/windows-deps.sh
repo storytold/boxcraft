@@ -4,5 +4,5 @@
 set -eu
 P=mingw-w64-ucrt-x86_64
 pacman -S --needed --noconfirm make diffutils gnupg tar xz curl \
-  $P-gcc $P-binutils $P-ninja $P-pkgconf $P-python $P-glib2 $P-pixman $P-libslirp $P-nettle $P-dtc \
+  $P-gcc $P-binutils $P-ninja $P-pkgconf $P-python $P-python-setuptools $P-python-wheel $P-glib2 $P-pixman $P-libslirp $P-nettle $P-dtc \
   $P-spice-protocol

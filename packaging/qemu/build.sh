@@ -66,7 +66,8 @@ echo "==> qemu-$QEMU_VERSION.tar.xz: SHA-256 and signature by $QEMU_SIGNER verif
 
 rm -rf "$WORK/src" "$WORK/stage" "$WORK/source" "$WORK/lib-sources" "$BUNDLE"
 mkdir -p "$WORK/src"
-tar -C "$WORK/src" -xJf "$TARBALL"
+# MSYS2 copies a symbolic link's target, which may not be unpacked yet; a .lnk file always works.
+MSYS=winsymlinks:lnk tar -C "$WORK/src" -xJf "$TARBALL"
 SRC="$WORK/src/qemu-$QEMU_VERSION"
 # Archives carry the release's own date, not the build's.
 SOURCE_DATE_EPOCH=$(date -r "$SRC/VERSION" +%s)
@@ -97,6 +98,13 @@ case "$OS" in
   macos) OPTIONS+=(--enable-hvf --enable-coreaudio --audio-drv-list=coreaudio) ;;
   windows) OPTIONS+=(--enable-whpx --bindir=bin --datadir=share --with-suffix=qemu) ;;
 esac
+# QEMU's configure needs setuptools and wheel beside its Python. Homebrew's Python has neither, so
+# they go into a private virtual environment, at pinned versions, for the build only.
+if ! python3 -c 'import setuptools, wheel' 2>/dev/null; then
+  python3 -m venv "$WORK/python"
+  "$WORK/python/bin/pip" install --quiet 'setuptools==80.9.0' 'wheel==0.45.1'
+  PATH="$WORK/python/bin:$PATH"
+fi
 mkdir -p "$SRC/build"
 (cd "$SRC/build" && ../configure "${OPTIONS[@]}")
 make -C "$SRC/build" -j"$(ncpu)"
