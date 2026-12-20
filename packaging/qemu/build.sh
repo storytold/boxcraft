@@ -182,11 +182,12 @@ command -v gtar >/dev/null && TAR=gtar
 REPRO=(--sort=name --owner=0 --group=0 --numeric-owner "--mtime=@$SOURCE_DATE_EPOCH")
 [[ "$("$TAR" --version 2>/dev/null)" == *GNU* ]] || REPRO=()
 SOURCE="$WORK/source/$NAME-$OS-$ARCH-source"
-mkdir -p "$SOURCE/packaging" "$SOURCE/libraries"
+# Not "libraries": macOS file systems would take it for the LIBRARIES file.
+mkdir -p "$SOURCE/packaging" "$SOURCE/library-sources"
 cp "$TARBALL" "$TARBALL.sig" "$SOURCE/"
 cp -R "$HERE" "$SOURCE/packaging/qemu"
 cp "$DOC/CONFIGURE" "$DOC/BUILD-INFO" "$DOC/LIBRARIES" "$DOC/COMPONENTS" "$SOURCE/"
-cp -R "$WORK/lib-sources/." "$SOURCE/libraries/"
+cp -R "$WORK/lib-sources/." "$SOURCE/library-sources/"
 "$TAR" "${REPRO[@]}" -C "$WORK/source" -cf "$OUT/$NAME-$OS-$ARCH-source.tar" "$NAME-$OS-$ARCH-source"
 "$TAR" "${REPRO[@]}" -C "$OUT" -cJf "$OUT/$NAME-$OS-$ARCH.tar.xz" qemu
 (cd "$OUT" && sha256 "$NAME-$OS-$ARCH.tar.xz" "$NAME-$OS-$ARCH-source.tar" >SHA256SUMS && cat SHA256SUMS)
