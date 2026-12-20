@@ -562,7 +562,7 @@ impl ShellApp for Desktop {
         {
             running.meter = Default::default();
             let view = self.views.entry(running.id).or_default();
-            running.show(ui, self.manager.path().with_file_name("Screenshots"), view);
+            running.show(ui, self.manager.path(), view);
             return;
         }
         let mut toolbar_frame = egui::Frame::side_top_panel(ui.style());

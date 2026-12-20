@@ -358,6 +358,27 @@ impl Instance {
         let display = socket(&self.dir, "display").map_err(text)?;
         qemu::capture(display).map_err(text)
     }
+    /// Copies one host file to a new guest path through the QEMU guest agent.
+    pub fn send_file(&self, source: &Path, guest: &str) -> Result<u64, String> {
+        if guest.is_empty() || guest.len() > 4096 || guest.chars().any(char::is_control) {
+            return Err("Enter the guest path for the file".into());
+        }
+        if !source.metadata().map_err(text)?.is_file() {
+            return Err("Choose a regular file to send".into());
+        }
+        let mut data = Vec::new();
+        File::open(source).map_err(text)?.take(SEND_FILE_LIMIT + 1).read_to_end(&mut data).map_err(text)?;
+        if data.len() as u64 > SEND_FILE_LIMIT {
+            return Err(format!("Files over {} MiB cannot be sent", SEND_FILE_LIMIT >> 20));
+        }
+        let _lock = lock(&self.dir, "agent.lock")?;
+        if !self.running() {
+            return Err("Machine is not running".into());
+        }
+        let stream = socket(&self.dir, "agent")
+            .map_err(|_| "This session has no guest agent channel. Power the machine off and start it again.")?;
+        transfer(&mut BufReader::new(stream), &data, guest)
+    }
     pub fn attach(self) -> Result<LiveSession, String> {
         let guard = lock(&self.dir, "console.lock")?;
         let mut stream = self.monitor("monitor").map_err(text)?;
@@ -374,6 +395,107 @@ impl Instance {
         let console = qemu::attach(Writer(writer), stream, move || Ok(display), guard, Some(notice));
         Ok(LiveSession { process: Process::Managed(self), console: Some(console) })
     }
+}
+
+/// Largest host file `Instance::send_file` accepts. The whole file is held in memory.
+pub const SEND_FILE_LIMIT: u64 = 64 * 1024 * 1024;
+const NO_AGENT: &str =
+    "The guest agent did not answer. Install and start qemu-guest-agent in the running guest, then try again.";
+
+fn base64(data: &[u8]) -> String {
+    const SET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let n = chunk.iter().fold(0u32, |n, b| n << 8 | u32::from(*b)) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { SET[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+// The guest writes the answers, so only bounded text from them reaches the user.
+fn agent(stream: &mut Monitor, name: &str, arguments: Value) -> Result<Value, String> {
+    execute(stream, json!({"execute":name,"arguments":arguments})).map_err(|e| match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::UnexpectedEof => NO_AGENT.into(),
+        _ => format!("Guest agent: {}", e.to_string().chars().take(200).collect::<String>()),
+    })
+}
+
+fn transfer(stream: &mut Monitor, data: &[u8], guest: &str) -> Result<u64, String> {
+    // Answers to an earlier client's requests may still be queued, so match the id.
+    let sync = MachineId::new_v4().as_u128() as u32;
+    writeln!(stream.get_mut(), "{}", json!({"execute":"guest-sync","arguments":{"id":sync}})).map_err(|_| NO_AGENT)?;
+    let mut answered = false;
+    for _ in 0..64 {
+        if read_message(stream).map_err(|_| NO_AGENT)?["return"] == sync {
+            answered = true;
+            break;
+        }
+    }
+    if !answered {
+        return Err(NO_AGENT.into());
+    }
+    // A guest may take a while to flush a chunk to a slow disk.
+    stream.get_ref().set_read_timeout(Some(Duration::from_secs(30))).map_err(text)?;
+    if let Ok(handle) = agent(stream, "guest-file-open", json!({"path":guest,"mode":"r"})) {
+        let _ = agent(stream, "guest-file-close", json!({"handle":handle}));
+        return Err("That guest path already exists. Choose a new name.".into());
+    }
+    let handle = agent(stream, "guest-file-open", json!({"path":guest,"mode":"wb"}))?;
+    let written = data.chunks(48 * 1024).try_for_each(|chunk| {
+        let done = agent(stream, "guest-file-write", json!({"handle":handle,"buf-b64":base64(chunk)}))?;
+        if done["count"].as_u64() != Some(chunk.len() as u64) {
+            return Err("The guest stored only part of the file. Check free space in the guest.".to_owned());
+        }
+        Ok(())
+    });
+    let closed = agent(stream, "guest-file-close", json!({"handle":handle}));
+    written?;
+    closed?;
+    Ok(data.len() as u64)
+}
+
+#[test]
+fn a_file_reaches_the_guest_agent_and_a_silent_guest_is_reported() {
+    assert_eq!([base64(b""), base64(b"f"), base64(b"fo"), base64(b"foobar")], ["", "Zg==", "Zm8=", "Zm9vYmFy"]);
+    let pair = || {
+        let (host, guest) = UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        (BufReader::new(host), BufReader::new(guest))
+    };
+    let (mut host, mut guest) = pair();
+    let fake = std::thread::spawn(move || {
+        writeln!(guest.get_mut(), "{}", json!({"return":"left over from an earlier client"})).unwrap();
+        let mut seen = Vec::new();
+        while let Ok(call) = read_message(&mut guest) {
+            let (name, args) = (call["execute"].as_str().unwrap(), &call["arguments"]);
+            let answer = match name {
+                "guest-sync" => json!({"return":args["id"]}),
+                "guest-file-open" if args["mode"] == "r" => json!({"error":{"class":"GenericError","desc":"missing"}}),
+                "guest-file-open" => json!({"return":7}),
+                "guest-file-write" => json!({"return":{"count":3,"eof":false}}),
+                _ => json!({"return":{}}),
+            };
+            seen.push(format!("{name} {}", args["buf-b64"].as_str().or(args["path"].as_str()).unwrap_or("")));
+            writeln!(guest.get_mut(), "{answer}").unwrap();
+        }
+        seen
+    });
+    assert_eq!(transfer(&mut host, b"abc", "/tmp/a").unwrap(), 3);
+    drop(host);
+    assert_eq!(
+        fake.join().unwrap(),
+        [
+            "guest-sync ",
+            "guest-file-open /tmp/a",
+            "guest-file-open /tmp/a",
+            "guest-file-write YWJj",
+            "guest-file-close "
+        ]
+    );
+    let (mut host, _guest) = pair();
+    assert_eq!(transfer(&mut host, b"abc", "/tmp/a").unwrap_err(), NO_AGENT);
 }
 
 pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
@@ -477,6 +599,13 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
             "unix:commands,server=on,wait=off",
             "-vnc",
             "unix:display",
+            // The guest agent answers only when the guest runs qemu-guest-agent.
+            "-device",
+            "virtio-serial-pci",
+            "-chardev",
+            "socket,id=agent,path=agent,server=on,wait=off",
+            "-device",
+            "virtserialport,chardev=agent,name=org.qemu.guest_agent.0",
             "-boot",
             if plan.optical.is_some() { "order=c,once=d,menu=on" } else { "order=c,menu=on" },
         ])
@@ -527,7 +656,7 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
         add_devices(&mut cmd, plan.devices)?;
     }
     let _guard = lock(plan.dir, "startup.lock")?;
-    for name in ["display", "commands", "monitor"] {
+    for name in ["display", "commands", "monitor", "agent"] {
         checked_path(plan.dir, name, true).map_err(text)?;
     }
     checked_path(plan.dir, "qemu.pid", false).map_err(text)?;

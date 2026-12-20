@@ -198,6 +198,9 @@ enum Command {
     },
     /// Save a guest-only PNG without interrupting the desktop console.
     Capture { id: MachineId, file: PathBuf },
+    /// Copy one host file of up to 64 MiB to a new path in a running disk guest.
+    /// The guest must run qemu-guest-agent.
+    SendFile { id: MachineId, file: PathBuf, guest_path: String },
     /// Work with BIOS disk snapshots. On a running guest they include memory. Restore and delete require --confirm. Rename takes --to and a powered-off guest.
     Snapshot {
         id: MachineId,
@@ -449,6 +452,9 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 &frame.pixels,
             )?;
             json!({"file":file,"width":frame.width,"height":frame.height})
+        }
+        Command::SendFile { id, file, guest_path } => {
+            json!({"bytes": open()?.send_file(id, &file, &guest_path)?, "guest_path": guest_path})
         }
         Command::Snapshot { id, action, name, to, confirm } => {
             let manager = open()?;

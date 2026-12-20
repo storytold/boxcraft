@@ -92,6 +92,11 @@ mod linux {
             }
             result
         }
+        /// Copies one host file of up to 64 MiB to a new path in a running guest.
+        /// The guest must run qemu-guest-agent. Returns the bytes sent.
+        pub fn send_file(&self, id: MachineId, source: &Path, guest_path: &str) -> Result<u64, String> {
+            self.instance(id)?.send_file(source, guest_path)
+        }
         pub fn install_finished(&self, id: MachineId) -> bool {
             self.instance(id).is_ok_and(|r| r.guided && !r.running() && r.installed())
         }
@@ -225,6 +230,9 @@ mod unsupported {
         }
         pub fn control(&self, _: MachineId, _: Control) -> Result<(), String> {
             unavailable()
+        }
+        pub fn send_file(&self, _: MachineId, _: &Path, _: &str) -> Result<u64, String> {
+            Err("Sending a file to a guest requires a Linux x86-64 host.".into())
         }
         pub fn reconnect(&self, _: MachineId) -> Result<LiveSession, String> {
             unavailable()

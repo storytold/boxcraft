@@ -5,6 +5,8 @@ use boxcraft_engine::{Control, Frame, LiveSession, Notice};
 use craft_ui::display::Elide;
 use egui::{Color32, Event as Input, Key, TextureHandle, TextureOptions, ViewportCommand};
 use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::mpsc;
 use std::time::Instant;
 
 pub(super) struct Running {
@@ -30,6 +32,36 @@ pub(super) struct Running {
     info: String,
     // Requested guest size, when it last changed, and once sent whether a mismatch was reported.
     resize: Option<((u16, u16), Instant, Option<bool>)>,
+    transfer: Option<(PathBuf, String)>,
+    sending: Option<mpsc::Receiver<String>>,
+}
+
+/// A file dropped on the window and a suggested guest path for it.
+fn dropped(ctx: &Context) -> Option<(PathBuf, String)> {
+    let path = ctx.input(|i| i.raw.dropped_files.first().map(|file| file.path().to_owned()))?;
+    let dest = format!("/tmp/{}", path.file_name()?.to_string_lossy());
+    Some((path, dest))
+}
+
+#[test]
+fn a_dropped_file_suggests_a_guest_path_and_other_input_does_not() {
+    #[derive(Debug)]
+    struct Dropped;
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &Path {
+            Path::new("/home/me/notes one.txt")
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+    }
+    let ctx = Context::default();
+    let input = egui::RawInput { dropped_files: vec![std::sync::Arc::new(Dropped)], ..Default::default() };
+    let mut frame = ctx.run_ui(input, |ui| {
+        assert_eq!(dropped(ui.ctx()), Some(("/home/me/notes one.txt".into(), "/tmp/notes one.txt".into())));
+    });
+    frame.textures_delta.clear();
+    let _ = ctx.run_ui(Default::default(), |ui| assert_eq!(dropped(ui.ctx()), None));
 }
 
 impl Running {
@@ -57,6 +89,8 @@ impl Running {
             exit_after_stop: false,
             info: String::new(),
             resize: None,
+            transfer: None,
+            sending: None,
         }
     }
     pub fn status(&self) -> &'static str {
@@ -108,6 +142,15 @@ impl Running {
                     self.info.clear();
                 }
                 Notice::Message(m) | Notice::Error(m) => self.info = m,
+            }
+        }
+        if let Some(done) = &self.sending {
+            match done.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {}
+                message => {
+                    self.info = message.unwrap_or_else(|_| "The file transfer stopped unexpectedly".into());
+                    self.sending = None;
+                }
             }
         }
         if let Some(frame) = console.frame() {
@@ -190,6 +233,33 @@ impl Running {
         }
     }
 
+    fn transfer_prompt(&mut self, ui: &mut Ui, library: &Path) {
+        let Some((path, dest)) = &mut self.transfer else { return };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        Text::new(format!("Send {name} to a new path in the guest. The guest must run qemu-guest-agent.")).show(ui);
+        let (mut send, mut cancel) = (false, false);
+        ui.horizontal(|ui| {
+            TextField::new("Guest path", Bind::bound(dest)).placeholder("Guest path").show(ui);
+            send = action(ui, "Send file", "check", Variant::PRIMARY);
+            cancel = action(ui, "Cancel", "x_circle", Variant::SECONDARY);
+        });
+        if send && let Some((path, dest)) = self.transfer.take() {
+            let (sender, done) = mpsc::channel();
+            let (library, id, ctx) = (library.to_owned(), self.id, ui.ctx().clone());
+            std::thread::spawn(move || {
+                let result = Manager::open(Some(library))
+                    .map_err(|e| e.to_string())
+                    .and_then(|manager| manager.send_file(id, &path, &dest));
+                let _ = sender.send(result.map_or_else(|e| e, |bytes| format!("Sent {bytes} bytes to {dest}")));
+                ctx.request_repaint();
+            });
+            self.sending = Some(done);
+            self.info = "Sending the file to the guest…".into();
+        } else if cancel {
+            self.transfer = None;
+        }
+    }
+
     fn menu_choice(&mut self, choice: Choice, view: &mut View, command: &mut Option<Command>) {
         match choice {
             Choice::Host(cmd) => *command = Some(cmd),
@@ -209,10 +279,25 @@ impl Running {
             Choice::Keys(_) => {}
         }
     }
-    pub fn show(&mut self, ui: &mut Ui, dir: PathBuf, view: &mut View) {
+    pub fn show(&mut self, ui: &mut Ui, library: &Path, view: &mut View) {
+        let dir = library.with_file_name("Screenshots");
         let paused = self.status == "Paused";
         let ready = self.status == "Running";
         let persistent = self.session.persistent();
+        // Only QEMU disk guests have a guest agent channel.
+        if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && persistent
+            && ready
+            && !self.session.installing()
+            && self.confirm.is_none()
+            && !self.closing
+            && self.stopping.is_none()
+            && self.sending.is_none()
+            && let Some(file) = dropped(ui.ctx())
+        {
+            self.release();
+            self.transfer = Some(file);
+        }
         let mode = if self.session.installing() {
             "Guided install"
         } else if persistent {
@@ -227,7 +312,7 @@ impl Running {
             captured: self.captured,
             frame: self.frame.is_some(),
             fullscreen: self.fullscreen,
-            blocked: self.confirm.is_some() || self.closing || self.stopping.is_some(),
+            blocked: self.confirm.is_some() || self.closing || self.stopping.is_some() || self.transfer.is_some(),
             optical: self.session.can_eject(),
             network: self.session.has_network(),
         };
@@ -240,6 +325,7 @@ impl Running {
             {
                 self.confirm = None;
                 self.closing = false;
+                self.transfer = None;
                 block_input = true;
             } else {
                 command = commands::take_shortcut(ui.ctx(), options);
@@ -327,6 +413,8 @@ impl Running {
                             self.confirm = None;
                         }
                     });
+                } else if self.transfer.is_some() {
+                    self.transfer_prompt(ui, library);
                 } else {
                     if let Some(cmd) = commands::toolbar(ui, options) {
                         command = Some(cmd);
@@ -343,7 +431,7 @@ impl Running {
                 ui.horizontal(|ui| {
                     let width = ui.available_width();
                     Icon::new(IconId::new("keyboard").into()).show(ui);
-                    let hint = if self.confirm.is_some() || self.closing {
+                    let hint = if self.confirm.is_some() || self.closing || self.transfer.is_some() {
                         "Esc to cancel"
                     } else if paused {
                         "Paused  ·  Ctrl+P to resume"
@@ -409,7 +497,7 @@ impl Running {
             } else {
                 self.resize = None;
             }
-            let available = !block_input && self.confirm.is_none() && !self.closing;
+            let available = !block_input && self.confirm.is_none() && !self.closing && self.transfer.is_none();
             let pan = view.pan_delta(ui, !self.captured && available && ui.rect_contains_pointer(area));
             let rect = view.rect(area, size, ui.ctx().pixels_per_point(), pan.unwrap_or_default());
             ui.painter().with_clip_rect(area).image(
