@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- For the bundled QEMU system emulators only (Contents/Resources/qemu/bin/qemu-system-*), never
+     for BoxCraft's own programs. com.apple.security.hypervisor lets QEMU's HVF accelerator use
+     Hypervisor.framework; QEMU ships the same entitlement in accel/hvf/entitlements.plist.
+     com.apple.security.cs.allow-jit lets TCG, QEMU's code generator, map executable memory under
+     the hardened runtime, which notarization requires. -->
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.hypervisor</key>
+  <true/>
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+</dict>
+</plist>

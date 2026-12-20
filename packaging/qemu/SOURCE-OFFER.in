@@ -1,0 +1,33 @@
+BoxCraft bundled QEMU: source offer
+=====================================
+
+This folder holds QEMU @QEMU_VERSION@ and the firmware and libraries listed in LIBRARIES,
+copied unmodified from their upstream releases. BoxCraft starts these programs as separate
+processes; it does not link them. Each keeps its own licence, in licenses/.
+
+QEMU is free software under the GNU General Public License, version 2 (see
+licenses/QEMU-LICENSE and licenses/QEMU-COPYING). Some parts and some of the firmware and
+libraries are under other licences, named in LIBRARIES and in licenses/QEMU-pc-bios-README
+and licenses/edk2-licenses.txt.
+
+Corresponding source
+--------------------
+The complete corresponding source for this bundle is the archive
+
+    @NAME@-@OS@-@ARCH@-source.tar
+
+It holds the unmodified upstream QEMU tarball and its signature, the exact configure line
+(CONFIGURE), the build facts (BUILD-INFO), the scripts that built and assembled this bundle,
+and the source of every library copied into it. No patches were applied.
+
+It is published on the same release page as the BoxCraft package you received this with:
+https://github.com/storytold/boxcraft/releases
+
+Written offer: for at least three years after we last distribute this bundle, anyone who
+received it may ask the BoxCraft maintainers for a copy of that source archive on a medium
+customarily used for software interchange, for no more than the cost of physically
+performing the distribution. Write to the address given in the BoxCraft package's
+metadata or on the repository's security page.
+
+QEMU is a trademark of Fabrice Bellard. BoxCraft is not affiliated with or endorsed by the
+QEMU project.

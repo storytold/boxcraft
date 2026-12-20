@@ -1,0 +1,64 @@
+# Builds BoxCraft's QEMU bundle (packaging/qemu/build.sh) on Linux, macOS and Windows, to check the
+# scripts still produce a bundle with no window front end and a complete source archive. It
+# uploads, signs and publishes nothing: the step summary lists what was built and its checksums.
+name: QEMU bundle
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/qemu-bundle.yml
+      - packaging/qemu/**
+  workflow_dispatch:
+
+concurrency:
+  group: qemu-bundle-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: QEMU bundle (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Ubuntu 22.04: the glibc baseline the release's Linux packages are built on.
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: ${{ matrix.os == 'windows-latest' && 'msys2 {0}' || 'bash' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: matrix.os == 'windows-latest'
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
+        with:
+          msystem: UCRT64
+          update: true
+      - name: Dependencies
+        run: |
+          case "${{ matrix.os }}" in
+            ubuntu-*) packaging/qemu/linux-deps.sh ;;
+            macos-*) packaging/qemu/macos-deps.sh ;;
+            windows-*) packaging/qemu/windows-deps.sh ;;
+          esac
+      - name: Build the bundle
+        run: packaging/qemu/build.sh "$(cygpath -u "$RUNNER_TEMP" 2>/dev/null || echo "$RUNNER_TEMP")/qemu-bundle"
+      - name: Summary
+        if: always()
+        run: |
+          out="$(cygpath -u "$RUNNER_TEMP" 2>/dev/null || echo "$RUNNER_TEMP")/qemu-bundle"
+          doc="$out/qemu/share/doc/boxcraft-qemu"
+          {
+            echo "### QEMU bundle on ${{ matrix.os }}"
+            echo '~~~'
+            cat "$out/SHA256SUMS" "$doc/BUILD-INFO" "$doc/DISPLAYS" 2>/dev/null || echo "no bundle"
+            du -sh "$out/qemu" "$out"/*.tar.xz "$out"/*-source.tar 2>/dev/null || true
+            echo
+            cat "$doc/COMPONENTS" 2>/dev/null || true
+            echo '~~~'
+          } >>"$GITHUB_STEP_SUMMARY"

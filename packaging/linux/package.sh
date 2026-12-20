@@ -7,8 +7,10 @@
 #   $DIST/boxcraft-<version>-linux-<arch>.rpm       Fedora, openSUSE, RHEL, ...
 #   $DIST/boxcraft-<version>-linux-<arch>.tar.gz    plain FHS-style tree (bin/, lib/, share/)
 #
-# Every format carries boxcraft, boxcraft-cli and boxcraft-server. None carries QEMU: guests need
-# the host's qemu-system-x86_64, qemu-img, SeaBIOS and OVMF (README.md), which the deb and rpm recommend.
+# Every format carries boxcraft, boxcraft-cli and boxcraft-server. With BOXCRAFT_QEMU_BUNDLE set to a
+# bundle from packaging/qemu/build.sh, each also carries QEMU and its firmware in lib/boxcraft/qemu,
+# and the bundle's source archive is copied to $DIST for the release. Without it none carries QEMU:
+# guests need the host's qemu-system-x86_64, qemu-img, SeaBIOS and OVMF, which the deb and rpm recommend.
 #
 # A local or patched build: set BOXCRAFT_BUILD_LABEL (e.g. `titlebar`). `--version` and About then
 # show `0.7.1 (titlebar)`, file names carry `-titlebar`, and the .rpm/.deb release becomes
@@ -77,6 +79,8 @@ for exe in boxcraft boxcraft-cli boxcraft-server; do
   ln -s "../lib/boxcraft/$exe" "$STAGE/usr/bin/$exe"
 done
 install -m644 "$OSINFO"/*.tar.xz "$STAGE/usr/lib/boxcraft/osinfo-db/"
+# QEMU, when a bundle is given, in lib/boxcraft/qemu where crates/model's tools lookup finds it.
+add_qemu_bundle "$STAGE/usr/lib/boxcraft"
 install -Dm644 "$HERE/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
 mkdir -p "$STAGE/usr/share/metainfo"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@DATE@/$BOXCRAFT_BUILD_DATE/g" \

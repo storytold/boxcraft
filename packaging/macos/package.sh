@@ -116,6 +116,8 @@ echo "==> assembling $APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 for exe in "${EXES[@]}" boxcraft-vz; do cp "$WORK/bin/$exe" "$APP/Contents/MacOS/$exe"; done
 cp -R "$ROOT/crates/io/assets/osinfo-db" "$APP/Contents/Resources/"
+# QEMU, when BOXCRAFT_QEMU_BUNDLE names a macOS bundle, in Contents/Resources/qemu.
+add_qemu_bundle "$APP/Contents/Resources"
 # The same icon body as the running app, at the standard Finder and Retina sizes.
 ICONSET="$WORK/BoxCraft.iconset"
 mkdir "$ICONSET"
@@ -135,6 +137,15 @@ printf 'APPL????' >"$APP/Contents/PkgInfo"
 # The helper alone carries the virtualization entitlement; signing the bundle last seals the
 # main executable and leaves the helper's own signature in place.
 sign --options runtime --entitlements "$NATIVE/apple.entitlements" "$APP/Contents/MacOS/boxcraft-vz"
+# A bundled QEMU: its libraries and qemu-img with no entitlement, and only its system emulators
+# with qemu.entitlements (Hypervisor.framework, and JIT for TCG under the hardened runtime).
+QEMU="$APP/Contents/Resources/qemu"
+if [[ -d "$QEMU" ]]; then
+  for file in "$QEMU"/lib/*.dylib "$QEMU/bin/qemu-img"; do sign --options runtime "$file"; done
+  for file in "$QEMU"/bin/qemu-system-*; do sign --options runtime --entitlements "$HERE/qemu.entitlements" "$file"; done
+  grep -q com.apple.security.hypervisor <<<"$(codesign -d --entitlements - "$QEMU/bin/qemu-system-aarch64" 2>/dev/null)" \
+    || { echo "error: the bundled qemu-system-aarch64 lacks the hypervisor entitlement" >&2; exit 1; }
+fi
 for exe in boxcraft-cli boxcraft-server; do
   sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP/Contents/MacOS/$exe"
 done

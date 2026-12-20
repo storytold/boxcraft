@@ -57,6 +57,10 @@
       <Directory Id="INSTALLFOLDER" Name="BoxCraft">
         <!-- crates/io reads the snapshot from osinfo-db beside the program. -->
         <Directory Id="OsinfoFolder" Name="osinfo-db" />
+        <!-- A bundled QEMU, when package.ps1 was given one: crates/model looks for qemu beside the program. -->
+        <?ifdef QemuDir?>
+        <Directory Id="QemuFolder" Name="qemu" />
+        <?endif?>
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
@@ -64,6 +68,9 @@
 
     <Feature Id="Main" Title="BoxCraft" Level="1">
       <ComponentGroupRef Id="BoxcraftFiles" />
+      <?ifdef QemuDir?>
+      <ComponentGroupRef Id="QemuFiles" />
+      <?endif?>
     </Feature>
   </Package>
 
@@ -114,4 +121,13 @@
       </Component>
     </ComponentGroup>
   </Fragment>
+
+  <?ifdef QemuDir?>
+  <Fragment>
+    <!-- Every file of the bundle, its licences and source offer included, in the same layout. -->
+    <ComponentGroup Id="QemuFiles" Directory="QemuFolder">
+      <Files Include="$(var.QemuDir)\**" />
+    </ComponentGroup>
+  </Fragment>
+  <?endif?>
 </Wix>

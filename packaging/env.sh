@@ -63,11 +63,33 @@ warn() {
 # Copy licence and readme files that exist into a package directory.
 copy_docs() {
   local dest="$1" f
-  for f in README.md LICENSE-MIT LICENSE-APACHE ATTRIBUTION.md SECURITY.md; do
+  for f in README.md LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md SECURITY.md; do
     if [[ -f "$ROOT/$f" ]]; then cp "$ROOT/$f" "$dest/"; fi
   done
   copy_font_licences "$dest"
   return
+}
+
+# Unpack the QEMU bundle that BOXCRAFT_QEMU_BUNDLE names (a boxcraft-qemu-*.tar.xz from
+# packaging/qemu/build.sh) into DEST, which then holds qemu/, and copy its corresponding source
+# archive into $DIST so the release publishes the two together. Without the source archive beside
+# it the package is refused: BoxCraft never ships QEMU without its source (docs/BUNDLED-SOFTWARE.md).
+# Unset, the package carries no QEMU and BoxCraft uses the system's.
+add_qemu_bundle() {
+  local dest="$1" bundle="${BOXCRAFT_QEMU_BUNDLE:-}" source
+  [[ -n "$bundle" ]] || return 0
+  source="${bundle%.tar.xz}-source.tar"
+  if [[ ! -f "$bundle" || ! -f "$source" ]]; then
+    echo "error: $bundle and its source archive $source must both exist" >&2
+    exit 1
+  fi
+  if [[ -f "$(dirname "$bundle")/SHA256SUMS" ]]; then
+    (cd "$(dirname "$bundle")" && grep -F -e "$(basename "$bundle")" -e "$(basename "$source")" SHA256SUMS | shasum -a 256 -c -)
+  fi
+  tar -xJf "$bundle" -C "$dest"
+  [[ -f "$dest/qemu/share/doc/boxcraft-qemu/SOURCE-OFFER" ]] || { echo "error: $bundle has no SOURCE-OFFER" >&2; exit 1; }
+  cp "$source" "$DIST/"
+  echo "bundled $(basename "$bundle"); $(basename "$source") goes into the release beside it"
 }
 
 # Builds made with the optional craft-fonts input (CRAFT_FONTS_DIR, set for every release) embed

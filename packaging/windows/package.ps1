@@ -100,13 +100,28 @@ function Invoke-Sign([string[]] $Files) {
 }
 Invoke-Sign ($Exes | ForEach-Object { Join-Path $Stage $_ })
 
+# QEMU, when BOXCRAFT_QEMU_BUNDLE names a Windows bundle from packaging/qemu/build.sh, in a qemu
+# folder beside the programs. Its source archive must sit beside it and goes into the release
+# with the MSI: BoxCraft never ships QEMU without its source (docs/BUNDLED-SOFTWARE.md).
+$QemuArgs = @()
+if ($env:BOXCRAFT_QEMU_BUNDLE) {
+  $Bundle = $env:BOXCRAFT_QEMU_BUNDLE
+  $Source = $Bundle -replace '\.tar\.xz$', '-source.tar'
+  if (-not (Test-Path $Bundle) -or -not (Test-Path $Source)) { throw "$Bundle and its source archive $Source must both exist" }
+  Invoke-Native 'tar' { tar -xf $Bundle -C $Stage }
+  if (-not (Test-Path (Join-Path $Stage 'qemu\share\doc\boxcraft-qemu\SOURCE-OFFER'))) { throw "$Bundle has no SOURCE-OFFER" }
+  Copy-Item $Source $Dist
+  Invoke-Sign @(Get-ChildItem (Join-Path $Stage 'qemu\bin') -Include '*.exe', '*.dll' -Recurse | ForEach-Object FullName)
+  $QemuArgs = @('-d', "QemuDir=$(Join-Path $Stage 'qemu')")
+}
+
 # ---- MSI ---------------------------------------------------------------------------------------
 $Msi = Join-Path $Dist "boxcraft-$Version-windows-$Arch.msi"
 Invoke-Native 'wix build' {
   wix build (Join-Path $PSScriptRoot 'boxcraft.wxs') -arch $Arch `
     (Join-Path $PSScriptRoot 'installer-ui.wxs') `
     -d "Version=$MsiVersion" -d "BinDir=$Stage" -d "IconPath=$(Join-Path $Root 'assets\app-icon\boxcraft.ico')" `
-    -d "OsinfoArchive=$($Osinfo[0].FullName)" `
+    -d "OsinfoArchive=$($Osinfo[0].FullName)" @QemuArgs `
     -o $Msi
 }
 # Inspect the built MSI, not just the XML, before signing/publishing it. In a child process, so
