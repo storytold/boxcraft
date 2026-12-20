@@ -1,5 +1,6 @@
 //! Offline unattended install recipes, one file each. Labels and filenames are never proof of eligibility.
 mod boot;
+mod kickstart;
 pub use boot::{BootModes, boot_modes};
 
 use crate::catalog;
@@ -20,7 +21,7 @@ macro_rules! recipes {
     };
 }
 // Register a recipe by adding its file name here. See docs/GUIDED-SETUP.md.
-recipes!(ubuntu, debian, alpine, leap, leap160);
+recipes!(ubuntu, debian, alpine, leap, leap160, rocky, alma, fedora);
 // Unverified, so not a recipe and not offered. See docs/GUIDED-SETUP.md.
 pub mod windows;
 
@@ -133,7 +134,7 @@ netplan news nobody nogroup opensrf operator plugdev polkitd pollinate powerdev 
 qmailp qmailq qmailr qmails radvd rdma render root saned sasl sbuild scanner sgx shadow slocate slurm src ssh
 sshd ssl-cert sslwrap staff statd sudo sync sys syslog systemd-journal systemd-network systemd-resolve
 systemd-timesync tac-plus tape tcpdump telnetd tftpd tss tty users utmp uucp uuidd vchkpw video voice vpopmail
-www-data";
+www-data chrony dbus halt lock mem polkitd shutdown sssd systemd-coredump systemd-oom utempter wheel";
     if RESERVED.split_ascii_whitespace().any(|name| name == user) {
         return Err("Choose a username that is not reserved for a system account.".into());
     }

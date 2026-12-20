@@ -80,6 +80,19 @@ The smaller Leap network installers, the Tumbleweed Live images and the other Tu
 printf '%s\n' "$guest_password" | "$cli" install "$id" /path/to/Leap-16.1-offline-installer-x86_64-Build60.2.install.iso --user labuser --hostname lab --password-stdin
 ```
 
+### Install Fedora Server, Rocky Linux or AlmaLinux unattended
+
+The same steps install **Fedora Server 45** (the DVD image), **Rocky Linux 10.3 Minimal** or **AlmaLinux 10.3 Minimal (x86-64-v3)** for amd64 from **Download ISO**. Each needs x86-64, BIOS, one CPU, 2048 MiB RAM and a new disk of at least 8 GiB. Rocky Linux 10 and AlmaLinux 10 also need a host CPU with x86-64-v3. The install button boots Anaconda in text mode with a [kickstart file](https://pykickstart.readthedocs.io/en/latest/kickstart-docs.html) appended to its initrd, so no second disc is attached.
+
+These discs carry their own packages and the install runs with no network. Fedora gets the Fedora Server environment, including the Cockpit web console. Rocky Linux and AlmaLinux get the minimal environment. The account you entered is in the wheel group for sudo, root is locked, automatic partitioning takes the whole disk, and the keyboard is US, the locale English and the clock UTC. NetworkManager asks for DHCP once the machine has a NAT adapter, and the distribution's own repositories are already configured.
+
+The Fedora Workstation Live, Fedora Silverblue and Rocky Linux and AlmaLinux Boot images have no recipe. The Boot images carry no packages and must download them, which an offline install cannot do. The Workstation Live and Silverblue installers were not tested with a kickstart file. Choose manual install for them.
+
+```bash
+"$cli" create "Rocky lab" --iso /path/to/Rocky-10.3-20261113.0-x86_64-minimal.iso --firmware bios --memory-mib 2048
+printf '%s\n' "$guest_password" | "$cli" install "$id" /path/to/Rocky-10.3-20261113.0-x86_64-minimal.iso --user labuser --hostname lab --password-stdin
+```
+
 ### Boot and networking checks
 
 On Linux KVM, we verified a disk-only boot, non-root login, a saved marker after a cold restart and no installer or seed in the disk boot. The CLI reports a successful install only after the guest writes its completion marker and QEMU exits. Sign in to verify the account.
@@ -91,6 +104,8 @@ For the Debian recipe on Linux KVM, at its minimum hardware, we verified the una
 For the Alpine recipe on Linux KVM, at its minimum hardware, we verified the unattended install to the completion marker and power-off, no staging directory left in `/var/tmp` or `/dev/shm`, a disk-only boot to a login prompt with no optical drive, sign-in as the new account, `doas` with the account password, a locked root account, no tiny-cloud state or answer file on the disk, a clean shutdown from the power button, a file kept across a cold restart, and after switching to NAT a DHCP lease, `setup-apkrepos -1` and `apk add` from the Alpine mirror. A by-hand run of the same answers against the Standard image stopped at the missing `syslinux` package. Interrupted installs were not exercised.
 
 For both openSUSE Leap recipes on Linux KVM, at their minimum hardware, we verified the unattended install to the completion marker and power-off in about 13 minutes, no staging directory left in `/var/tmp` or `/dev/shm`, a disk-only boot to a login prompt, sign-in as the new account in the wheel group, `sudo` with its own password, a file kept across a cold restart, and after switching to NAT a DHCP lease and an HTTPS request to download.opensuse.org. On 16.0 we also saw the locked root account and a successful `zypper refresh`. Interrupted installs, the desktop review and UEFI were not exercised.
+
+For the three kickstart recipes on Linux KVM on 2026-12-20, each at its minimum hardware, we verified the unattended install to the completion marker and power-off, no staging directory left in `/var/tmp` or `/dev/shm`, a disk-only boot to a login prompt with the chosen hostname, sign-in as the new account with UID 1000 in wheel, `sudo`, a locked root password, a file kept across a cold restart, and after switching to NAT a DHCP lease and `sudo dnf makecache` against the distribution's repositories. Each install took about 20 minutes on a busy host. Interrupted installs, a host without x86-64-v3, the AlmaLinux x86-64-v2 image and the full DVD images of Rocky Linux and AlmaLinux were not exercised.
 
 ### Repeat the full test
 
@@ -111,7 +126,7 @@ Blank definitions and unknown media start with **1 vCPU, 2 GiB RAM and 30 GiB di
 A recipe is one file in `crates/io/src/guided/` plus its name in one list. The shared code in `crates/io/src/guided.rs` verifies the image, extracts the kernel and initrd, hashes the password, owns the private directories and removes them. The engine, CLI and desktop pick the recipe from the image and need no change.
 
 1. **Pin the image.** The ISO must be a row in `crates/io/src/images.rs` with its size and SHA-256. Add the row first if it is missing, following [the catalog notes](CATALOG.md).
-2. **Copy `crates/io/src/guided/debian.rs`** (answers inside the initrd) or `ubuntu.rs` or `alpine.rs` (answers on a second disc) to `yourdistro.rs` and fill in `RECIPE`:
+2. **Copy `crates/io/src/guided/debian.rs`** (answers inside the initrd) or `ubuntu.rs` or `alpine.rs` (answers on a second disc) to `yourdistro.rs` and fill in `RECIPE`. For another Anaconda disc that carries its packages, copy `rocky.rs`; it shares the kickstart text in `kickstart.rs` and only names the image and the package environment:
 
    | Field | Meaning |
    | --- | --- |
