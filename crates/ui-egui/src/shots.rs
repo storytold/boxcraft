@@ -103,6 +103,14 @@ fn walk_the_desktop_offscreen() {
                 std::thread::sleep(std::time::Duration::from_millis(rest.parse().expect("ms")));
                 fixture.idle(3);
             }
+            // macOS draws the main menu in the system menu bar, which no click reaches from here.
+            #[cfg(target_os = "macos")]
+            "menu" => {
+                if !app.borrow_mut().0.as_mut().is_some_and(|desktop| desktop.choose_native_menu_item(rest)) {
+                    log += &format!("UNAVAILABLE {rest}\n");
+                }
+                fixture.settle();
+            }
             "host" => {
                 let reason = match rest {
                     "disabled" => {

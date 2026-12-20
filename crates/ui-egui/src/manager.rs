@@ -1083,11 +1083,7 @@ impl Desktop {
     }
 
     pub(super) fn poll_native_menu(&mut self, ctx: &Context) {
-        use Command::*;
-
-        let in_console = self.session.as_ref().is_some_and(|r| r.visible);
-        let blocked =
-            self.remote.is_open() || self.busy() || self.dialogs.is_open() || self.dialogs.queued() != 0 || in_console;
+        let blocked = self.native_menu_blocked();
         let state = self.toolbar_state(!blocked);
         let Some(menu) = &mut self.native_menu else { return };
         menu.set_gate(craft_menu::Gate::default().modal(blocked));
@@ -1097,21 +1093,44 @@ impl Desktop {
 
         // At most one app command per pass: opening a dialog or setup must not allow a
         // second queued click to run against the previous state.
-        if let Some(command) = clicks.into_iter().find_map(|command| match command.id.as_str() {
-            "boxcraft.new" if !blocked => Some(New),
-            "boxcraft.download" if !blocked => Some(Download),
-            "boxcraft.home" if !blocked => Some(Home),
-            "boxcraft.inspect" if !blocked => Some(Inspect),
-            "boxcraft.reload" if !blocked => Some(Reload),
-            "boxcraft.about" | "boxcraft.help" if !blocked => Some(About),
-            "boxcraft.support" if !blocked => Some(Support),
-            id => state
-                .machine_items()
-                .into_iter()
-                .find_map(|(action, _, command, enabled)| (action == id && enabled).then_some(command)),
-        }) {
+        if let Some(command) = clicks.into_iter().find_map(|command| native_command(&command.id, blocked, state)) {
             self.execute(command);
         }
+    }
+
+    fn native_menu_blocked(&self) -> bool {
+        let in_console = self.session.as_ref().is_some_and(|r| r.visible);
+        self.remote.is_open() || self.busy() || self.dialogs.is_open() || self.dialogs.queued() != 0 || in_console
+    }
+
+    /// For the offscreen walk, which cannot click the system menu bar: run what this native menu
+    /// item runs. False while the item is unavailable.
+    #[cfg(test)]
+    pub(super) fn choose_native_menu_item(&mut self, id: &str) -> bool {
+        let blocked = self.native_menu_blocked();
+        let command = native_command(id, blocked, self.toolbar_state(!blocked));
+        if let Some(command) = command {
+            self.execute(command);
+        }
+        command.is_some()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn native_command(id: &str, blocked: bool, state: ToolbarState) -> Option<Command> {
+    use Command::*;
+    match id {
+        "boxcraft.new" if !blocked => Some(New),
+        "boxcraft.download" if !blocked => Some(Download),
+        "boxcraft.home" if !blocked => Some(Home),
+        "boxcraft.inspect" if !blocked => Some(Inspect),
+        "boxcraft.reload" if !blocked => Some(Reload),
+        "boxcraft.about" | "boxcraft.help" if !blocked => Some(About),
+        "boxcraft.support" if !blocked => Some(Support),
+        id => state
+            .machine_items()
+            .into_iter()
+            .find_map(|(action, _, command, enabled)| (action == id && enabled).then_some(command)),
     }
 }
 

@@ -165,3 +165,29 @@ fn guided_setup_rejects_extra_password_lines_without_echoing_input() {
     assert!(!error.contains("synthetic-value"));
     assert!(!path.exists());
 }
+
+// Hosts with no backend for forwards or shares used to save them and do nothing.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[test]
+fn forwards_and_shares_are_refused_where_no_backend_applies_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lab.json");
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_boxcraft-cli")).arg("--library").arg(&path).args(args).output().unwrap()
+    };
+    let machine: Value = serde_json::from_slice(&cli(&["create", "Sandbox"]).stdout).unwrap();
+    let id = machine["id"].as_str().unwrap();
+    let mut refused = vec![["forward", id, "--rule", "tcp:2222:22"]];
+    // Apple silicon serves folders. The folder need not exist: the refusal comes before it is resolved.
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        refused.push(["share", id, "--folder", "docs=/host/folder"]);
+    }
+    for args in refused {
+        let output = cli(&args);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Linux x86-64"), "{args:?}");
+        // Reading and clearing still work.
+        assert!(cli(&args[..2]).status.success());
+        assert!(cli(&[args[0], id, "--clear"]).status.success());
+    }
+}

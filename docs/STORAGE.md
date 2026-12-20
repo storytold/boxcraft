@@ -8,7 +8,7 @@ On Linux, install QEMU with KVM support and `qemu-img`. UEFI guests also need a 
 
 In **New machine**, select an Arm64 UEFI installer ISO, set the disk size, then choose **Create and Install…**. Choose NAT in the machine's Network settings when the installer needs internet access. The installer opens in the embedded console and can write to the virtual disk. After it shuts down, choose **Start from disk** or clear the ISO and choose **Start VM**.
 
-**Live preview** is separate and does not attach a writable disk or network. Guided setup, snapshots, cloning and host port forwarding are not available on Apple silicon. [Shared folders](#share-a-host-folder-with-a-linux-guest) are.
+**Live preview** is separate and does not attach a writable disk or network. Guided setup, snapshots, cloning and host port forwarding are not available on Apple silicon. Outside Linux x86-64, `boxcraft-cli forward --rule` refuses to save a rule, and on Windows `share --folder` refuses a folder, because nothing would apply them. Showing and `--clear` still work, and entries saved on Linux are kept. [Shared folders](#share-a-host-folder-with-a-linux-guest) are.
 
 ## Install on Windows
 

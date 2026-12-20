@@ -610,7 +610,7 @@ fn log_view(ui: &mut Ui, log: &Result<String, String>, machine: &str, serial: Op
         if serial.is_none() {
             "The last 64 KiB this VM's guest wrote to its serial port, with the end of the previous boot first. The guest chooses this text, so it can contain passwords or keys. Read it before you copy or save it. Kept in the VM's folder, up to 2 MiB. Open this page again to refresh it."
         } else {
-            "Records when this VM was started, asked to stop or failed to start, and what QEMU printed while starting.          Host paths outside the VM's folder are hidden. The guest screen, keystrokes and passwords are never recorded.          Kept in the VM's folder, up to 128 KiB."
+            "Records when this VM was started, asked to stop or failed to start, and what QEMU printed while starting. Host paths outside the VM's folder are hidden. The guest screen, keystrokes and passwords are never recorded. Kept in the VM's folder, up to 128 KiB."
         },
     );
     ui.add_space(12.);
@@ -658,11 +658,12 @@ fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manage
     ui.add_space(12.);
     section(ui, "Full clone");
     Text::new(format!(
-        "{} GiB {}   ·   {} MiB memory   ·   {} virtual CPUs",
+        "{} GiB {}   ·   {} MiB memory   ·   {} {}",
         source.config.disk_gib,
-        if HYPERV_MANAGED_HOST { "VHDX" } else { "QCOW2" },
+        super::DISK_FORMAT,
         source.config.memory_mib,
-        source.config.cpus
+        source.config.cpus,
+        super::virtual_cpus(source.config.cpus)
     ))
     .show(ui);
     caption(

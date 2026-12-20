@@ -53,6 +53,17 @@ const HYPERV_MANAGED_HOST: bool = cfg!(all(target_os = "windows", target_arch = 
 // QEMU offers host folders over virtio-9p and Apple's framework over virtiofs. Hyper-V has neither.
 const SHARES_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST;
 const MANAGED_DISK_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST || HYPERV_MANAGED_HOST;
+/// What this host's managed disk is, as shown beside its capacity.
+const DISK_FORMAT: &str = if HYPERV_MANAGED_HOST {
+    "VHDX"
+} else if APPLE_MANAGED_HOST {
+    "raw image"
+} else {
+    "QCOW2"
+};
+fn virtual_cpus(cpus: u16) -> &'static str {
+    if cpus == 1 { "virtual CPU" } else { "virtual CPUs" }
+}
 // Offline snapshots and full clones: QCOW2 on Linux, whole VHDX copies on Windows.
 const DISK_COPY_HOST: bool = PERSISTENT_HOST || HYPERV_MANAGED_HOST;
 const DISK_NETWORK_HOST: bool = MANAGED_DISK_HOST;

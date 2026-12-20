@@ -144,7 +144,7 @@ impl Review {
                 }
             });
             if !super::PERSISTENT_HOST {
-                caption(ui, "Follow the ISO installer in the console.");
+                caption(ui, "Guided setup is available on Linux x86-64 hosts.");
             } else if let Err(why) = &eligibility {
                 caption(ui, why);
             }
@@ -187,10 +187,10 @@ impl Review {
             _ if self.mode == Mode::Guided => "Offline install",
             _ => cfg.network.label(),
         };
-        let format = if super::HYPERV_MANAGED_HOST { "VHDX" } else { "QCOW2" };
         Text::new(format!(
-            "{} GiB {format}   ·   {}   ·   {}   ·   {}",
+            "{} GiB {}   ·   {}   ·   {}   ·   {}",
             cfg.disk_gib,
+            super::DISK_FORMAT,
             cfg.architecture.resolved().label(),
             firmware.label(),
             network
@@ -199,8 +199,10 @@ impl Review {
         caption(
             ui,
             &format!(
-                "{} virtual CPUs   ·   {} MiB memory   ·   No physical devices attached",
-                cfg.cpus, cfg.memory_mib
+                "{} {}   ·   {} MiB memory   ·   No physical devices attached",
+                cfg.cpus,
+                super::virtual_cpus(cfg.cpus),
+                cfg.memory_mib
             ),
         );
         if !existing {
