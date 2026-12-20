@@ -33,6 +33,7 @@ enum Command {
     Reset,
     PowerOff,
     Reveal,
+    Log,
 }
 
 impl Command {
@@ -42,7 +43,7 @@ impl Command {
         match self {
             Start | StartDisk | Install | Connect | Console | Pause | Shutdown | Reset | PowerOff => 1,
             Settings | Media | Eject | Forwarding | Shares => 2,
-            Snapshots | Clone | Reveal => 3,
+            Snapshots | Clone | Reveal | Log => 3,
             Remove => 4,
             _ => 0,
         }
@@ -94,7 +95,7 @@ impl ToolbarState {
         }
     }
 
-    fn machine_items(self) -> [(&'static str, &'static str, Command, bool); 19] {
+    fn machine_items(self) -> [(&'static str, &'static str, Command, bool); 20] {
         use Command::*;
         let Self { available, idle, disk, media, console, start, manage, snapshots, connect, paused, .. } = self;
         [
@@ -128,6 +129,7 @@ impl ToolbarState {
             ("boxcraft.snapshots", "Snapshots…", Snapshots, (manage || connect) && snapshots),
             ("boxcraft.clone", "Clone…", Clone, manage && disk && PERSISTENT_HOST),
             ("boxcraft.reveal", "Show disk folder", Reveal, available && disk),
+            ("boxcraft.log", "Troubleshooting log…", Log, available && disk && PERSISTENT_HOST),
             ("boxcraft.remove", "Remove…", Remove, idle),
         ]
     }
@@ -183,6 +185,11 @@ impl Desktop {
             Command::Reveal => {
                 if let Some(dir) = selected.and_then(|id| self.manager.disk_dir(id).ok()) {
                     self.reveal(dir);
+                }
+            }
+            Command::Log => {
+                if let Some(id) = selected {
+                    self.page = Some(drives::Page::Log(self.manager.launch_log(id)));
                 }
             }
             Command::Pause | Command::Shutdown => {

@@ -262,6 +262,9 @@ impl Instance {
             }
         };
         execute(&mut stream, value).map_err(text)?;
+        if matches!(action, Control::Shutdown | Control::Reset | Control::PowerOff) {
+            log::record(&self.dir, &[], &format!("{action:?} requested."));
+        }
         Ok(())
     }
     pub fn activity(&self) -> Result<crate::Activity, String> {
@@ -399,7 +402,37 @@ fn optical(cmd: &mut Command, path: &Path, index: u8) -> Result<(), String> {
     Ok(())
 }
 
+pub mod log;
+
 pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
+    let (dir, cfg) = (plan.dir, plan.config);
+    let mut known = vec![plan.image];
+    known.extend(plan.optical);
+    known.extend(plan.shares.iter().map(|share| Path::new(&share.path)));
+    known.extend(plan.efi.iter().flat_map(|(code, vars)| [code.as_path(), vars.as_path()]));
+    known.extend(plan.setup.iter().flat_map(|s| [s.kernel, s.initrd, s.seed]));
+    if let Ok(run) = Instance::load(dir, plan.id) {
+        log::note_stop(dir, &run);
+    }
+    let summary = format!(
+        "Start requested. {} CPUs, {} MiB, {:?} {:?}, {:?} network, {}{}.",
+        cfg.cpus,
+        cfg.memory_mib,
+        cfg.architecture.resolved(),
+        cfg.firmware,
+        cfg.network,
+        if plan.optical.is_some() { "installer ISO attached" } else { "no ISO" },
+        if plan.setup.is_some() { ", guided setup" } else { "" }
+    );
+    log::record(dir, &known, &summary);
+    let result = launch(plan, &known);
+    if let Err(error) = &result {
+        log::record(dir, &known, &format!("Start failed. {error}"));
+    }
+    result
+}
+
+fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
     let cfg = plan.config;
     preflight(cfg, plan.setup.is_some())?;
     if Instance::load(plan.dir, plan.id).is_ok_and(|run| run.running()) {
@@ -511,6 +544,9 @@ pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
         let error = String::from_utf8_lossy(&output.stderr);
         return Err(format!("QEMU startup failed. {}", error.trim().chars().take(550).collect::<String>()));
     }
+    // Once detached, QEMU closes stderr, so only its startup messages can be kept.
+    let warnings = String::from_utf8_lossy(&output.stderr);
+    log::record(plan.dir, known, &format!("QEMU started. {}", warnings.trim()));
     run.attach().map_err(|err| format!("Guest launched. Reconnect to the console. {err}"))
 }
 

@@ -147,6 +147,8 @@ enum Command {
     },
     /// Query the persistent session and last installer state.
     Status { id: MachineId },
+    /// Print the troubleshooting log of a disk guest: start, stop and failure lines and QEMU startup messages.
+    Log { id: MachineId },
     /// Read CPU count, memory, disk I/O counters and device presence for the current boot.
     Activity { id: MachineId },
     /// Show or replace local NAT port rules. Repeat --rule tcp:2222:22 to set multiple rules.
@@ -377,6 +379,10 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 true
             })?;
             json!({"id":id,"state":manager.machine_state(id)?,"install":manager.install_state(id)})
+        }
+        Command::Log { id } => {
+            let log = open()?.launch_log(id)?;
+            json!({"id":id,"lines":log.lines().collect::<Vec<_>>()})
         }
         Command::Activity { id } => json!({"id":id,"activity":open()?.activity(id)?}),
         Command::Status { id } => {

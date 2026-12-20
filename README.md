@@ -95,6 +95,7 @@ For a manual install on Linux, use a new machine and replace the UUID below. The
 "$cli" start UUID --installer /path/to/installer.iso
 "$cli" status UUID
 "$cli" activity UUID
+"$cli" log UUID
 "$cli" capture UUID installer.png
 # Once installation has finished and the guest has powered off
 "$cli" snapshot UUID create Clean

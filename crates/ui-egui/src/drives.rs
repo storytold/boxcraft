@@ -15,6 +15,7 @@ pub(super) enum Page {
     Install(Review),
     Snapshots(Snapshots),
     Clone(String),
+    Log(Result<String, String>),
 }
 
 pub(super) enum Request {
@@ -209,6 +210,7 @@ impl Desktop {
             Some(Page::Install(review)) => review.show(ui, m, self.manager.path()),
             Some(Page::Snapshots(view)) => view.show(ui, &m.config.name),
             Some(Page::Clone(name)) => clone_view(ui, name, m, &self.manager),
+            Some(Page::Log(log)) => log_view(ui, log, &m.config.name),
             None => return,
         };
         match response {
@@ -441,6 +443,34 @@ impl Snapshots {
 
 pub(super) fn snapshots_supported(machine: &Machine) -> bool {
     machine.disk.as_ref().is_some_and(|d| d.firmware == Firmware::Bios)
+}
+
+fn log_view(ui: &mut Ui, log: &Result<String, String>, machine: &str) -> Response {
+    heading(ui, &format!("Troubleshooting log   ·   {machine}"));
+    caption(
+        ui,
+        "Records when this VM was started, asked to stop or failed to start, and what QEMU printed while starting.          Host paths outside the VM's folder are hidden. The guest screen, keystrokes and passwords are never recorded.          Kept in the VM's folder, up to 128 KiB.",
+    );
+    ui.add_space(12.);
+    let mut result = Response::None;
+    ui.horizontal_wrapped(|ui| {
+        if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
+            result = Response::Back;
+        }
+        if let Ok(text) = log
+            && !text.is_empty()
+            && action(ui, "Copy log", "copy", Variant::SECONDARY)
+        {
+            ui.ctx().copy_text(text.clone());
+        }
+    });
+    ui.separator();
+    match log {
+        Ok(text) if text.is_empty() => caption(ui, "Nothing recorded yet. Entries appear after the next start."),
+        Ok(text) => drop(ui.label(egui::RichText::new(text).monospace())),
+        Err(error) => drop(Text::new(error.clone()).show(ui)),
+    }
+    result
 }
 
 fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manager) -> Response {

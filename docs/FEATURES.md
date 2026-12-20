@@ -50,7 +50,7 @@ The [desktop reference audit](REFERENCE-AUDIT.md) separates hands-on observation
 | RUN03 | V W4 W5 | Pause and resume CPUs in the console or on a detached disk guest. Suspend to disk and restore CPU, devices and memory pending. Reject incompatible host modes. | M2 | Partial |
 | RUN04 | V W4 W10 | Return to the manager during a live boot or leave a persistent guest running across client restarts (RUN07). Cancel close on a paused guest. Add autostart, startup delay and recovery after supervisor failure. | M2 | Partial |
 | RUN05 | V W4 W11 | Soft and hard button preferences, guest power scripts, autologin, time sync and host sleep. A failed script leaves a recoverable state. | M3 | Planned |
-| RUN06 | V W4 W6 | Check QEMU instance identity and reject active image writers. Recover an interrupted allocation (DISK07). Add unexpected-exit diagnostics, logs and repair without touching unrelated sessions. | M1 | Partial |
+| RUN06 | V W4 W6 | Check QEMU instance identity and reject active image writers. Recover an interrupted allocation (DISK07). A per-machine troubleshooting log keeps start requests, start failures with QEMU's startup messages, stop requests and observed exits, capped at two 64 KiB files, with host paths outside the machine folder hidden. Read it with `log UUID` or the machine menu and copy it from the desktop. QEMU output after startup, a save action, MCP access and repair without touching unrelated sessions remain. | M1 | Partial |
 | RUN07 | Craft | Start a Linux disk guest headlessly and reconnect to its private console. Refuse a second writer while paused. Capture the paused frame after detaching, then resume from a new CLI process. | M1 | Working |
 
 ## Snapshots, disks and hardware

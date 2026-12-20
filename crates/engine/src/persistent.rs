@@ -23,6 +23,13 @@ mod linux {
         pub fn capture(&self, id: MachineId) -> Result<super::Frame, String> {
             self.instance(id)?.capture()
         }
+        /// Recent start, stop and failure lines with QEMU's startup messages. No host paths outside the machine folder.
+        pub fn launch_log(&self, id: MachineId) -> Result<String, String> {
+            if self.get(id).map_err(|err| err.to_string())?.disk.is_none() {
+                return Err("No disk attached".into());
+            }
+            managed::log::read(&self.disk_dir(id)?, id)
+        }
         pub fn is_running(&self, id: MachineId) -> bool {
             self.instance(id).is_ok_and(|r| r.running())
         }
@@ -183,6 +190,9 @@ mod unsupported {
             unavailable()
         }
         pub fn capture(&self, _: MachineId) -> Result<super::Frame, String> {
+            unavailable()
+        }
+        pub fn launch_log(&self, _: MachineId) -> Result<String, String> {
             unavailable()
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
