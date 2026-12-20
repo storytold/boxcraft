@@ -105,6 +105,19 @@ enum Command {
         #[arg(long, required = true)]
         trust_source: bool,
     },
+    /// Copy a trusted cold VMware machine with one nearby single-file growable disk (Linux x86-64 only).
+    ImportVmware {
+        path: PathBuf,
+        /// Override the VM name stored in the source settings.
+        #[arg(long)]
+        name: Option<String>,
+        /// Guest bitness: x86 or x86_64.
+        #[arg(long)]
+        architecture: Architecture,
+        /// Confirm the source VM is shut down and its settings and disk are trusted.
+        #[arg(long, required = true)]
+        trust_source: bool,
+    },
     /// Boot a disposable ISO (no disks or network). Wait for exit. On Linux the guest has no window:
     /// reconnect from the BoxCraft desktop or use capture, send-key and power with the same ID.
     Live {
@@ -369,6 +382,15 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!({ "id": id, "machine": manager.get(id)? })
         }
         Command::ImportVirtualbox { trust_source: false, .. } => {
+            return Err("An explicit --trust-source is required".into());
+        }
+
+        Command::ImportVmware { path, name, architecture, trust_source: true } => {
+            let mut manager = open()?;
+            let id = manager.import_vmware(&path, name, architecture)?;
+            json!({ "id": id, "machine": manager.get(id)? })
+        }
+        Command::ImportVmware { trust_source: false, .. } => {
             return Err("An explicit --trust-source is required".into());
         }
 

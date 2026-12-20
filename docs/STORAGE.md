@@ -238,6 +238,7 @@ To run the synthetic, no-boot smoke on Linux with qemu-img installed, build the 
 | Local OVF/OVA with one raw disk | Preview on all desktop hosts; copy and register on Linux x86-64 | No manifest authentication or imported hardware/network settings. |
 | VirtualBox-style OVF/OVA with one stream-optimized VMDK | Preview; copy and register the bounded standalone format on Linux x86-64 | Tested with format fixtures, not real VirtualBox migrations. Multiple disks/systems and manifest verification need separate coverage. |
 | Native `.vbox` VM settings | Linux x86-64 CLI: one cold x86-family machine with one adjacent standalone VDI, VHD or sparse VMDK | No snapshots, attached removable media, saved state, external paths or original controller/network settings. |
+| Native VMware `.vmx` settings | Linux x86-64 CLI: one cold x86-family machine with one adjacent single-file growable VMDK | Hand-written fixtures only, not real VMware files. Workstation's default split disk, preallocated disks, snapshots, linked clones, suspended or encrypted machines and original devices are refused or not carried over. |
 | Standalone VirtualBox VDI 1.1 | Linux x86-64 CLI: fixed and dynamically allocated, one disk, no snapshots | Add desktop selection; a loose disk does not provide machine settings. |
 | Standalone VHD 1.0 | Linux x86-64 CLI: fixed and dynamically allocated, no parent | Differencing and split VHD and VHDX are not accepted. |
 | Standalone sparse VMDK | Linux x86-64 CLI: self-contained streamOptimized and monolithicSparse | Flat, split, backing disks and other layouts are unsupported. |
@@ -259,6 +260,29 @@ boxcraft-cli import-virtualbox ./Guest.vbox --architecture x86_64 --trust-source
 ```
 
 The import preserves the name, CPU count, RAM and supported BIOS/EFI firmware. For persistent UEFI, install a matching raw OVMF firmware pair on the host (the `ovmf` package on Ubuntu). Select `x86` or `x86_64` explicitly because the VirtualBox x86 platform alone does not specify the guest bitness. This is a powered-off copy with no inherited network, MAC address, port forwards, device/controller model, boot order, EFI variables or removable media. Only files owned by the importing user are accepted, and the source is left unchanged. Test the new VM before removing its source.
+
+### Import a cold VMware machine
+
+To copy a trusted cold VMware Workstation machine, shut it down in VMware, close it there, and point BoxCraft at its `.vmx` settings file. Its one virtual disk must sit beside that file:
+
+```sh
+boxcraft-cli import-vmware ./Guest.vmx --architecture x86_64 --trust-source
+```
+
+The import keeps the display name, CPU count, memory and BIOS or EFI firmware, and follows the same rules as the VirtualBox import: the settings file is read up to 1 MiB, the disk is looked up by plain file name in the same folder, only regular files you own without links are opened, nothing in the source folder is written, the copy is compared with the source before the machine is registered, and the machine is left powered off with networking disconnected. Optical drives, network cards, MAC addresses, controller models, shared folders, EFI variables and every other key are not carried over. Non-ASCII names are read only from a file that declares UTF-8.
+
+| VMware disk layout (`createType`) | Result |
+| --- | --- |
+| `monolithicSparse`: growable, stored as a single file | Imported |
+| `streamOptimized`: compressed single file | Imported |
+| `twoGbMaxExtentSparse`: growable, split into multiple files | Refused |
+| `monolithicFlat` and `twoGbMaxExtentFlat`: preallocated | Refused |
+| `fullDevice`, `partitionedDevice` and `rawDisk` devices: physical disks | Refused |
+| Any disk with a parent: snapshots and linked clones | Refused |
+
+**Workstation's default disk is not accepted yet.** The New Virtual Machine wizard preselects **Split virtual disk into multiple files**, which writes `twoGbMaxExtentSparse`. Only machines created with **Store virtual disk as a single file** import directly. Convert a split or preallocated disk with VMware's own tool, `vmware-vdiskmanager -r SOURCE.vmdk -t 0 NEW.vmdk`, and point the machine at the new disk first. BoxCraft also refuses a suspended machine, an encrypted machine or one with a virtual TPM, more than one disk, and a machine with a `.lck` entry beside its files. Delete snapshots in VMware, or make a full clone of a linked clone, before importing. Each refusal names its reason and leaves the library unchanged.
+
+This importer was built from the public `.vmx` key names and checked against hand-written settings files and disks made by `qemu-img` (`python3 scripts/smoke-vmware-import.py target/debug/boxcraft-cli`). No file written by a VMware product has been imported, so a check with real Workstation machines is still needed.
 
 [VirtualBox's storage guide](https://docs.oracle.com/en/virtualization/virtualbox/7.2/user/storage.html) distinguishes the VDI, VMDK, VHD and legacy HDD containers. A successful disk copy does not prove a guest will boot: Apple silicon already supports persistent native raw disks, but cannot import managed appliances yet. Windows has persistent VHDX disks, but cannot import or export yet. Migrated guests may require firmware, drivers or security devices not provided by the target host.
 

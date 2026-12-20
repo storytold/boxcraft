@@ -44,6 +44,8 @@ jobs:
         run: python3 scripts/smoke-vmdk-import.py target/debug/boxcraft-cli
       - name: Verify cold native VirtualBox machine import
         run: python3 scripts/smoke-vbox-import.py target/debug/boxcraft-cli
+      - name: Verify cold VMware machine import and its refusals
+        run: python3 scripts/smoke-vmware-import.py target/debug/boxcraft-cli
       - name: Compare VDI, VHD and VMDK disk exports
         run: python3 scripts/smoke-disk-export.py target/debug/boxcraft-cli
       - name: Round-trip a cold OVA export and check its sectors

@@ -123,7 +123,7 @@ pub use platform::disk_busy;
 pub use platform::grow;
 pub use platform::{
     allocate, copy_disk, directory, import_disk, lease, open_raw_appliance, open_standalone_disk, open_virtualbox,
-    pending_clone,
+    open_vmware, pending_clone,
 };
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -151,6 +151,9 @@ mod platform {
         unsupported()
     }
     pub fn open_virtualbox(_: &Path) -> Result<(super::RawAppliance, super::VirtualBoxMetadata), Error> {
+        unsupported()
+    }
+    pub fn open_vmware(_: &Path) -> Result<(super::RawAppliance, super::VirtualBoxMetadata), Error> {
         unsupported()
     }
     pub fn open_standalone_disk(_: &Path) -> Result<super::RawAppliance, Error> {
@@ -406,6 +409,45 @@ mod platform {
         }
         // The parser permits only a plain basename; lookup stays on the same directory handle.
         let medium = read_owned(vm.file.as_ref())?;
+        Ok((read_standalone(Path::new(&vm.file), medium)?, vm.settings))
+    }
+
+    /// The VMware counterpart of `open_virtualbox`, with the same file rules.
+    pub fn open_vmware(path: &Path) -> Result<(RawAppliance, super::VirtualBoxMetadata), Error> {
+        use rustix::fs::{AtFlags, Mode, OFlags, open, openat, statat};
+        const CHOOSE: Error = Error::Appliance("Choose a local .vmx settings file");
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vmx")) {
+            return Err(CHOOSE);
+        }
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let dir = open(parent, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+            .map_err(std::io::Error::from)?;
+        let read_owned = |name: &std::ffi::OsStr| -> Result<File, Error> {
+            // VMware keeps a NAME.lck entry beside a file it has open.
+            let mut lock = name.to_owned();
+            lock.push(".lck");
+            if statat(&dir, &lock, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+                return Err(Error::Appliance(
+                    "VMware has this machine open (a .lck entry is beside it). Shut it down and close it in VMware first",
+                ));
+            }
+            let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+            let file = File::from(openat(&dir, name, flags, Mode::empty()).map_err(std::io::Error::from)?);
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 || meta.uid() != rustix::process::geteuid().as_raw() {
+                return Err(Error::Appliance("Choose a regular VMware file you own, without links"));
+            }
+            Ok(file)
+        };
+        let mut descriptor = read_owned(path.file_name().ok_or(CHOOSE)?)?;
+        let source = stamp(&descriptor)?;
+        let vm = crate::appliance::vmx::read(&mut descriptor)?;
+        if source != stamp(&descriptor)? {
+            return Err(Error::Appliance("VMware settings changed during import"));
+        }
+        // The parser permits only a plain basename; lookup stays on the same directory handle.
+        let mut medium = read_owned(vm.file.as_ref())?;
+        crate::appliance::vmx::check_disk(&mut medium)?;
         Ok((read_standalone(Path::new(&vm.file), medium)?, vm.settings))
     }
 

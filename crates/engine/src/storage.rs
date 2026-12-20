@@ -100,6 +100,23 @@ impl Manager {
         )
     }
 
+    /// Copy the validated disk and settings of a trusted powered-off VMware machine.
+    pub fn import_vmware(
+        &mut self,
+        path: &Path,
+        name: Option<String>,
+        architecture: super::Architecture,
+    ) -> Result<MachineId, String> {
+        let (raw, settings) = storage::open_vmware(path).map_err(|err| err.to_string())?;
+        self.register_import(
+            raw,
+            name.or(Some(settings.name)),
+            architecture,
+            settings.firmware,
+            Some((settings.cpus, settings.memory_mib)),
+        )
+    }
+
     fn register_import(
         &mut self,
         raw: storage::RawAppliance,

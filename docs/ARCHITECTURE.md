@@ -105,6 +105,7 @@ A Linux disk boot passes each saved share to QEMU as a virtio-9p export with `se
 - [`boxcraft-cli mcp`](MCP.md) exposes the selected library and bundled installer catalog over stdio. The server accepts one request per line up to 64 KiB. Capture, named keys and writes require independent launch flags. Input requires a single-machine scope and a running guest. The launcher can limit grants and inventory results to one UUID with `--machine`. No tool accepts arbitrary host paths, credentials, media attachments or passthrough requests.
 - `plan` reads bounded ISO volume and El Torito boot data and falls back to the filename for OS suggestions. An image hint never authorizes provisioning.
 - `inspect` reads up to 4 MiB plus one TAR header. For OVA the first member must be a regular OVF descriptor inside that prefix. Canonicalize OVF namespaces, reject DTDs, limit XML depth, nodes and attributes. Never extract, follow references or assert archive integrity. Full import requires separate manifest verification, path containment, disk-chain validation, quota checks and an explicit conversion plan.
+- `import-vmware` reads at most 1 MiB of a `.vmx` file as `key = "value"` lines, refuses duplicate keys and names the disk only by a plain file name in the same folder. The disk's own descriptor is read to explain a refusal; the sparse VMDK decoder still validates every disk it copies.
 
 ## Guided installation
 
