@@ -189,6 +189,7 @@ fn apple_console_roundtrip() {
 
 /// Opt-in: boots BOXCRAFT_TEST_ISO as a disk guest with one read-only and one writable folder.
 /// The guest copies a host file inside the writable folder and must fail to write to the other.
+/// `BOXCRAFT_TEST_CLIPBOARD=1` allows the clipboard, and only then may the guest have an agent port.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 #[ignore]
@@ -217,7 +218,10 @@ fn apple_shared_folder_roundtrip() {
         read_only,
     };
     let shares = [share("docs", &docs, true), share("work", &work, false)];
-    let config = boxcraft_model::Definition { name: "Shares".into(), memory_mib: 1024, ..Default::default() };
+    let shared = std::env::var_os("BOXCRAFT_TEST_CLIPBOARD").is_some_and(|value| value == "1");
+    let clipboard = boxcraft_model::Clipboard { to_guest: true, to_host: shared };
+    let config =
+        boxcraft_model::Definition { name: "Shares".into(), memory_mib: 1024, clipboard, ..Default::default() };
     let iso = std::path::Path::new(&iso);
     let session = crate::boot_apple_disk(&config, &shares, Some(iso), &machine.join("apple-efi"), lock, true).unwrap();
     let console = session.console().unwrap();
@@ -232,6 +236,7 @@ fn apple_shared_folder_roundtrip() {
     type_line("root");
     std::thread::sleep(Duration::from_secs(2));
     type_line("modprobe virtiofs; mount -t virtiofs docs /media; mount -t virtiofs work /mnt");
+    type_line("find /dev/virtio-ports -name com.redhat.spice.0 -exec touch /mnt/agent-port \\;");
     type_line("cp /mnt/host.txt /media/refused.txt; cp /mnt/host.txt /mnt/guest.txt");
     let until = Instant::now() + Duration::from_secs(30);
     while !work.join("guest.txt").is_file() {
@@ -240,4 +245,6 @@ fn apple_shared_folder_roundtrip() {
     }
     assert_eq!(std::fs::read_to_string(work.join("guest.txt")).unwrap(), "from the host");
     assert_eq!(std::fs::read_dir(&docs).unwrap().count(), 0);
+    // One allowed direction is not enough: the framework cannot limit the other.
+    assert_eq!(work.join("agent-port").exists(), shared);
 }

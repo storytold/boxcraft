@@ -583,6 +583,18 @@ func run(_ action: String, machineName: String?) throws -> Bool {
             directory: VZSharedDirectory(url: URL(fileURLWithPath: path), readOnly: name.count == 1))
         config.directorySharingDevices.append(device)
     }
+    if persistent, embedded, env["BOXCRAFT_CLIPBOARD"] == "1" {
+        // The framework keeps the Mac pasteboard and a guest running spice-vdagent in step by itself,
+        // in both directions. Rust asks for it only when the machine allows both.
+        let agent = VZSpiceAgentPortAttachment()
+        agent.sharesClipboard = true
+        let port = VZVirtioConsolePortConfiguration()
+        port.name = VZSpiceAgentPortAttachment.spiceAgentPortName
+        port.attachment = agent
+        let serial = VZVirtioConsoleDeviceConfiguration()
+        serial.ports[0] = port
+        config.consoleDevices = [serial]
+    }
     let gpu = VZVirtioGraphicsDeviceConfiguration()
     gpu.scanouts = [VZVirtioGraphicsScanoutConfiguration(widthInPixels: 1024, heightInPixels: 768)]
     config.graphicsDevices = [gpu]

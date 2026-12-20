@@ -486,6 +486,20 @@ impl Editor {
                         ui,
                         "What the guest's hardware clock reads at the next start from disk. UTC suits Linux guests. Windows guests expect host local time. When a paused guest is resumed, BoxCraft sets its clock from this computer if the guest runs qemu-guest-agent, and says so when it does not. A host sleep is not detected: run boxcraft-cli sync-time afterwards.",
                     );
+                } else if super::APPLE_MANAGED_HOST {
+                    ui.add_space(14.);
+                    super::section(ui, "Clipboard");
+                    // A one-way choice saved on another host stays as it is until this box changes.
+                    let was = self.clipboard.both();
+                    let mut both = was;
+                    Checkbox::new(Bind::bound(&mut both)).label("Share the clipboard with the guest").show(ui);
+                    if both != was {
+                        self.clipboard = Clipboard { to_guest: both, to_host: both };
+                    }
+                    caption(
+                        ui,
+                        "Off by default. While the guest runs in BoxCraft's console after the next disk boot, macOS keeps this Mac's clipboard and the guest's in step by itself, in both directions. Everything you copy on this Mac is offered to the guest, and what the guest copies replaces your clipboard. macOS cannot limit this to one direction or to a size. The guest must run spice-vdagent, otherwise nothing is shared.",
+                    );
                 }
             }
             SettingsPage::Hardware => {

@@ -441,6 +441,8 @@ pub fn boot_apple_disk(
         .env("BOXCRAFT_MIB", config.memory_mib.to_string())
         .env("BOXCRAFT_EFI", efi)
         .env("BOXCRAFT_NAT", if nat { "1" } else { "0" })
+        // The helper shares the Mac clipboard both ways or not at all, and only in BoxCraft's console.
+        .env("BOXCRAFT_CLIPBOARD", if config.clipboard.both() { "1" } else { "0" })
         .env_remove("BOXCRAFT_ISO")
         .stdin(Stdio::from(lock))
         .stdout(Stdio::null());
