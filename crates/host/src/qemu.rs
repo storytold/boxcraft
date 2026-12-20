@@ -509,7 +509,7 @@ fn only_a_viewer_allowed_guest_text_asks_for_it() {
 fn clipboard_text_crosses_qemu_only_in_the_allowed_direction() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("screen");
-    let mut qemu = Command::new("qemu-system-x86_64")
+    let mut qemu = boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuX86_64)
         .args(["-nodefaults", "-display", "none", "-vnc"])
         .arg(format!("unix:{}", socket.display()))
         .spawn()

@@ -5,6 +5,7 @@ use crate::{
     console::qemu,
     live::{Process, add_devices},
 };
+use boxcraft_model::tools::{self, Tool};
 use boxcraft_model::{Architecture, Clipboard, Clock, Definition, Forward, MachineId, Network, Share};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -885,7 +886,7 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
     }
     // A missing QEMU is reported by the launch itself.
     if let (true, false, Ok(out)) =
-        (cfg.sound, guided, Command::new("qemu-system-x86_64").args(["-audiodev", "help"]).output())
+        (cfg.sound, guided, tools::command(Tool::QemuX86_64).args(["-audiodev", "help"]).output())
     {
         let server = std::env::var_os("PULSE_SERVER").is_some()
             || std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("pulse/native").exists());
@@ -1018,7 +1019,7 @@ pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
 /// The QEMU invocation for a plan. Building it starts nothing and writes nothing.
 fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     let cfg = plan.config;
-    let mut cmd = Command::new("qemu-system-x86_64");
+    let mut cmd = tools::command(Tool::QemuX86_64);
     // A disk boot gets the closed remote display, ahead of BoxCraft's own display: QEMU's
     // display-update acts on the display created first. Guided setup never has one.
     if plan.setup.is_none() {
@@ -1298,7 +1299,7 @@ fn start_tpm(dir: &Path) -> Result<(), String> {
         return Err("Unexpected TPM state entry. Check the machine directory.".into());
     }
     // Relative paths: swtpm keeps this working directory, and its options split on commas.
-    let output = Command::new("swtpm")
+    let output = tools::command(Tool::Swtpm)
         .current_dir(dir)
         .args(["socket", "--tpm2", "--daemon", "--tpmstate"])
         .arg(format!("dir={TPM_STATE},mode=0600"))

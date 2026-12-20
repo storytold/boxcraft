@@ -126,12 +126,14 @@ fn mask_macs(text: &str) -> String {
 }
 
 fn tool_version(program: &str, flag: &str) -> String {
-    match Command::new(program).arg(flag).stdin(std::process::Stdio::null()).output() {
+    let tool = boxcraft_model::tools::Tool::ALL.into_iter().find(|tool| tool.name() == program);
+    let mut cmd = tool.map_or_else(|| Command::new(program), boxcraft_model::tools::command);
+    match cmd.arg(flag).stdin(std::process::Stdio::null()).output() {
         Ok(out) => String::from_utf8_lossy(&[out.stdout, out.stderr].concat())
             .lines()
             .find(|line| !line.trim().is_empty())
             .map_or_else(|| "no version printed".into(), |line| line.trim().chars().take(200).collect()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "not found on PATH".into(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "not found".into(),
         Err(e) => format!("could not run ({:?})", e.kind()),
     }
 }

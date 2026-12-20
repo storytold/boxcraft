@@ -1,6 +1,7 @@
 //! One UEFI firmware lookup for Linux x86-64 guests, shared by live sessions and managed disks.
 //!
-//! Order: the user's override, QEMU firmware descriptors, then well-known distribution paths.
+//! Order: the user's override, QEMU firmware descriptors (BoxCraft's bundled ones first), then
+//! well-known distribution paths.
 //! Secure Boot builds are skipped because BoxCraft does not configure Secure Boot or SMM.
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -83,7 +84,9 @@ fn check(pair: &Pair) -> Result<(), String> {
     Ok(())
 }
 
-fn descriptor(root: &Path, file: &Path) -> Option<Pair> {
+/// `share` is set for a descriptor from BoxCraft's bundled QEMU: its files sit beside the
+/// descriptor folder whatever install prefix the descriptor names.
+fn descriptor(root: &Path, share: Option<&Path>, file: &Path) -> Option<Pair> {
     if fs::metadata(file).ok()?.len() > 1 << 20 {
         return None;
     }
@@ -106,7 +109,11 @@ fn descriptor(root: &Path, file: &Path) -> Option<Pair> {
         return None;
     }
     let part = |key: &str| {
-        let path = under(root, mapping[key]["filename"].as_str()?);
+        let named = mapping[key]["filename"].as_str()?;
+        let path = match share {
+            Some(share) => share.join(Path::new(named).file_name()?),
+            None => under(root, named),
+        };
         // A descriptor that misstates the format is not trusted for anything else.
         (image(&path).ok()?.0.name() == mapping[key]["format"].as_str()?).then_some(path)
     };
@@ -117,11 +124,12 @@ fn under(root: &Path, path: &str) -> PathBuf {
     root.join(path.trim_start_matches('/'))
 }
 
-/// Every usable pair, best first. `root` stands for `/` and `config` for the user's
-/// configuration folder, so tests can use a synthetic tree.
+/// Every usable pair, best first. `root` stands for `/`, `config` for the user's
+/// configuration folder and `bundled` for the bundled QEMU's data folder, so tests can use a synthetic tree.
 pub fn pairs_in(
     root: &Path,
     config: Option<&Path>,
+    bundled: Option<&Path>,
     code: Option<OsString>,
     vars: Option<OsString>,
 ) -> Result<Vec<Pair>, String> {
@@ -138,23 +146,25 @@ pub fn pairs_in(
         }
         _ => return Err(format!("Set both {CODE_ENV} and {VARS_ENV}, or neither")),
     }
-    let mut files: Vec<PathBuf> = Vec::new();
-    for dir in DESCRIPTORS {
-        let dir = match (dir.starts_with('/'), config) {
-            (true, _) => under(root, dir),
-            (false, Some(config)) => config.join(dir),
-            (false, None) => continue,
-        };
+    let mut files: Vec<(PathBuf, Option<&Path>)> = Vec::new();
+    let bundled_dir = bundled.map(|share| (share.join("firmware"), bundled));
+    let system = DESCRIPTORS.iter().filter_map(|dir| match (dir.starts_with('/'), config) {
+        (true, _) => Some((under(root, dir), None)),
+        (false, Some(config)) => Some((config.join(dir), None)),
+        (false, None) => None,
+    });
+    for (dir, share) in bundled_dir.into_iter().chain(system) {
         for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
-            if path.extension().is_some_and(|e| e == "json") && !files.iter().any(|f| f.file_name() == path.file_name())
+            if path.extension().is_some_and(|e| e == "json")
+                && !files.iter().any(|(f, _)| f.file_name() == path.file_name())
             {
-                files.push(path);
+                files.push((path, share));
             }
         }
     }
-    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-    let described = files.iter().filter_map(|file| descriptor(root, file));
+    files.sort_by(|(a, _), (b, _)| a.file_name().cmp(&b.file_name()));
+    let described = files.iter().filter_map(|(file, share)| descriptor(root, *share, file));
     let known = KNOWN.iter().map(|(code, vars)| Pair { code: under(root, code), vars: under(root, vars) });
     for pair in described.chain(known) {
         if check(&pair).is_ok() && !found.contains(&pair) {
@@ -171,7 +181,8 @@ pub fn pairs() -> Result<Vec<Pair>, String> {
         .filter(|dir| Path::new(dir).is_absolute())
         .map(PathBuf::from)
         .or_else(|| var("HOME").map(|home| Path::new(&home).join(".config")));
-    pairs_in(Path::new("/"), config.as_deref(), var(CODE_ENV), var(VARS_ENV))
+    let bundled = crate::tools::bundle_share();
+    pairs_in(Path::new("/"), config.as_deref(), bundled.as_deref(), var(CODE_ENV), var(VARS_ENV))
 }
 
 /// The pair a new UEFI guest uses, or where BoxCraft looked and how to point it elsewhere.
@@ -233,7 +244,7 @@ mod tests {
 
     // Folder names here differ by more than case: macOS and Windows would merge OVMF and ovmf.
     fn find(root: &Path) -> Vec<Pair> {
-        pairs_in(root, None, None, None).unwrap()
+        pairs_in(root, None, None, None, None).unwrap()
     }
 
     #[test]
@@ -312,8 +323,9 @@ mod tests {
         raw(root, "usr/share/edk2/ovmf/OVMF_VARS.fd", 128);
         let code = raw(root, "mine/code.fd", 3568);
         let vars = raw(root, "mine/vars.fd", 528);
-        let find =
-            |code: Option<&Path>, vars: Option<&Path>| pairs_in(root, None, code.map(Into::into), vars.map(Into::into));
+        let find = |code: Option<&Path>, vars: Option<&Path>| {
+            pairs_in(root, None, None, code.map(Into::into), vars.map(Into::into))
+        };
         let found = find(Some(&code), Some(&vars)).unwrap();
         assert_eq!(found.len(), 2);
         assert_eq!(found[0], Pair { code: code.clone(), vars: vars.clone() });
@@ -337,6 +349,33 @@ mod tests {
         fs::create_dir_all(config.join("qemu")).unwrap();
         fs::rename(root.join("usr/share/qemu/firmware"), config.join("qemu/firmware")).unwrap();
         assert!(find(&root).is_empty());
-        assert_eq!(pairs_in(&root, Some(&config), None, None).unwrap(), [Pair { code, vars }]);
+        assert_eq!(pairs_in(&root, Some(&config), None, None, None).unwrap(), [Pair { code, vars }]);
+    }
+
+    #[test]
+    fn the_bundled_descriptors_come_first_and_name_files_beside_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        raw(&root, "fw/code.fd", 3568);
+        raw(&root, "fw/vars.fd", 528);
+        describe(&root, "60-edk2-x86_64.json", "fw/code.fd", "fw/vars.fd", "raw", "");
+        describe(&root, "70-other.json", "fw/code.fd", "fw/vars.fd", "raw", "");
+        // QEMU installs descriptors that name its configured prefix, not where the bundle landed.
+        let share = tmp.path().join("bundle/share/qemu");
+        let code = raw(&share, "edk2-x86_64-code.fd", 3568);
+        let vars = raw(&share, "edk2-i386-vars.fd", 528);
+        fs::rename(root.join("usr/share/qemu/firmware/60-edk2-x86_64.json"), share.join("60-edk2-x86_64.json"))
+            .unwrap();
+        let text = fs::read_to_string(share.join("60-edk2-x86_64.json")).unwrap();
+        let text = text.replace("/fw/code.fd", "/usr/local/share/qemu/edk2-x86_64-code.fd");
+        put(
+            &share,
+            "firmware/60-edk2-x86_64.json",
+            text.replace("/fw/vars.fd", "/usr/local/share/qemu/edk2-i386-vars.fd").as_bytes(),
+        );
+        let found = pairs_in(&root, None, Some(&share), None, None).unwrap();
+        assert_eq!(found[0], Pair { code, vars });
+        assert_eq!(found[1].code, root.join("fw/code.fd"));
+        assert_eq!(found.len(), 2);
     }
 }

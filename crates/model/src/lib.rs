@@ -3,6 +3,7 @@ pub mod firmware;
 mod network;
 mod remote;
 mod share;
+pub mod tools;
 pub use network::{Forward, Transport};
 pub use remote::RemoteDisplay;
 pub use share::Share;

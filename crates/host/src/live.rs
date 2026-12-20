@@ -521,8 +521,8 @@ fn prepare(
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn command(config: &Definition, path: &str) -> std::process::Command {
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new("qemu-system-x86_64");
+    use std::process::Stdio;
+    let mut cmd = boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuX86_64);
     // QEMU parses commas in -drive even when the OS passes one argument.
     // Explicit raw + an absolute local path prevent format and URI probing.
     let media = format!("media=cdrom,readonly=on,format=raw,file={}", path.replace(',', ",,"));
