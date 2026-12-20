@@ -28,10 +28,18 @@ try {
             throw 'This disk is not the one BoxCraft created for this machine.'
         }
     }
+    $nat = $disk -and $env:BOXCRAFT_NAT -eq '1'
+    if ($nat) {
+        # NAT uses the switch Windows provides, found by its fixed ID. BoxCraft never creates or changes a switch.
+        $uplink = Get-VMSwitch -Id 'c08cb7b8-9b3c-408e-8e30-5e16a3aeb444' -ErrorAction SilentlyContinue
+        if (-not $uplink) { throw 'NAT needs the Hyper-V Default Switch, which this computer does not have. Set the network of this machine to Disconnected.' }
+        if ($env:BOXCRAFT_MAC -notmatch '^525400[0-9a-f]{6}$') { throw 'Invalid network adapter address.' }
+    }
     $machine = New-VM -Name $name -Generation $generation -NoVHD -MemoryStartupBytes $bytes
     if (-not $live) { return }
     Set-VM -VM $machine -AutomaticStartAction Nothing -AutomaticStopAction TurnOff -AutomaticCheckpointsEnabled $false -CheckpointType Disabled
     $machine | Get-VMNetworkAdapter | Remove-VMNetworkAdapter
+    $nic = if ($nat) { Add-VMNetworkAdapter -VM $machine -SwitchName $uplink.Name -StaticMacAddress $env:BOXCRAFT_MAC -Passthru }
     Set-VMProcessor -VM $machine -Count ([int]$env:BOXCRAFT_CPUS)
     if ($legacy) {
         if ($disk) { Add-VMHardDiskDrive -VM $machine -ControllerType IDE -Path $disk }
@@ -114,6 +122,11 @@ try {
                     'cad' { $null = Invoke-CimMethod -InputObject $keyboard -MethodName TypeCtrlAltDel }
                     'pause' { Suspend-VM -VM $machine; $paused = $true; Say 'N paused' }
                     'resume' { Resume-VM -VM $machine; $paused = $false; Say 'N running' }
+                    'link' {
+                        if (-not $nic) { }
+                        elseif ($part[1] -eq '1') { Connect-VMNetworkAdapter -VMNetworkAdapter $nic -SwitchName $uplink.Name; Say 'M Network connected' }
+                        else { Disconnect-VMNetworkAdapter -VMNetworkAdapter $nic; Say 'M Network disconnected' }
+                    }
                     'reset' { Restart-VM -VM $machine -Force -Confirm:$false }
                     'shutdown' { Stop-VM -VM $machine -Force -Confirm:$false }
                     { $_ -in 'off','quit' } { break session }
@@ -148,6 +161,10 @@ try {
         Start-Sleep -Milliseconds 50
     }
     $ended = $true
+} catch {
+    # The desktop shows this line as the reason a console never started.
+    if ($env:BOXCRAFT_ACTION -eq 'console') { [Console]::Out.WriteLine('E ' + ("$_" -replace '\s+', ' ')) }
+    throw
 } finally {
     # Only the VM returned from this invocation of New-VM can be removed.
     if ($null -ne $machine) {

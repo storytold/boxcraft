@@ -640,9 +640,8 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         cmd.args(VDAGENT);
     }
     if run.network {
-        let b = run.id.as_bytes();
         cmd.args(["-netdev", &nat(if plan.setup.is_some() { &[] } else { plan.forwards })?, "-device"])
-            .arg(format!("e1000,id=nic0,netdev=nat0,mac=52:54:00:{:02x}:{:02x}:{:02x}", b[13], b[14], b[15]));
+            .arg(format!("e1000,id=nic0,netdev=nat0,mac={}", super::live::mac(run.id)));
     } else {
         cmd.args(["-nic", "none"]);
     }

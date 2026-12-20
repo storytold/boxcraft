@@ -392,7 +392,7 @@ mod unsupported {
             let lease = self.lease(id)?;
             let lock = lease.hyperv_lock().map_err(|e| e.to_string())?;
             let machine = self.get(id).map_err(|e| e.to_string())?;
-            boxcraft_host::boot_hyperv_disk(&machine.config, iso, &lease.image, lock, console)
+            boxcraft_host::boot_hyperv_disk(id, &machine.config, iso, &lease.image, lock, console)
         }
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

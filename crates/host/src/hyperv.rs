@@ -29,7 +29,9 @@ pub(crate) fn attach(child: &mut Child) -> Result<Console, String> {
                 Control::Reset => "reset".into(),
                 Control::PowerOff => "off".into(),
                 Control::Pointer(x, y, buttons) => pointer(&mut held, x, y, buttons),
-                Control::Eject | Control::Link(_) | Control::Resize(..) | Control::Paste => continue,
+                // The script ignores this unless the VM has the NAT adapter.
+                Control::Link(up) => format!("link {}", u8::from(up)),
+                Control::Eject | Control::Resize(..) | Control::Paste => continue,
             };
             if writeln!(stdin, "{line}").and_then(|()| stdin.flush()).is_err() {
                 break;

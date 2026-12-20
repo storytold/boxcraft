@@ -185,7 +185,6 @@ impl Review {
         let network = match recipe {
             Some(recipe) if recipe.online.is_some() => "NAT during install",
             _ if self.mode == Mode::Guided => "Offline install",
-            _ if super::HYPERV_MANAGED_HOST => "Offline on this host",
             _ => cfg.network.label(),
         };
         let format = if super::HYPERV_MANAGED_HOST { "VHDX" } else { "QCOW2" };

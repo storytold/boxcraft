@@ -389,6 +389,12 @@ impl Editor {
                 if super::DISK_NETWORK_HOST {
                     self.network_choices(ui);
                     caption(ui, "This setting takes effect on the next disk boot. Live ISO sessions are offline.");
+                    if super::HYPERV_MANAGED_HOST {
+                        caption(
+                            ui,
+                            "NAT attaches the guest to the Hyper-V Default Switch. Port forwarding is not available on Windows: this computer reaches the guest at the guest's own address.",
+                        );
+                    }
                 } else {
                     readout(ui, "Saved network", self.network.label());
                     caption(ui, "Guests on this host run offline. The saved configuration is unchanged.");

@@ -93,7 +93,7 @@ Advanced users can edit one machine's entry without opening the file. `boxcraft-
 
 ### Network boundaries
 
-Disconnected is the default. Disk boots can opt into one e1000 adapter with a machine-derived MAC and QEMU user-mode NAT. Each of up to 32 TCP or UDP mappings binds to `127.0.0.1` on host port 1024 or higher. Reject duplicate protocol and host port pairs. A runtime cable request changes link state for that session. Saving Disconnected retains inactive rules. Host-only and bridged settings remain intent and block ordinary disk launch. Live ISO runs and guided installation omit the virtual NIC regardless of saved preferences. A recipe marked online is the exception: after explicit consent its install gets the same NAT adapter with no port forwards, also regardless of saved preferences.
+Disconnected is the default. Disk boots can opt into one e1000 adapter with a machine-derived MAC and QEMU user-mode NAT. Each of up to 32 TCP or UDP mappings binds to `127.0.0.1` on host port 1024 or higher. Reject duplicate protocol and host port pairs. A runtime cable request changes link state for that session. Saving Disconnected retains inactive rules. Host-only and bridged settings remain intent and block ordinary disk launch. Live ISO runs and guided installation omit the virtual NIC regardless of saved preferences. A recipe marked online is the exception: after explicit consent its install gets the same NAT adapter with no port forwards, also regardless of saved preferences. On Windows, NAT attaches one adapter with the same derived MAC to Hyper-V's existing Default Switch and never alters host networking. Forwarding rules stay saved and inactive there, and the cable request reaches only a guest in the desktop console.
 
 ### Shared folders
 

@@ -28,7 +28,8 @@ Each boot uses a temporary Hyper-V VM that attaches the disk and is removed afte
 - **The guest runs only while its console is open.** Closing the console, the desktop or VMConnect cuts power, so shut the guest down first. There is no background running or reconnect.
 - **UEFI boot entries are not kept between boots.** The firmware starts the disk through its fallback loader, `\EFI\BOOT\BOOTX64.EFI`. Windows, Ubuntu, Fedora and Alpine install that file. A guest that only registers its own firmware entry, which is Debian's default, will not start from the disk until its loader is also installed to the removable media path. BIOS guests are not affected.
 - **Secure Boot is off and there is no TPM**, so Windows 11 Setup is not supported.
-- **Disk boots have no network adapter yet.** The saved network mode is kept but not applied.
+- **NAT uses Hyper-V's Default Switch.** Set the machine's network to NAT, in **Settings → Network** or with `boxcraft-cli edit MACHINE_ID --network nat`, to give the next disk boot one adapter there, also while an installer ISO is attached. Disconnected, the default, gives the guest no adapter. BoxCraft changes nothing in the host's network and refuses to start if the switch is missing. See the [Windows host notes](HOSTS.md#windows-handoff-test) for the cable command and guest drivers.
+- **There is no port forwarding.** Saved rules are kept but not applied. Programs on this computer can connect to the guest's own address instead.
 - A second start is refused while the disk is in use, by BoxCraft's lock on `hyperv-disk.json` and again by Hyper-V before the VM is created. Before each boot Hyper-V must report a dynamic VHDX of the recorded capacity with no parent disk.
 - The machine folders inherit the permissions of the library's folder. Keep the library in a folder only you can use, on a local drive.
 

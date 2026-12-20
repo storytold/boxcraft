@@ -757,7 +757,8 @@ impl Desktop {
                     };
                     group(ui, "Storage", "drive", &[("Virtual disk", &disk), optical]);
                     if super::HYPERV_MANAGED_HOST {
-                        group(ui, "Network", "network", &[("Disk boot", "Offline on this host")]);
+                        // Saved forwarding rules are kept, but nothing on this host applies them.
+                        group(ui, "Network", "network", &[("Disk boot", cfg.network.label())]);
                     } else if PERSISTENT_HOST && running.is_some_and(|r| !r.session.has_network()) {
                         group(ui, "Network", "network", &[("This session", "Offline   ·   Rules inactive")]);
                     } else {

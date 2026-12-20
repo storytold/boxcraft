@@ -310,6 +310,10 @@ impl Running {
             }
         }
     }
+    /// The helper's own reason when the session ended before it drew anything.
+    pub fn start_error(&self) -> Option<&str> {
+        (self.frame.is_none() && !self.info.is_empty()).then_some(&self.info)
+    }
     pub fn show(&mut self, ui: &mut Ui, library: &Path, view: &mut View) {
         let dir = library.with_file_name("Screenshots");
         let paused = self.status == "Paused";

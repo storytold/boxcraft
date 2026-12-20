@@ -40,12 +40,12 @@ const PERSISTENT_HOST: bool = cfg!(all(target_os = "linux", target_arch = "x86_6
 // Linux has the existing QEMU-only device, snapshot and forwarding features.
 // Apple silicon can run a managed disk via the native console.
 const APPLE_MANAGED_HOST: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
-// Hyper-V runs a managed disk in BoxCraft's own console, without a network adapter yet.
+// Hyper-V runs a managed disk in BoxCraft's own console, with NAT on the Default Switch and no forwarding.
 const HYPERV_MANAGED_HOST: bool = cfg!(all(target_os = "windows", target_arch = "x86_64"));
 const MANAGED_DISK_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST || HYPERV_MANAGED_HOST;
 // Offline snapshots and full clones: QCOW2 on Linux, whole VHDX copies on Windows.
 const DISK_COPY_HOST: bool = PERSISTENT_HOST || HYPERV_MANAGED_HOST;
-const DISK_NETWORK_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST;
+const DISK_NETWORK_HOST: bool = MANAGED_DISK_HOST;
 
 enum Pick {
     Installer(Option<MachineId>),
@@ -545,7 +545,10 @@ impl ShellApp for Desktop {
                     }
                 }
                 Ok(Some(status)) => {
-                    self.message = format!("Console ended ({status}). Check firmware, device access and media.")
+                    self.message = match active.start_error() {
+                        Some(reason) => reason.to_owned(),
+                        None => format!("Console ended ({status}). Check firmware, device access and media."),
+                    }
                 }
                 Err(err) => self.message = err.to_string(),
             }

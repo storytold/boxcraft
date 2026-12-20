@@ -8,7 +8,7 @@ use boxcraft_model::{Architecture, Definition, Firmware};
 pub struct LiveSession {
     pub(crate) process: Process,
     pub(crate) console: Option<super::Console>,
-    /// A writable Apple disk, and whether it has NAT. The session still ends with its console.
+    /// A writable Apple or Hyper-V disk, and whether it has NAT. The session still ends with its console.
     pub(crate) disk: Option<bool>,
     /// The exclusive lease on a managed Hyper-V disk, held for as long as this session.
     #[cfg(target_os = "windows")]
@@ -102,7 +102,8 @@ impl LiveSession {
     }
     pub fn has_network(&self) -> bool {
         match &self.process {
-            Process::Local(_) => false,
+            // The Hyper-V console can pull the cable of its NAT adapter. The Apple helper cannot.
+            Process::Local(_) => cfg!(target_os = "windows") && self.disk == Some(true) && self.console.is_some(),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             Process::Managed(r) => r.network,
         }
@@ -151,6 +152,27 @@ impl LiveSession {
                 return Ok(status);
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+/// The NAT adapter's address: a locally administered prefix and the last three bytes of the machine ID.
+#[cfg(any(test, target_os = "windows", all(target_os = "linux", target_arch = "x86_64")))]
+pub(crate) fn mac(id: boxcraft_model::MachineId) -> String {
+    let b = id.as_bytes();
+    format!("52:54:00:{:02x}:{:02x}:{:02x}", b[13], b[14], b[15])
+}
+
+#[test]
+fn nat_adapter_address_is_stable_per_machine_and_the_hyperv_script_leaves_the_host_network_alone() {
+    let id: boxcraft_model::MachineId = "0190a5c1-7a3e-7d2b-9c41-5e8f00a1b2c3".parse().unwrap();
+    assert_eq!(mac(id), "52:54:00:a1:b2:c3");
+    // The script may attach to the Default Switch. It must not make or change switches, NAT or firewall rules.
+    let script = include_str!("../native/hyper-v.ps1").to_ascii_lowercase();
+    assert!(script.contains("c08cb7b8-9b3c-408e-8e30-5e16a3aeb444"));
+    for verb in ["new-", "set-", "remove-", "add-", "enable-", "disable-", "rename-"] {
+        for noun in ["vmswitch", "netnat", "netfirewall", "netipaddress", "netadapter ", "netipinterface", "netroute"] {
+            assert!(!script.contains(&format!("{verb}{noun}")), "{verb}{noun}");
         }
     }
 }
@@ -277,6 +299,7 @@ fn launch(
 /// disk as in use: Windows does not pass a file lock on to the script's process.
 #[cfg(target_os = "windows")]
 pub fn boot_hyperv_disk(
+    id: boxcraft_model::MachineId,
     config: &Definition,
     iso: Option<&Path>,
     image: &Path,
@@ -294,9 +317,16 @@ pub fn boot_hyperv_disk(
         }
         Ok(path.to_owned())
     };
+    let nat = match config.network {
+        boxcraft_model::Network::Disconnected => false,
+        boxcraft_model::Network::Nat => true,
+        _ => return Err("Hyper-V disks support disconnected or NAT networking".into()),
+    };
     let mut command = super::platform::command(if embedded { "console" } else { "live" })?;
     command
         .env("BOXCRAFT_FIRMWARE", firmware.label())
+        .env("BOXCRAFT_NAT", if nat { "1" } else { "0" })
+        .env("BOXCRAFT_MAC", mac(id).replace(':', ""))
         .env("BOXCRAFT_DISK", local(image)?)
         .env("BOXCRAFT_GIB", config.disk_gib.to_string())
         .env("BOXCRAFT_CPUS", config.cpus.to_string())
@@ -319,7 +349,7 @@ pub fn boot_hyperv_disk(
         return Ok(LiveSession {
             process: Process::Local(child),
             console: Some(console),
-            disk: Some(false),
+            disk: Some(nat),
             _disk_lock: Some(lock),
         });
     }
@@ -328,7 +358,7 @@ pub fn boot_hyperv_disk(
         .stdout(Stdio::null())
         .spawn()
         .map_err(|e| format!("Cannot open the Hyper-V console ({e})"))?;
-    Ok(LiveSession { process: Process::Local(child), console: None, disk: Some(false), _disk_lock: Some(lock) })
+    Ok(LiveSession { process: Process::Local(child), console: None, disk: Some(nat), _disk_lock: Some(lock) })
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
