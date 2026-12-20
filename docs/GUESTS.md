@@ -52,3 +52,60 @@ Not tested on this host:
 - **No serial port to fall back on.** The framework offers a VirtIO console port and no UART. A test build of the helper logged that port to a file: FreeBSD wrote nothing to it. BoxCraft therefore has no way to show why such a guest stopped.
 - **Old kernels.** Debian 9 ends the machine with a framework error as soon as its kernel starts. The framework's sentence goes to the helper's error output. Read from the code and not seen: once a frame has been drawn, the desktop reports only that the console ended.
 - **Ready-made disk images.** Several systems ship only as a disk image. Disk import is Linux only, so on macOS there is no supported way to start one.
+
+## Linux x86-64: unusual and old systems
+
+In this section *Works with settings* means a setting other than the profile's default was needed, and it is named in the Settings column. Mainstream Linux and FreeDOS LiveCD runs are in [host setup](HOSTS.md#linux).
+
+**Profiles.** *32-bit* is the legacy PC: i440FX chipset, IDE disk and CD, PS/2 keyboard and mouse, Standard VGA, a 32-bit processor. *64-bit* is Q35: SATA disk and CD, a USB tablet for the pointer, the VirtIO display. Both have an Intel e1000 network card when the machine is set to NAT. See [the gaps](#hardware-gaps-on-linux) for what that fixed set costs.
+
+Tested 2026-12-20 with BoxCraft 0.1.0 (commit `c7ffc69`, or `dc611fa` for the runs without a floppy), QEMU 11.1.1 with KVM, SeaBIOS 1.17.0 and QEMU's bundled edk2 firmware. Guests were created and driven from the CLI and watched through `capture`. "Disk" and "network" mean the guest listed the virtual disk or got an address from NAT. "Shut down" is the ACPI request from `power ID shutdown`. A dash means not checked.
+
+| System and version | Settings | Result | Display | Disk | Network | Shut down | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| ReactOS 0.4.15 | 32-bit, BIOS, 1024 MiB | Works | 800 × 600 | Installed to it and booted from it | Address from NAT | Powers off | Live CD and boot CD. The installed system opens a New Hardware wizard for the guest agent channel, which it has no driver for. |
+| Haiku R1/beta5, x86-64 | 64-bit, UEFI, 2048 MiB, 2 processors | Works | 1280 × 800 | - | - | Powers off | Booted to the desktop from the installer disc. Pointer exact. Not installed. BIOS not tried. |
+| Haiku R1/beta5, 32-bit | 32-bit, BIOS, 1024 MiB | Works | 1280 × 800 | - | - | Powers off | Reached the installer's first window. Not installed. |
+| KolibriOS 0.7.7.0+8930 | 32-bit, BIOS, 256 MiB | Works | 1024 × 768 | - | - | Ignored | Desktop from the live disc, with and without a disk attached. |
+| AROS nightly 2026-12-14, pc-i386 | 32-bit, BIOS, 512 MiB | Works | 1024 × 768 | Listed, unformatted | - | Ignored | Wanderer desktop from the live disc. Not installed. |
+| Redox OS 0.9.0 demo | 64-bit, UEFI, 2048 MiB | Works | 1280 × 800 | - | - | Ignored | Desktop, pointer exact, terminal opened. |
+| 9front 11952, amd64 | 64-bit, BIOS, 1024 MiB | Works | 1024 × 768 | Listed | Address from NAT | Ignored | rio desktop from the disc. Pointer exact. Not installed. |
+| OpenBSD 7.8, i386 | 32-bit, BIOS, 512 MiB | Works | Text | Listed | Address from NAT | Ignored | Installer shell from `cd78.iso`. Not installed. |
+| DragonFly BSD 6.4.1 | 64-bit, BIOS, 1024 MiB | Works | Text | Listed | Address from NAT | Powers off | Root shell from the live disc. Not installed. |
+| OmniOS r151060 (illumos) | 64-bit, BIOS, 2048 MiB | Partial | Text | Offered by the installer | - | Ignored | Text installer reached disk selection. Not installed. |
+| Debian GNU/Hurd, ports netinst of 2026-03 | 32-bit, BIOS, 1024 MiB | Partial | Text | - | - | - | Boot menu and the installer's language screen only. |
+| Minix 3.3.0 | 32-bit, BIOS, 512 MiB | Partial | Text | - | - | - | The live ISO reaches a login prompt. Started as an installer with a disk attached, it hangs at "Loading ramdisk". On the 64-bit profile the default menu entry panics for want of an IDE controller, and the AHCI entry was not tried. |
+| TempleOS 5.03 | 64-bit, then 32-bit | Does not boot | Text | - | - | - | It needs a 64-bit processor and a CD on the legacy IDE ports. The 64-bit profile has SATA only and the 32-bit profile hides 64-bit mode. |
+| Debian 3.1r8 "sarge", kernel 2.4.27 | 32-bit, BIOS, 256 MiB | Works | Text | Installed to it and booted from it | Address from NAT | Ignored | Installed from the netinst disc and started from the disk into its first-boot setup. |
+| Tiny Core 17 | 32-bit, BIOS, 512 MiB | Works | 1024 × 768 | - | - | Ignored | Desktop from the disc. |
+| SliTaz rolling | 32-bit, BIOS, 512 MiB | Works | 1920 × 1200 | - | - | - | Desktop from the disc, live session. |
+| Puppy BookwormPup64 10.0.12 | 64-bit, BIOS, 2048 MiB, 2 processors | Works | 1280 × 800 | Listed | Card listed | Powers off | Desktop from the disc. Pointer exact. |
+| FreeDOS 1.4 Floppy Edition | 32-bit, BIOS, 32 MiB, [floppy drive](STORAGE.md#use-floppy-images) | Partial | Text | Partitioned and formatted | - | - | Booted from the boot floppy and read the package disks, changed while it ran. The run ended with the installer reporting a missing file, most likely a disk changed too early by the test. |
+| MS-DOS 6.22 (user-supplied media) | 32-bit, BIOS, 32 MiB, floppy drive | Works with settings | Text | Installed to it and booted from it | - | - | Installed from three floppies, each changed on the running guest. Network off. |
+| Windows 3.1 on MS-DOS 6.22 (user-supplied media) | Same machine | Works with settings | 640 × 480, 16 colors | Installed to it | - | - | Installed from six floppies. In the desktop console the guest's pointer does not follow the host's, see below. |
+| OS/2 Warp 4 (user-supplied media) | 32-bit, BIOS, 64 MiB, floppy drive, host and baseline processor | Does not boot | Text | - | - | - | The Installation Diskette and Diskette 1 load with the CD attached. At the prompt for Diskette 2 nothing happens after Enter, with a write-protected or a writable floppy. Not explained. |
+
+Sound was not tried on any of them. Only Haiku x86-64 and Redox were started under UEFI.
+
+### Not tested on Linux
+
+| System | Why | Settings to try first |
+| --- | --- | --- |
+| Windows 95, 98 SE | Needs media | 32-bit, BIOS, 64 to 256 MiB, baseline processor, a disk of 8 GiB or less, the boot floppy for editions whose CD does not boot |
+| Windows NT 4, 2000, XP | Needs media | 32-bit, BIOS, 128 to 1024 MiB, baseline processor for NT 4 with a 4 GiB disk |
+| BeOS 5, NeXTSTEP or OPENSTEP for Intel, Novell NetWare, Solaris x86 before 10 | Needs media | 32-bit, BIOS, 64 to 256 MiB, baseline processor, boot and driver floppies where the CD does not boot |
+| NetBSD 10.1 | The download failed twice | 32-bit or 64-bit, BIOS |
+| MenuetOS, Visopsys, SerenityOS | No directly downloadable image was found on the project's own site | MenuetOS ships a floppy image: 64-bit, BIOS, floppy drive |
+
+None of the old Windows systems, OS/2, DOS or NetWare ship a driver for the e1000 card, so expect no network there even when setup completes.
+
+### Hardware gaps on Linux
+
+Ordered by how many of the systems above each one touches.
+
+1. **The pointer on the 32-bit profile.** That profile has a PS/2 mouse only, and the console sends the host pointer's position, which a PS/2 mouse can only take as movement. Under Windows 3.1 the guest's pointer ended far from the host's and left the screen on a jump. Every graphical guest on the 32-bit profile is exposed: ReactOS, Haiku 32-bit, KolibriOS, AROS, Tiny Core, SliTaz, Windows 3.1 and, untested, OS/2 and old Windows. The 64-bit profile's USB tablet was exact in 9front, Haiku, Redox and Puppy. A tablet on the 32-bit profile would help the guests that have a USB tablet driver. The others need the console to hold the pointer and send movement.
+2. **One network card.** The e1000 got an address in ReactOS, OpenBSD, DragonFly BSD, 9front and Debian 3.1. Systems older than about 2001 have no driver for it. A choice of older cards is the setting most likely to matter for old Windows, OS/2 and DOS, and was not added because no such guest was installed here to prove it.
+3. **Legacy disk controller tied to a 32-bit processor.** TempleOS cannot start on either profile. Minix 3.3.0 wants IDE as well.
+4. **The guest agent channel is always present.** ReactOS asks for a driver for it at first start. Old Windows would too.
+5. **Shut down.** The request was ignored by KolibriOS, AROS, Redox, 9front, Tiny Core, Debian 3.1 and every installer environment. That is the guest's choice, and the console's Power off still works.
+6. **Floppy speed.** The drive runs at the speed of a real one: about a minute for each full disk.
