@@ -241,6 +241,15 @@ impl Desktop {
                 (Err(error), Some(Page::Raw(raw))) => raw.error = error,
                 (Err(error), _) => self.message = error,
             },
+            Response::SaveLog => {
+                if let Some(Page::Log(Ok(text))) = &self.page {
+                    let name = format!("{} log.txt", m.config.name);
+                    self.dialogs.ask(
+                        FileDialog::save().title("Save troubleshooting log").file_name(name).filter("Text", &["txt"]),
+                        Pick::Log(text.clone()),
+                    );
+                }
+            }
             Response::Run(request) => self.begin(id, request),
             Response::Back => self.select(Some(id)),
             Response::None => {}
@@ -332,6 +341,7 @@ pub(super) enum Response {
     SaveShares(Vec<boxcraft_engine::Share>),
     ChooseFolder,
     SaveRaw(String),
+    SaveLog,
     Run(Request),
     None,
 }
@@ -473,6 +483,9 @@ fn log_view(ui: &mut Ui, log: &Result<String, String>, machine: &str) -> Respons
             && action(ui, "Copy log", "copy", Variant::SECONDARY)
         {
             ui.ctx().copy_text(text.clone());
+        }
+        if log.as_ref().is_ok_and(|text| !text.is_empty()) && action(ui, "Save log…", "save", Variant::SECONDARY) {
+            result = Response::SaveLog;
         }
     });
     ui.separator();

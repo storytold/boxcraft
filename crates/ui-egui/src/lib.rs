@@ -46,6 +46,8 @@ enum Pick {
     Installer(Option<MachineId>),
     Appliance,
     SharedFolder,
+    /// The log text shown when Save was chosen, so the file matches what the user read.
+    Log(String),
 }
 
 pub struct Desktop {
@@ -494,6 +496,12 @@ impl ShellApp for Desktop {
                         match pick {
                             Pick::Installer(id) => self.attach(id, path),
                             Pick::Appliance => self.preview_appliance(path),
+                            Pick::Log(text) => {
+                                self.message = match std::fs::write(&path, text) {
+                                    Ok(()) => format!("Log saved to {}", path.display()),
+                                    Err(error) => format!("Could not save the log. {error}"),
+                                };
+                            }
                             Pick::SharedFolder => {
                                 if let Some(drives::Page::Shares(folders)) = &mut self.page {
                                     folders.add(&path);
