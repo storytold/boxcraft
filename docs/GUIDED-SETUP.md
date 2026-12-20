@@ -67,6 +67,19 @@ The Alpine Standard images cannot be installed this way. Their disc carries no k
 printf '%s\n' "$guest_password" | "$cli" install "$id" /path/to/alpine-extended-3.25.1-x86_64.iso --user labuser --hostname lab --password-stdin
 ```
 
+### Install openSUSE Leap unattended
+
+The same steps install the **openSUSE Leap 16.1** or **16.0 offline installer** for x86-64 from **Download ISO**. Both need x86-64, BIOS, two CPUs and a new disk of at least 20 GiB, with 4096 MiB RAM for 16.1 and 2048 MiB for 16.0. **Install openSUSE Leap** boots the Agama installer with an [Agama profile](https://agama-project.github.io/docs/user/reference/profile) on a second disc labelled `OEMDRV`, which the installer reads before it asks anything.
+
+The offline disc carries its own package repository and the install runs with no network. The result is the default Leap selection as a console system with SELinux, Btrfs with snapshots and swap on the whole disk, the account you entered in the wheel group so `sudo` asks for its own password, and a locked root account. The recipe writes a NetworkManager connection that gives any Ethernet adapter DHCP, so a later NAT boot can run `sudo zypper refresh` and install more.
+
+The smaller Leap network installers, the Tumbleweed Live images and the other Tumbleweed installers have no recipe. The network installers carry no packages, a Live image has no unattended installer, and a Tumbleweed snapshot leaves the download servers within days, so a pin on one cannot be fetched again.
+
+```bash
+"$cli" create "Leap lab" --iso /path/to/Leap-16.1-offline-installer-x86_64-Build60.2.install.iso --cpus 2 --memory-mib 4096 --disk-gib 20 --firmware bios
+printf '%s\n' "$guest_password" | "$cli" install "$id" /path/to/Leap-16.1-offline-installer-x86_64-Build60.2.install.iso --user labuser --hostname lab --password-stdin
+```
+
 ### Boot and networking checks
 
 On Linux KVM, we verified a disk-only boot, non-root login, a saved marker after a cold restart and no installer or seed in the disk boot. The CLI reports a successful install only after the guest writes its completion marker and QEMU exits. Sign in to verify the account.
@@ -76,6 +89,8 @@ A [late command](https://canonical-subiquity.readthedocs-hosted.com/en/latest/re
 For the Debian recipe on Linux KVM, at its minimum hardware, we verified the unattended install to the completion marker and power-off, no staging directory left in `/var/tmp` or `/dev/shm`, a disk-only boot to a login prompt, sign-in as the new account, `sudo`, a file kept across a cold restart, and after switching to NAT a DHCP lease and `apt-get update` against the Debian archive. Interrupted installs were not exercised.
 
 For the Alpine recipe on Linux KVM, at its minimum hardware, we verified the unattended install to the completion marker and power-off, no staging directory left in `/var/tmp` or `/dev/shm`, a disk-only boot to a login prompt with no optical drive, sign-in as the new account, `doas` with the account password, a locked root account, no tiny-cloud state or answer file on the disk, a clean shutdown from the power button, a file kept across a cold restart, and after switching to NAT a DHCP lease, `setup-apkrepos -1` and `apk add` from the Alpine mirror. A by-hand run of the same answers against the Standard image stopped at the missing `syslinux` package. Interrupted installs were not exercised.
+
+For both openSUSE Leap recipes on Linux KVM, at their minimum hardware, we verified the unattended install to the completion marker and power-off in about 13 minutes, no staging directory left in `/var/tmp` or `/dev/shm`, a disk-only boot to a login prompt, sign-in as the new account in the wheel group, `sudo` with its own password, a file kept across a cold restart, and after switching to NAT a DHCP lease and an HTTPS request to download.opensuse.org. On 16.0 we also saw the locked root account and a successful `zypper refresh`. Interrupted installs, the desktop review and UEFI were not exercised.
 
 ### Repeat the full test
 

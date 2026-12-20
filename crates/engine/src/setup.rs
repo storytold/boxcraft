@@ -33,6 +33,7 @@ fn profile(hint: &str) -> Option<(&'static str, u16, u32, u32)> {
         ("debian", "Debian", 2, 2048, 30),
         ("linuxmint", "Linux Mint", 2, 4096, 40),
         ("opensuse", "openSUSE", 2, 4096, 40),
+        ("leap16", "openSUSE", 2, 4096, 40), // the Leap 16 discs are labelled Install-Leap-16.x
         ("archlinux", "Arch Linux", 2, 2048, 30),
         ("alpine", "Alpine Linux", 1, 1024, 8),
         ("freebsd", "FreeBSD", 2, 2048, 30),

@@ -265,6 +265,7 @@ mod tests {
                 guest: "Ubuntu Server".into(),
                 architecture: Architecture::X86_64,
                 cpus: 2,
+                memory_mib: 4096, // enough for every recipe
                 ..Default::default()
             },
             disk: None,
