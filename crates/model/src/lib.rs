@@ -229,6 +229,8 @@ pub enum Invalid {
     DiskIdentity,
     #[error("An attached disk fixes capacity, architecture and firmware")]
     DiskProfile,
+    #[error("{0}")]
+    DataDisk(&'static str),
     #[error("Use tcp:2222:22 or udp:5353:53 with host and guest port numbers")]
     ForwardFormat,
     #[error("Use host ports 1024–65535 and guest ports 1–65535")]
@@ -286,6 +288,14 @@ pub struct Disk {
     pub firmware: Firmware,
 }
 
+/// An extra managed disk without an operating system profile. It lives beside the system disk.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataDisk {
+    pub id: MachineId,
+    pub gib: u32,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Machine {
@@ -297,6 +307,9 @@ pub struct Machine {
     pub forwards: Vec<Forward>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shares: Vec<Share>,
+    // Left out while empty, so an untouched library still opens in builds that predate data disks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_disks: Vec<DataDisk>,
 }
 
 impl Machine {
@@ -317,6 +330,30 @@ impl Machine {
             )
         {
             return Err(Invalid::DiskProfile);
+        }
+        Ok(())
+    }
+
+    /// Data disks use the drive slots the system disk and the two optical drives leave free:
+    /// three on a 64-bit machine and one on a 32-bit machine.
+    pub fn data_disk_limit(&self) -> usize {
+        if self.config.architecture.resolved() == Architecture::X86 { 1 } else { 3 }
+    }
+
+    fn validate_data_disks(&self) -> Result<(), Invalid> {
+        if self.data_disks.is_empty() {
+            return Ok(());
+        }
+        if self.disk.is_none() {
+            return Err(Invalid::DataDisk("A data disk needs a machine with a system disk"));
+        }
+        if self.data_disks.len() > self.data_disk_limit() {
+            return Err(Invalid::DataDisk(
+                "This machine has no free drive slot. A 64-bit machine takes 3 data disks and a 32-bit machine 1.",
+            ));
+        }
+        if self.data_disks.iter().any(|disk| !(1..=1_048_576).contains(&disk.gib)) {
+            return Err(Invalid::Disk);
         }
         Ok(())
     }
@@ -341,7 +378,9 @@ impl Library {
             machine.validate_disk()?;
             machine.validate_forwards()?;
             machine.validate_shares()?;
-            if machine.disk.as_ref().is_some_and(|d| !disks.insert(d.id)) {
+            machine.validate_data_disks()?;
+            let mut disk_ids = machine.disk.iter().map(|d| d.id).chain(machine.data_disks.iter().map(|d| d.id));
+            if disk_ids.any(|id| id.is_nil() || !disks.insert(id)) {
                 return Err(Invalid::DiskIdentity);
             }
             if machine.id.is_nil() || !ids.insert(machine.id) {
@@ -445,6 +484,49 @@ mod tests {
         assert!(with(Some(true), CpuModel::Baseline).exposes_virtualization(true));
         assert!(!with(Some(false), CpuModel::Host).exposes_virtualization(true));
         assert!(!with(Some(true), CpuModel::Host).exposes_virtualization(false));
+    }
+
+    #[test]
+    fn data_disks_are_absent_when_empty_and_need_a_system_disk_a_free_slot_and_unique_ids() {
+        let disk =
+            Disk { id: MachineId::new_v4(), gib: 30, architecture: Architecture::X86_64, firmware: Firmware::Bios };
+        let config = Definition {
+            name: "Lab".into(),
+            architecture: Architecture::X86_64,
+            firmware: Firmware::Bios,
+            ..Default::default()
+        };
+        let mut machine = Machine {
+            id: MachineId::new_v4(),
+            config,
+            disk: Some(disk.clone()),
+            forwards: vec![],
+            shares: vec![],
+            data_disks: vec![],
+        };
+        let check = |machine: &Machine| Library { machines: vec![machine.clone()] }.validate();
+        let untouched = serde_json::to_string(&machine).unwrap();
+        assert!(!untouched.contains("data_disks"), "{untouched}");
+        assert_eq!(serde_json::from_str::<Machine>(&untouched).unwrap(), machine);
+        let data = |gib| DataDisk { id: MachineId::new_v4(), gib };
+        machine.data_disks = vec![data(1), data(2), data(3)];
+        check(&machine).unwrap();
+        assert_eq!(serde_json::from_str::<Machine>(&serde_json::to_string(&machine).unwrap()).unwrap(), machine);
+        machine.data_disks.push(data(4));
+        assert!(matches!(check(&machine), Err(Invalid::DataDisk(_))));
+        machine.data_disks = vec![DataDisk { id: disk.id, gib: 1 }];
+        assert!(matches!(check(&machine), Err(Invalid::DiskIdentity)));
+        machine.data_disks = vec![data(0)];
+        assert!(matches!(check(&machine), Err(Invalid::Disk)));
+        machine.data_disks = vec![data(1)];
+        machine.disk = None;
+        assert!(matches!(check(&machine), Err(Invalid::DataDisk(_))));
+        // A 32-bit machine has a single free slot.
+        machine.disk = Some(Disk { architecture: Architecture::X86, ..disk });
+        machine.config.architecture = Architecture::X86;
+        check(&machine).unwrap();
+        machine.data_disks.push(data(1));
+        assert!(matches!(check(&machine), Err(Invalid::DataDisk(_))));
     }
 
     #[test]

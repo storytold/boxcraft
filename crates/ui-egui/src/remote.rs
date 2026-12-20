@@ -420,7 +420,14 @@ mod tests {
         assert_eq!(connection.machines[1].id, second);
     }
     fn connection(id: MachineId, second: MachineId) -> Connected {
-        let def = |id| Machine { id, config: Default::default(), disk: None, forwards: Vec::new(), shares: Vec::new() };
+        let def = |id| Machine {
+            id,
+            config: Default::default(),
+            disk: None,
+            forwards: Vec::new(),
+            shares: Vec::new(),
+            data_disks: Vec::new(),
+        };
         Connected {
             destination: "example-host".parse().unwrap(),
             report: HostReport {

@@ -216,7 +216,8 @@ mod tests {
             firmware: disk.firmware,
             ..Definition::default()
         };
-        let machine = Machine { id, config: cfg, disk: Some(disk), forwards: vec![], shares: vec![] };
+        let machine =
+            Machine { id, config: cfg, disk: Some(disk), forwards: vec![], shares: vec![], data_disks: vec![] };
         let before = Library::default();
         let after = Library { machines: vec![machine.clone()] };
         allocate(&path, &before, &after, id).unwrap();

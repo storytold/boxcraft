@@ -2,6 +2,7 @@
 mod appliance;
 pub mod catalog;
 pub mod guided;
+pub mod media;
 pub mod osinfo;
 pub mod storage;
 

@@ -1,4 +1,4 @@
-//! The native Craft manager. Media selections live only in this window.
+//! The native Craft manager. Media selections live in this window. The Linux host also saves them beside the library.
 mod activity;
 mod appliance;
 mod commands;
@@ -142,6 +142,12 @@ impl Desktop {
             next_probe: None,
             preview: None,
         };
+        if PERSISTENT_HOST {
+            // Discs saved on this computer. A missing file is reported when the machine starts.
+            let saved =
+                desktop.manager.machines().iter().filter_map(|m| Some((m.id, desktop.manager.optical(m.id).ok()??)));
+            desktop.media = saved.collect();
+        }
         if let Some(iso) = installer {
             desktop.editor = Some(Editor::new(None, Definition::default()));
             desktop.attach(None, iso);
@@ -362,10 +368,22 @@ impl Desktop {
         }
     }
 
+    /// Select or clear a machine's disc. The Linux host also saves it beside the library.
+    fn set_media(&mut self, id: MachineId, iso: Option<PathBuf>) {
+        if PERSISTENT_HOST && let Err(error) = self.manager.set_optical(id, iso.as_deref()) {
+            self.message = error;
+            return;
+        }
+        match iso {
+            Some(path) => self.media.insert(id, path),
+            None => self.media.remove(&id),
+        };
+    }
+
     fn attach(&mut self, id: Option<MachineId>, path: PathBuf) {
         self.message.clear();
         if let Some(id) = id {
-            self.media.insert(id, path);
+            self.set_media(id, Some(path));
         } else if let Some(editor) = &mut self.editor
             && editor.id.is_some()
         {
@@ -394,17 +412,13 @@ impl Desktop {
         } else {
             self.manager.create(config).map_err(|err| err.to_string())?
         };
-        match &editor.iso {
-            Some(path) => {
-                self.media.insert(id, path.clone());
-            }
-            None => {
-                self.media.remove(&id);
-            }
-        }
+        let iso = editor.iso.clone();
         self.filter.clear();
         self.select(Some(id));
         self.message = "Machine definition saved".into();
+        if iso.as_ref() != self.media.get(&id) {
+            self.set_media(id, iso);
+        }
         if let Some(gib) = grow {
             self.begin(id, drives::Request::Resize(gib));
         }
@@ -518,6 +532,16 @@ impl Desktop {
             match event {
                 Some(Event::Catalog) => self.catalog = Some(Default::default()),
                 Some(Event::ChooseIso) => self.choose_iso(None),
+                Some(Event::AddDataDisk(gib)) => {
+                    if let Some(id) = self.editor.as_ref().and_then(|editor| editor.id) {
+                        self.begin(id, drives::Request::AddDataDisk(gib));
+                    }
+                }
+                Some(Event::RemoveDataDisk(disk)) => {
+                    if let Some(id) = self.editor.as_ref().and_then(|editor| editor.id) {
+                        self.begin(id, drives::Request::RemoveDataDisk(disk));
+                    }
+                }
                 Some(Event::RevealDisk) => {
                     let id = self.editor.as_ref().and_then(|editor| editor.id);
                     if let Some(dir) = id.and_then(|id| self.manager.disk_dir(id).ok()) {
@@ -607,6 +631,9 @@ impl ShellApp for Desktop {
                     self.message = if active.session.installing() {
                         if self.manager.install_finished(active.id) {
                             self.media.remove(&active.id);
+                            if PERSISTENT_HOST {
+                                let _ = self.manager.set_optical(active.id, None);
+                            }
                             "Installer finished. Choose Start from disk to check the guest login.".into()
                         } else {
                             "Installation stopped before completion. The disk has been kept.".into()

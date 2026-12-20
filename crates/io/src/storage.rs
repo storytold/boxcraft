@@ -20,6 +20,9 @@ pub struct DiskLease {
     pub image: PathBuf,
     pub efi: Option<(PathBuf, PathBuf)>,
     pub disk: Disk,
+    /// Validated data disk images in inventory order.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub data: Vec<PathBuf>,
     #[cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))]
     _lock: crate::Locked,
     // A plain handle: its duplicate keeps the lock after this lease is dropped.
@@ -91,6 +94,11 @@ pub struct DiskExport {
 
 pub const MAX_SNAPSHOTS: usize = 128;
 
+/// A data disk image sits beside the system disk, so the machine folder's lease and Trash cover it.
+pub fn data_image(dir: &Path, disk: MachineId) -> PathBuf {
+    dir.join(format!("data-{disk}.qcow2"))
+}
+
 pub fn validate_name(name: &str) -> Result<(), Error> {
     if name.len() > 64
         || !name.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -147,7 +155,7 @@ pub use platform::apple_disk_busy;
 #[cfg(target_os = "windows")]
 pub use platform::disk_busy;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use platform::grow;
+pub use platform::{add_data_disk, grow};
 pub use platform::{
     allocate, copy_disk, directory, import_disk, lease, open_raw_appliance, open_standalone_disk, open_virtualbox,
     open_vmware, pending_clone,
@@ -689,6 +697,7 @@ mod platform {
                         | "command.lock" | "agent.lock" | "boxcraft.log" | "boxcraft.log.1",
                     ) => meta.is_file(),
                     Some(VARS) if self.efi.is_some() => meta.is_file(),
+                    Some(_) if self.data.contains(&entry.path()) => meta.is_file(),
                     Some("display" | "monitor" | "commands" | "agent" | "tpm.sock") => meta.file_type().is_socket(),
                     // swtpm's state folder travels with the disk it belongs to.
                     Some(TPM_STATE) => meta.is_dir(),
@@ -731,7 +740,12 @@ mod platform {
             Ok(serde_json::from_reader(file)?)
         };
         let machine = read()?;
-        if machine.id != id || machine.disk.is_none() || !machine.forwards.is_empty() || !machine.shares.is_empty() {
+        if machine.id != id
+            || machine.disk.is_none()
+            || !machine.forwards.is_empty()
+            || !machine.shares.is_empty()
+            || !machine.data_disks.is_empty()
+        {
             return Err(Error::Disk("Invalid pending clone identity or settings".into()));
         }
         machine.config.validate()?;
@@ -905,7 +919,55 @@ mod platform {
         if machine.disk.is_none() {
             command(&["check", "-q", "-f", "qcow2"], &image)?;
         }
-        Ok(DiskLease { dir, image, disk, efi, _lock: lock, snapshots, stamp, spec_stamp })
+        let mut data = Vec::new();
+        for extra in &machine.data_disks {
+            let path = super::data_image(&dir, extra.id);
+            let found = inspect(&path, &Disk { id: extra.id, gib: extra.gib, ..disk.clone() })
+                .map_err(|e| Error::Disk(format!("Data disk {} is unavailable. {e}", extra.id)))?;
+            // Snapshots cover the system disk only.
+            if !found.is_empty() {
+                return Err(Error::Disk(format!("Data disk {} has unexpected snapshots", extra.id)));
+            }
+            data.push(path);
+        }
+        Ok(DiskLease { dir, image, disk, data, efi, _lock: lock, snapshots, stamp, spec_stamp })
+    }
+
+    /// Create the empty image for the last data disk `next` records, beside the system disk and under
+    /// its lease. The image is staged, checked and published without replacing a file, then the
+    /// inventory is committed. A failed commit removes the new, still unused image.
+    pub fn add_data_disk(path: &Path, previous: &Library, next: &Library, id: MachineId) -> Result<(), Error> {
+        let find = |library: &'_ Library| library.machines.iter().find(|m| m.id == id).cloned();
+        let (Some(before), Some(new)) = (find(previous), find(next).and_then(|m| m.data_disks.last().cloned())) else {
+            return Err(Error::Disk("Missing disk".into()));
+        };
+        let mut created = None;
+        let result = commit_volume(path, previous, next, || {
+            let lease = lease(path, &before)?;
+            free_space(&lease.dir, GIB)?;
+            let stage = tempfile::Builder::new().prefix("allocating-").tempfile_in(&lease.dir)?;
+            run(Command::new("qemu-img")
+                .args(["create", "-q", "-f", "qcow2"])
+                .arg(stage.path())
+                .arg(format!("{}G", new.gib)))?;
+            let file = private_file(stage.path())?;
+            file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+            file.sync_all()?;
+            if !inspect(stage.path(), &Disk { id: new.id, gib: new.gib, ..lease.disk.clone() })?.is_empty() {
+                return Err(Error::Disk("Unexpected snapshots on the new disk".into()));
+            }
+            recheck(&lease)?;
+            let image = super::data_image(&lease.dir, new.id);
+            stage.persist_noclobber(&image).map_err(|e| e.error)?;
+            created = Some(image);
+            File::open(&lease.dir)?.sync_all()?;
+            Ok(())
+        });
+        if let (Err(_), Some(image)) = (&result, created) {
+            // No inventory names the new image and no guest has written to it.
+            let _ = fs::remove_file(image);
+        }
+        result
     }
 
     /// Grow a powered-off disk to the capacity `next` records. spec.json takes
@@ -1153,6 +1215,7 @@ mod platform {
                     disk: None,
                     forwards: vec![],
                     shares: vec![],
+                    data_disks: vec![],
                 }],
             };
             crate::save(&path, &before, &before).unwrap();

@@ -29,6 +29,9 @@ impl Manager {
             return Err("Shut down the machine before exporting its appliance".into());
         }
         let machine = self.get(id).map_err(|e| e.to_string())?;
+        if !machine.data_disks.is_empty() {
+            return Err("Appliance export holds one disk. A machine with data disks cannot be exported.".into());
+        }
         lease.export_appliance(&machine.config, destination, mode).map_err(|e| e.to_string())
     }
 

@@ -290,6 +290,7 @@ mod tests {
             disk: None,
             forwards: vec![],
             shares: vec![],
+            data_disks: vec![],
         }
     }
 

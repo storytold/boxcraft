@@ -70,7 +70,7 @@ Open the running machine in the desktop and follow the installer. The ISO is rea
 
 ## Take and restore a snapshot
 
-With a BIOS guest powered off, a snapshot records disk contents only. Memory, guest devices, host settings and network preferences stay outside it. A running guest can be snapshotted with its memory, as described below. UEFI snapshots are unavailable because restoring a disk without its corresponding firmware variables could leave an inconsistent guest.
+With a BIOS guest powered off, a snapshot records the system disk's contents only. A machine with [data disks](#add-data-disks) cannot create or restore one. Memory, guest devices, host settings and network preferences stay outside it. A running guest can be snapshotted with its memory, as described below. UEFI snapshots are unavailable because restoring a disk without its corresponding firmware variables could leave an inconsistent guest.
 
 ```sh
 "$cli" snapshot "$id" create "Before upgrade"
@@ -127,7 +127,7 @@ On Linux x86-64 a BIOS disk guest can take a snapshot by itself before each star
 "$cli" clone "$id" "Debian test branch"
 ```
 
-The source must be powered off. BoxCraft measures the required space, converts the current guest-visible sectors to a new standalone image and compares both disks before registering the copy. UEFI clones receive an independent copy of the variable store. The new machine has its own machine and disk IDs. BoxCraft derives a new virtual MAC address from the machine ID and clears host port forwarding rules and shared folders. Snapshot history and running state stay with the original.
+The source must be powered off. BoxCraft measures the required space, converts the current guest-visible sectors to a new standalone image and compares both disks before registering the copy. UEFI clones receive an independent copy of the variable store. The new machine has its own machine and disk IDs. BoxCraft derives a new virtual MAC address from the machine ID and clears host port forwarding rules and shared folders. Snapshot history and running state stay with the original. A machine with [data disks](#add-data-disks) cannot be cloned.
 
 The installed OS still contains the original accounts, host keys and hostname. Review those identities before connecting a clone to a network.
 
@@ -139,11 +139,61 @@ On Linux x86-64, a powered-off disk can get a larger capacity. It never shrinks.
 "$cli" resize "$id" 60
 ```
 
-In the desktop, open **Settings**, choose **Storage**, enter a larger **Disk capacity** and save. The guest sees a larger disk at its next boot. Its partitions and filesystems keep their size until you extend them inside the guest.
+In the desktop, open **Settings**, choose **Storage**, enter a larger **Disk capacity** and save. This grows the system disk. [Data disks](#add-data-disks) keep their size. The guest sees a larger disk at its next boot. Its partitions and filesystems keep their size until you extend them inside the guest.
 
 Delete the disk's snapshots first, or clone the machine and grow the clone. BoxCraft refuses to resize a disk that has snapshots, because restoring an older one would bring back the smaller capacity. Like a snapshot edit, the resize changes and checks a private copy of the image and then replaces the original, so it needs the same free space.
 
 BoxCraft records the new capacity in `spec.json`, replaces the image and then updates the inventory. If it stops in between, the machine refuses to start or change and names the interrupted capacity. Run the same resize again to finish. No guest data is lost in either state.
+
+## Add data disks
+
+On Linux x86-64, a powered-off machine with a system disk can get extra empty disks. A 64-bit machine takes up to 3 and a 32-bit machine 1, because they use the drive slots the system disk and the optical drives leave free. They appear in the guest as further IDE or SATA disks after the system disk, in the order shown.
+
+```sh
+"$cli" data-disk "$id" --add 20
+"$cli" data-disk "$id"
+```
+
+In the desktop, open **Settings**, choose **Storage**, enter a size under **Data disks** and choose **Add data disk**. The disk is created at once. Other unsaved settings stay open. The guest sees a blank disk at its next start and partitions and formats it itself.
+
+BoxCraft creates the image as `data-<disk-id>.qcow2` in the machine's folder with the same checks as the system disk. It is staged and inspected before it gets its name, and every start, edit and offline operation checks each data disk again. A missing or changed data disk blocks the machine until the file is back, so a guest never boots with a disk silently left out.
+
+To remove one, use the disk ID from the list. **This deletes the disk file and everything on it for good.** It does not go to Trash.
+
+```sh
+"$cli" data-disk "$id" --remove DISK_ID --confirm
+```
+
+In Settings, choose **Remove…** beside the disk and confirm with **Delete disk**. If the file cannot be deleted after the disk was detached, BoxCraft reports where it was kept.
+
+What the other disk operations do with data disks:
+
+| Operation | Machine with data disks |
+| --- | --- |
+| Snapshot create and restore | Refused, powered off or running. A snapshot holds the system disk only, and restoring one would leave the data disks out of step. Listing, renaming and deleting existing snapshots still works. |
+| Automatic snapshots | Cannot be turned on. If they were already on, each start skips the snapshot and says so in the troubleshooting log. |
+| Clone | Refused. A clone copies one disk. |
+| Resize | Grows the system disk as before. A data disk has a fixed size. Add a larger one and copy the data inside the guest. |
+| `export-disk` | Exports the system disk only, as its help says. |
+| `export-appliance` | Refused. The appliance holds one disk. |
+| Remove and trash disk | Moves the data disks to Trash together with the system disk. |
+| Remove definition only | Leaves all files in place. |
+
+Data disks are not available for UEFI boot order changes, hot-plug, existing or imported images, other bus types, or on Apple and Windows hosts. Those hosts refuse to start or edit the disk of a machine whose library entry has data disks.
+
+## Keep a disc in the optical drive
+
+On Linux x86-64, the ISO you choose for a machine is remembered on this computer until you remove it. In the desktop, **Choose ISO…** on the machine overview or in **Settings → Storage** saves it, and **Clear ISO** or **Remove disc** forgets it. From the CLI:
+
+```sh
+"$cli" optical "$id" --iso /path/to/tools.iso
+"$cli" optical "$id"
+"$cli" optical "$id" --clear
+```
+
+**Start VM**, **Start from disk** and `start` without `--installer` insert the saved disc read-only and still boot the disk. **Boot installer…** and `start --installer` boot their disc once before the disk, as before, and use that disc instead of the saved one for that start. A guided installation clears the saved disc when it finishes.
+
+The path is kept in `lab.json.media.json` beside the inventory, not inside it, so a library copied to another computer carries no host paths. Before each start BoxCraft checks that the saved file still exists and is a regular `.iso` file. If it is not, the start is refused with the path, until you choose another disc or remove it. A running guest can still eject the disc for its session with `device ID eject`.
 
 ## Reach a guest service over NAT
 
@@ -220,6 +270,7 @@ For an inventory called `lab.json`, storage lives under `lab.json.machines/<mach
 | File | Purpose |
 | --- | --- |
 | `disk.qcow2` | Guest sectors and any internal BIOS disk snapshots |
+| `data-<disk-uuid>.qcow2` | An added data disk. It never holds snapshots |
 | `vars.fd` | Writable UEFI variables private to this guest, present for UEFI only |
 | `spec.json` | Machine and disk identity, boot profile, firmware choice and the advisory lock used during setup and offline operations |
 | `clone.pending.json` | Temporary definition for an independent clone awaiting inventory registration |
@@ -341,7 +392,7 @@ This importer was built from the public `.vmx` key names and checked against han
 
 ## Remove a machine
 
-**Remove definition only** leaves all disk files where they were. On Linux x86-64, a stopped machine with a BoxCraft-managed disk also offers **Remove and trash disk…**. Confirm the next step to move its disk, internal snapshots, EFI variables, TPM state and BoxCraft session files together. Attached or downloaded ISOs outside the managed disk directory are never moved.
+**Remove definition only** leaves all disk files where they were. On Linux x86-64, a stopped machine with a BoxCraft-managed disk also offers **Remove and trash disk…**. Confirm the next step to move its disk, data disks, internal snapshots, EFI variables, TPM state and BoxCraft session files together. Attached or downloaded ISOs outside the managed disk directory are never moved.
 
 BoxCraft keeps the complete disk directory as a private sibling ending in `.trash`. This is not the operating system's Trash: the files remain recoverable and the move does not immediately free space. Inspect the reported path before manually discarding the folder. If moving the disk fails after the definition is removed, BoxCraft reports where the files were kept.
 
@@ -350,7 +401,7 @@ The CLI uses the same checks: `boxcraft-cli remove ID` removes the definition on
 
 ## Export a powered-off appliance
 
-On Linux x86-64, `boxcraft-cli export-appliance MACHINE_ID ./machine.ova` produces one descriptor-first [OVF 1.x appliance](https://www.dmtf.org/sites/default/files/standards/documents/DSP0243_1.1.0.pdf) with a stream-optimized VMDK. Use a stopped x86 or x86-64 BIOS VM with one BoxCraft-managed disk. The exporter checks every visible disk sector, retains the machine name, guest label, architecture hint, CPU and memory, and will not overwrite an existing file.
+On Linux x86-64, `boxcraft-cli export-appliance MACHINE_ID ./machine.ova` produces one descriptor-first [OVF 1.x appliance](https://www.dmtf.org/sites/default/files/standards/documents/DSP0243_1.1.0.pdf) with a stream-optimized VMDK. Use a stopped x86 or x86-64 BIOS VM with one BoxCraft-managed disk. A machine with data disks is refused. The exporter checks every visible disk sector, retains the machine name, guest label, architecture hint, CPU and memory, and will not overwrite an existing file.
 
 For separate files, run `boxcraft-cli export-appliance MACHINE_ID ./machine-files --loose-ovf`. The destination must be a new directory; BoxCraft publishes it only after both private files, `appliance.ovf` and `disk.vmdk`, are complete. Keep them together and use `./machine-files/appliance.ovf` as the import path.
 

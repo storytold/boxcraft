@@ -139,6 +139,27 @@ enum Command {
     },
     /// Grow a powered-off managed disk to a larger capacity (Linux x86-64). Never shrinks. Delete its snapshots first.
     Resize { id: MachineId, gib: u32 },
+    /// List a machine's data disks. Add an empty one of a size in GiB, or delete one for good,
+    /// while the machine is powered off (Linux x86-64). Snapshots and clones do not cover data disks.
+    DataDisk {
+        id: MachineId,
+        #[arg(long, value_name = "GIB")]
+        add: Option<u32>,
+        /// Detach this data disk and delete its file. Requires --confirm.
+        #[arg(long, value_name = "DISK_ID", conflicts_with = "add")]
+        remove: Option<MachineId>,
+        #[arg(long, requires = "remove")]
+        confirm: bool,
+    },
+    /// Show the ISO kept in a machine's optical drive on this computer, save one or clear it (Linux x86-64).
+    /// A start from disk inserts it and still boots the disk. The path is not stored in the library.
+    Optical {
+        id: MachineId,
+        #[arg(long)]
+        iso: Option<PathBuf>,
+        #[arg(long, conflicts_with = "iso")]
+        clear: bool,
+    },
     /// Start in the background, or on Windows wait in VMConnect. Optionally boot a manual installer once with the writable disk attached.
     Start {
         id: MachineId,
@@ -448,6 +469,27 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!({"disk":disk,"directory":manager.disk_dir(id)?})
         }
         Command::Resize { id, gib } => json!({"id":id,"disk":open()?.resize_disk(id, gib)?}),
+        Command::DataDisk { id, add, remove, confirm } => {
+            let mut manager = open()?;
+            match (add, remove) {
+                (Some(gib), _) => {
+                    manager.add_data_disk(id, gib)?;
+                }
+                (None, Some(disk)) if confirm => manager.remove_data_disk(id, disk)?,
+                (None, Some(_)) => {
+                    return Err("This deletes the disk and its contents. Add --confirm to continue.".into());
+                }
+                (None, None) => {}
+            }
+            json!({"id":id,"data_disks":manager.get(id)?.data_disks})
+        }
+        Command::Optical { id, iso, clear } => {
+            let manager = open()?;
+            if clear || iso.is_some() {
+                manager.set_optical(id, iso.as_deref())?;
+            }
+            json!({"id":id,"optical":manager.optical(id)?})
+        }
         Command::Start { id, installer, usb, gpu } => {
             let manager = open()?;
             let session =

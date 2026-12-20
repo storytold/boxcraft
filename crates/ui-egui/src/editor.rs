@@ -1,7 +1,7 @@
 use super::{action, caption, heading};
 use boxcraft_engine::{
-    Architecture, Clipboard, CpuModel, Definition, DisplayAdapter, Firmware, MachineId, Network, Processor, SetupPlan,
-    Status, compatibility,
+    Architecture, Clipboard, CpuModel, DataDisk, Definition, DisplayAdapter, Firmware, MachineId, Network, Processor,
+    SetupPlan, Status, compatibility,
 };
 use craft_theme::Variant;
 use craft_ui::buttons::Button;
@@ -52,6 +52,11 @@ pub struct Editor {
     pub fixed_disk: bool,
     /// Folder and host bytes of the attached disk, read when Settings opens.
     pub disk_usage: Option<(PathBuf, u64)>,
+    /// Data disks as the library holds them. Adding and removing one is its own operation, not part of Save.
+    pub data_disks: Vec<DataDisk>,
+    pub data_disk_limit: usize,
+    new_data_disk: String,
+    confirm_data_disk: Option<MachineId>,
     hint: String,
     expanded: bool,
     settings_page: SettingsPage,
@@ -79,6 +84,8 @@ pub struct Editor {
 pub enum Event {
     ChooseIso,
     RevealDisk,
+    AddDataDisk(u32),
+    RemoveDataDisk(MachineId),
     Catalog,
     Save(Option<AfterSave>),
     Cancel,
@@ -105,6 +112,10 @@ impl Editor {
             iso_boot_modes: None,
             fixed_disk: false,
             disk_usage: None,
+            data_disks: Vec::new(),
+            data_disk_limit: 0,
+            new_data_disk: String::new(),
+            confirm_data_disk: None,
             hint: String::new(),
             expanded: true,
             settings_page: SettingsPage::default(),
@@ -436,7 +447,44 @@ impl Editor {
         }
     }
 
-    /// One row per device, like a storage tree with a single disk and a single optical drive.
+    /// Data disks of a Linux disk guest. Each action runs at once on the powered-off machine.
+    fn data_disk_rows(&mut self, ui: &mut Ui, event: &mut Option<Event>) {
+        ui.add_space(14.);
+        super::section(ui, "Data disks");
+        for (index, disk) in self.data_disks.iter().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                field_label(ui, "Data disk");
+                Text::new(format!("{}   ·   {} GiB", index + 1, disk.gib)).show(ui);
+                if self.confirm_data_disk == Some(disk.id) {
+                    Text::new("Delete this disk and everything on it?").show(ui);
+                    if action(ui, "Delete disk", "trash", Variant::PRIMARY) {
+                        *event = Some(Event::RemoveDataDisk(disk.id));
+                        self.confirm_data_disk = None;
+                    }
+                    if Button::new("Keep").show(ui).clicked() {
+                        self.confirm_data_disk = None;
+                    }
+                } else if action(ui, "Remove…", "trash", Variant::GHOST) {
+                    self.confirm_data_disk = Some(disk.id);
+                }
+            });
+        }
+        if self.data_disks.len() < self.data_disk_limit {
+            field(ui, "New disk (GiB)", &mut self.new_data_disk, "GiB");
+            let size = self.new_data_disk.trim().parse().ok().filter(|gib| *gib > 0);
+            let add = Button::new("Add data disk").variant(Variant::SECONDARY).enabled(size.is_some()).show(ui);
+            if let (true, Some(gib)) = (add.clicked(), size) {
+                *event = Some(Event::AddDataDisk(gib));
+                self.new_data_disk.clear();
+            }
+        }
+        caption(
+            ui,
+            "An empty disk the guest partitions and formats itself. Adding or removing one happens at once, while the machine is powered off. Removing a disk deletes its file for good. A 64-bit machine takes 3 data disks and a 32-bit machine 1. A machine with data disks cannot create or restore snapshots, be cloned or be exported as an appliance.",
+        );
+    }
+
+    /// One row per device: the system disk, data disks on Linux and a single optical drive.
     fn storage(&mut self, ui: &mut Ui, event: &mut Option<Event>) {
         super::section(ui, "Hard disk");
         self.disk_capacity(ui);
@@ -458,6 +506,9 @@ impl Editor {
                 "This is a planned capacity. This host currently supports live ISOs, not writable virtual disks."
             },
         );
+        if self.fixed_disk && super::PERSISTENT_HOST {
+            self.data_disk_rows(ui, event);
+        }
         ui.add_space(14.);
         super::section(ui, "Optical drive");
         let disc = self.iso.as_ref().and_then(|iso| iso.file_name()).map(|name| name.to_string_lossy().into_owned());
@@ -470,7 +521,14 @@ impl Editor {
                 self.iso = None;
             }
         });
-        caption(ui, "Read-only. The disc applies when you save and stays selected until you close BoxCraft.");
+        caption(
+            ui,
+            if super::PERSISTENT_HOST {
+                "Read-only. The disc applies when you save and is remembered on this computer until you remove it. Start from disk inserts it and boots the disk. Boot installer boots the disc once."
+            } else {
+                "Read-only. The disc applies when you save and stays selected until you close BoxCraft."
+            },
+        );
     }
 
     fn general(&mut self, ui: &mut Ui) {

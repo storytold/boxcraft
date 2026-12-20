@@ -1,6 +1,6 @@
 //! Explicit permanent allocation. Live ISO sessions never call this module.
-use super::{Disk, DiskLease, Error, MachineId, Manager, SnapshotAction, compatibility};
-use boxcraft_io::storage;
+use super::{DataDisk, Disk, DiskLease, Error, MachineId, Manager, SnapshotAction, compatibility};
+use boxcraft_io::{media, storage};
 use std::path::{Path, PathBuf};
 
 /// The definition was removed. Disk bytes are either in the library's Trash
@@ -40,9 +40,76 @@ impl Manager {
         Ok((dir, bytes))
     }
 
+    /// The disc kept in this machine's optical drive on this computer. It is host-local state
+    /// beside the library, never part of the inventory, and is checked again at each start.
+    pub fn optical(&self, id: MachineId) -> Result<Option<PathBuf>, String> {
+        self.get(id).map_err(|e| e.to_string())?;
+        media::optical(&self.path, id).map_err(|e| e.to_string())
+    }
+
+    /// Save a regular .iso file for the next starts from disk, or clear it with `None`.
+    /// A start from disk inserts the disc and still boots the disk.
+    pub fn set_optical(&self, id: MachineId, iso: Option<&Path>) -> Result<(), String> {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err("A saved optical disc requires a Linux x86-64 host".into());
+        }
+        self.get(id).map_err(|e| e.to_string())?;
+        // Another client may have added machines since this one loaded the library.
+        let current = boxcraft_io::load(&self.path).map_err(|e| e.to_string())?;
+        media::set_optical(&self.path, id, iso, |known| current.machines.iter().any(|m| m.id == known))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Create an empty data disk beside the system disk of a powered-off machine.
+    /// The guest partitions and formats it. Snapshots and clones do not cover data disks.
+    pub fn add_data_disk(&mut self, id: MachineId, gib: u32) -> Result<DataDisk, String> {
+        let mut next = self.library.clone();
+        let machine = next.machines.iter_mut().find(|m| m.id == id).ok_or_else(|| Error::Missing(id).to_string())?;
+        if machine.disk.is_none() {
+            return Err("Create this machine's system disk before adding a data disk".into());
+        }
+        let disk = DataDisk { id: MachineId::new_v4(), gib };
+        machine.data_disks.push(disk.clone());
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            if self.machine_state(id)? != "off" {
+                return Err("Shut down the machine before adding a disk".into());
+            }
+            storage::add_data_disk(&self.path, &self.library, &next, id).map_err(|e| e.to_string())?;
+            self.library = next;
+            Ok(disk)
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        Err(format!("Adding a {} GiB data disk requires Linux x86-64", disk.gib))
+    }
+
+    /// Detach one data disk from a powered-off machine and delete its image for good.
+    /// The inventory is committed first, so a failure never leaves a registered disk without its file.
+    pub fn remove_data_disk(&mut self, id: MachineId, disk: MachineId) -> Result<(), String> {
+        let mut next = self.library.clone();
+        let machine = next.machines.iter_mut().find(|m| m.id == id).ok_or_else(|| Error::Missing(id).to_string())?;
+        let before = machine.data_disks.len();
+        machine.data_disks.retain(|d| d.id != disk);
+        if machine.data_disks.len() == before {
+            return Err(format!("This machine has no data disk {disk}"));
+        }
+        if self.machine_state(id)? != "off" {
+            return Err("Shut down the machine before removing a disk".into());
+        }
+        let lease = self.lease(id)?;
+        let image = storage::data_image(&lease.dir, disk);
+        self.commit(next).map_err(|e| e.to_string())?;
+        std::fs::remove_file(&image).map_err(|e| {
+            format!("The disk was detached, but its file could not be deleted ({e}). It is kept at {}", image.display())
+        })
+    }
+
     /// Copy the current disk contents. Snapshots, runtime identity and TPM state stay with the
     /// source: a clone that keeps the TPM setting gets a new, empty TPM at its first start.
     pub fn clone_machine(&mut self, id: MachineId, name: String) -> Result<MachineId, String> {
+        if !self.get(id).map_err(|e| e.to_string())?.data_disks.is_empty() {
+            return Err("Cloning a machine with data disks is not supported. Clone copies the system disk only.".into());
+        }
         let source = self.lease(id)?;
         let mut machine = self.get(id).map_err(|e| e.to_string())?.clone();
         let new_id = MachineId::new_v4();
@@ -148,7 +215,14 @@ impl Manager {
         compatibility(&config)?;
         let disk = Disk { id: MachineId::new_v4(), gib: config.disk_gib, architecture, firmware };
         let mut next = self.library.clone();
-        next.machines.push(Machine { id, config, disk: Some(disk), forwards: Vec::new(), shares: Vec::new() });
+        next.machines.push(Machine {
+            id,
+            config,
+            disk: Some(disk),
+            forwards: Vec::new(),
+            shares: Vec::new(),
+            data_disks: Vec::new(),
+        });
         storage::import_disk(&self.path, &self.library, &next, id, raw).map_err(|err| err.to_string())?;
         self.library = next;
         Ok(id)
@@ -254,6 +328,10 @@ impl Manager {
         if machine.disk.is_none() {
             return Err("No disk is attached".into());
         }
+        // Only the Linux host attaches data disks. Never start or edit such a machine without them.
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) && !machine.data_disks.is_empty() {
+            return Err("This machine has data disks, which require a Linux x86-64 host".into());
+        }
         let lease = storage::lease(&self.path, machine).map_err(|e| e.to_string())?;
         if boxcraft_io::load(&self.path).map_err(|e| e.to_string())? != self.library {
             return Err(boxcraft_io::Error::Conflict.to_string());
@@ -301,6 +379,12 @@ impl Manager {
         if action == SnapshotAction::Create {
             super::autosnap::user_name(name)?;
         }
+        // A snapshot holds the system disk only. Restoring one would leave the data disks out of step.
+        if action != SnapshotAction::Delete && self.get(id).is_ok_and(|m| !m.data_disks.is_empty()) {
+            return Err(
+                "Snapshots do not cover data disks, so this machine cannot create or restore one. Existing snapshots can be listed, renamed and deleted.".into(),
+            );
+        }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if self.is_running(id) {
             return self.live_snapshot(id, name, action);
@@ -315,5 +399,85 @@ impl Manager {
         }
         super::autosnap::user_name(to)?;
         self.lease(id)?.rename_snapshot(from, to).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Definition, Manager};
+
+    #[test]
+    fn a_data_disk_needs_a_system_disk_and_a_saved_disc_stays_beside_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lab.json");
+        let mut manager = Manager::open(Some(path.clone())).unwrap();
+        let id = manager.create(Definition { name: "Lab".into(), ..Default::default() }).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(manager.add_data_disk(id, 1).unwrap_err().contains("system disk"));
+        assert!(manager.remove_data_disk(id, id).unwrap_err().contains("no data disk"));
+        let iso = dir.path().join("tools.iso");
+        std::fs::write(&iso, b"disc").unwrap();
+        assert_eq!(manager.optical(id).unwrap(), None);
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert!(manager.set_optical(id, Some(&dir.path().join("missing.iso"))).is_err());
+            manager.set_optical(id, Some(&iso)).unwrap();
+            // A new client finds the disc again.
+            assert_eq!(Manager::open(Some(path.clone())).unwrap().optical(id).unwrap(), Some(iso));
+            manager.set_optical(id, None).unwrap();
+        } else {
+            assert!(manager.set_optical(id, Some(&iso)).is_err());
+        }
+        assert_eq!(manager.optical(id).unwrap(), None);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "the portable inventory holds no media path");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "requires qemu-img"]
+    fn data_disks_are_staged_leased_attached_refused_by_snapshot_and_clone_and_deleted() {
+        use crate::{ApplianceExport, DiskRemoval, SnapshotAction};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+        let id = manager.create(Definition { name: "Lab".into(), disk_gib: 1, ..Default::default() }).unwrap();
+        manager.allocate_disk(id).unwrap();
+        manager.snapshot(id, "Before", SnapshotAction::Create).unwrap();
+        let first = manager.add_data_disk(id, 1).unwrap();
+        let second = manager.add_data_disk(id, 2).unwrap();
+        let third = manager.add_data_disk(id, 3).unwrap();
+        assert!(manager.add_data_disk(id, 1).unwrap_err().contains("free drive slot"));
+        let lease = manager.lease(id).unwrap();
+        assert_eq!(lease.data.len(), 3);
+        for image in &lease.data {
+            assert_eq!(image.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let (folder, moved) = (lease.dir.clone(), lease.data[1].clone());
+        drop(lease);
+        assert_eq!(folder.read_dir().unwrap().count(), 5, "disk, spec, three data disks and no staging file");
+        let argv = manager.qemu_preview(id).unwrap().join(" ");
+        assert!(argv.contains("bus=ide.1,unit=0,drive=data0") && argv.contains("bus=ide.5,unit=0,drive=data2"));
+        // What does not cover data disks refuses them instead of leaving them behind.
+        for error in [
+            manager.snapshot(id, "After", SnapshotAction::Create).unwrap_err(),
+            manager.snapshot(id, "Before", SnapshotAction::Restore).unwrap_err(),
+            manager.clone_machine(id, "Copy".into()).unwrap_err(),
+            manager.export_appliance(id, &dir.path().join("out.ova"), ApplianceExport::Ova).unwrap_err(),
+        ] {
+            assert!(error.contains("data disks"), "{error}");
+        }
+        manager.snapshot(id, "Before", SnapshotAction::Delete).unwrap();
+        // A missing or resized data disk fails closed for every leased operation, including start.
+        let aside = dir.path().join("aside.qcow2");
+        std::fs::rename(&moved, &aside).unwrap();
+        assert!(manager.lease(id).unwrap_err().contains(&second.id.to_string()));
+        assert!(manager.remove_data_disk(id, first.id).is_err());
+        std::fs::rename(&aside, &moved).unwrap();
+        manager.remove_data_disk(id, first.id).unwrap();
+        assert_eq!(manager.get(id).unwrap().data_disks, [second, third.clone()]);
+        assert!(!boxcraft_io::storage::data_image(&folder, first.id).exists());
+        // The system disk still grows, and Trash takes the remaining data disks with it.
+        manager.resize_disk(id, 2).unwrap();
+        let DiskRemoval::MovedToTrash { path } = manager.remove_with_disk(id).unwrap() else { panic!("kept") };
+        assert!(boxcraft_io::storage::data_image(&path, third.id).is_file());
     }
 }

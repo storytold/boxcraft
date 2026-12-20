@@ -23,6 +23,9 @@ impl Manager {
                 "The disk entry cannot be edited. Attach, recover or remove a disk with its own command.".into()
             );
         }
+        if edited.data_disks != current.data_disks {
+            return Err("Data disks cannot be edited here. Add or remove one with its own command.".into());
+        }
         if edited.shares != current.shares {
             return Err(
                 "Shared folders cannot be edited here. Their own page and command check each host folder.".into()
@@ -38,7 +41,7 @@ impl Manager {
     }
 
     /// Preview of the QEMU arguments for a start from disk with the saved definition.
-    /// Media and devices chosen at start are not part of it, and nothing is launched.
+    /// Media and devices chosen at start and the saved disc are not part of it, and nothing is launched.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn qemu_preview(&self, id: MachineId) -> Result<Vec<String>, String> {
         if self.is_running(id) {
@@ -51,11 +54,13 @@ impl Manager {
             config: &machine.config,
             dir: &lease.dir,
             image: &lease.image,
+            data: &lease.data,
             forwards: &machine.forwards,
             shares: &machine.shares,
             efi: lease.efi.as_ref(),
             devices: &Default::default(),
             optical: None,
+            installer: false,
             setup: None,
         })
     }
@@ -97,6 +102,7 @@ mod tests {
             (change(&|v| v["config"]["cpu_model"] = json!("host")), "unknown field"),
             (change(&|v| v["id"] = json!(other)), "ID"),
             (change(&|v| v["disk"] = disk.clone()), "disk entry"),
+            (change(&|v| v["data_disks"] = json!([{"id": other, "gib": 1}])), "Data disks"),
             (change(&|v| v["shares"] = json!([{"tag": "docs", "path": "/", "read_only": true}])), "Shared folders"),
             (change(&|v| v["config"]["cpus"] = json!(0)), "virtual CPUs"),
             (change(&|v| v["config"]["name"] = json!("other")), "name already exists"),

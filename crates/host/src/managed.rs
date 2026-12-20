@@ -40,11 +40,15 @@ pub struct Boot<'a> {
     pub config: &'a Definition,
     pub dir: &'a Path,
     pub image: &'a Path,
+    /// Data disks, attached after the system disk in the drive slots it and the optical drives leave free.
+    pub data: &'a [PathBuf],
     pub forwards: &'a [Forward],
     pub shares: &'a [Share],
     pub efi: Option<&'a (PathBuf, PathBuf)>,
     pub devices: &'a Passthrough,
     pub optical: Option<&'a Path>,
+    /// Boot the disc once before the disk. Otherwise the disc is only inserted.
+    pub installer: bool,
     pub setup: Option<Setup<'a>>,
 }
 
@@ -549,6 +553,7 @@ pub mod log;
 pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
     let (dir, cfg) = (plan.dir, plan.config);
     let mut known = vec![plan.image];
+    known.extend(plan.data.iter().map(PathBuf::as_path));
     known.extend(plan.optical);
     known.extend(plan.shares.iter().map(|share| Path::new(&share.path)));
     known.extend(plan.efi.iter().flat_map(|(code, vars)| [code.as_path(), vars.as_path()]));
@@ -563,7 +568,11 @@ pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
         cfg.architecture.resolved(),
         cfg.firmware,
         cfg.network,
-        if plan.optical.is_some() { "installer ISO attached" } else { "no ISO" },
+        match plan.optical {
+            Some(_) if plan.installer => "installer ISO attached",
+            Some(_) => "saved ISO inserted",
+            None => "no ISO",
+        },
         match &plan.setup {
             Some(setup) if setup.online => ", guided setup with NAT and no port forwards",
             Some(_) => ", guided setup",
@@ -620,7 +629,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             "-device",
             "virtserialport,chardev=agent,name=org.qemu.guest_agent.0",
             "-boot",
-            if plan.optical.is_some() { "order=c,once=d,menu=on" } else { "order=c,menu=on" },
+            if plan.optical.is_some() && plan.installer { "order=c,once=d,menu=on" } else { "order=c,menu=on" },
         ])
         .arg("-blockdev")
         .arg(
@@ -629,6 +638,22 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             .to_string(),
         )
         .args(["-device", "ide-hd,bus=ide.0,unit=0,drive=system"]);
+    // Q35 has six one-drive ports and the optical drives use ports 2 and 3. A legacy PC has two
+    // two-drive channels, and the optical drives fill the second.
+    let slots: &[(u8, u8)] = if legacy { &[(0, 1)] } else { &[(1, 0), (4, 0), (5, 0)] };
+    if plan.data.len() > slots.len() {
+        return Err("This machine has more data disks than free drive slots".into());
+    }
+    for (index, (image, (bus, unit))) in plan.data.iter().zip(slots).enumerate() {
+        cmd.arg("-blockdev")
+            .arg(
+                json!({"driver":"qcow2","node-name":format!("data{index}"),"backing":null,
+                "file":{"driver":"file","filename":image.to_str().ok_or("Use UTF-8 disk paths")?,"locking":"on"}})
+                .to_string(),
+            )
+            .arg("-device")
+            .arg(format!("ide-hd,bus=ide.{bus},unit={unit},drive=data{index}"));
+    }
     if !legacy {
         cmd.args(["-device", "qemu-xhci,id=pointer", "-device", "usb-tablet,bus=pointer.0"]);
     }
@@ -818,11 +843,13 @@ fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
         config,
         dir,
         image: dir,
+        data: &[],
         forwards: &[],
         shares: &[],
         efi: None,
         devices: &devices,
         optical: None,
+        installer: false,
         setup,
     };
     let setup = Setup { kernel: None, initrd: None, restarts: true, append: "", seed: None, online: false };
@@ -1158,11 +1185,13 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
             config: &config,
             dir: dir.path(),
             image: &image,
+            data: &[],
             forwards: &[],
             shares: &[],
             efi: None,
             devices: &Passthrough::default(),
             optical: Some(&iso),
+            installer: true,
             setup: Some(setup),
         };
         let cmd = command(&plan, &run).unwrap();
@@ -1180,6 +1209,57 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
     assert!(!has(&once, "-kernel") && has(&once, "-no-reboot") && has(&once, "order=c,once=d"));
     let direct = args(Some(&kernel), false);
     assert!(has(&direct, "-kernel") && has(&direct, "-no-reboot") && has(&direct, "file:install.log"));
+}
+
+#[test]
+fn data_disks_fill_the_free_drive_slots_and_a_saved_disc_is_inserted_without_booting_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| {
+        let path = dir.path().join(name);
+        fs::write(&path, b"").unwrap();
+        path
+    };
+    let (image, iso) = (file("disk.qcow2"), file("saved.iso"));
+    let data = [file("data-a.qcow2"), file("data-b.qcow2"), file("data-c.qcow2")];
+    let run: Instance =
+        serde_json::from_value(json!({"id":MachineId::nil(),"token":MachineId::nil(),"guided":false,"optical":true}))
+            .unwrap();
+    let args = |architecture, data: &[PathBuf], installer| {
+        let config = Definition { architecture, ..Default::default() };
+        let plan = Boot {
+            id: run.id,
+            config: &config,
+            dir: dir.path(),
+            image: &image,
+            data,
+            forwards: &[],
+            shares: &[],
+            efi: None,
+            devices: &Passthrough::default(),
+            optical: Some(&iso),
+            installer,
+            setup: None,
+        };
+        command(&plan, &run).map(|cmd| cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>())
+    };
+    let has = |args: &[String], part: &str| args.iter().any(|arg| arg.contains(part));
+    let modern = args(Architecture::X86_64, &data, false).unwrap();
+    for part in [
+        "ide-hd,bus=ide.0,unit=0,drive=system",
+        "ide-hd,bus=ide.1,unit=0,drive=data0",
+        "ide-hd,bus=ide.4,unit=0,drive=data1",
+        "ide-hd,bus=ide.5,unit=0,drive=data2",
+        "data-c.qcow2",
+        "index=2,id=optical2",
+    ] {
+        assert!(has(&modern, part), "{part}");
+    }
+    // A saved disc is inserted but the disk boots. Only an installer start boots the disc once.
+    assert!(has(&modern, "order=c,menu=on") && !has(&modern, "once=d"));
+    assert!(has(&args(Architecture::X86_64, &data, true).unwrap(), "order=c,once=d"));
+    let legacy = args(Architecture::X86, &data[..1], false).unwrap();
+    assert!(has(&legacy, "ide-hd,bus=ide.0,unit=1,drive=data0"));
+    assert!(args(Architecture::X86, &data[..2], false).unwrap_err().contains("free drive slots"));
 }
 
 #[test]
@@ -1214,11 +1294,13 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
             config: &cfg,
             dir: path,
             image: path,
+            data: &[],
             forwards: &forwards,
             shares: &[],
             efi: None,
             devices: &devices,
             optical: None,
+            installer: false,
             setup,
         };
         let cmd = command(&plan, &run).unwrap();

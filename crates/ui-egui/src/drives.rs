@@ -31,6 +31,8 @@ pub(super) enum Request {
     Rename(String, String),
     Power(Control),
     Resize(u32),
+    AddDataDisk(u32),
+    RemoveDataDisk(MachineId),
 }
 
 enum Outcome {
@@ -38,6 +40,7 @@ enum Outcome {
     Allocated,
     Recovered,
     Resized(u32),
+    DataDisks(&'static str),
     Cloned(MachineId),
     Console(LiveSession),
     Snapshots(Vec<String>),
@@ -65,6 +68,8 @@ impl Job {
             Request::Snapshot(..) | Request::Rename(..) => "Updating disk snapshots…",
             Request::Power(_) => "Sending the power request…",
             Request::Resize(_) => "Resizing the virtual disk. Large disks may take a few minutes.",
+            Request::AddDataDisk(_) => "Creating a data disk…",
+            Request::RemoveDataDisk(_) => "Removing the data disk…",
         };
         let phase = Arc::new(Mutex::new(text.to_owned()));
         let cancel = matches!(request, Request::Install { .. }).then(|| Arc::new(AtomicBool::new(false)));
@@ -148,6 +153,12 @@ fn run(
         Request::Connect => manager.reconnect(id).map(Outcome::Console),
         Request::Power(action) => manager.control(id, action).map(|()| Outcome::Power(action)),
         Request::Resize(gib) => manager.resize_disk(id, gib).map(|disk| Outcome::Resized(disk.gib)),
+        Request::AddDataDisk(gib) => manager
+            .add_data_disk(id, gib)
+            .map(|_| Outcome::DataDisks("Data disk added. Partition and format it inside the guest.")),
+        Request::RemoveDataDisk(disk) => {
+            manager.remove_data_disk(id, disk).map(|()| Outcome::DataDisks("Data disk removed and its file deleted."))
+        }
         Request::List => manager.snapshots(id).map(Outcome::Snapshots),
         Request::Snapshot(operation, name) => {
             manager.snapshot(id, &name, operation)?;
@@ -299,6 +310,7 @@ impl Desktop {
                 Ok(Outcome::Resized(gib)) => {
                     format!("Disk resized to {gib} GiB. Extend the partitions and filesystems inside the guest.")
                 }
+                Ok(Outcome::DataDisks(text)) => text.into(),
                 Ok(Outcome::Cloned(copy)) => {
                     if self.manager.get(copy).is_ok() {
                         self.filter.clear();
@@ -327,6 +339,13 @@ impl Desktop {
                 }
                 Err(error) => error,
             };
+            // Settings stays open across a data disk change, with its other unsaved edits.
+            if let (Some(editor), Ok(machine)) = (&mut self.editor, self.manager.get(id))
+                && editor.id == Some(id)
+            {
+                editor.data_disks = machine.data_disks.clone();
+                editor.disk_usage = self.manager.disk_usage(id).ok();
+            }
             if let Err(error) = reload {
                 self.message = format!("{}  Reload failed. {error}", self.message);
             } else if self.manager.get(id).is_err() {

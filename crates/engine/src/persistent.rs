@@ -198,16 +198,27 @@ mod linux {
             let lease = self.lease(id)?;
             let machine = self.get(id).map_err(|e| e.to_string())?;
             let config = &machine.config;
+            // An installer boots its disc once. Otherwise the saved disc is inserted and the disk boots.
+            let installer = optical.is_some();
+            let saved = if installer { None } else { self.optical(id)? };
+            if let Some(disc) = saved.as_ref().filter(|disc| boxcraft_io::media::check_iso(disc).is_err()) {
+                return Err(format!(
+                    "The saved disc {} is missing or is not a regular .iso file. Choose another disc or remove it in Settings, Storage.",
+                    disc.display()
+                ));
+            }
             let result = managed::start(Boot {
                 id,
                 config,
                 dir: &lease.dir,
                 image: &lease.image,
+                data: &lease.data,
                 forwards: &machine.forwards,
                 shares: &machine.shares,
                 efi: lease.efi.as_ref(),
                 devices,
-                optical,
+                optical: optical.or(saved.as_deref()),
+                installer,
                 setup,
             });
             // QEMU has opened all files and acquired its own exclusive image locks.

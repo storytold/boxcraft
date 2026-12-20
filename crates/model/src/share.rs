@@ -133,6 +133,7 @@ mod tests {
             disk: None,
             forwards: vec![],
             shares,
+            data_disks: vec![],
         };
         assert!(machine(vec![docs.clone(), work.clone()]).validate_shares().is_ok());
         let other = |tag: &str, path: &str| Share { tag: tag.into(), path: path.into(), read_only: true };

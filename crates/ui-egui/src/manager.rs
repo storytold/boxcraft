@@ -183,6 +183,8 @@ impl Desktop {
                     editor.fixed_disk = m.disk.is_some();
                     editor.disk_usage = self.manager.disk_usage(id).ok();
                     editor.iso = self.media.get(&id).cloned();
+                    editor.data_disks = m.data_disks.clone();
+                    editor.data_disk_limit = m.data_disk_limit();
                     self.editor = Some(editor);
                 }
             }
@@ -258,8 +260,8 @@ impl Desktop {
                     }
                     Command::Connect => self.begin(id, Request::Connect),
                     Command::Eject => {
-                        self.media.remove(&id);
                         self.message = "ISO selection cleared.".into();
+                        self.set_media(id, None);
                     }
                     _ => unreachable!(),
                 }
@@ -558,6 +560,7 @@ impl Desktop {
     }
     pub(super) fn details(&mut self, ui: &mut Ui, id: MachineId) {
         let Ok(m) = self.manager.get(id) else { return };
+        let data_disks: Vec<_> = m.data_disks.iter().map(|d| format!("{} GiB", d.gib)).collect();
         let cfg = m.config.clone();
         let attached = m.disk.is_some();
         let snapshots = snapshots_supported(m);
@@ -764,7 +767,7 @@ impl Desktop {
                 group(ui, "System", "settings", &system);
                 if attached {
                     let optical = match sample.as_ref() {
-                        Some(s) if s.optical_media => ("Optical drive", "Installer ISO inserted"),
+                        Some(s) if s.optical_media => ("Optical drive", "ISO inserted"),
                         Some(_) => ("Optical drive", "Empty"),
                         None => ("Selected ISO", file.as_str()),
                     };
@@ -774,7 +777,13 @@ impl Desktop {
                         }
                         Err(_) => format!("{} GiB", cfg.disk_gib),
                     };
-                    group(ui, "Storage", "drive", &[("Virtual disk", &disk), optical]);
+                    let data = data_disks.join("   ·   ");
+                    let mut storage = vec![("Virtual disk", disk.as_str())];
+                    if !data_disks.is_empty() {
+                        storage.push(("Data disks", &data));
+                    }
+                    storage.push(optical);
+                    group(ui, "Storage", "drive", &storage);
                     if super::HYPERV_MANAGED_HOST {
                         // Saved forwarding rules are kept, but nothing on this host applies them.
                         group(ui, "Network", "network", &[("Disk boot", cfg.network.label())]);
@@ -943,7 +952,12 @@ impl Desktop {
                 if snapshots && action(ui, "Snapshots", "camera", Variant::SECONDARY) {
                     self.execute(Command::Snapshots);
                 }
-                if DISK_COPY_HOST && attached && action(ui, "Clone…", "cube", Variant::SECONDARY) {
+                // A clone copies one disk, so a machine with data disks has no Clone button.
+                if DISK_COPY_HOST
+                    && attached
+                    && data_disks.is_empty()
+                    && action(ui, "Clone…", "cube", Variant::SECONDARY)
+                {
                     self.execute(Command::Clone);
                 }
             });
