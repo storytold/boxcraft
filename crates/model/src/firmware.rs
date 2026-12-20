@@ -1,4 +1,4 @@
-//! One UEFI firmware lookup for Linux x86-64 guests, shared by live sessions and managed disks.
+//! One UEFI firmware lookup for x86-64 QEMU guests, shared by live sessions and managed disks.
 //!
 //! Order: the user's override, QEMU firmware descriptors (BoxCraft's bundled ones first), then
 //! well-known distribution paths.
@@ -14,8 +14,20 @@ pub const VARS_ENV: &str = "BOXCRAFT_UEFI_VARS";
 
 /// Descriptor directories in QEMU's priority order. A file name in an earlier directory masks
 /// the same name in a later one. The first entry is relative to the user's configuration folder.
-const DESCRIPTORS: [&str; 4] =
-    ["qemu/firmware", "/etc/qemu/firmware", "/usr/share/qemu/firmware", "/run/current-system/sw/share/qemu/firmware"];
+/// A Mac also has Homebrew's (Apple silicon, then Intel) and MacPorts' QEMU, which bring descriptors and edk2.
+const DESCRIPTORS: &[&str] = if cfg!(target_os = "macos") {
+    &[
+        "qemu/firmware",
+        "/etc/qemu/firmware",
+        "/usr/share/qemu/firmware",
+        "/run/current-system/sw/share/qemu/firmware",
+        "/opt/homebrew/share/qemu/firmware",
+        "/usr/local/share/qemu/firmware",
+        "/opt/local/share/qemu/firmware",
+    ]
+} else {
+    &["qemu/firmware", "/etc/qemu/firmware", "/usr/share/qemu/firmware", "/run/current-system/sw/share/qemu/firmware"]
+};
 
 /// Code and variables files that one package ships together, checked when no descriptor fits.
 const KNOWN: [(&str, &str); 10] = [
@@ -256,6 +268,20 @@ mod tests {
         for part in ["/usr/share/qemu/firmware", "/usr/share/OVMF", "/usr/share/edk2/ovmf", CODE_ENV] {
             assert!(message.contains(part), "{message}");
         }
+    }
+
+    #[test]
+    fn homebrew_descriptors_are_read_on_a_mac_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        raw(root, "opt/homebrew/share/qemu/edk2-x86_64-code.fd", 3584);
+        raw(root, "opt/homebrew/share/qemu/edk2-i386-vars.fd", 512);
+        let text = r#"{"interface-types":["uefi"],"mapping":{"device":"flash",
+            "executable":{"filename":"/opt/homebrew/share/qemu/edk2-x86_64-code.fd","format":"raw"},
+            "nvram-template":{"filename":"/opt/homebrew/share/qemu/edk2-i386-vars.fd","format":"raw"}},
+            "targets":[{"architecture":"x86_64","machines":["pc-i440fx-*","pc-q35-*"]}],"features":[]}"#;
+        put(root, "opt/homebrew/share/qemu/firmware/60-edk2-x86_64.json", text.as_bytes());
+        assert_eq!(find(root).len(), usize::from(cfg!(target_os = "macos")));
     }
 
     #[test]

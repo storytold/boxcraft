@@ -27,9 +27,10 @@ pub fn live_compatibility(config: &Definition) -> Result<Firmware, String> {
         return crate::compatibility(config);
     }
     find_qemu()?;
-    match config.firmware {
-        Firmware::Auto | Firmware::Bios => Ok(Firmware::Bios),
-        _ => Err("Software emulation runs BIOS media only. Choose BIOS firmware in Settings.".into()),
+    match (config.architecture.resolved(), config.firmware) {
+        (_, Firmware::Auto | Firmware::Bios) => Ok(Firmware::Bios),
+        (Architecture::X86_64, Firmware::Uefi) => boxcraft_model::firmware::pick().map(|_| Firmware::Uefi),
+        _ => Err("32-bit guests currently need BIOS".into()),
     }
 }
 
@@ -60,7 +61,9 @@ pub(crate) fn prepare(config: &Definition, iso: &Path, qemu: &Path, headless: bo
     let (machine, cpu) = match (config.architecture.resolved(), config.firmware) {
         (Architecture::X86, Firmware::Auto | Firmware::Bios) => ("pc", "qemu32"),
         (Architecture::X86_64, Firmware::Auto | Firmware::Bios) => ("q35", "max"),
-        _ => return Err("Software emulation currently supports only x86 or x86-64 BIOS media".into()),
+        // The firmware files come from the same lookup as KVM guests. Windows has no such lookup yet.
+        (Architecture::X86_64, Firmware::Uefi) if cfg!(qemu_host) => ("q35", "max"),
+        _ => return Err("Software emulation supports x86 BIOS media and x86-64 BIOS or UEFI media".into()),
     };
     if config.cpus > 16 || config.memory_mib > 16 * 1024 {
         return Err("Software emulation supports up to 16 vCPUs and 16 GiB of RAM for live previews".into());
@@ -100,6 +103,14 @@ pub(crate) fn prepare(config: &Definition, iso: &Path, qemu: &Path, headless: bo
     }
 
     let mut cmd = command(&qemu, config, machine, cpu, display, iso);
+    // Read-only code and a temporary overlay over the variables template, as for a KVM live session.
+    #[cfg(qemu_host)]
+    if config.firmware == Firmware::Uefi {
+        let pair = boxcraft_model::firmware::pick()?;
+        for (unit, file, mode) in [(0, &pair.code, "readonly=on"), (1, &pair.vars, "snapshot=on")] {
+            cmd.arg("-drive").arg(crate::pflash(unit, file, mode)?);
+        }
+    }
     if headless && machine == "q35" {
         cmd.args(["-device", "qemu-xhci,id=pointer", "-device", "usb-tablet,bus=pointer.0"]);
     }
@@ -196,7 +207,7 @@ mod tests {
         let missing = Path::new("missing");
         let mut config = Definition { name: "Test".into(), architecture: Architecture::Aarch64, ..Default::default() };
         assert!(matches!(boot_emulated(&config, missing, missing), Err(error) if error.contains("BIOS media")));
-        config.architecture = Architecture::X86_64;
+        config.architecture = Architecture::X86;
         config.firmware = Firmware::Uefi;
         assert!(matches!(boot_emulated(&config, missing, missing), Err(error) if error.contains("BIOS media")));
     }
