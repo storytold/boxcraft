@@ -41,7 +41,7 @@ The [upstream recommendations](https://gnome.pages.gitlab.gnome.org/gnome-boxes-
 | FreeBSD 15.2 and 15.1 | [Release ISO checksums](https://download.freebsd.org/releases/ISO-IMAGES/) for x86-64 or Arm64 |
 | OpenBSD 8.0 | Full installation ISO for [x86-64](https://cdn.openbsd.org/pub/OpenBSD/8.0/amd64/SHA256) or [Arm64](https://cdn.openbsd.org/pub/OpenBSD/8.0/arm64/SHA256); each keeps a distinct local filename |
 
-Entries with only a web page or sign-in route are omitted. Windows 11 is the lone exception: its two rows open Microsoft’s architecture-specific download pages. Use **New → Choose ISO** after saving it.
+Entries with only a web page or sign-in route are omitted. Windows 11 is the lone exception: its two rows open Microsoft’s architecture-specific download pages. Use **New → Choose ISO** after saving it. A Windows image has no pinned digest, so BoxCraft never reports it as verified and offers no guided setup for it. The [rule for accepting one](GUIDED-SETUP.md#windows-built-not-verified-not-offered) is written down but not in the product.
 
 ## Browse the broader osinfo catalog
 

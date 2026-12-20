@@ -100,10 +100,40 @@ A recipe is one file in `crates/io/src/guided/` plus its name in one list. The s
 
 Limits of the current shape, to extend when a recipe needs them:
 
-- Every recipe boots the installer kernel directly on x86-64 BIOS with the ISO as the first optical drive. An installer that must boot its own loader (Windows Setup, UEFI-only media) needs `kernel` made optional in `Recipe` and in `Setup` in `crates/host/src/managed.rs`.
+- Every recipe boots the installer kernel directly on x86-64 BIOS with the ISO as the first optical drive. `Setup` in `crates/host/src/managed.rs` can also boot the disc's own loader (`kernel: None`); `Recipe` cannot ask for that yet, and UEFI-only media is still out.
 - Seed media is an ISO. A floppy needs a drive added in `managed::start`.
-- The guest runs with `-no-reboot`, so an installer that restarts midway stops there.
-- All recipes ask for the same username, hostname and password, checked by `guided::validate`. A product key or edition needs a new field in `Account` and in the review.
+- A directly booted guest runs with `-no-reboot`, so an installer that restarts midway stops there. A disc-booted guest may restart: the disc is tried once and later boots use the disk.
+- All recipes ask for the same username, hostname and password, checked by `guided::validate`. Windows keeps its extra answers in `guided::windows::Answers`; the review has no fields for them.
+
+## Windows: built, not verified, not offered
+
+No Windows install has run with this code. **Guided setup** stays disabled for Windows media, the CLI has no command for it, and Windows is not a recipe. What exists is `crates/io/src/guided/windows.rs`, `Manager::install_windows` and the disc boot above, with unit tests and one opt-in test that is the missing proof.
+
+**What it is built to do.** On Linux x86-64 KVM with BIOS, 2 CPUs, 4096 MiB and a new 64 GiB disk, boot the installer disc's own loader with a second read-only disc holding `autounattend.xml`. The [answer file](https://learn.microsoft.com/en-us/windows-hardware/customize/desktop/unattend/) wipes disk 0, makes one NTFS partition and installs there. It sets the computer name, US English and UTC, and creates one local administrator from the name and password entered. That account signs in once automatically; its first command writes `BOXCRAFT_INSTALLED` to COM1 and shuts down. Completion is therefore detected the same way as for Linux, and the line only appears if the new account could sign in.
+
+**What it never answers for the user.**
+
+- Edition: written only when typed, as the image name Setup shows (`Windows 11 Pro`). Otherwise Setup asks in the console. BoxCraft cannot list editions because it does not read the UDF file system on the disc.
+- Product key: written only when typed. No generic or placeholder key is ever embedded. Media that insists on a key stops at Setup's own page.
+- Licence terms: accepted in the file only when the user accepted them. Otherwise Setup shows them.
+
+**What it does that the user must be told in the review.** BoxCraft has no vTPM or Secure Boot, so the file sets the Setup `LabConfig` values that skip those two Windows 11 checks. Windows Setup accepts no password hash, so the answer disc holds the password itself. It lives in a private `/dev/shm` directory that is removed once QEMU has opened it.
+
+**Media rule.** Microsoft's download links expire and differ by edition and language, so a Windows image cannot be pinned the way catalog images are, and BoxCraft never calls one verified. `windows::prepare` reads the volume label and boot catalog and refuses anything that is not stock 64-bit `EN-US` media with a BIOS boot entry, because the answer file fits nothing else. That is evidence of fit, not of authenticity. It then refuses unless the caller passes the user's explicit confirmation of an unverified file. The review must show the file's SHA-256 beside a link to the value Microsoft publishes and take that confirmation as its own checkbox. A label or filename never selects this path on its own, and it never matches a pinned recipe.
+
+**Why BIOS.** Microsoft's disc loader for UEFI waits for a key press before starting Setup, which would need keystrokes sent blind. On BIOS with a blank disk the disc starts without one. This is the known behavior of stock discs, not something observed here.
+
+**Observed.** With an Alpine ISO relabelled as a stand-in, the engine path started a KVM guest that booted the disc's loader with the answer disc as the second optical drive, kept running across a reset, and left no staging directory in `/dev/shm`. Nothing about Windows itself was observed: whether Setup finds the file on a second optical drive here, whether retail media asks for a key regardless, whether first-run setup completes offline, or whether the COM1 line arrives.
+
+**To finish.** Get stock Windows 11 x64 English (United States) media from Microsoft, then run:
+
+```sh
+BOXCRAFT_WINDOWS_ISO=/path/to/Win11_English_x64.iso BOXCRAFT_WINDOWS_ACCEPT_LICENSE=yes \
+  BOXCRAFT_WINDOWS_EDITION="Windows 11 Pro" \
+  cargo test -p boxcraft-engine --test it windows_installs -- --ignored --nocapture
+```
+
+Setting `BOXCRAFT_WINDOWS_ACCEPT_LICENSE` is your own acceptance of the Microsoft terms; leave it out to accept in the console instead. `BOXCRAFT_WINDOWS_KEY` is optional. The test needs KVM, xorriso and about 70 GiB in `/var/tmp`, waits up to two hours and passes only if the completion line arrives. Then install once more by hand, start from disk with the ISO detached and sign in. Only after both pass: add the edition, key, licence and unverified-media fields to the review and the CLI, and record the result here and in [the feature matrix](FEATURES.md).
 
 ## Target workflow across guest families
 

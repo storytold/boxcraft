@@ -25,8 +25,9 @@ use std::{
 };
 
 pub struct Setup<'a> {
-    pub kernel: &'a Path,
-    pub initrd: &'a Path,
+    /// None boots the installer disc's own loader and lets Setup restart the guest.
+    pub kernel: Option<&'a Path>,
+    pub initrd: Option<&'a Path>,
     pub append: &'a str,
     pub seed: Option<&'a Path>,
 }
@@ -541,7 +542,7 @@ pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
     known.extend(plan.optical);
     known.extend(plan.shares.iter().map(|share| Path::new(&share.path)));
     known.extend(plan.efi.iter().flat_map(|(code, vars)| [code.as_path(), vars.as_path()]));
-    known.extend(plan.setup.iter().flat_map(|s| [Some(s.kernel), Some(s.initrd), s.seed]).flatten());
+    known.extend(plan.setup.iter().flat_map(|s| [s.kernel, s.initrd, s.seed]).flatten());
     if let Ok(run) = Instance::load(dir, plan.id) {
         log::note_stop(dir, &run);
     }
@@ -646,13 +647,10 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         if let Some(seed) = setup.seed {
             optical(&mut cmd, seed, 3)?;
         }
-        cmd.arg("-kernel").arg(setup.kernel).arg("-initrd").arg(setup.initrd).args([
-            "-append",
-            setup.append,
-            "-serial",
-            "file:install.log",
-            "-no-reboot",
-        ]);
+        cmd.args(["-serial", "file:install.log"]);
+        if let (Some(kernel), Some(initrd)) = (setup.kernel, setup.initrd) {
+            cmd.arg("-kernel").arg(kernel).arg("-initrd").arg(initrd).args(["-append", setup.append, "-no-reboot"]);
+        }
     } else if !plan.devices.is_empty() {
         plan.devices.validate(&crate::devices())?;
         add_devices(&mut cmd, plan.devices)?;
@@ -979,4 +977,46 @@ fn activity_uses_only_the_system_disk_and_excludes_private_paths() {
     let live = probe(&json!([{"node-name":"cdrom","stats":{"rd_bytes":99,"wr_bytes":99}}])).unwrap();
     assert_eq!((live.read_bytes, live.written_bytes), (0, 0));
     assert!(probe(&json!([{"node-name":"system","stats":{"rd_bytes":1}}])).is_err());
+}
+
+#[test]
+fn a_disc_installer_boots_its_own_loader_and_may_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| {
+        let path = dir.path().join(name);
+        fs::write(&path, b"").unwrap();
+        path
+    };
+    let (image, iso, seed, kernel) = (file("disk.qcow2"), file("setup.iso"), file("seed.iso"), file("vmlinuz"));
+    let config = Definition::default();
+    // Parsed like a saved session, so fields added later keep their defaults.
+    let run: Instance =
+        serde_json::from_value(json!({"id":MachineId::nil(),"token":MachineId::nil(),"guided":true,"optical":true}))
+            .unwrap();
+    let args = |kernel: Option<&Path>| {
+        let setup = Setup { kernel, initrd: kernel, append: "quiet ---", seed: Some(&seed) };
+        let plan = Boot {
+            id: run.id,
+            config: &config,
+            dir: dir.path(),
+            image: &image,
+            forwards: &[],
+            shares: &[],
+            efi: None,
+            devices: &Passthrough::default(),
+            optical: Some(&iso),
+            setup: Some(setup),
+        };
+        let cmd = command(&plan, &run).unwrap();
+        cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
+    };
+    let has = |args: &[String], part: &str| args.iter().any(|arg| arg.contains(part));
+    let disc = args(None);
+    assert!(!has(&disc, "-kernel") && !has(&disc, "-initrd") && !has(&disc, "-no-reboot") && !has(&disc, "quiet"));
+    // The installer is tried once, then every restart boots the new disk. Nothing else is attached.
+    for part in ["order=c,once=d", "index=2,id=optical2", "index=3,id=optical3", "file:install.log", "none"] {
+        assert!(has(&disc, part), "{part}");
+    }
+    let direct = args(Some(&kernel));
+    assert!(has(&direct, "-kernel") && has(&direct, "-no-reboot") && has(&direct, "file:install.log"));
 }

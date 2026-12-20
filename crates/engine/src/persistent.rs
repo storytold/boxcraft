@@ -244,12 +244,42 @@ mod linux {
                 return Err("Setup cancelled. The new empty disk was kept.".into());
             }
             let setup = Setup {
-                kernel: &prepared.kernel,
-                initrd: &prepared.initrd,
+                kernel: Some(&prepared.kernel),
+                initrd: Some(&prepared.initrd),
                 append: prepared.append,
                 seed: prepared.seed.as_deref(),
             };
             self.launch(id, Some(&prepared.iso), &Passthrough::default(), Some(setup))
+        }
+        /// Unverified against real Windows media, so neither the desktop nor the CLI calls this.
+        /// Boots the installer disc on BIOS with an answer disc and lets Setup restart the guest.
+        pub fn install_windows(
+            &mut self,
+            id: MachineId,
+            iso: &Path,
+            answers: &guided::windows::Answers,
+        ) -> Result<LiveSession, String> {
+            use guided::windows::{CPUS, DISK_GIB, MEMORY_MIB};
+            let machine = self.get(id).map_err(|e| e.to_string())?;
+            if machine.disk.is_some() {
+                return Err("Guided installation requires a new disk. Existing disks cannot be selected.".into());
+            }
+            let cfg = &machine.config;
+            if cfg.architecture.resolved() != Architecture::X86_64
+                || crate::compatibility(cfg)? != Firmware::Bios
+                || cfg.cpus < CPUS
+                || cfg.memory_mib < MEMORY_MIB
+                || cfg.disk_gib < DISK_GIB
+            {
+                return Err(format!(
+                    "Windows guided setup needs x86-64, BIOS, {CPUS} CPUs, {MEMORY_MIB} MiB memory and a {DISK_GIB} GiB disk or larger."
+                ));
+            }
+            managed::preflight(cfg, true)?;
+            let prepared = guided::windows::prepare(iso, answers)?;
+            self.allocate_disk(id)?;
+            let setup = Setup { kernel: None, initrd: None, append: "", seed: Some(&prepared.seed) };
+            self.launch(id, Some(iso), &Passthrough::default(), Some(setup))
         }
     }
 }
@@ -381,6 +411,14 @@ mod unsupported {
             _: &str,
             _: &str,
             _: &mut dyn FnMut(&str) -> bool,
+        ) -> Result<LiveSession, String> {
+            unavailable()
+        }
+        pub fn install_windows(
+            &mut self,
+            _: MachineId,
+            _: &Path,
+            _: &crate::guided::windows::Answers,
         ) -> Result<LiveSession, String> {
             unavailable()
         }

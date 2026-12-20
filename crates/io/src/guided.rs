@@ -21,6 +21,8 @@ macro_rules! recipes {
 }
 // Register a recipe by adding its file name here. See docs/GUIDED-SETUP.md.
 recipes!(ubuntu, debian);
+// Unverified, so not a recipe and not offered. See docs/GUIDED-SETUP.md.
+pub mod windows;
 
 /// Every answer file writes this line to the first serial port and then powers
 /// the guest off. The host reads it back from the install log.

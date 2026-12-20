@@ -611,3 +611,49 @@ fn resize_grows_a_disk_refuses_snapshots_and_finishes_after_an_interruption() {
     owner.snapshot(id, "After", Create).unwrap();
     io("read -P 0x33 2147483136 512");
 }
+
+/// The whole unattended Windows install. Nobody has run this yet. A pass, followed by a manual
+/// sign-in from disk, is what allows offering Windows in guided setup.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires KVM, xorriso, 70 GiB in /var/tmp and stock en-US x64 Windows media in BOXCRAFT_WINDOWS_ISO"]
+fn windows_installs_unattended_and_the_new_account_signs_in() {
+    use boxcraft_engine::guided::{Account, windows::Answers};
+    let var = |name: &str| std::env::var(name).ok();
+    let iso = std::path::PathBuf::from(var("BOXCRAFT_WINDOWS_ISO").expect("set BOXCRAFT_WINDOWS_ISO"));
+    let (edition, key) = (var("BOXCRAFT_WINDOWS_EDITION"), var("BOXCRAFT_WINDOWS_KEY"));
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap();
+    let mut owner = Manager::open(Some(tmp.path().join("library.json"))).unwrap();
+    let id = owner
+        .create(Definition {
+            name: "Windows".into(),
+            architecture: Architecture::X86_64,
+            firmware: Firmware::Bios,
+            cpus: 2,
+            memory_mib: 4096,
+            disk_gib: 64,
+            ..Default::default()
+        })
+        .unwrap();
+    let answers = Answers {
+        account: Account { user: "tester", hostname: "boxcraft-test", password: "Synthetic test 1!" },
+        edition: edition.as_deref(),
+        product_key: key.as_deref(),
+        // Setting the variable is the tester's own acceptance of the Microsoft licence terms.
+        accept_license: var("BOXCRAFT_WINDOWS_ACCEPT_LICENSE").as_deref() == Some("yes"),
+        unverified_media: true,
+    };
+    drop(owner.install_windows(id, &iso, &answers).unwrap());
+    let started = std::time::Instant::now();
+    while owner.is_running(id) && started.elapsed().as_secs() < 2 * 60 * 60 {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+    }
+    // The marker is written by the first sign-in of the new account, after the last restart.
+    let finished = owner.install_finished(id);
+    if owner.is_running(id) {
+        owner.control(id, boxcraft_engine::Control::PowerOff).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
+    // The temporary library is removed with the test, disk included.
+    assert!(finished, "Setup stopped, or ran for two hours, without reporting completion");
+}
