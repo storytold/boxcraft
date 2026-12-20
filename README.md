@@ -1,38 +1,160 @@
-# BoxCraft
+<p align="center">
+  <img src="assets/boxcraft-icon.png" width="128" height="128" alt="BoxCraft icon: a tortoise">
+</p>
 
-## Oracle can change its plans. Your lab should keep running.
+<h1 align="center">BoxCraft</h1>
 
-**BoxCraft is a Rust alternative to VirtualBox for people who want to keep their VMs on their own machines.**
+<p align="center">
+  <b>Virtual machines; a modern virtual machine manager with a Craft interface, built in Rust.</b>
+</p>
 
-You spent years building a lab. A Windows guest for one stubborn app. A Linux box you can break before lunch. A whole network on a laptop. You shouldn’t need a roadmap from Oracle to know whether you can keep using it.
+<p align="center">
+  A Rust alternative to VirtualBox for people who want to keep their VMs on their own machines:
+  a familiar machine manager, a short path from ISO to desktop and a scriptable engine. It uses the
+  virtualization your computer already has: KVM with QEMU on Linux, Hyper-V on Windows and
+  Apple's Virtualization framework on macOS.
+</p>
 
-In December 2026, [reports raised questions about Oracle’s commitment to VirtualBox](https://www.phoronix.com/news/Oracle-VirtualBox-Apparent-End). [Former VirtualBox developers are exploring a future under a new name](https://github.com/VirtualBox/virtualbox/issues/1053#issuecomment-7803905138). Oracle hasn’t announced an end-of-life date in those reports. We’re building an independent way forward.
+<p align="center">
+  <a href="#status"><img alt="Status: experimental" src="https://img.shields.io/badge/status-experimental-c2571a?style=flat-square"></a>
+  <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-b83a24?style=flat-square&logo=rust&logoColor=white">
+  <a href="#status"><img alt="Hosts: Linux, Windows and macOS, each with its own limits" src="https://img.shields.io/badge/hosts-Linux%20%C2%B7%20Windows%20%C2%B7%20macOS-555555?style=flat-square"></a>
+  <a href="docs/MCP.md"><img alt="MCP server for agents" src="https://img.shields.io/badge/agents-MCP%20server-555555?style=flat-square"></a>
+  <a href="#license-and-credits"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-555555?style=flat-square"></a>
+  <br>
+  <a href="https://github.com/storytold/boxcraft/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/storytold/boxcraft/ci.yml?branch=main&style=flat-square&label=CI"></a>
+  <a href="https://sonarcloud.io/project/overview?id=storytold_boxcraft"><img alt="Scanned by SonarCloud" src="https://img.shields.io/badge/Scanned_by-SonarCloud-4b9fd5?style=flat-square&logo=sonarqubecloud&logoColor=white"></a>
+  <a href="https://coderabbit.ai"><img alt="Reviewed by CodeRabbit" src="https://img.shields.io/coderabbit/prs/github/storytold/boxcraft?style=flat-square&label=Reviewed%20by%20CodeRabbit&logo=coderabbit"></a>
+</p>
 
-Our goal is a familiar machine manager, a short path from ISO to desktop and the freedom to move a lab between hosts. BoxCraft pairs native virtualization with a Craft interface and a scriptable Rust engine. No BoxCraft account. No cloud service between you and the Start button.
+<p align="center">
+  <a href="https://discord.gg/artcraft"><img alt="Join the ArtCraft community on Discord" src="https://img.shields.io/badge/Join%20us%20on%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" height="40"></a>
+</p>
 
-**Build a new lab today.** Install Ubuntu Server unattended, boot another OS from an ISO, or take a snapshot before an experiment. BoxCraft can inspect a VirtualBox appliance export. Keep existing machines where they are for now. Migration of installed systems is still ahead.
+<p align="center">
+  <a href="#quick-start"><b>Try BoxCraft</b></a> ·
+  <a href="#why-boxcraft">Why BoxCraft</a> ·
+  <a href="#what-works-today">What works today</a> ·
+  <a href="#cli-mcp-and-remote-providers">CLI and MCP</a> ·
+  <a href="#status">Status</a> ·
+  <a href="#documentation">Documentation</a> ·
+  <a href="#license-and-credits">License</a>
+</p>
 
-![Debian 13 installer boot menu running in BoxCraft with guest input captured and the Ctrl+Alt release hint visible](docs/guest-debian.png)
+<p align="center">
+  <img alt="Debian 13 installer boot menu running in BoxCraft with guest input captured and the Ctrl+Alt release hint visible" src="docs/guest-debian.png" width="900">
+  <br><sub>The Debian 13 installer in BoxCraft's own console on Linux. Click inside the guest to type. Press Ctrl+Alt to get back out.</sub>
+</p>
 
-## From an ISO to a working machine
+> [!NOTE]
+> **BoxCraft is an experiment.** There are no releases or installers yet, so you
+> [build it from source](#quick-start). Linux x86-64 does the most. Windows and macOS do less: see
+> [Status](#status). Use trusted media, and do not rely on BoxCraft to contain a hostile guest:
+> read the [security notes](SECURITY.md) first.
 
-Choose **Download ISO** to browse [verified installers and vendor links](docs/CATALOG.md), including the operating systems recommended by GNOME Boxes. BoxCraft checks the download against a pinned SHA-256 digest. Already have an installer? Choose **New → Choose ISO**. Review the suggested OS, architecture and resources, or open **Customize hardware**. Then choose how you want to start.
+## Why BoxCraft
 
-- **Install OS → Guided setup** creates a new disk and installs the verified Ubuntu Server 24.04.5, 26.04.1 or 26.10 amd64, Ubuntu Desktop 24.04.5.1, 26.04.1 or 26.10 amd64, Debian 13.8 amd64 netinst, openSUSE Leap 16.1 or 16.0 offline installer, Fedora Server 45 DVD, Rocky Linux 10.3 minimal, AlmaLinux 10.3 minimal or FreeBSD 15.2 or 15.1 amd64 disc1 image offline. Arch Linux 2026.12.01 has no offline installer, so its recipe asks first and then downloads packages during setup. Enter a username, hostname and password. When setup powers off, choose **Start from disk** and sign in.
-- **Install OS → Manual install** boots the installer with a writable disk. The guest installer controls partitioning. Choose this for other media, including older systems.
-- **Create machine → Start live ISO** tries the ISO with no disk or network. Powering off discards the session.
+**Oracle can change its plans. Your lab should keep running.** You spent years building a lab. A
+Windows guest for one stubborn app. A Linux box you can break before lunch. A whole network on a
+laptop. You shouldn't need a roadmap from Oracle to know whether you can keep using it.
 
-![An installed Ubuntu Server guest showing the persistent file after a restart, with the Console menu and host shortcuts visible](docs/guest-ubuntu.png)
+In December 2026, [reports raised questions about Oracle's commitment to VirtualBox](https://www.phoronix.com/news/Oracle-VirtualBox-Apparent-End).
+[Former VirtualBox developers are exploring a future under a new name](https://github.com/VirtualBox/virtualbox/issues/1053#issuecomment-7803905138).
+Oracle hasn't announced an end-of-life date in those reports. We're building an independent way
+forward: a familiar machine manager, a short path from ISO to desktop and the freedom to move a
+lab between hosts.
 
-See [guided setup](docs/GUIDED-SETUP.md) for requirements and [storage and networking](docs/STORAGE.md) for manual installs, snapshots, full clones and local port forwarding.
+- **Familiar.** A library on the left, hardware settings grouped by kind, and the guest console
+  with its controls in the same window. BoxCraft is an independent clean-room project that works
+  from public behavior and published formats; the rules are in [AGENTS.md](AGENTS.md).
+- **Native virtualization.** BoxCraft drives the hypervisor your computer already has and reports
+  the backend's actual state instead of guessing from the operating system. It does not bundle
+  QEMU, system firmware, guest tools or OS installers.
+- **Yours.** No BoxCraft account. No cloud service between you and the Start button. The installer
+  catalog contacts the network only when you ask it to.
+- **Careful with your data.** Inspecting an ISO or an appliance never launches, mounts, extracts
+  or installs anything. An existing disk folder is never replaced, an import leaves its source
+  unchanged, and Reset and Power off ask first.
+- **One engine, three clients.** The desktop, the CLI and the [MCP server](docs/MCP.md) call the
+  same Rust engine, so a lab you build by hand can be scripted, and the CLI prints JSON.
+- **Layered Rust workspace.** UI dependencies stay out of the model, host, I/O, engine and CLI,
+  enforced by `cargo xtask layers`. Every package forbids unsafe code. See the
+  [architecture](docs/ARCHITECTURE.md).
 
-![BoxCraft manager showing the selected machine, hardware summary and a live preview of the Debian installer](docs/manager.png)
+## What works today
 
-**Click inside the guest to type. Press Ctrl+Alt to get back out.** The toolbar stays within reach. Pause and resume, send Ctrl+Alt+Del, save a full-resolution PNG or request a shutdown. Reset and power-off ask for confirmation. Open **Keys** to send shortcuts the host would intercept. Choose **View** to fit the window, pan at actual size or, on Linux, ask the guest to resize its display to the window. With input released, F11 toggles full screen.
+**Build a new lab today.** Install Ubuntu Server unattended, boot another OS from an ISO, or take a
+snapshot before an experiment. What follows is checked on Linux x86-64 unless it names another
+host; the [Status](#status) table says what Windows and macOS can do.
 
-**Manager** leaves your guest running and shows a live preview. Choose **Show console** to return. With a disk guest you can also choose **Keep running** when closing the app, then **Reconnect** after reopening it, or pause, shut down or power off the background guest from the manager. See the [console guide](docs/CONSOLE.md).
+- **From an ISO to a working machine.** Choose **Download ISO** to browse
+  [verified installers and vendor links](docs/CATALOG.md), including the operating systems
+  recommended by GNOME Boxes. BoxCraft checks the download against a pinned SHA-256 digest. Already
+  have an installer? Choose **New → Choose ISO**. Review the suggested OS, architecture and
+  resources, or open **Customize hardware**. Then choose how you want to start:
+  - **Install OS → Guided setup** creates a new disk and installs the verified Ubuntu Server
+    24.04.5, 26.04.1 or 26.10 amd64, Ubuntu Desktop 24.04.5.1, 26.04.1 or 26.10 amd64, Debian 13.8
+    amd64 netinst, Alpine Linux 3.25.1 Extended, openSUSE Leap 16.1 or 16.0 offline installer,
+    Fedora Server 45 DVD, Rocky Linux 10.3 minimal, AlmaLinux 10.3 minimal or FreeBSD 15.2 or 15.1
+    amd64 disc1 image offline. Arch Linux 2026.12.01 has no offline installer, so its recipe asks
+    first and then downloads packages during setup. Enter a username, hostname and password. When
+    setup powers off, choose **Start from disk** and sign in. Guided setup needs a Linux x86-64
+    host. See [guided setup](docs/GUIDED-SETUP.md).
+  - **Install OS → Manual install** boots the installer with a writable disk. The guest installer
+    controls partitioning. Choose this for other media, including older systems.
+  - **Create machine → Start live ISO** tries the ISO with no disk or network. Powering off
+    discards the session.
+- **A console you can get out of.** Click inside the guest to type. Press Ctrl+Alt to get back
+  out. The toolbar stays within reach. Pause and resume, send Ctrl+Alt+Del, save a full-resolution
+  PNG or request a shutdown. Reset and power-off ask for confirmation. Open **Keys** to send
+  shortcuts the host would intercept. Choose **View** to fit the window, pan at actual size or, on
+  Linux, ask the guest to resize its display to the window. With input released, F11 toggles full
+  screen. See the [console guide](docs/CONSOLE.md).
+- **Guests that keep running.** **Manager** leaves your guest running and shows a live preview.
+  Choose **Show console** to return. On Linux, with a disk guest you can also choose **Keep
+  running** when closing the app, then **Reconnect** after reopening it, or pause, shut down or
+  power off the background guest from the manager.
+- **Managed disks** keep changes between boots. On Linux x86-64, BoxCraft uses sparse QCOW2,
+  supports BIOS snapshots, with memory when the guest is running, and full clones, can grow a disk
+  and add data disks, and can take an opt-in automatic snapshot before each start. On Windows a
+  machine has one VHDX, and snapshots and clones are full copies of a powered-off disk. On Apple
+  silicon a machine has a private sparse disk, without snapshots or clones. See
+  [storage and networking](docs/STORAGE.md).
+- **Networking.** A machine starts disconnected. On Linux a disk guest can use NAT with TCP and
+  UDP port forwards on the host's loopback address, Host-only, or an Internal segment shared with
+  the library's other Internal guests. On Windows NAT uses Hyper-V's Default Switch, without port
+  forwarding. On Apple silicon NAT is optional. Bridged networking does not start on any host.
+- **Guest integration, off until you turn it on.** On Linux a disk guest can mount host folders
+  with a printed command, exchange clipboard text in the directions you allow, receive a file
+  dropped on its console, play sound through the host, write its serial port to a log or a private
+  socket, and have a TPM 2.0 device. Clipboard text needs spice-vdagent in the guest and file
+  transfer needs qemu-guest-agent, which BoxCraft names but does not install.
+- **Bring machines in, take disks out.** Every desktop host can preview OVF and descriptor-first
+  OVA metadata. On Linux x86-64, BoxCraft can also import a trusted appliance with one raw or
+  stream-optimized VMDK disk. From the CLI it can import a standalone VDI, VHD or sparse VMDK, or
+  a cold VirtualBox or VMware machine with one disk beside its settings file, and export a stopped
+  disk as VDI, VHD or VMDK or a powered-off BIOS machine as OVA or OVF. The copy is compared with
+  the source, and the source stays unchanged. Snapshots, linked clones, split and multi-disk
+  machines are refused, and the VMware path has only met hand-written fixtures, so keep existing
+  machines where they are until you have tested the copy. See the
+  [migration coverage](docs/STORAGE.md#virtualbox-migration-coverage).
+- **Shared library** in the Craft desktop and CLI. Create, search, group and edit machines, mark
+  favorites, keep notes, or view and replace a machine's settings as JSON. Inventory is also
+  available over read-only JSON-RPC, and a lab can be automated over [MCP](docs/MCP.md).
+- **Help when something breaks.** Each disk guest keeps a small troubleshooting log, and **Help →
+  Support bundle** or `support-bundle` writes a redacted ZIP that you can preview first. Nothing is
+  sent anywhere.
 
-![FreeDOS 1.4 LiveCD running in BoxCraft on the legacy x86 BIOS profile](docs/guest-freedos.png)
+<table>
+  <tr>
+    <td width="50%" valign="top"><img alt="BoxCraft manager showing the selected machine, hardware summary and a live preview of the Debian installer" src="docs/manager.png"><br><sub>The manager: library, hardware summary and a live preview of the running guest</sub></td>
+    <td width="50%" valign="top"><img alt="BoxCraft proposing editable hardware for a verified Debian installer based on its ISO volume label" src="docs/guided-setup.png"><br><sub>Suggested hardware for a verified installer, before anything is written</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img alt="An installed Ubuntu Server guest showing the persistent file after a restart, with the Console menu and host shortcuts visible" src="docs/guest-ubuntu.png"><br><sub>An Ubuntu Server guest installed by guided setup, after a restart from disk</sub></td>
+    <td width="50%" valign="top"><img alt="FreeDOS 1.4 LiveCD running in BoxCraft on the legacy x86 BIOS profile" src="docs/guest-freedos.png"><br><sub>The FreeDOS 1.4 LiveCD on the legacy x86 BIOS profile</sub></td>
+  </tr>
+</table>
 
 ### What the Screenshot button saves
 
@@ -42,19 +164,15 @@ Only the guest display goes into the PNG. Click either image for the original re
 | --- | --- |
 | [![Language selection in the graphical Debian installer](docs/debian-installer.png)](docs/debian-installer.png) | [![FreeDOS shell after running ver and dir](docs/freedos-shell.png)](docs/freedos-shell.png) |
 
-## What runs today
+## Quick start
 
-- **Linux x86-64** runs KVM guests through QEMU. We installed Ubuntu Server unattended and 32-bit Alpine manually, then signed in again after a cold boot. We also booted Debian 13.8 with BIOS and UEFI and reached the FreeDOS 1.4 shell.
-$1- **Shared library** in the Craft desktop and CLI. Create, search, group and edit machines, inspect OVF and descriptor-first OVA metadata or automate a lab over [MCP](docs/MCP.md). Inventory is also available over read-only JSON-RPC.
-- **Host support** includes persistent Linux x86-64 and Apple silicon guests. Windows Hyper-V live boot and disk guests remain experimental. Linux USB and spare VFIO GPU assignment need physical hardware tests. See [host setup](docs/HOSTS.md).
-
-The [product spec](docs/SPEC.md), [feature matrix](docs/FEATURES.md), [hands-on reference audit](docs/REFERENCE-AUDIT.md) and [roadmap](ROADMAP.md) track the full scope and what remains.
-
-## Try it
-
-Use Rust 1.95 or newer with Cargo, Git and a native linker. The first build fetches the pinned Craft libraries and desktop forks. A graphical session is needed for the desktop. The CLI and normal tests run without a display or hypervisor.
+BoxCraft is built from source. There are no installers or packages yet. Use
+[Rust 1.95 or newer](https://rustup.rs/) with Cargo, [Git](https://git-scm.com/) and a native
+linker. The first build fetches the pinned Craft libraries and desktop forks.
 
 ```sh
+git clone https://github.com/storytold/boxcraft.git
+cd boxcraft
 cargo run --locked
 # Or open guided setup with an installer you already have
 cargo run --locked -- --iso /path/to/installer.iso
@@ -62,9 +180,23 @@ cargo run --locked -- --iso /path/to/installer.iso
 cargo run --locked -- --inspect /path/to/appliance.ova
 ```
 
-For Linux x86-64 boot, make sure your account can access `/dev/kvm` and install `qemu-system-x86_64` with VNC support and SeaBIOS. Install `qemu-img` for disk operations and OVMF for UEFI. Guided setup also needs xorriso, OpenSSL and temporary space for a verified copy of the installer. QEMU never opens a window of its own. The desktop renders every guest in its console over a private socket. A CLI live ISO session runs with no window and can be opened in the desktop console while it runs. Managed VMs run in the background and expose a reconnectable console. The manager itself needs no hypervisor. ISO selection lasts for the current window. Choose media again after reopening a definition. Use trusted media and read [the security notes](SECURITY.md).
+A graphical session is needed for the desktop. The CLI and normal tests run without a display or
+hypervisor, and the manager itself needs no hypervisor. To boot a guest, the host needs:
 
-## Command line
+| Host | To boot a guest |
+| --- | --- |
+| Linux x86-64 | An account that can access `/dev/kvm`, and `qemu-system-x86_64` with VNC support and SeaBIOS. Install `qemu-img` for disk operations and OVMF for UEFI. Guided setup also needs xorriso, OpenSSL and temporary space for a verified copy of the installer. |
+| Windows x64 | Hyper-V turned on, with its management tools, and an account allowed to manage local Hyper-V VMs. BoxCraft never enables the feature or elevates itself. |
+| macOS 13 or newer | Xcode command line tools. Run `scripts/build-apple.sh` after the build to make and sign the virtualization helper. |
+
+On Linux, QEMU never opens a window of its own. The desktop renders every guest in its console
+over a private socket. A CLI live ISO session runs with no window and can be opened in the desktop
+console while it runs. Managed VMs run in the background and expose a reconnectable console. ISO selection
+lasts for the current window, so choose media again after reopening a definition; on Linux x86-64
+a machine can instead [keep a disc in its optical drive](docs/STORAGE.md#keep-a-disc-in-the-optical-drive).
+See [host setup](docs/HOSTS.md) for each host's details and limits.
+
+## CLI, MCP and remote providers
 
 ```sh
 cargo build --locked -p boxcraft-cli
@@ -88,38 +220,70 @@ cli=target/debug/boxcraft-cli
 printf '%s\n' '{"jsonrpc":"2.0","method":"machine.list","id":1}' | "$cli" rpc
 ```
 
-Replace `UUID` with the ID returned by `create`. Use `--library PATH` in either client to work with a separate inventory. Commands emit JSON on stdout. On Linux the live command starts the guest with no window and waits for it to stop. While it waits, open the same library in the desktop and choose **Reconnect**, or use `capture`, `send-key` and `power` with the same UUID. Ctrl+C stops the guest. On Windows and macOS it still opens the provider's console. See [architecture and protocol details](docs/ARCHITECTURE.md).
+Replace `UUID` with the ID returned by `create`. Use `--library PATH` in either client to work
+with a separate inventory. Commands emit JSON on stdout, and `"$cli" --help` lists them all. On
+Linux the live command starts the guest with no window and waits for it to stop. While it waits,
+open the same library in the desktop and choose **Reconnect**, or use `capture`, `send-key` and
+`power` with the same UUID. Ctrl+C stops the guest. On Windows and macOS it still opens the
+provider's console. See [architecture and protocol details](docs/ARCHITECTURE.md), and
+[install manually and boot from disk](docs/STORAGE.md#install-manually-and-boot-from-disk) for a
+whole install, snapshot and support bundle session from the CLI.
 
-For a manual install on Linux, use a new machine and replace the UUID below. The installer can write to the new virtual disk. Open the same library in the desktop to interact with the VM.
+**Connect an MCP client.** Build the CLI above, then configure a local stdio server with the
+absolute path to `boxcraft-cli` and the argument `mcp`. For a dedicated lab use
+`--library /absolute/path/to/lab.json mcp`. The seven default tools let a client inspect host
+capabilities, machines, power and setup status, activity, snapshots and the ISO catalog. Two JSON
+resources expose the library and catalog. Add `--allow-capture` to share guest screens or
+`--allow-write` to allow machine creation, disk allocation, boot, power and snapshot operations.
+Each grant covers the selected library unless you limit the server to one VM with
+`--machine UUID`. To navigate a guest menu, combine `--machine UUID` with `--allow-input` for
+named keys. Only grant these permissions to a client you trust. See the
+[client configuration and tool list](docs/MCP.md).
 
-```sh
-"$cli" disk UUID
-"$cli" start UUID --installer /path/to/installer.iso
-"$cli" status UUID
-"$cli" activity UUID
-"$cli" log UUID
-# Preview a redacted support bundle, then write it. Nothing is sent anywhere.
-"$cli" support-bundle --machine UUID --dry-run
-"$cli" support-bundle --machine UUID bundle.zip
-"$cli" capture UUID installer.png
-# Once installation has finished and the guest has powered off
-"$cli" snapshot UUID create Clean
-"$cli" start UUID
-```
+**Use another computer as a provider.** Build the standalone server with
+`cargo build --locked -p boxcraft-server`. The [SSH provider guide](docs/REMOTE.md) explains
+connecting the CLI to another computer, supported controls, Windows setup and host-key
+verification.
 
-## Use another computer as a provider
+## Status
 
-Build the standalone server with `cargo build --locked -p boxcraft-server`. The
-[SSH provider guide](docs/REMOTE.md) explains connecting the CLI to another
-computer, supported controls, Windows setup and host-key verification.
+BoxCraft is an experiment. Milestone M1, a first installed guest on Linux x86-64, is in progress. Each host has its own provider and its own limits:
 
-## Connect an MCP client
+| Host | Provider and display | Works today | Not there |
+| --- | --- | --- | --- |
+| **Linux x86-64** | KVM through QEMU, drawn in BoxCraft's console | Everything under [What works today](#what-works-today). We installed Ubuntu Server unattended and 32-bit Alpine manually, then signed in again after a cold boot. We also booted Debian 13.8 with BIOS and UEFI and reached the FreeDOS 1.4 shell. | USB and spare VFIO GPU assignment need physical hardware tests. Secure Boot, suspend to disk and UEFI snapshots are pending. |
+| **Windows x64** | Hyper-V, drawn in BoxCraft's own console in the desktop. The CLI shows the guest in VMConnect. | Experimental. Live ISO boot, managed VHDX disks with BIOS or UEFI, snapshots and clones of a powered-off disk, and NAT through the Default Switch. | Guided setup, port forwarding, appliance and disk import and export, device passthrough and background running. The guest runs only while its console is open. No Secure Boot or TPM. |
+| **macOS, Apple silicon** | Apple's Virtualization framework, drawn in BoxCraft's own console in the desktop. The CLI opens a native window. | Arm64 EFI guests from an ISO or a persistent disk, with optional NAT. | Guided setup, snapshots, clones, port forwarding, shared folders and background running. Native architecture only. |
+| **Linux Arm64** | KVM | Host probe only. | Booting a guest. |
 
-Build the CLI above, then configure a local stdio server with the absolute path to `boxcraft-cli` and the argument `mcp`. For a dedicated lab use `--library /absolute/path/to/lab.json mcp`. See the [client configuration and tool list](docs/MCP.md).
+**What's missing everywhere:**
 
-The seven default tools let a client inspect host capabilities, machines, power and setup status, activity, snapshots and the ISO catalog. Two JSON resources expose the library and catalog. Add `--allow-capture` to share guest screens or `--allow-write` to allow machine creation, disk allocation, boot, power and snapshot operations. Each grant covers the selected library unless you limit the server to one VM with `--machine UUID`. To navigate a guest menu, combine `--machine UUID` with `--allow-input` for named keys. Only grant these permissions to a client you trust.
+- a complete Windows 11 installation as a guest, on any host;
+- releases, installers, signed updates and guest tools of BoxCraft's own;
+- suspend to disk, linked clones, snapshot trees and disk encryption;
+- bridged networking, multiple network adapters and a network editor;
+- multiple displays, 3D acceleration and seamless windows.
 
-## Develop and verify
+The [product spec](docs/SPEC.md), [feature matrix](docs/FEATURES.md),
+[hands-on reference audit](docs/REFERENCE-AUDIT.md) and [roadmap](ROADMAP.md) track the full scope
+and what remains.
+
+## Documentation
+
+| Page | What it covers |
+| --- | --- |
+| [Guided setup](docs/GUIDED-SETUP.md) | Creating a machine from an ISO, the unattended recipes and their requirements |
+| [Installer catalog](docs/CATALOG.md) | Pinned downloads, checksums and vendor links |
+| [Console](docs/CONSOLE.md) | Input capture, keys, view modes, devices, clipboard, sound and detaching |
+| [Storage and networking](docs/STORAGE.md) | Disks, snapshots, clones, NAT and port forwarding, shared folders, TPM, import, export and recovery |
+| [Host setup](docs/HOSTS.md) | Linux, Windows and macOS requirements, limits and test notes, USB and GPU passthrough, software emulation |
+| [MCP server](docs/MCP.md) | Client configuration, tools and grants |
+| [SSH provider](docs/REMOTE.md) | Using another computer's library and guests |
+| [Security](SECURITY.md) | What a guest, a share, a log and a support bundle can expose |
+| [Architecture](docs/ARCHITECTURE.md) | Workspace layers, session ownership, inventory and protocols |
+| [Spec](docs/SPEC.md), [feature matrix](docs/FEATURES.md), [reference audit](docs/REFERENCE-AUDIT.md) and [roadmap](ROADMAP.md) | Scope, status of every feature group and milestones |
+
+## Development
 
 ```sh
 cargo fmt --all --check
@@ -129,8 +293,29 @@ cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-For a separate Linux x86-64 hardware smoke test, run `scripts/smoke-live.sh`. It builds an original bootable test CD in a temporary directory with GNU binutils and xorriso, then boots it through BoxCraft using KVM and QEMU with no display server. It requires no downloaded guest image. The test guest writes a banner and powers itself off.
+Hardware tests are opt-in: see the [smoke tests](docs/HOSTS.md#smoke-tests) that boot a test guest
+through KVM and QEMU, and [the test requirements](docs/GUIDED-SETUP.md#repeat-the-full-test) for an
+actual unattended install. The [screenshot guide](docs/SCREENSHOTS.md) explains how to refresh the
+images when the interface changes. The [shared-library map](docs/CRAFT-LIBS.md) distinguishes
+integrated Craft dependencies from proposed protocol, format and codec integrations. Contributor
+rules are in [AGENTS.md](AGENTS.md).
 
-Run `scripts/smoke-disk.sh` for writable disk boot and recovery checks and `scripts/smoke-mcp.py` for a complete MCP session with that test guest. For an actual unattended install, `scripts/smoke-ubuntu.py /path/to/ubuntu-24.04.5-live-server-amd64.iso` checks a new account and a saved file across two boots. See [the test requirements](docs/GUIDED-SETUP.md#repeat-the-full-test). The [screenshot guide](docs/SCREENSHOTS.md) explains how to refresh the images when the interface changes.
+## Downloads
 
-The [shared-library map](docs/CRAFT-LIBS.md) distinguishes integrated Craft dependencies from proposed protocol, format and codec integrations. See [attribution](ATTRIBUTION.md) for the project references. Licensed under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE).
+There are no published releases yet. Until then, [build from source](#quick-start).
+
+## License and credits
+
+BoxCraft is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Copyright (c) 2026 BoxCraft contributors.
+
+Bundled icons, catalog data and other assets keep their own terms; each one is listed with its
+source in [ATTRIBUTION.md](ATTRIBUTION.md), along with the project references.
+
+Oracle VirtualBox and VMware Workstation Pro are independent reference products. BoxCraft is
+independent of Oracle and Broadcom, and bundles no QEMU, system firmware, guest tools or OS
+installers.
+
+<p align="center">
+  <sub>BoxCraft is built with the <a href="https://github.com/storytold/craft-libs">Craft libraries</a>.</sub>
+</p>

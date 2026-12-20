@@ -66,6 +66,23 @@ id=REPLACE_WITH_MACHINE_UUID
 
 Open the running machine in the desktop and follow the installer. The ISO is read-only and gets first boot priority once. The installer can overwrite the writable virtual disk. Only supply installer media again when you intend to boot from it. After the guest shuts down, start the installed system with `"$cli" start "$id"`.
 
+A whole session on Linux, from a new machine to a first snapshot, with the commands that report on it along the way:
+
+```sh
+"$cli" disk UUID
+"$cli" start UUID --installer /path/to/installer.iso
+"$cli" status UUID
+"$cli" activity UUID
+"$cli" log UUID
+# Preview a redacted support bundle, then write it. Nothing is sent anywhere.
+"$cli" support-bundle --machine UUID --dry-run
+"$cli" support-bundle --machine UUID bundle.zip
+"$cli" capture UUID installer.png
+# Once installation has finished and the guest has powered off
+"$cli" snapshot UUID create Clean
+"$cli" start UUID
+```
+
 [Guided installation](GUIDED-SETUP.md) allocates its own new disk. Leave the definition diskless for that workflow. BoxCraft refuses to run the unattended installer against an existing disk.
 
 ## Take and restore a snapshot

@@ -19,6 +19,12 @@ The FreeDOS 1.4 LiveCD uses a fallback RAM-disk driver on QEMU. Its startup scri
 
 Run `boxcraft-cli devices` or choose **USB & GPU** in the selected machine. Physical devices are opt-in for a single boot. The desktop rechecks the selected identifiers at launch. The CLI accepts one `--usb` and one `--gpu` argument with identifiers from that command. USB uses the Linux bus, address, vendor and product. Host input, hub and storage interfaces are excluded. A display adapter must be a spare, non-boot device previously assigned to vfio-pci, see [GPU passthrough preparation](#gpu-passthrough-preparation). No host driver, permissions, binding, group or boot settings are changed. The guest retains its emulated VGA. A passed-through GPU may output on a physical monitor. Hardware assignment and release remain unverified. See [QEMU USB](https://www.qemu.org/docs/master/system/devices/usb.html) and the [Linux VFIO group model](https://www.kernel.org/doc/html/latest/driver-api/vfio.html).
 
+### Smoke tests
+
+For a separate Linux x86-64 hardware smoke test, run `scripts/smoke-live.sh`. It builds an original bootable test CD in a temporary directory with GNU binutils and xorriso, then boots it through BoxCraft using KVM and QEMU with no display server. It requires no downloaded guest image. The test guest writes a banner and powers itself off.
+
+Run `scripts/smoke-disk.sh` for writable disk boot and recovery checks and `scripts/smoke-mcp.py` for a complete MCP session with that test guest. For an actual unattended install, `scripts/smoke-ubuntu.py /path/to/ubuntu-24.04.5-live-server-amd64.iso` checks a new account and a saved file across two boots. See [the test requirements](GUIDED-SETUP.md#repeat-the-full-test).
+
 ### GPU passthrough preparation
 
 GPU passthrough is experimental and has not been run on physical hardware. BoxCraft only reads the host and passes an already prepared card to QEMU for one boot. You prepare the host yourself. BoxCraft never binds or unbinds a driver, loads a module, edits kernel parameters or changes permissions.
