@@ -18,3 +18,7 @@ serde_json.workspace = true
 tempfile.workspace = true
 kvm-ioctls.workspace = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+# Tests on every host use temporary folders; the Linux build also needs it at run time.
+[dev-dependencies]
+tempfile.workspace = true
