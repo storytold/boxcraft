@@ -427,6 +427,7 @@ mod tests {
             forwards: Vec::new(),
             shares: Vec::new(),
             data_disks: Vec::new(),
+            created: None,
         };
         Connected {
             destination: "example-host".parse().unwrap(),

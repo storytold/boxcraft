@@ -22,15 +22,17 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use boxcraft_engine::{Definition, Host, MachineId, Manager, Status, inspect, plan_install};
+use boxcraft_engine::{Definition, Host, Machine, MachineId, Manager, Sort, Status, inspect, plan_install};
 use craft_behavior::IconId;
 use craft_dialogs::{Answer, Dialogs, FileDialog, Wake};
 use craft_theme::variant::Tone;
 use craft_theme::{AppDefaults, AppId, ComponentSet, ModeChoice, Size, ThemeId, ThemePair, TypeRole, Variant};
 use craft_ui::buttons::Button;
-use craft_ui::contract::{Bind, Props as _, Show as _, Sizing};
+use craft_ui::contract::{Bind, PopupKind, Props as _, Show as _, ShowContainer as _, Sizing, Trigger};
 use craft_ui::display::{Badge, Icon, Shade, Text};
+use craft_ui::menu::{Menu, MenuItem};
 use craft_ui::runtime::frame::FrameInput;
+use craft_ui::sections::Section;
 use craft_ui::shell::{SuiteFollow, app::ShellApp};
 use craft_ui::text::TextField;
 use editor::{AfterSave, Editor, Event};
@@ -69,6 +71,10 @@ pub struct Desktop {
     selection: Option<MachineId>,
     editor: Option<Editor>,
     filter: String,
+    /// List order for this window. Not saved.
+    sort: Sort,
+    /// Last start per machine, read from beside the library. Refreshed on reload and after a start.
+    starts: HashMap<MachineId, u64>,
     confirm_remove: bool,
     confirm_disk_trash: Option<MachineId>,
     confirm_power: Option<Control>,
@@ -115,6 +121,7 @@ impl Desktop {
         let mut desktop = Self {
             #[cfg(target_os = "macos")]
             native_menu: Self::install_native_menu(&ctx),
+            starts: manager.last_starts(),
             manager,
             host: Host::probe(),
             remote: Default::default(),
@@ -122,6 +129,7 @@ impl Desktop {
             selection,
             editor: None,
             filter: String::new(),
+            sort: Sort::default(),
             confirm_remove: false,
             confirm_disk_trash: None,
             confirm_power: None,
@@ -180,6 +188,7 @@ impl Desktop {
             return;
         }
         self.host = Host::probe();
+        self.starts = self.manager.last_starts();
         self.next_probe = None;
         let selection = self
             .selection
@@ -195,6 +204,14 @@ impl Desktop {
         ui.horizontal(|ui| {
             Text::new("Machines").role(TypeRole::Title).show(ui);
             Badge::count(self.manager.machines().len() as u32).show(ui);
+            let button = Button::new("Sort").popup(PopupKind::Menu).variant(Variant::GHOST).show(ui);
+            Menu::new("Sort machines").opened_by(&button.response, Trigger::Click).show(ui, |ui, _| {
+                for &order in Sort::ALL {
+                    if MenuItem::new(order.label()).radio_mark(self.sort == order).show(ui).ran {
+                        self.sort = order;
+                    }
+                }
+            });
         });
         ui.add_space(10.);
         ui.allocate_ui(egui::vec2(ui.available_width(), 32.), |ui| {
@@ -207,14 +224,16 @@ impl Desktop {
         let query = self.filter.to_lowercase();
         let mut chosen = None;
         let mut menu_action = None;
-        let mut shown = false;
+        let groups = self.manager.groups();
+        let visible: Vec<_> = self
+            .manager
+            .listing(self.sort, &self.starts)
+            .into_iter()
+            .filter(|m| m.config.name.to_lowercase().contains(&query) || m.config.guest.to_lowercase().contains(&query))
+            .collect();
         ScrollArea::vertical().show(ui, |ui| {
-            for machine in self.manager.machines() {
+            let mut row = |ui: &mut Ui, machine: &Machine| {
                 let cfg = &machine.config;
-                if !cfg.name.to_lowercase().contains(&query) && !cfg.guest.to_lowercase().contains(&query) {
-                    continue;
-                }
-                shown = true;
                 let selected = self.preview.is_none()
                     && self.editor.as_ref().is_none_or(|e| e.id.is_some())
                     && Some(machine.id) == self.selection;
@@ -226,8 +245,9 @@ impl Desktop {
                 }
                 let row = ui
                     .allocate_ui(egui::vec2(ui.available_width(), 44.), |ui| {
-                        craft_ui::list::ListRow::new(cfg.name.clone())
-                            .detail(format!("{}   ·   {status}", cfg.guest))
+                        let row = craft_ui::list::ListRow::new(cfg.name.clone());
+                        let row = if cfg.favorite { row.trailing_icon(IconId::new("star"), "Favorite") } else { row };
+                        row.detail(format!("{}   ·   {status}", cfg.guest))
                             .icon({
                                 let icon = guest_icons::icon(&cfg.guest);
                                 match status {
@@ -249,11 +269,22 @@ impl Desktop {
                 if clicked {
                     chosen = Some(machine.id);
                 }
-                if let Some(action) = self.machine_context_menu(ui, machine.id, &cfg.name, &row.response) {
+                if let Some(action) = self.machine_context_menu(ui, machine, &groups, &row.response) {
                     menu_action = Some(action);
                 }
+            };
+            // The listing keeps each group together: ungrouped machines first, then one heading per group.
+            for members in visible.chunk_by(|a, b| a.config.group == b.config.group) {
+                let group = &members[0].config.group;
+                if group.is_empty() {
+                    members.iter().for_each(|machine| row(ui, machine));
+                } else {
+                    Section::new(group.clone()).id_salt(group.as_str()).show(ui, |ui, _| {
+                        members.iter().for_each(|machine| row(ui, machine));
+                    });
+                }
             }
-            if !shown {
+            if visible.is_empty() {
                 caption(
                     ui,
                     if self.manager.machines().is_empty() {

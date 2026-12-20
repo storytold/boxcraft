@@ -11,13 +11,16 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 pub use appliance::{Appliance, inspect};
-use boxcraft_model::{Invalid, Library};
+use boxcraft_model::{Invalid, Library, MachineId};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use thiserror::Error;
 
 const VERSION: u32 = 2;
 const MAX_LIBRARY: usize = 2 * 1024 * 1024;
+// 1,024 machines need about 50 bytes each.
+const MAX_STARTS: u64 = 256 * 1024;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -127,6 +130,29 @@ fn save_prepared(
     prepare()?;
     craft_atomic::atomic_write(path, &bytes)?;
     Ok(())
+}
+
+fn starts_path(library: &Path) -> PathBuf {
+    let mut name = library.as_os_str().to_owned();
+    name.push(".starts.json");
+    name.into()
+}
+
+/// When each machine last started, in seconds since the Unix epoch. This is host-local state in a sibling
+/// of the inventory, so a boot never rewrites the portable library. A missing or unreadable file is empty.
+pub fn starts(library: &Path) -> HashMap<MachineId, u64> {
+    let mut bytes = Vec::new();
+    let read = File::open(starts_path(library)).and_then(|file| file.take(MAX_STARTS).read_to_end(&mut bytes));
+    read.ok().and_then(|_| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+/// Record one start and drop machines for which `known` is false.
+// shortcut: no lock, so two guests starting in the same instant can lose one timestamp. Take the inventory lock if that ever matters.
+pub fn record_start(library: &Path, id: MachineId, secs: u64, known: impl Fn(MachineId) -> bool) -> Result<(), Error> {
+    let mut all = starts(library);
+    all.insert(id, secs);
+    all.retain(|id, _| known(*id));
+    Ok(craft_atomic::atomic_write(&starts_path(library), &serde_json::to_vec(&all)?)?)
 }
 
 /// A bounded ISO 9660 label hint (ECMA-119 section 8). No mounting, traversal

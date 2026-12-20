@@ -1221,6 +1221,7 @@ mod platform {
                     forwards: vec![],
                     shares: vec![],
                     data_disks: vec![],
+                    created: None,
                 }],
             };
             crate::save(&path, &before, &before).unwrap();

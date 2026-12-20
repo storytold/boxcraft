@@ -81,6 +81,9 @@ pub struct Editor {
     processor: Processor,
     serial: Serial,
     sound: bool,
+    notes: String,
+    group: String,
+    favorite: bool,
 }
 
 pub enum Event {
@@ -141,6 +144,9 @@ impl Editor {
             processor: config.processor,
             serial: config.serial,
             sound: config.sound,
+            notes: config.notes,
+            group: config.group,
+            favorite: config.favorite,
         }
     }
 
@@ -212,6 +218,9 @@ impl Editor {
             },
             serial: self.serial,
             sound: self.sound,
+            notes: self.notes.trim().to_owned(),
+            group: self.group.trim().to_owned(),
+            favorite: self.favorite,
         };
         definition.validate().map_err(|err| err.to_string())?;
         Ok(definition)
@@ -395,6 +404,25 @@ impl Editor {
         match self.settings_page {
             SettingsPage::General => {
                 self.general(ui);
+                field(ui, "Group", &mut self.group, "No group");
+                ui.horizontal(|ui| {
+                    field_label(ui, "Notes");
+                    ui.allocate_ui(egui::vec2(ui.available_width(), 96.), |ui| {
+                        TextField::new("Notes", Bind::bound(&mut self.notes))
+                            .id_salt("Notes")
+                            .placeholder("What this machine is for")
+                            .lines(4)
+                            .wraps()
+                            .limit(2000)
+                            .sizing(Sizing::Fill)
+                            .show(ui);
+                    });
+                });
+                Checkbox::new(Bind::bound(&mut self.favorite)).label("Favorite, listed first in its group").show(ui);
+                caption(
+                    ui,
+                    "Machines with the same group name are listed under one heading. Type a new name to start a group. Group, notes and favorite only organize the list and never touch the disk.",
+                );
                 if super::PERSISTENT_HOST {
                     ui.add_space(14.);
                     super::section(ui, "Clipboard");

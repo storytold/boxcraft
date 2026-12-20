@@ -329,6 +329,7 @@ impl Desktop {
                     "Independent copy created. The original machine is unchanged.".into()
                 }
                 Ok(Outcome::Console(session)) => {
+                    self.starts = self.manager.last_starts();
                     self.session = Some(Running::new(id, name, session));
                     String::new()
                 }

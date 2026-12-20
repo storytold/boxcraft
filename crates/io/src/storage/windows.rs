@@ -386,8 +386,15 @@ mod tests {
             firmware: disk.firmware,
             ..Definition::default()
         };
-        let machine =
-            Machine { id, config: cfg, disk: Some(disk.clone()), forwards: vec![], shares: vec![], data_disks: vec![] };
+        let machine = Machine {
+            id,
+            config: cfg,
+            disk: Some(disk.clone()),
+            forwards: vec![],
+            shares: vec![],
+            data_disks: vec![],
+            created: None,
+        };
         let before = Library::default();
         let after = Library { machines: vec![machine.clone()] };
         let dir = directory(&path, id).unwrap();
@@ -452,6 +459,7 @@ mod tests {
             forwards: vec![],
             shares: vec![],
             data_disks: vec![],
+            created: None,
         };
         let library = Library { machines: vec![machine.clone()] };
         allocate_with(path, &Library::default(), &library, machine.id, |image, _| {
@@ -563,6 +571,7 @@ mod tests {
                 forwards: vec![],
                 shares: vec![],
                 data_disks: vec![],
+                created: None,
             }],
         };
         assert!(allocate_with(&path, &Library::default(), &after, id, fake).unwrap_err().to_string().contains("x86"));

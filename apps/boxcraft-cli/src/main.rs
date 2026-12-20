@@ -2,8 +2,8 @@
 mod rpc;
 
 use boxcraft_engine::{
-    Architecture, Definition, DisplayAdapter, Firmware, Host, MachineId, Manager, Network, Serial, check_vm_creation,
-    inspect, plan_install,
+    Architecture, Definition, DisplayAdapter, Firmware, Host, MachineId, Manager, Network, Serial, Sort,
+    check_vm_creation, inspect, plan_install,
 };
 use boxcraft_engine::{Control, SnapshotAction};
 use boxcraft_provider::{self as remote, Power};
@@ -291,8 +291,13 @@ enum Command {
     },
     /// Download or verify catalog media without booting it.
     Download { id: String, directory: PathBuf },
-    /// List machine definitions.
-    List,
+    /// List machine definitions, ungrouped first and then by group, favorites first in each.
+    /// `created` and `last_started` are seconds since the Unix epoch. `last_started` is local to this computer.
+    List {
+        /// Order inside a group: added, name or started (most recent first).
+        #[arg(long, default_value = "added")]
+        sort: Sort,
+    },
     /// Show the guest packages QEMU features rely on and the install commands for this machine's guest OS.
     GuestTools { id: MachineId },
     /// Save a definition without allocating any disks.
@@ -315,7 +320,7 @@ enum Command {
     /// Print one machine's definition as JSON. Replace its settings from a file, or preview the QEMU arguments.
     Config {
         id: MachineId,
-        /// Validate this JSON file and save it. The ID, disk entry and shared folders must stay as printed.
+        /// Validate this JSON file and save it. The ID, disk entry, creation time and shared folders must stay as printed.
         #[arg(long, conflicts_with = "qemu")]
         set: Option<PathBuf>,
         /// Preview the QEMU arguments for a start from disk (Linux x86-64). Nothing is launched.
@@ -391,6 +396,15 @@ struct Options {
     /// true or false. Give a Linux disk guest a playback-only sound card through PulseAudio or PipeWire. No microphone.
     #[arg(long)]
     sound: Option<bool>,
+    /// Free-text description of up to 2000 characters. Pass an empty string to clear it.
+    #[arg(long)]
+    notes: Option<String>,
+    /// Group heading the machine is listed under. Pass an empty string for none. The disk is not touched.
+    #[arg(long)]
+    group: Option<String>,
+    /// true or false. Favorites are listed first in their group.
+    #[arg(long)]
+    favorite: Option<bool>,
 }
 
 impl Options {
@@ -418,6 +432,9 @@ impl Options {
             },
             auto_snapshots: current.auto_snapshots,
             tpm: self.tpm.unwrap_or(current.tpm),
+            notes: self.notes.unwrap_or(current.notes),
+            group: self.group.unwrap_or(current.group),
+            favorite: self.favorite.unwrap_or(current.favorite),
         }
     }
 }
@@ -696,7 +713,18 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             }
             json!({"live_session": "ended"})
         }
-        Command::List => json!(open()?.machines()),
+        Command::List { sort } => {
+            let manager = open()?;
+            let starts = manager.last_starts();
+            let machines = manager.listing(sort, &starts).into_iter().map(|machine| {
+                let mut entry = json!(machine);
+                if let Some(secs) = starts.get(&machine.id) {
+                    entry["last_started"] = json!(secs);
+                }
+                entry
+            });
+            json!(machines.collect::<Vec<_>>())
+        }
         Command::GuestTools { id } => {
             let manager = open()?;
             let guest = &manager.get(id)?.config.guest;

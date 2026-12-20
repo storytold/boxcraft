@@ -69,6 +69,8 @@ choices!(Firmware, Auto, Auto => "Auto", Bios => "BIOS", Uefi => "UEFI");
 choices!(DisplayAdapter, Auto, Auto => "Automatic", Vga => "Standard VGA", Virtio => "VirtIO");
 choices!(CpuModel, Host, Host => "Host passthrough", Baseline => "Baseline (Nehalem)");
 choices!(Serial, Off, Off => "Off", Log => "Log file", Socket => "Socket");
+// "Added" keeps the order machines were saved in, so an untouched list looks as it always did.
+choices!(Sort, Added, Added => "Date added", Name => "Name", Started => "Last started");
 choices!(Architecture, Native, Native => "Native", X86 => "x86 (32-bit)", X86_64 => "x86-64", Aarch64 => "Arm64");
 
 impl DisplayAdapter {
@@ -196,6 +198,14 @@ pub struct Definition {
     /// A playback-only sound card on a Linux disk boot. The guest never gets a microphone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sound: bool,
+    // Organisation only, never read by a hypervisor. Each is left out while empty, so an untouched library stays byte-identical.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes: String,
+    /// One level, no nesting. Empty means ungrouped.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
 }
 
 fn is_zero(count: &u8) -> bool {
@@ -220,6 +230,9 @@ impl Default for Definition {
             processor: Processor::default(),
             serial: Serial::default(),
             sound: false,
+            notes: String::new(),
+            group: String::new(),
+            favorite: false,
         }
     }
 }
@@ -228,6 +241,8 @@ impl Default for Definition {
 pub enum Invalid {
     #[error("{0} must have 1–80 characters without surrounding spaces or control characters")]
     Label(&'static str),
+    #[error("Notes hold up to 2000 characters of plain text")]
+    Notes,
     #[error("Choose 1–1024 virtual CPUs")]
     Cpus,
     #[error("Choose a socket count that divides the virtual CPUs evenly")]
@@ -266,14 +281,17 @@ impl Definition {
     pub const MAX_AUTO_SNAPSHOTS: u8 = 32;
 
     pub fn validate(&self) -> Result<(), Invalid> {
-        for (label, value) in [("Name", &self.name), ("Guest OS", &self.guest)] {
-            if value.is_empty()
+        for (label, value) in [("Name", &self.name), ("Guest OS", &self.guest), ("Group", &self.group)] {
+            if (value.is_empty() && label != "Group")
                 || value.trim() != value
                 || value.chars().count() > 80
                 || value.chars().any(char::is_control)
             {
                 return Err(Invalid::Label(label));
             }
+        }
+        if self.notes.chars().count() > 2000 || self.notes.chars().any(|c| c.is_control() && c != '\n') {
+            return Err(Invalid::Notes);
         }
         if !(1..=1024).contains(&self.cpus) {
             return Err(Invalid::Cpus);
@@ -325,6 +343,24 @@ pub struct Machine {
     // Left out while empty, so an untouched library still opens in builds that predate data disks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data_disks: Vec<DataDisk>,
+    /// Seconds since the Unix epoch when this definition was saved. Absent on machines older than the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<u64>,
+}
+
+/// A Unix time as `2026-12-20 08:31 UTC`. UTC keeps the model free of host time zone lookups.
+pub fn utc_label(secs: u64) -> String {
+    // Civil date from a day count, after Howard Hinnant's days_from_civil inverse.
+    let days = secs / 86_400;
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02} UTC", secs % 86_400 / 3600, secs % 3600 / 60)
 }
 
 impl Machine {
@@ -518,6 +554,7 @@ mod tests {
             forwards: vec![],
             shares: vec![],
             data_disks: vec![],
+            created: None,
         };
         let check = |machine: &Machine| Library { machines: vec![machine.clone()] }.validate();
         let untouched = serde_json::to_string(&machine).unwrap();
@@ -571,6 +608,47 @@ mod tests {
         assert!(saved.contains("\"sound\":true"), "{saved}");
         assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
         assert!(serde_json::from_str::<Definition>(&untouched.replacen('{', "{\"sound\":\"ac97\",", 1)).is_err());
+    }
+
+    #[test]
+    fn organisation_fields_are_absent_until_set_and_validated() {
+        let mut config = Definition { name: "Lab".into(), ..Default::default() };
+        let untouched = serde_json::to_string(&config).unwrap();
+        for field in ["notes", "group", "favorite"] {
+            assert!(!untouched.contains(field), "{untouched}");
+        }
+        config.notes = "Build host.\nRebuilt weekly.".into();
+        config.group = "Work".into();
+        config.favorite = true;
+        config.validate().unwrap();
+        let saved = serde_json::to_string(&config).unwrap();
+        assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+        for (group, notes) in [(" Work", ""), ("a\tb", ""), ("", "bell\u{7}"), ("", "x".repeat(2001).as_str())] {
+            let bad = Definition { group: group.into(), notes: notes.into(), ..config.clone() };
+            assert!(bad.validate().is_err(), "{group:?} {notes:?}");
+        }
+        assert!(Definition { group: "g".repeat(81), ..config.clone() }.validate().is_err());
+        let machine = |created| Machine {
+            id: MachineId::nil(),
+            config: config.clone(),
+            disk: None,
+            forwards: vec![],
+            shares: vec![],
+            data_disks: vec![],
+            created,
+        };
+        assert!(!serde_json::to_string(&machine(None)).unwrap().contains("created"));
+        let dated = serde_json::to_string(&machine(Some(5))).unwrap();
+        assert_eq!(serde_json::from_str::<Machine>(&dated).unwrap().created, Some(5));
+        assert_eq!("started".parse(), Ok(Sort::Started));
+    }
+
+    #[test]
+    fn unix_seconds_render_as_a_utc_date() {
+        assert_eq!(utc_label(0), "1970-01-01 00:00 UTC");
+        assert_eq!(utc_label(951_782_399), "2000-02-28 23:59 UTC");
+        assert_eq!(utc_label(951_868_800), "2000-03-01 00:00 UTC");
+        assert_eq!(utc_label(1_797_755_460), "2026-12-20 08:31 UTC");
     }
 
     #[test]

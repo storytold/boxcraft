@@ -291,6 +291,7 @@ mod tests {
             forwards: vec![],
             shares: vec![],
             data_disks: vec![],
+            created: None,
         }
     }
 

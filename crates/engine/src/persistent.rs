@@ -246,6 +246,9 @@ mod linux {
             });
             // QEMU has opened all files and acquired its own exclusive image locks.
             drop(lease);
+            if result.is_ok() {
+                self.note_start(id);
+            }
             result
         }
         pub fn install(
@@ -439,6 +442,7 @@ mod unsupported {
                 boxcraft_host::tpm_available()?;
             }
             boxcraft_host::boot_hyperv_disk(id, &machine.config, iso, &lease.image, lock, console)
+                .inspect(|_| self.note_start(id))
         }
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -462,7 +466,7 @@ mod unsupported {
             if machine.config.tpm {
                 boxcraft_host::tpm_available()?;
             }
-            boxcraft_host::boot_apple_disk(&machine.config, iso, &efi, lock, embedded)
+            boxcraft_host::boot_apple_disk(&machine.config, iso, &efi, lock, embedded).inspect(|_| self.note_start(id))
         }
         pub fn install(
             &mut self,

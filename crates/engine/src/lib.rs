@@ -5,6 +5,8 @@ pub use export::{ApplianceExport, DiskExport};
 pub use guest_tools::{GuestTools, PACKAGES as GUEST_PACKAGES, SCOPE as GUEST_TOOLS_SCOPE, guest_tools};
 mod autosnap;
 mod network;
+mod organize;
+pub(crate) use organize::now;
 mod persistent;
 mod raw;
 mod setup;
@@ -31,7 +33,7 @@ pub use boxcraft_io::{Appliance, inspect};
 use boxcraft_model::Library;
 pub use boxcraft_model::{
     Architecture, Clipboard, CpuModel, Definition, DisplayAdapter, Firmware, Machine, MachineId, Network, Processor,
-    Serial,
+    Serial, Sort, utc_label,
 };
 
 #[derive(Debug, Error)]
@@ -83,6 +85,7 @@ impl Manager {
             forwards: Vec::new(),
             shares: Vec::new(),
             data_disks: Vec::new(),
+            created: now(),
         });
         self.commit(next)?;
         Ok(id)
@@ -90,7 +93,10 @@ impl Manager {
 
     pub fn update(&mut self, id: MachineId, config: Definition) -> Result<(), Error> {
         let mut next = self.library.clone();
-        let _lease = self.edit_guard(id)?;
+        // Notes, group and favorite are labels. Changing only those needs no disk lease and works while the guest runs.
+        let labels =
+            |c: &Definition| Definition { notes: String::new(), group: String::new(), favorite: false, ..c.clone() };
+        let _lease = if labels(&self.get(id)?.config) == labels(&config) { None } else { self.edit_guard(id)? };
         let machine = next.machines.iter_mut().find(|m| m.id == id).ok_or(Error::Missing(id))?;
         machine.config = config;
         self.commit(next)

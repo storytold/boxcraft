@@ -7,8 +7,8 @@ impl Manager {
         serde_json::to_string_pretty(self.get(id).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
     }
 
-    /// Replace the settings and forwarding rules of a stopped machine. The ID, the disk entry
-    /// and shared folders are fixed, and an attached disk still fixes capacity, architecture and firmware.
+    /// Replace the settings and forwarding rules of a stopped machine. The ID, the disk entry,
+    /// the creation time and shared folders are fixed, and an attached disk still fixes capacity, architecture and firmware.
     pub fn set_raw_config(&mut self, id: MachineId, json: &str) -> Result<(), String> {
         let current = self.get(id).map_err(|e| e.to_string())?;
         if json.len() > 65_536 {
@@ -25,6 +25,9 @@ impl Manager {
         }
         if edited.data_disks != current.data_disks {
             return Err("Data disks cannot be edited here. Add or remove one with its own command.".into());
+        }
+        if edited.created != current.created {
+            return Err("The creation time cannot be edited".into());
         }
         if edited.shares != current.shares {
             return Err(
@@ -101,6 +104,7 @@ mod tests {
             (change(&|v| v["notes"] = json!("x")), "unknown field"),
             (change(&|v| v["config"]["cpu_model"] = json!("host")), "unknown field"),
             (change(&|v| v["id"] = json!(other)), "ID"),
+            (change(&|v| v["created"] = json!(1)), "creation time"),
             (change(&|v| v["disk"] = disk.clone()), "disk entry"),
             (change(&|v| v["data_disks"] = json!([{"id": other, "gib": 1}])), "Data disks"),
             (change(&|v| v["shares"] = json!([{"tag": "docs", "path": "/", "read_only": true}])), "Shared folders"),

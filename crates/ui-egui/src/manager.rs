@@ -1,6 +1,6 @@
 use super::*;
 use crate::drives::{Request, snapshots_supported};
-use boxcraft_engine::{boot_desktop, compatibility};
+use boxcraft_engine::{boot_desktop, compatibility, utc_label};
 use craft_behavior::Proposal;
 use craft_ui::contract::ShowContainer as _;
 use craft_ui::menu::{Menu, MenuBar, MenuItem, MenuTitle};
@@ -65,7 +65,14 @@ impl Command {
 
 pub(super) struct MachineMenuRequest {
     id: MachineId,
-    command: Command,
+    pick: MenuPick,
+}
+
+enum MenuPick {
+    Command(Command),
+    /// Empty for no group.
+    Group(String),
+    Favorite(bool),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -348,10 +355,12 @@ impl Desktop {
     pub(super) fn machine_context_menu(
         &self,
         ui: &mut Ui,
-        id: MachineId,
-        name: &str,
+        machine: &boxcraft_engine::Machine,
+        groups: &[&str],
         response: &egui::Response,
     ) -> Option<MachineMenuRequest> {
+        let (id, cfg) = (machine.id, &machine.config);
+        let name = &cfg.name;
         let state = self.context_state(id);
         state.context_items().next()?;
         let mut picked = None;
@@ -363,23 +372,48 @@ impl Desktop {
                 }
                 last = Some(command.group());
                 if MenuItem::new(label).show(ui).ran {
-                    picked = Some(MachineMenuRequest { id, command });
+                    picked = Some(MenuPick::Command(command));
+                }
+            }
+            ui.separator();
+            let favorite = if cfg.favorite { "Remove from favorites" } else { "Add to favorites" };
+            if MenuItem::new(favorite).show(ui).ran {
+                picked = Some(MenuPick::Favorite(!cfg.favorite));
+            }
+            // A new group starts in Settings, General. This menu only moves between existing ones.
+            let others = groups.iter().filter(|group| **group != cfg.group);
+            let none = (!cfg.group.is_empty()).then(|| ("Remove from group".to_owned(), ""));
+            for (label, group) in others.map(|group| (format!("Move to {group}"), *group)).chain(none) {
+                if MenuItem::new(label).show(ui).ran {
+                    picked = Some(MenuPick::Group(group.to_owned()));
                 }
             }
         });
-        picked
+        picked.map(|pick| MachineMenuRequest { id, pick })
     }
 
     pub(super) fn run_machine_context(&mut self, request: MachineMenuRequest) {
         // The menu is bound to the row, not whichever machine happened to be selected.
         // Recheck the target and what it can do before touching selection or opening a dialog.
-        if !self.context_state(request.id).context_items().any(|(_, cmd)| cmd == request.command) {
+        let command = match request.pick {
+            MenuPick::Command(command) => command,
+            MenuPick::Group(group) => return self.organize(request.id, Some(group), None),
+            MenuPick::Favorite(favorite) => return self.organize(request.id, None, Some(favorite)),
+        };
+        if !self.context_state(request.id).context_items().any(|(_, cmd)| cmd == command) {
             return;
         }
         if self.selection != Some(request.id) {
             self.select(Some(request.id));
         }
-        self.execute(request.command);
+        self.execute(command);
+    }
+
+    /// Group and favorite are labels in the inventory. Changing them never opens the disk.
+    fn organize(&mut self, id: MachineId, group: Option<String>, favorite: Option<bool>) {
+        if let Err(error) = self.manager.organize(id, group, favorite) {
+            self.message = error.to_string();
+        }
     }
 
     pub(super) fn toolbar(&mut self, ui: &mut Ui) {
@@ -579,7 +613,14 @@ impl Desktop {
         ui.horizontal_wrapped(|ui| {
             heading(ui, &cfg.name);
             Badge::new(self.status(id)).show(ui);
+            if cfg.favorite {
+                Badge::new("Favorite").show(ui);
+            }
         });
+        if !cfg.notes.is_empty() {
+            caption(ui, &cfg.notes);
+        }
+        let (created, started) = (m.created.map(utc_label), self.starts.get(&id).copied().map(utc_label));
         let path = self.media.get(&id);
         let file = path.and_then(|p| p.file_name()).map(|p| p.to_string_lossy().into_owned()).unwrap_or("Empty".into());
         let has_iso = path.is_some();
@@ -739,12 +780,15 @@ impl Desktop {
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(column);
-                group(
-                    ui,
-                    "General",
-                    "cube",
-                    &[("Guest OS", &cfg.guest), ("Architecture", cfg.architecture.resolved().label())],
-                );
+                let mut general =
+                    vec![("Guest OS", cfg.guest.as_str()), ("Architecture", cfg.architecture.resolved().label())];
+                if !cfg.group.is_empty() {
+                    general.push(("Group", &cfg.group));
+                }
+                // Machines saved before these times were recorded show neither.
+                general.extend(created.as_deref().map(|time| ("Created", time)));
+                general.extend(started.as_deref().map(|time| ("Last started", time)));
+                group(ui, "General", "cube", &general);
                 let (memory, mut cpus) = (format!("{} MiB", cfg.memory_mib), cfg.cpus.to_string());
                 let sockets = cfg.processor.sockets;
                 let cpu = format!(

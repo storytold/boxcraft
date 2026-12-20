@@ -115,6 +115,7 @@ impl Manager {
         let new_id = MachineId::new_v4();
         machine.id = new_id;
         machine.config.name = name;
+        machine.created = super::now();
         // A clone has its own network identity and must not inherit host listeners.
         machine.forwards.clear();
         // Host folder access is granted per machine, never copied.
@@ -222,6 +223,7 @@ impl Manager {
             forwards: Vec::new(),
             shares: Vec::new(),
             data_disks: Vec::new(),
+            created: super::now(),
         });
         storage::import_disk(&self.path, &self.library, &next, id, raw).map_err(|err| err.to_string())?;
         self.library = next;
