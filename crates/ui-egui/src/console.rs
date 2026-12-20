@@ -34,6 +34,9 @@ pub(super) struct Running {
     info: String,
     /// A floppy change (true) or eject chosen in the Devices menu, for the desktop to carry out.
     pub floppy_request: Option<bool>,
+    /// A Devices menu request to start or stop a traffic capture, the capture now recording
+    /// and when the captures folder was last read.
+    traffic: (Option<bool>, Option<boxcraft_engine::TrafficCapture>, Option<Instant>),
     /// The last text the guest copied, kept until the user copies it to the host.
     guest_text: Option<String>,
     // Requested guest size, when it last changed, and once sent whether a mismatch was reported.
@@ -95,6 +98,7 @@ impl Running {
             confirm: None,
             closing: false,
             stopping: None,
+            traffic: (None, None, None),
             exit_after_stop: false,
             info: String::new(),
             floppy_request: None,
@@ -103,6 +107,25 @@ impl Running {
             sending: None,
             guest_text: None,
             sync_time: false,
+        }
+    }
+    /// Apply a Devices menu request, then refresh what the header says about a traffic capture.
+    /// The refresh reads the captures folder and sends the guest nothing.
+    pub fn sync_traffic(&mut self, manager: &Manager) {
+        if let Some(start) = self.traffic.0.take() {
+            self.info = match manager.capture_traffic(self.id, start) {
+                Ok(_) if start => format!(
+                    "Capturing network traffic, up to {}. It can hold passwords and personal data. Keep the file private.",
+                    activity::bytes(boxcraft_engine::CAPTURE_LIMIT)
+                ),
+                Ok(_) => "Traffic capture stopped. Machine → Traffic captures lists the files.".into(),
+                Err(error) => error,
+            };
+            self.traffic.2 = None;
+        }
+        if self.traffic.2.is_none_or(|read| read.elapsed() > Duration::from_secs(1)) {
+            self.traffic.2 = Some(Instant::now());
+            self.traffic.1 = manager.captures(self.id).ok().and_then(|all| all.into_iter().find(|c| c.recording));
         }
     }
     pub fn status(&self) -> &'static str {
@@ -322,6 +345,7 @@ impl Running {
             Choice::Eject => self.send(Control::Eject),
             Choice::Floppy(change) => self.floppy_request = Some(change),
             Choice::Network(on) => self.send(Control::Link(on)),
+            Choice::Traffic(start) => self.traffic.0 = Some(start),
             Choice::Keys(keys) if self.pressed.is_empty() => {
                 for (sym, down) in viewer::sequence(keys) {
                     if !self.key(sym, down) {
@@ -414,6 +438,9 @@ impl Running {
             floppy: self.session.has_floppy(),
             network: self.session.has_network(),
             balloon: self.session.has_balloon() && self.sending.is_none(),
+            // Only a QEMU disk guest with an adapter has traffic to record.
+            traffic: (PERSISTENT_HOST && persistent && disk && self.session.has_network())
+                .then_some(self.traffic.1.is_some()),
             paste: self.session.clipboard().to_guest,
             copy: self.session.clipboard().to_host,
             copied: self.guest_text.is_some(),
@@ -446,13 +473,17 @@ impl Running {
                             Icon::new(IconId::new("monitor").into()).show(ui);
                         }
                         // Reserve space for the status and menus before laying out long VM names.
-                        let reserve = if width >= 760. { 435. } else { 350. };
+                        let reserve =
+                            if width >= 760. { 435. } else { 350. } + if self.traffic.1.is_some() { 210. } else { 0. };
                         ui.scope(|ui| {
                             ui.set_max_width((ui.available_width() - reserve).max(48.));
                             Text::new(self.name.clone()).role(TypeRole::Heading).elide(Elide::End).show(ui);
                         });
                     }
                     Badge::new(self.status).show(ui);
+                    if let Some(capture) = &self.traffic.1 {
+                        Badge::new(format!("Capturing traffic · {}", activity::bytes(capture.bytes))).show(ui);
+                    }
                     if width >= 760. {
                         caption(ui, &format!("{:02}:{:02}:{:02}", elapsed / 3600, (elapsed / 60) % 60, elapsed % 60));
                     }

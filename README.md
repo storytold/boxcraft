@@ -126,7 +126,8 @@ host; the [Status](#status) table says what Windows and macOS can do.
 - **Networking.** A machine starts disconnected. On Linux a disk guest can use NAT with TCP and
   UDP port forwards on the host's loopback address, Host-only, or an Internal segment shared with
   the library's other Internal guests. On Windows NAT uses Hyper-V's Default Switch, without port
-  forwarding. On Apple silicon NAT is optional. Bridged networking does not start on any host.
+  forwarding. On Apple silicon NAT is optional. Bridged networking does not start on any host. On
+  Linux a running disk guest's traffic can be recorded to a pcap file for Wireshark or tcpdump.
 - **Guest integration, off until you turn it on.** On Linux a disk guest can mount host folders
   with a printed command, exchange clipboard text in the directions you allow, receive a file
   dropped on its console, play sound through the host, write its serial port to a log or a private

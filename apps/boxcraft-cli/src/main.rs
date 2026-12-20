@@ -20,6 +20,14 @@ enum DeviceAction {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum Traffic {
+    Start,
+    Stop,
+    List,
+    Delete,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum Snapshot {
     List,
     Create,
@@ -332,6 +340,11 @@ enum Command {
     },
     /// Save a guest-only PNG without interrupting the desktop console.
     Capture { id: MachineId, file: PathBuf },
+    /// Record a running disk guest's network traffic as a pcap file for tcpdump or Wireshark (Linux x86-64).
+    /// Files go to the captures folder inside the machine's private folder and stop at 256 MiB.
+    /// They hold everything the guest sent and received, including passwords and personal data
+    /// sent without encryption. Keep them private. Delete takes the file name that list prints.
+    CaptureTraffic { id: MachineId, action: Traffic, name: Option<String> },
     /// Copy one host file of up to 64 MiB to a new path in a running disk guest.
     /// The guest must run qemu-guest-agent.
     SendFile { id: MachineId, file: PathBuf, guest_path: String },
@@ -893,6 +906,20 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 &frame.pixels,
             )?;
             json!({"file":file,"width":frame.width,"height":frame.height})
+        }
+        Command::CaptureTraffic { id, action, name } => {
+            let manager = open()?;
+            let captures = match (action, name) {
+                (Traffic::Delete, Some(name)) => {
+                    manager.delete_capture(id, &name)?;
+                    manager.captures(id)?
+                }
+                (Traffic::Delete, None) => return Err("Enter the capture's file name".into()),
+                (_, Some(_)) => return Err("Only delete takes a file name".into()),
+                (Traffic::List, None) => manager.captures(id)?,
+                (action, None) => manager.capture_traffic(id, matches!(action, Traffic::Start))?,
+            };
+            json!({"id":id,"folder":manager.captures_dir(id)?,"limit_bytes":boxcraft_engine::CAPTURE_LIMIT,"captures":captures})
         }
         Command::SendFile { id, file, guest_path } => {
             json!({"bytes": open()?.send_file(id, &file, &guest_path)?, "guest_path": guest_path})

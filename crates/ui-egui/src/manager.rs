@@ -37,6 +37,7 @@ enum Command {
     PowerOff,
     Reveal,
     Log,
+    Captures,
     Support,
 }
 
@@ -47,7 +48,7 @@ impl Command {
         match self {
             Start | StartDisk | Install | Connect | Console | Pause | Shutdown | Reset | PowerOff => 1,
             Settings | Media | Eject | Forwarding | Shares | RemoteDisplay | RawConfig => 2,
-            Snapshots | Clone | Encryption | Reveal | Log => 3,
+            Snapshots | Clone | Encryption | Reveal | Log | Captures => 3,
             Remove => 4,
             _ => 0,
         }
@@ -144,11 +145,12 @@ impl ToolbarState {
             ("boxcraft.clone", "Clone…", Clone, manage && disk && DISK_COPY_HOST),
             ("boxcraft.encryption", "Disk encryption…", Encryption, manage && PERSISTENT_HOST),
             ("boxcraft.reveal", "Show disk folder", Reveal, available && disk),
+            ("boxcraft.captures", "Traffic captures…", Captures, available && disk && PERSISTENT_HOST),
             ("boxcraft.log", "Troubleshooting log…", Log, available && disk && PERSISTENT_HOST),
             ("boxcraft.remove", "Remove…", Remove, idle),
         ]
         .into_iter()
-        .filter(|item| PERSISTENT_HOST || item.2 != RemoteDisplay)
+        .filter(|item| PERSISTENT_HOST || !matches!(item.2, RemoteDisplay | Captures))
         .collect()
     }
 
@@ -214,6 +216,11 @@ impl Desktop {
             Command::Log => {
                 if let Some(id) = selected {
                     self.page = Some(drives::Page::Log(self.manager.launch_log(id)));
+                }
+            }
+            Command::Captures => {
+                if let Some(id) = selected {
+                    self.page = Some(drives::Page::Captures(self.manager.captures(id), None));
                 }
             }
             Command::Pause | Command::Shutdown => {
@@ -1309,4 +1316,5 @@ fn row_context_lists_only_the_available_machine_actions() {
     assert!(groups.is_sorted(), "{groups:?}");
     let stored = commands(ToolbarState { available: true, disk: true, connect: true, ..Default::default() });
     assert!(stored.contains(&Command::Reveal), "a running guest can still show where its disk lives");
+    assert_eq!(stored.contains(&Command::Captures), PERSISTENT_HOST, "only QEMU on Linux records traffic");
 }

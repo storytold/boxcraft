@@ -17,6 +17,8 @@ pub(super) struct Options {
     pub network: bool,
     /// This session has a memory balloon.
     pub balloon: bool,
+    /// Whether a traffic capture is recording, for sessions that can record one.
+    pub traffic: Option<bool>,
     /// This session may send host clipboard text to the guest.
     pub paste: bool,
     /// This session may copy guest clipboard text, and whether the guest has offered any.

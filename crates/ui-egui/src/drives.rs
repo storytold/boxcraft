@@ -14,6 +14,8 @@ pub(super) enum Page {
     Forwarding(network::Rules),
     Shares(shares::Folders),
     Install(Review),
+    /// Recorded traffic files, and the one whose deletion awaits confirmation.
+    Captures(Result<Vec<boxcraft_engine::TrafficCapture>, String>, Option<String>),
     Snapshots(Snapshots),
     Clone(String),
     Encryption(crate::encryption::Form),
@@ -290,6 +292,7 @@ impl Desktop {
             Some(Page::Forwarding(rules)) => rules.show(ui, m),
             Some(Page::Shares(folders)) => folders.show(ui, m),
             Some(Page::Install(review)) => review.show(ui, m, self.manager.path()),
+            Some(Page::Captures(list, confirm)) => captures_view(ui, list, confirm, &m.config.name),
             Some(Page::Snapshots(view)) => view.show(ui, m),
             Some(Page::Clone(name)) => clone_view(ui, name, m, &self.manager),
             Some(Page::Encryption(form)) => form.show(ui, m, &mut self.message),
@@ -323,6 +326,20 @@ impl Desktop {
                         format!("The newest {keep} automatic snapshots will be kept, one taken before each start.")
                     }
                     Err(error) => error,
+                }
+            }
+            Response::Captures(delete) => {
+                if let Some(name) = delete {
+                    self.message = match self.manager.delete_capture(id, &name) {
+                        Ok(()) => format!("Deleted {name}"),
+                        Err(error) => error,
+                    };
+                }
+                self.page = Some(Page::Captures(self.manager.captures(id), None));
+            }
+            Response::RevealCaptures => {
+                if let Ok(dir) = self.manager.captures_dir(id) {
+                    self.reveal(dir);
                 }
             }
             Response::ChooseFolder => {
@@ -503,6 +520,9 @@ pub(super) enum Response {
     SaveRules(Vec<boxcraft_engine::Forward>),
     SaveShares(Vec<boxcraft_engine::Share>),
     ChooseFolder,
+    /// Read the captures again, after deleting the named one.
+    Captures(Option<String>),
+    RevealCaptures,
     SaveAuto(u8),
     SaveRaw(String),
     SaveLog,
@@ -698,6 +718,65 @@ fn log_view(ui: &mut Ui, log: &Result<String, String>, machine: &str, serial: Op
         }
         Ok(text) if text.is_empty() => caption(ui, "Nothing recorded yet. Entries appear after the next start."),
         Ok(text) => drop(ui.label(egui::RichText::new(text).monospace())),
+        Err(error) => drop(Text::new(error.clone()).show(ui)),
+    }
+    result
+}
+
+fn captures_view(
+    ui: &mut Ui,
+    list: &Result<Vec<boxcraft_engine::TrafficCapture>, String>,
+    confirm: &mut Option<String>,
+    machine: &str,
+) -> Response {
+    heading(ui, &format!("Traffic captures   ·   {machine}"));
+    caption(
+        ui,
+        &format!(
+            "Network traffic recorded from this VM's console with Devices → Start traffic capture, as pcap files for Wireshark or tcpdump. A capture holds everything the guest sent and received, including passwords, cookies and personal data sent without encryption. Keep the files private and read them before you share one. Each stops at {} and a VM keeps up to 16. They stay in the VM's folder, move to Trash with it and are never copied into a clone or a support bundle.",
+            activity::bytes(boxcraft_engine::CAPTURE_LIMIT)
+        ),
+    );
+    ui.add_space(12.);
+    let mut result = Response::None;
+    ui.horizontal_wrapped(|ui| {
+        if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
+            result = Response::Back;
+        }
+        if action(ui, "Refresh", "refresh", Variant::SECONDARY) {
+            result = Response::Captures(None);
+        }
+        if list.as_ref().is_ok_and(|list| !list.is_empty()) && action(ui, "Show folder", "folder", Variant::SECONDARY) {
+            result = Response::RevealCaptures;
+        }
+    });
+    ui.separator();
+    match list {
+        Ok(list) if list.is_empty() => caption(ui, "No captures yet."),
+        Ok(list) => {
+            for capture in list {
+                ui.push_id(&capture.name, |ui| {
+                    ui.horizontal(|ui| {
+                        Text::new(capture.name.clone()).show(ui);
+                        caption(ui, &activity::bytes(capture.bytes));
+                        if capture.recording {
+                            Badge::new("Recording").show(ui);
+                        } else if confirm.as_ref() != Some(&capture.name) {
+                            if action(ui, "Delete…", "trash", Variant::GHOST) {
+                                *confirm = Some(capture.name.clone());
+                            }
+                        } else {
+                            if action(ui, "Delete for good", "trash", Variant::DANGER) {
+                                result = Response::Captures(confirm.take());
+                            }
+                            if action(ui, "Cancel", "x_circle", Variant::SECONDARY) {
+                                *confirm = None;
+                            }
+                        }
+                    })
+                });
+            }
+        }
         Err(error) => drop(Text::new(error.clone()).show(ui)),
     }
     result

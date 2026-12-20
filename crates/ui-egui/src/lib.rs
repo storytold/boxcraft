@@ -437,7 +437,7 @@ impl Desktop {
     }
 
     fn reveal(&mut self, dir: PathBuf) {
-        self.message = format!("Disk folder: {}", dir.display());
+        self.message = format!("Folder: {}", dir.display());
         // The file manager can take seconds to answer. Keep it off the frame loop.
         std::thread::spawn(move || craft_platform::open::reveal(&dir));
     }
@@ -851,6 +851,9 @@ impl ShellApp for Desktop {
                 running.meter = Default::default();
             }
             let view = self.views.entry(running.id).or_default();
+            if PERSISTENT_HOST {
+                running.sync_traffic(&self.manager);
+            }
             running.show(ui, self.manager.path(), view);
             return;
         }

@@ -974,6 +974,7 @@ fn optical(cmd: &mut Command, path: &Path, index: u8) -> Result<(), String> {
     Ok(())
 }
 
+pub mod capture;
 pub mod log;
 pub mod remote;
 pub mod serial;

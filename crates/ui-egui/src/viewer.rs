@@ -18,6 +18,8 @@ pub(super) enum Choice {
     Fit,
     Actual,
     Follow,
+    /// Start or stop recording the guest's network traffic.
+    Traffic(bool),
     Center,
     Eject,
     /// Change the floppy disk (true) or eject it.
@@ -83,6 +85,14 @@ impl View {
                             pick.set(Some(Choice::Network(on)));
                         }
                     }
+                }
+                if let Some(recording) = options.traffic
+                    && MenuItem::new(if recording { "Stop traffic capture" } else { "Start traffic capture" })
+                        .enabled(!options.blocked)
+                        .show(ui)
+                        .ran
+                {
+                    pick.set(Some(Choice::Traffic(!recording)));
                 }
                 if options.balloon {
                     for (label, percent) in [

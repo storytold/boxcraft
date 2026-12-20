@@ -29,6 +29,7 @@ pub use boxcraft_host::{
     NO_GUEST_AGENT, Notice, Passthrough, Status, boot_desktop, boot_emulated, boot_with_devices, check_vm_creation,
     compatibility, devices, gpu_readiness, nested_virtualization, open_hypervisor_setup, tpm_available,
 };
+pub use boxcraft_host::{CAPTURE_LIMIT, TrafficCapture};
 pub use boxcraft_io::catalog;
 pub use boxcraft_io::guided;
 pub use boxcraft_io::osinfo;

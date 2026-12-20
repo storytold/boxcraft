@@ -174,6 +174,8 @@ pub use platform::apple_disk_busy;
 #[cfg(target_os = "windows")]
 pub use platform::disk_busy;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use platform::free_space;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use platform::{add_data_disk, allocate_encrypted, grow, is_encrypted, recrypt};
 pub use platform::{
     allocate, copy_disk, directory, import_disk, lease, open_raw_appliance, open_standalone_disk, open_virtualbox,
@@ -529,7 +531,7 @@ mod platform {
         Ok(snapshots)
     }
 
-    pub(super) fn free_space(root: &Path, required: u64) -> Result<(), Error> {
+    pub fn free_space(root: &Path, required: u64) -> Result<(), Error> {
         let stat = statvfs(root).map_err(std::io::Error::from)?;
         if stat.f_bavail.saturating_mul(stat.f_frsize) < required {
             return Err(Error::Disk(format!(
@@ -867,6 +869,8 @@ mod platform {
                     Some("display" | "monitor" | "commands" | "agent" | "tpm.sock" | "serial") => {
                         meta.file_type().is_socket()
                     }
+                    // Recorded traffic stays with the machine.
+                    Some("captures") => meta.is_dir(),
                     // The serial log helper's pipe; nothing is queued in it once QEMU has stopped.
                     Some("serial.fifo") => meta.file_type().is_fifo(),
                     // swtpm's state folder travels with the disk it belongs to.

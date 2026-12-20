@@ -103,6 +103,16 @@ impl Host {
     }
 }
 
+/// One pcap file in a machine's captures folder. Its contents are whatever the guest sent and received.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TrafficCapture {
+    pub name: String,
+    pub bytes: u64,
+    pub recording: bool,
+}
+/// A traffic capture stops by itself at this size.
+pub const CAPTURE_LIMIT: u64 = 256 * 1024 * 1024;
+
 /// The CPU flag of the host's virtualization extension when the kernel lets KVM guests use it, or why they cannot.
 pub fn nested_virtualization() -> Result<&'static str, String> {
     let read = |module: &str| std::fs::read_to_string(format!("/sys/module/{module}/parameters/nested")).ok();

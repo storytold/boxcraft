@@ -117,6 +117,42 @@ mod linux {
             }
             Ok(managed::serial::socket(&self.disk_dir(id)?))
         }
+        /// The machine folder of a disk guest and its session, which may have ended.
+        fn capture_home(&self, id: MachineId) -> Result<(std::path::PathBuf, Option<Instance>), String> {
+            if self.get(id).map_err(|err| err.to_string())?.disk.is_none() {
+                return Err("No disk attached".into());
+            }
+            let dir = self.disk_dir(id)?;
+            let run = Instance::load(&dir, id).ok().filter(Instance::running);
+            Ok((dir, run))
+        }
+        /// Where this machine's captures are kept. The folder exists once a capture has started.
+        pub fn captures_dir(&self, id: MachineId) -> Result<std::path::PathBuf, String> {
+            Ok(self.capture_home(id)?.0.join(managed::capture::DIR))
+        }
+        /// Recorded network traffic of this machine, oldest first. The files can hold passwords,
+        /// cookies and personal data the guest sent or received without encryption.
+        pub fn captures(&self, id: MachineId) -> Result<Vec<crate::TrafficCapture>, String> {
+            let (dir, run) = self.capture_home(id)?;
+            managed::capture::list(&dir, run.is_some())
+        }
+        /// Start or stop recording a running disk guest's network traffic into a new pcap file in
+        /// its private folder. A capture ends by itself at `CAPTURE_LIMIT` or when the guest stops.
+        pub fn capture_traffic(&self, id: MachineId, start: bool) -> Result<Vec<crate::TrafficCapture>, String> {
+            let (dir, run) = self.capture_home(id)?;
+            let run = run.ok_or("Start this machine from disk before capturing its traffic")?;
+            if start {
+                storage::free_space(&dir, crate::CAPTURE_LIMIT + (1 << 30)).map_err(|e| e.to_string())?;
+                run.capture_start()?;
+            } else {
+                run.capture_stop()?;
+            }
+            self.captures(id)
+        }
+        pub fn delete_capture(&self, id: MachineId, name: &str) -> Result<(), String> {
+            let (dir, run) = self.capture_home(id)?;
+            managed::capture::delete(&dir, name, run.is_some())
+        }
         pub fn is_running(&self, id: MachineId) -> bool {
             self.instance(id).is_ok_and(|r| r.running())
         }
@@ -410,6 +446,7 @@ mod linux {
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 mod unsupported {
     use super::{Control, LiveSession, MachineId, Manager, Passthrough, Path};
+    const NO_CAPTURE: &str = "Capturing guest traffic requires a Linux x86-64 host.";
     fn unavailable<T>() -> Result<T, String> {
         Err("BoxCraft offers this on Linux x86-64 hosts only. On Windows and macOS, use the console of a running guest in the desktop.".into())
     }
@@ -428,6 +465,18 @@ mod unsupported {
         }
         pub fn serial_log(&self, _: MachineId) -> Result<String, String> {
             Err("A guest serial port requires a Linux x86-64 host.".into())
+        }
+        pub fn captures_dir(&self, _: MachineId) -> Result<std::path::PathBuf, String> {
+            Err(NO_CAPTURE.into())
+        }
+        pub fn captures(&self, _: MachineId) -> Result<Vec<crate::TrafficCapture>, String> {
+            Err(NO_CAPTURE.into())
+        }
+        pub fn capture_traffic(&self, _: MachineId, _: bool) -> Result<Vec<crate::TrafficCapture>, String> {
+            Err(NO_CAPTURE.into())
+        }
+        pub fn delete_capture(&self, _: MachineId, _: &str) -> Result<(), String> {
+            Err(NO_CAPTURE.into())
         }
         pub fn serial_socket(&self, _: MachineId) -> Result<std::path::PathBuf, String> {
             Err("A guest serial port requires a Linux x86-64 host.".into())

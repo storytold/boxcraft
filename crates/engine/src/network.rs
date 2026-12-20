@@ -102,6 +102,19 @@ mod tests {
     }
 
     #[test]
+    fn traffic_capture_needs_a_running_disk_guest_and_never_takes_a_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+        let id =
+            manager.create(Definition { name: "Lab".into(), network: Network::Nat, ..Default::default() }).unwrap();
+        assert!(manager.captures(id).is_err() && manager.captures_dir(id).is_err());
+        assert!(manager.capture_traffic(id, true).is_err() && manager.capture_traffic(id, false).is_err());
+        let outside = dir.path().join("lab.json");
+        assert!(manager.delete_capture(id, outside.to_str().unwrap()).is_err() && outside.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2, "only the library and its lock");
+    }
+
+    #[test]
     fn edited_json_cannot_bind_outside_loopback_or_skip_port_validation() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lab.json");
