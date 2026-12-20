@@ -23,6 +23,18 @@ on:
         type: string
         default: ""
 
+# Required for any release whose packages contain a QEMU bundle (docs/BUNDLED-SOFTWARE.md):
+#   1. Build each platform's bundle with packaging/qemu/build.sh and keep its SHA256SUMS.
+#   2. Upload, on this release's page, the -source.tar of every bundle a package contains,
+#      unchanged. The package scripts refuse a bundle without its source archive and copy the
+#      archive into dist/release, which the shared workflow uploads with the packages; do not
+#      remove it from the draft.
+#   3. Check that each package's qemu/share/doc/boxcraft-qemu/SOURCE-OFFER names an archive on
+#      this page before publishing the draft.
+#   4. Keep those archives available for three years after the last release containing the bundle.
+# The shared workflow does not build bundles yet (BOXCRAFT_QEMU_BUNDLE is unset), so releases
+# carry no QEMU until it does.
+
 permissions:
   contents: read
 
