@@ -53,9 +53,12 @@ impl Folders {
 
     pub fn show(&mut self, ui: &mut Ui, machine: &Machine) -> Response {
         heading(ui, &format!("Shared folders   ·   {}", machine.config.name));
+        let kind = if cfg!(target_os = "macos") { "virtiofs" } else { "9p" };
         caption(
             ui,
-            "Offer host folders to this machine on its next start from disk. A Linux guest with 9p support mounts each one with the command shown. Nothing is mounted automatically. Live ISO and guided setup never receive host folders.",
+            &format!(
+                "Offer host folders to this machine on its next start from disk. A Linux guest with {kind} support mounts each one with the command shown. Nothing is mounted automatically. Live ISO and guided setup never receive host folders."
+            ),
         );
         ui.add_space(12.);
         section(ui, "Host folder and guest tag");

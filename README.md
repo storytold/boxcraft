@@ -253,7 +253,7 @@ BoxCraft is an experiment. Milestone M1, a first installed guest on Linux x86-64
 | --- | --- | --- | --- |
 | **Linux x86-64** | KVM through QEMU, drawn in BoxCraft's console | Everything under [What works today](#what-works-today). We installed Ubuntu Server unattended and 32-bit Alpine manually, then signed in again after a cold boot. We also booted Debian 13.8 with BIOS and UEFI and reached the FreeDOS 1.4 shell. | USB and spare VFIO GPU assignment need physical hardware tests. Secure Boot, suspend to disk and UEFI snapshots are pending. |
 | **Windows x64** | Hyper-V, drawn in BoxCraft's own console in the desktop. The CLI shows the guest in VMConnect. | Experimental. Live ISO boot, managed VHDX disks with BIOS or UEFI, snapshots and clones of a powered-off disk, and NAT through the Default Switch. | Guided setup, port forwarding, appliance and disk import and export, device passthrough and background running. The guest runs only while its console is open. No Secure Boot or TPM. |
-| **macOS, Apple silicon** | Apple's Virtualization framework, drawn in BoxCraft's own console in the desktop. The CLI opens a native window. | Arm64 EFI guests from an ISO or a persistent disk, with optional NAT. | Guided setup, snapshots, clones, port forwarding, shared folders and background running. Native architecture only. |
+| **macOS, Apple silicon** | Apple's Virtualization framework, drawn in BoxCraft's own console in the desktop. The CLI opens a native window. | Arm64 EFI guests from an ISO or a persistent disk, with optional NAT and shared folders. | Guided setup, snapshots, clones, port forwarding and background running. Native architecture only. |
 | **Linux Arm64** | KVM | Host probe only. | Booting a guest. |
 
 **What's missing everywhere:**

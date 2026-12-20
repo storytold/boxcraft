@@ -134,7 +134,7 @@ impl ToolbarState {
             ("boxcraft.media", "Choose ISO…", Media, idle),
             ("boxcraft.eject", "Clear ISO", Eject, idle && media),
             ("boxcraft.forwarding", "Port forwarding…", Forwarding, idle && PERSISTENT_HOST),
-            ("boxcraft.shares", "Shared folders…", Shares, idle && PERSISTENT_HOST),
+            ("boxcraft.shares", "Shared folders…", Shares, idle && SHARES_HOST),
             ("boxcraft.raw-config", "Edit configuration…", RawConfig, idle),
             ("boxcraft.snapshots", "Snapshots…", Snapshots, (manage || connect) && snapshots),
             ("boxcraft.clone", "Clone…", Clone, manage && disk && DISK_COPY_HOST),
@@ -1012,7 +1012,7 @@ impl Desktop {
             if PERSISTENT_HOST && action(ui, "Port forwarding…", "network", Variant::SECONDARY) {
                 self.execute(Command::Forwarding);
             }
-            if PERSISTENT_HOST && action(ui, "Shared folders…", "folder", Variant::SECONDARY) {
+            if SHARES_HOST && action(ui, "Shared folders…", "folder", Variant::SECONDARY) {
                 self.execute(Command::Shares);
             }
             if cfg!(all(target_os = "linux", target_arch = "x86_64"))

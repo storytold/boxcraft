@@ -8,7 +8,7 @@ On Linux, install QEMU with KVM support and `qemu-img`. UEFI guests also need a 
 
 In **New machine**, select an Arm64 UEFI installer ISO, set the disk size, then choose **Create and Install…**. Choose NAT in the machine's Network settings when the installer needs internet access. The installer opens in the embedded console and can write to the virtual disk. After it shuts down, choose **Start from disk** or clear the ISO and choose **Start VM**.
 
-**Live preview** is separate and does not attach a writable disk or network. Guided setup, snapshots, cloning, host port forwarding and shared folders are not available on Apple silicon.
+**Live preview** is separate and does not attach a writable disk or network. Guided setup, snapshots, cloning and host port forwarding are not available on Apple silicon. [Shared folders](#share-a-host-folder-with-a-linux-guest) are.
 
 ## Install on Windows
 
@@ -243,20 +243,26 @@ Both modes are for Linux x86-64 disk guests and take effect at the next start.
 
 ## Share a host folder with a Linux guest
 
-On Linux x86-64, a disk guest can be offered up to 8 host folders. Power off the machine first. Each folder gets a tag of 1 to 31 letters, digits, hyphens or underscores, and is read-only unless you add `:rw`.
+On Linux x86-64 and on Apple silicon, a disk guest can be offered up to 8 host folders. Power off the machine first. Each folder gets a tag of 1 to 31 letters, digits, hyphens or underscores, and is read-only unless you add `:rw`.
 
 ```sh
 "$cli" share "$id" --folder docs=/home/me/Documents --folder scratch:rw=/home/me/scratch
 "$cli" share "$id"
 ```
 
-The output lists each share with a `guest_mount` command. BoxCraft does not mount anything in the guest. After the next start from disk, run that command inside a Linux guest whose kernel has 9p over virtio (the `9p` and `9pnet_virtio` modules):
+The output lists each share with a `guest_mount` command. BoxCraft does not mount anything in the guest. After the next start from disk, run that command inside a Linux guest. On a Linux host the guest's kernel needs 9p over virtio (the `9p` and `9pnet_virtio` modules):
 
 ```sh
 sudo mkdir -p /mnt/docs && sudo mount -t 9p -o trans=virtio,version=9p2000.L,ro docs /mnt/docs
 ```
 
-In the desktop, choose **Machine → Shared folders…**, add folders, then copy the command shown under each row. Each edit replaces the entire list, and `--clear` removes all of it. BoxCraft resolves links when saving and stores the real folder. A folder that is missing, replaced by a link or moved blocks the next start until you review the list. Tags and folders must be unique within the machine, and `/` cannot be shared. QEMU enforces read-only on the host side, so remounting in the guest does not make it writable. Clones start with no shared folders. Live ISO sessions and guided installation never receive host folders. Windows guests, automatic mounting and the Apple and Hyper-V hosts are not supported.
+On macOS, Apple's Virtualization framework serves the folders over virtiofs, so the guest's kernel needs the `virtiofs` module and the command is:
+
+```sh
+sudo mkdir -p /mnt/docs && sudo mount -t virtiofs -o ro docs /mnt/docs
+```
+
+In the desktop, choose **Machine → Shared folders…**, add folders, then copy the command shown under each row. Each edit replaces the entire list, and `--clear` removes all of it. BoxCraft resolves links when saving and stores the real folder. A folder that is missing, replaced by a link or moved blocks the next start until you review the list. Tags and folders must be unique within the machine, and `/` cannot be shared. QEMU and Apple's framework enforce read-only on the host side, so remounting in the guest does not make it writable. On macOS, files the guest creates in a writable folder belong to your account. Clones start with no shared folders. Live ISO sessions and guided installation never receive host folders. Windows guests, automatic mounting and the Hyper-V host are not supported.
 
 A writable folder lets the guest create, change and delete files there with your host account's permissions. Files keep the numeric owner the host assigns, so guest users may see unfamiliar owners. Links the guest creates appear as real links on the host. See [security boundaries](../SECURITY.md).
 

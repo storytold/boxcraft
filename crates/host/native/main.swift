@@ -557,6 +557,22 @@ func run(_ action: String, machineName: String?) throws -> Bool {
         config.storageDevices.append(try persistentStorage(efi, loader: loader))
         if env["BOXCRAFT_NAT"] == "1" { config.networkDevices = [try networkDevice(efi)] }
     }
+    // Rust passes folders for a disk boot only. "tag=/folder" is read-only, "tag:rw=/folder" is writable.
+    for index in 0..<8 where persistent {
+        guard let text = env["BOXCRAFT_SHARE_\(index)"] else { break }
+        guard let cut = text.firstIndex(of: "=") else { fail("Invalid shared folder.") }
+        let name = text[..<cut].split(separator: ":", omittingEmptySubsequences: false)
+        let tag = String(name[0]), path = String(text[text.index(after: cut)...])
+        var folder: ObjCBool = false
+        guard name.count == 1 || (name.count == 2 && name[1] == "rw"),
+              (try? VZVirtioFileSystemDeviceConfiguration.validateTag(tag)) != nil,
+              FileManager.default.fileExists(atPath: path, isDirectory: &folder), folder.boolValue
+        else { fail("Invalid shared folder.") }
+        let device = VZVirtioFileSystemDeviceConfiguration(tag: tag)
+        device.share = VZSingleDirectoryShare(
+            directory: VZSharedDirectory(url: URL(fileURLWithPath: path), readOnly: name.count == 1))
+        config.directorySharingDevices.append(device)
+    }
     let gpu = VZVirtioGraphicsDeviceConfiguration()
     gpu.scanouts = [VZVirtioGraphicsScanoutConfiguration(widthInPixels: 1024, heightInPixels: 768)]
     config.graphicsDevices = [gpu]

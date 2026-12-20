@@ -369,9 +369,47 @@ pub fn boot_hyperv_disk(
     Ok(LiveSession { process: Process::Local(child), console: None, disk: Some(nat), _disk_lock: Some(lock) })
 }
 
+/// Each saved folder as the helper reads it: `tag=/folder`, or `tag:rw=/folder` when writable.
+/// The engine saved a resolved folder, so a link or a missing folder means it changed since review.
+#[cfg(any(all(test, unix), all(target_os = "macos", target_arch = "aarch64")))]
+fn apple_shares(shares: &[boxcraft_model::Share]) -> Result<Vec<String>, String> {
+    let checked = |share: &boxcraft_model::Share| {
+        share.validate().map_err(|e| e.to_string())?;
+        let path = Path::new(&share.path);
+        if !path.is_dir() || path.canonicalize().ok().as_deref() != Some(path) {
+            return Err(format!("Shared folder {} is missing or has moved. Review the shared folders.", share.tag));
+        }
+        Ok(share.to_string())
+    };
+    shares.iter().take(boxcraft_model::Share::MAX).map(checked).collect()
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn apple_shares_are_read_only_unless_asked_and_must_still_be_the_saved_folder() {
+    use boxcraft_model::Share;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap().join("a=b");
+    std::fs::create_dir(&dir).unwrap();
+    let folder = dir.to_str().unwrap();
+    let share =
+        |tag: &str, path: &Path, read_only| Share { tag: tag.into(), path: path.to_str().unwrap().into(), read_only };
+    assert_eq!(
+        apple_shares(&[share("docs", &dir, true), share("work", &dir, false)]).unwrap(),
+        [format!("docs={folder}"), format!("work:rw={folder}")]
+    );
+    assert!(apple_shares(&[]).unwrap().is_empty());
+    let link = dir.with_file_name("link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    for bad in [share("docs", &link, true), share("docs", &dir.join("missing"), true), share("docs:rw", &dir, true)] {
+        assert!(apple_shares(&[share("ok", &dir, true), bad]).is_err());
+    }
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub fn boot_apple_disk(
     config: &Definition,
+    shares: &[boxcraft_model::Share],
     iso: Option<&Path>,
     efi: &Path,
     lock: std::fs::File,
@@ -402,6 +440,13 @@ pub fn boot_apple_disk(
             return Err("Choose a regular .iso file".into());
         }
         cmd.env("BOXCRAFT_ISO", iso);
+    }
+    let shares = apple_shares(shares)?;
+    for index in 0..boxcraft_model::Share::MAX {
+        match shares.get(index) {
+            Some(share) => cmd.env(format!("BOXCRAFT_SHARE_{index}"), share),
+            None => cmd.env_remove(format!("BOXCRAFT_SHARE_{index}")),
+        };
     }
     if embedded {
         let mut session = super::vz::spawn(cmd)?;

@@ -494,7 +494,8 @@ mod unsupported {
             if machine.config.tpm {
                 boxcraft_host::tpm_available()?;
             }
-            boxcraft_host::boot_apple_disk(&machine.config, iso, &efi, lock, embedded).inspect(|_| self.note_start(id))
+            boxcraft_host::boot_apple_disk(&machine.config, &machine.shares, iso, &efi, lock, embedded)
+                .inspect(|_| self.note_start(id))
         }
         pub fn install(
             &mut self,

@@ -227,7 +227,7 @@ enum Command {
         #[arg(long)]
         keep: Option<u8>,
     },
-    /// Show or replace host folders a Linux x86-64 disk guest may mount. Repeat --folder docs=/host/folder
+    /// Show or replace host folders a disk guest may mount on a Linux x86-64 or Apple silicon host. Repeat --folder docs=/host/folder
     /// (read-only) or docs:rw=/host/folder. Prints the mount command to run in the guest.
     Share {
         id: MachineId,

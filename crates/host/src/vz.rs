@@ -177,3 +177,58 @@ fn apple_console_roundtrip() {
     }
     panic!("the helper kept running after power off");
 }
+
+/// Opt-in: boots BOXCRAFT_TEST_ISO as a disk guest with one read-only and one writable folder.
+/// The guest copies a host file inside the writable folder and must fail to write to the other.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore]
+fn apple_shared_folder_roundtrip() {
+    use boxcraft_model::Share;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+    let iso = std::env::var_os("BOXCRAFT_TEST_ISO").expect("set BOXCRAFT_TEST_ISO");
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let machine = root.join("0190a5c1-7a3e-7d2b-9c41-5e8f00a1b2c3");
+    let (docs, work) = (root.join("docs"), root.join("work"));
+    for dir in [&machine, &docs, &work] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let private = |name: &str| {
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(machine.join(name)).unwrap()
+    };
+    private("disk.raw").set_len(1 << 30).unwrap();
+    private("apple-disk.json");
+    let lock = std::fs::File::open(machine.join("apple-disk.json")).unwrap();
+    std::fs::write(work.join("host.txt"), "from the host").unwrap();
+    let share = |tag: &str, path: &std::path::Path, read_only| Share {
+        tag: tag.into(),
+        path: path.to_str().unwrap().into(),
+        read_only,
+    };
+    let shares = [share("docs", &docs, true), share("work", &work, false)];
+    let config = boxcraft_model::Definition { name: "Shares".into(), memory_mib: 1024, ..Default::default() };
+    let iso = std::path::Path::new(&iso);
+    let session = crate::boot_apple_disk(&config, &shares, Some(iso), &machine.join("apple-efi"), lock, true).unwrap();
+    let console = session.console().unwrap();
+    let type_line = |text: &str| {
+        for sym in text.bytes().map(u32::from).chain([0xff0d]) {
+            console.send(Control::Key(sym, true)).unwrap();
+            console.send(Control::Key(sym, false)).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    std::thread::sleep(Duration::from_secs(40));
+    type_line("root");
+    std::thread::sleep(Duration::from_secs(2));
+    type_line("modprobe virtiofs; mount -t virtiofs docs /media; mount -t virtiofs work /mnt");
+    type_line("cp /mnt/host.txt /media/refused.txt; cp /mnt/host.txt /mnt/guest.txt");
+    let until = Instant::now() + Duration::from_secs(30);
+    while !work.join("guest.txt").is_file() {
+        assert!(Instant::now() < until, "the guest wrote nothing to the writable folder");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(std::fs::read_to_string(work.join("guest.txt")).unwrap(), "from the host");
+    assert_eq!(std::fs::read_dir(&docs).unwrap().count(), 0);
+}
