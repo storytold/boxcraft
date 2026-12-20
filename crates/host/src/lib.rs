@@ -191,6 +191,18 @@ mod platform {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod managed;
 
+/// A flash drive argument for a firmware file the host owner installed, in that file's own format.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn pflash(unit: u8, file: &std::path::Path, mode: &str) -> Result<String, String> {
+    let (format, _) = boxcraft_model::firmware::image(file)
+        .map_err(|e| format!("Cannot read UEFI firmware {} ({e})", file.display()))?;
+    Ok(format!(
+        "if=pflash,unit={unit},format={},{mode},file={}",
+        format.name(),
+        file.to_str().ok_or("Use UTF-8 paths")?.replace(',', ",,")
+    ))
+}
+
 const NO_SWTPM: &str =
     "The TPM needs swtpm, which was not found on PATH. Install the swtpm package, or turn the TPM off in Settings.";
 

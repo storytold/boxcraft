@@ -1,4 +1,5 @@
 //! Host-independent VM intent and explicit managed disk identities.
+pub mod firmware;
 mod network;
 mod share;
 pub use network::{Forward, Transport};

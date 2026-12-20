@@ -240,7 +240,7 @@ mod platform {
         validate_name,
     };
     use crate::appliance::raw;
-    use boxcraft_model::Firmware;
+    use boxcraft_model::{Firmware, firmware};
     use rustix::fs::{CWD, RenameFlags, SeekFrom, ioctl_ficlone, renameat_with, seek, statvfs};
     use rustix::io::Errno;
     use serde::{Deserialize, Serialize};
@@ -255,11 +255,6 @@ mod platform {
     const PENDING_CLONE: &str = "clone.pending.json";
     const VARS: &str = "vars.fd";
     const TPM_STATE: &str = "tpm";
-    const PAIRS: [(&str, &str); 3] = [
-        ("/usr/share/edk2/ovmf/OVMF_CODE.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd"),
-        ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
-        ("/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_VARS.fd"),
-    ];
 
     #[derive(Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -777,15 +772,8 @@ mod platform {
         let pair = if let Source::Clone(source) = &source {
             source.efi.clone()
         } else if disk.firmware == Firmware::Uefi {
-            let (code, vars) = PAIRS
-                .into_iter()
-                .find(|(code, vars)| Path::new(code).is_file() && Path::new(vars).is_file())
-                .ok_or_else(|| {
-                    Error::Disk(
-                        "Install a matching raw OVMF_CODE and OVMF_VARS firmware pair for persistent UEFI".into(),
-                    )
-                })?;
-            Some((PathBuf::from(code), PathBuf::from(vars)))
+            let pair = firmware::pick().map_err(Error::Disk)?;
+            Some((pair.code, pair.vars))
         } else {
             None
         };
@@ -808,9 +796,22 @@ mod platform {
             let image = stage.path().join(IMAGE);
             make_image(parent, &image, &disk, &mut source)?;
             if let Some((_, template)) = &pair {
-                let mut vars =
-                    File::options().create_new(true).write(true).mode(0o600).open(stage.path().join(VARS))?;
-                std::io::copy(&mut File::open(template)?, &mut vars)?;
+                // The private copy is always raw: a clone's source already is, and a qcow2
+                // template is converted once so QEMU never has to probe a guest-writable file.
+                let target = stage.path().join(VARS);
+                let mut vars = File::options().create_new(true).write(true).mode(0o600).open(&target)?;
+                match (&source, firmware::image(template)?) {
+                    (Source::Clone(_), _) | (_, (firmware::Format::Raw, _)) => {
+                        std::io::copy(&mut File::open(template)?, &mut vars)?;
+                    }
+                    (_, (firmware::Format::Qcow2, size)) => {
+                        vars.set_len(size)?;
+                        run(Command::new("qemu-img")
+                            .args(["convert", "-n", "-f", "qcow2", "-O", "raw"])
+                            .arg(template)
+                            .arg(&target))?;
+                    }
+                }
                 vars.sync_all()?;
             }
             let spec =
@@ -899,12 +900,19 @@ mod platform {
             (Firmware::Bios, None) => None,
             (Firmware::Uefi, Some(code)) => {
                 let vars = dir.join(VARS);
-                let (_, template) =
-                    PAIRS
-                        .into_iter()
-                        .find(|(known, _)| *known == code && Path::new(known).is_file())
-                        .ok_or_else(|| Error::Disk("Missing original OVMF code and variables template".into()))?;
-                if private_file(&vars)?.metadata()?.len() != fs::metadata(template)?.len() {
+                let pair = firmware::pairs()
+                    .map_err(Error::Disk)?
+                    .into_iter()
+                    .find(|pair| pair.code == Path::new(&code))
+                    .ok_or_else(|| {
+                        Error::Disk(format!(
+                            "This disk was created with the UEFI firmware {code}, which is missing or no longer a \
+                             usable pair. Restore it, or set {} and {} to that code file and its variables file.",
+                            firmware::CODE_ENV,
+                            firmware::VARS_ENV
+                        ))
+                    })?;
+                if private_file(&vars)?.metadata()?.len() != firmware::image(&pair.vars)?.1 {
                     return Err(Error::Disk("Incorrect UEFI variable storage size".into()));
                 }
                 Some((code.into(), vars))

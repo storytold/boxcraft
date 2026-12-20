@@ -315,7 +315,7 @@ fn clone_is_an_independent_copy_of_current_disk_sectors() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
-#[ignore = "requires qemu-img and a supported OVMF pair"]
+#[ignore = "requires qemu-img and UEFI firmware BoxCraft can find"]
 fn efi_clone_has_a_separate_variable_store() {
     use boxcraft_engine::SnapshotAction::Create;
     let tmp = tempfile::tempdir().unwrap();

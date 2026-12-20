@@ -2,7 +2,7 @@
 
 A machine definition costs only its inventory entry. A **live ISO** starts a disposable guest without a writable disk. A **disk guest** can install an operating system and keep its changes between boots. Linux x86-64 uses a sparse QCOW2 image per machine. Apple silicon uses a private sparse raw image and keeps its EFI variables separately. Windows uses one dynamically expanding VHDX per machine with Hyper-V.
 
-On Linux, install QEMU with KVM support and `qemu-img`. UEFI guests also need a matching raw OVMF code and variable template pair. See [host setup](HOSTS.md) and [console controls](CONSOLE.md). Use a private local library on a filesystem with enough room for the eventual disk contents and snapshots.
+On Linux, install QEMU with KVM support and `qemu-img`. UEFI guests also need a firmware code file and its variables template, which BoxCraft [finds or you name yourself](HOSTS.md#uefi-firmware). See [host setup](HOSTS.md) and [console controls](CONSOLE.md). Use a private local library on a filesystem with enough room for the eventual disk contents and snapshots.
 
 ## Install on Apple silicon
 
@@ -316,7 +316,7 @@ Snapshot edits try a filesystem reflink first. Without reflink support, BoxCraft
 
 ## Verification
 
-Run these opt-in tests on Linux x86-64 with `qemu-img`, `qemu-io`, `flock`, QEMU with TCG and a supported OVMF pair. Use a temporary filesystem with sparse file support and at least 1 GiB free. The smoke script also uses KVM. Fixtures and test disks are created in temporary directories.
+Run these opt-in tests on Linux x86-64 with `qemu-img`, `qemu-io`, `flock`, QEMU with TCG and [UEFI firmware BoxCraft can find](HOSTS.md#uefi-firmware). Use a temporary filesystem with sparse file support and at least 1 GiB free. The smoke script also uses KVM. Fixtures and test disks are created in temporary directories.
 
 ```sh
 cargo test --locked -p boxcraft-io --lib storage:: -- --include-ignored
@@ -345,7 +345,7 @@ In the desktop app, choose **Inspect appliance**, open the OVF or OVA, then choo
     boxcraft-cli inspect appliance.ova
     boxcraft-cli import-appliance appliance.ova --architecture x86_64 --firmware bios --trust-source
 
-Choose the source VM's architecture and firmware; an imported machine gets the standard CPU and memory defaults. Its disk is rounded up to a whole GiB with zero-filled padding. UEFI requires a local OVMF pair and starts with fresh variables. OVF descriptors must declare one virtual system and one supported disk, referenced by a plain adjacent filename. For VMDK, the descriptor must use the streamOptimized format URI and the virtual capacity must match the disk. OVA members must be simple regular files; the disk is capped at 128 GiB. Allow free space for both the staged raw bytes and the new disk.
+Choose the source VM's architecture and firmware; an imported machine gets the standard CPU and memory defaults. Its disk is rounded up to a whole GiB with zero-filled padding. UEFI requires [firmware on the host](HOSTS.md#uefi-firmware) and starts with fresh variables. OVF descriptors must declare one virtual system and one supported disk, referenced by a plain adjacent filename. For VMDK, the descriptor must use the streamOptimized format URI and the virtual capacity must match the disk. OVA members must be simple regular files; the disk is capped at 128 GiB. Allow free space for both the staged raw bytes and the new disk.
 
 `--trust-source` is required because BoxCraft does not authenticate manifests or signatures during import. Do not import untrusted appliances. Split or parent-backed VMDK, QCOW2-container appliances, links, external URLs, multi-VM appliances and hardware/network import are not supported in this workflow. The preview remains read-only until you explicitly choose Import. macOS and Windows builds can preview OVF/OVA; managed appliance import is Linux x86-64 only.
 
@@ -383,7 +383,7 @@ To copy a trusted cold VirtualBox machine, place its standalone disk beside its 
 boxcraft-cli import-virtualbox ./Guest.vbox --architecture x86_64 --trust-source
 ```
 
-The import preserves the name, CPU count, RAM and supported BIOS/EFI firmware. For persistent UEFI, install a matching raw OVMF firmware pair on the host (the `ovmf` package on Ubuntu). Select `x86` or `x86_64` explicitly because the VirtualBox x86 platform alone does not specify the guest bitness. This is a powered-off copy with no inherited network, MAC address, port forwards, device/controller model, boot order, EFI variables or removable media. Only files owned by the importing user are accepted, and the source is left unchanged. Test the new VM before removing its source.
+The import preserves the name, CPU count, RAM and supported BIOS/EFI firmware. For persistent UEFI, the host needs [UEFI firmware](HOSTS.md#uefi-firmware) (the `ovmf` package on Ubuntu). Select `x86` or `x86_64` explicitly because the VirtualBox x86 platform alone does not specify the guest bitness. This is a powered-off copy with no inherited network, MAC address, port forwards, device/controller model, boot order, EFI variables or removable media. Only files owned by the importing user are accepted, and the source is left unchanged. Test the new VM before removing its source.
 
 ### Import a cold VMware machine
 

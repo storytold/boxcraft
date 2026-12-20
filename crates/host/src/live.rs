@@ -451,21 +451,10 @@ fn prepare(
     nested_allowed(config)?;
     let mut cmd = command(config, iso.to_str().ok_or("Expected a UTF-8 image path")?);
     if firmware == Firmware::Uefi {
-        // Stateless ROM or immutable code plus a temporary QEMU overlay for the variable store.
-        if Path::new("/usr/share/edk2/ovmf/OVMF.stateless.fd").is_file() {
-            cmd.args(["-bios", "/usr/share/edk2/ovmf/OVMF.stateless.fd"]);
-        } else {
-            let (code, vars) = [
-                ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
-                ("/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_VARS.fd"),
-            ]
-            .into_iter()
-            .find(|(a, b)| Path::new(a).is_file() && Path::new(b).is_file())
-            .ok_or("Install OVMF firmware for UEFI boot")?;
-            cmd.arg("-drive")
-                .arg(format!("if=pflash,format=raw,unit=0,readonly=on,file={code}"))
-                .arg("-drive")
-                .arg(format!("if=pflash,format=raw,unit=1,snapshot=on,file={vars}"));
+        // Immutable code plus a temporary QEMU overlay over the variables template.
+        let pair = boxcraft_model::firmware::pick()?;
+        for (unit, file, mode) in [(0, &pair.code, "readonly=on"), (1, &pair.vars, "snapshot=on")] {
+            cmd.arg("-drive").arg(crate::pflash(unit, file, mode)?);
         }
     }
     add_devices(&mut cmd, devices)?;

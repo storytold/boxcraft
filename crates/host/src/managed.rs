@@ -989,12 +989,12 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         cmd.args(["-device", "qemu-xhci,id=pointer", "-device", "usb-tablet,bus=pointer.0"]);
     }
     if let Some((code, vars)) = plan.efi {
-        for (n, file, mode) in [(0, code, "on"), (1, vars, "off")] {
-            cmd.arg("-drive").arg(format!(
-                "if=pflash,unit={n},format=raw,readonly={mode},file={}",
-                file.to_str().ok_or("Use UTF-8 paths")?.replace(',', ",,")
-            ));
-        }
+        cmd.arg("-drive").arg(crate::pflash(0, code, "readonly=on")?);
+        // The private variables file is always raw. A guest can write it, so its format is never probed.
+        cmd.arg("-drive").arg(format!(
+            "if=pflash,unit=1,format=raw,readonly=off,file={}",
+            vars.to_str().ok_or("Use UTF-8 paths")?.replace(',', ",,")
+        ));
     }
     if let Some(path) = plan.optical {
         optical(&mut cmd, path, 2)?;

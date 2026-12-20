@@ -28,7 +28,7 @@ All packages forbid unsafe code. Native calls cross dependency APIs. The UI neve
 | macOS | Swift provider with verified native Arm64 boot, persistent RAW disk and per-machine EFI variables | Prefer [Virtualization.framework](https://developer.apple.com/documentation/virtualization) for supported configurations. Evaluate [Hypervisor.framework](https://developer.apple.com/documentation/hypervisor) when a lower-level VMM is justified. Verify entitlements, architecture and restore-image eligibility. |
 | FreeBSD | Planned status only | Evaluate bhyve and the platform device APIs. Keep unsupported-host diagnostics explicit. |
 
-Linux host discovery checks KVM API 12. The separate check command creates an empty VM and releases its descriptor. Both Linux launch paths use Q35 for x86-64 or a legacy PC with long mode masked for x86. The 32-bit profile requires BIOS. UEFI on a managed disk requires raw OVMF code and a private writable variables file. See [host setup and limitations](HOSTS.md).
+Linux host discovery checks KVM API 12. The separate check command creates an empty VM and releases its descriptor. Both Linux launch paths use Q35 for x86-64 or a legacy PC with long mode masked for x86. The 32-bit profile requires BIOS. UEFI uses one firmware lookup in the model crate for live sessions and managed disks, and a managed disk gets a private writable variables file. See [host setup and limitations](HOSTS.md).
 
 ### Session ownership and display
 
