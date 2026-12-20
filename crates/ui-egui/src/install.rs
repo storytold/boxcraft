@@ -372,6 +372,7 @@ mod tests {
         // Guided setup stays off without a recipe for the media, whatever the guest is called.
         assert_eq!(Review::new(&machine, Some("ubuntu.iso".into())).mode, Mode::Manual);
         for recipe in guided::RECIPES {
+            machine.config.memory_mib = recipe.memory_mib;
             assert_eq!(Review::with_recipe(&machine, Some("any.iso".into()), Some(recipe)).mode, Mode::Guided);
         }
         machine.config.firmware = Firmware::Uefi;

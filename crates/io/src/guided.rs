@@ -21,7 +21,23 @@ macro_rules! recipes {
     };
 }
 // Register a recipe by adding its file name here. See docs/GUIDED-SETUP.md.
-recipes!(ubuntu, debian, alpine, leap, leap160, rocky, alma, fedora, arch, freebsd, freebsd151);
+recipes!(
+    ubuntu,
+    ubuntu_2604,
+    ubuntu_2610,
+    ubuntu_desktop,
+    ubuntu_desktop_2604,
+    debian,
+    alpine,
+    leap,
+    leap160,
+    rocky,
+    alma,
+    fedora,
+    arch,
+    freebsd,
+    freebsd151
+);
 // Unverified, so not a recipe and not offered. See docs/GUIDED-SETUP.md.
 pub mod windows;
 

@@ -16,7 +16,7 @@ For an existing powered-off machine, **Settings** separates General, Hardware, S
 
 ### Install Ubuntu Server unattended
 
-1. Choose **Download ISO → Ubuntu Server 24.04.5 LTS** for amd64 or use a local copy of the same image. BoxCraft verifies the complete staged ISO against the pinned digest before allocating a disk. A name or volume label can suggest the workflow but cannot authorize it.
+1. Choose **Download ISO → Ubuntu Server 24.04.5 LTS**, **26.04.1 LTS** or **26.10** for amd64 or use a local copy of the same image. BoxCraft verifies the complete staged ISO against the pinned digest before allocating a disk. A name or volume label can suggest the workflow but cannot authorize it.
 2. Use a Linux x86-64 KVM host, QEMU with VNC, SeaBIOS, qemu-img, xorriso, OpenSSL and writable private staging space under `/var/tmp` and `/dev/shm`. Allow about 5 GiB for installer staging in addition to guest storage. Choose x86-64, BIOS, at least two CPUs, 2048 MiB RAM and a new disk of at least 12 GiB.
 3. Choose **Install OS → Guided setup**. Enter a new non-root account, hostname and a guest-specific password. Review the disk and network summary. **Install Ubuntu Server** prepares the installer and boots the guest without a virtual NIC or host devices.
 4. Follow the console or detach and reconnect. The [Ubuntu autoinstall recipe](https://canonical-subiquity.readthedocs-hosted.com/en/latest/reference/autoinstall-reference.html) uses a separate NoCloud seed with a salted password hash. Host staging files are removed after launch. The guest may retain copies of installer data. The installer reports completion and powers off. A missing completion marker leaves the disk available for inspection.
@@ -42,6 +42,10 @@ unset guest_password
 # After setup reports completion and the VM powers off
 "$cli" start "$id"
 ```
+
+### Install Ubuntu Desktop unattended
+
+The same steps install **Ubuntu Desktop 24.04.5.1 LTS** or **26.04.1 LTS** for amd64 from **Download ISO**. They need x86-64, BIOS, two CPUs, 4096 MiB RAM and a new disk of at least 20 GiB. The desktop installer takes the same autoinstall seed disc as the server and shows its own progress window while it copies files. It installs the disc's default selection with no updates, extra drivers or codecs, because the guest has no network. The result starts at the graphical sign-in screen with the account you entered. NetworkManager handles a later switch to NAT, so the recipe writes no Netplan file.
 
 ### Install Debian unattended
 
@@ -127,6 +131,8 @@ On Linux KVM, we verified a disk-only boot, non-root login, a saved marker after
 
 A [late command](https://canonical-subiquity.readthedocs-hosted.com/en/latest/reference/autoinstall-reference.html#late-commands) writes a [Netplan configuration](https://netplan.readthedocs.io/en/stable/netplan-yaml/) for the virtual e1000 adapter inside the new guest. DHCP is optional at boot. A [systemd unit condition](https://manpages.ubuntu.com/manpages/noble/man5/systemd.unit.5.html) skips the network wait when the guest has only loopback. Switching a powered-off VM from Disconnected to NAT then enables DHCP on the next boot. No host network settings change. Older guests retain their original configuration.
 
+On 2026-12-20, on Linux KVM at each recipe's minimum hardware, [the opt-in test](../scripts/smoke-ubuntu.py) passed for Ubuntu Server 26.04.1 and 26.10: install to the completion marker and power-off, no seed left behind, and two disk boots with a sign-in as UID 1000 and a file kept between them. Ubuntu Desktop 24.04.5.1 and 26.04.1 installed to the marker and power-off with no staging directory left in `/var/tmp` or `/dev/shm`, booted from disk alone to the sign-in screen and reached the desktop with the new account's password. For these four, NAT after install, `sudo`, a cold restart on the desktops and interrupted installs were not exercised.
+
 For the Debian recipe on Linux KVM, at its minimum hardware, we verified the unattended install to the completion marker and power-off, no staging directory left in `/var/tmp` or `/dev/shm`, a disk-only boot to a login prompt, sign-in as the new account, `sudo`, a file kept across a cold restart, and after switching to NAT a DHCP lease and `apt-get update` against the Debian archive. Interrupted installs were not exercised.
 
 For the Alpine recipe on Linux KVM, at its minimum hardware, we verified the unattended install to the completion marker and power-off, no staging directory left in `/var/tmp` or `/dev/shm`, a disk-only boot to a login prompt with no optical drive, sign-in as the new account, `doas` with the account password, a locked root account, no tiny-cloud state or answer file on the disk, a clean shutdown from the power button, a file kept across a cold restart, and after switching to NAT a DHCP lease, `setup-apkrepos -1` and `apk add` from the Alpine mirror. A by-hand run of the same answers against the Standard image stopped at the missing `syslinux` package. Interrupted installs were not exercised.
@@ -139,7 +145,7 @@ For the Arch Linux recipe on Linux KVM, at its minimum hardware and with the mac
 
 ### Repeat the full test
 
-Run [the opt-in Ubuntu test](../scripts/smoke-ubuntu.py) with the approved ISO on a Linux x86-64 KVM host. It needs the tools above, Python 3 with Pillow, a writable `/var/tmp` and enough space for staging and the guest. Allow several minutes for the full install and two cold boots.
+Run [the opt-in Ubuntu test](../scripts/smoke-ubuntu.py) with an Ubuntu Server ISO that has a recipe on a Linux x86-64 KVM host. It needs the tools above, Python 3 with Pillow, a writable `/var/tmp` and enough space for staging and the guest. Allow several minutes for the full install and two cold boots.
 
 ```sh
 scripts/smoke-ubuntu.py /path/to/ubuntu-24.04.5-live-server-amd64.iso
@@ -172,6 +178,8 @@ A recipe is one file in `crates/io/src/guided/` plus its name in one list. The s
    - `initrd_with(stage, files)` returns a copy of the initrd with your files added at its root. Use it for preseed and similar.
    - `disc_with(stage, files)` adds files to `iso`, the private copy of the installer disc under `/var/tmp`, and keeps its boot records. Use it when the installer only looks for answers on its own disc. That copy is on disk, so put nothing secret in it: have the file read the account from a `seed_iso` disc, as `freebsd.rs` does.
 4. **Keep the answer file inside the contract.** Install offline from the disc alone, with no mirror or update step. If the distribution has no installer that can do that, set `online` to the one server the answer file downloads from and name no other. The shared code then shows the notice, requires the user's agreement, and attaches NAT without port forwards for the install; the recipe gets nothing else. Say in this file that the result is not pinned. Partition only `/dev/sda`. Create the account from `account.user` and `hash`; never write the plain password when the installer accepts a hash. Finish by writing the line `BOXCRAFT_INSTALLED` to `/dev/ttyS0` (`guided::MARKER`) and powering off. That line plus the QEMU exit is how completion is detected; a reboot would also stop the guest, without the line. An installer that can only restart, like bsdinstall, may end that way after writing the line.
+A further release of an installer that takes the same answers is a few lines: see `ubuntu_2604.rs`, which calls `ubuntu::server(release, image, sha256)`. It still needs its own pin, registration and real install.
+
 5. **Register it.** Add the file name to `recipes!(ubuntu, debian, yourdistro);` in `crates/io/src/guided.rs`.
 6. **Test.** Add a unit test for the rendered answer text beside the recipe. The registry tests already check the pin, the architecture and that no two recipes share an image size. Then install on a real KVM guest with a scratch `--library` and synthetic credentials, boot from disk, sign in, and check that no `boxcraft-setup-*` directory remains in `/var/tmp` or `/dev/shm`. Record what you saw in this file and in [the feature matrix](FEATURES.md).
 

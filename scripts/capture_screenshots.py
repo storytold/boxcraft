@@ -106,7 +106,7 @@ class Desktop:
         if guest == "debian":
             self.save("catalog")
         self.click(710, 192)  # Filter so Verify is always on the first row.
-        # Newer Ubuntu Server releases also match "server". Only 24.04.5 has a guided recipe.
+        # Newer Ubuntu Server releases also match "server". The screenshots use the 24.04.5 recipe.
         for letter in ("server 24.04.5" if guest == "ubuntu-server" else guest):
             self.key({" ": "space", ".": "period"}.get(letter, letter))
         time.sleep(1)  # The filtered list settles a frame after the last key.

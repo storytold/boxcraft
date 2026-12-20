@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in Ubuntu Server 24.04.5 amd64 guided install on a disposable Linux KVM guest."""
+"""Opt-in Ubuntu Server amd64 guided install on a disposable Linux KVM guest."""
 
 import argparse
 import json
@@ -217,7 +217,7 @@ def bar(frame, first, width):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("iso", type=Path, help="Approved Ubuntu Server 24.04.5 amd64 installer")
+    parser.add_argument("iso", type=Path, help="Ubuntu Server amd64 installer that has a guided recipe")
     iso = parser.parse_args().iso.resolve(strict=True)
     os.chdir(REPO)
     subprocess.run(["cargo", "build", "--locked", "-j4", "-p", "boxcraft-cli"], check=True)
