@@ -16,7 +16,7 @@ const NAME: &str = "boxcraft.log";
 const OLD: &str = "boxcraft.log.1";
 const HIDDEN: &str = "<host path>";
 
-fn stamp() -> String {
+pub fn stamp() -> String {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     // Days to a civil date (Howard Hinnant's algorithm), to avoid a date dependency.
     let z = secs / 86400 + 719_468;
@@ -65,7 +65,7 @@ fn append(dir: &Path, entry: &str) -> io::Result<()> {
 }
 
 /// Best effort. A full disk or odd directory must never block a guest operation.
-pub(super) fn record(dir: &Path, known: &[&Path], event: &str) {
+pub fn record(dir: &Path, known: &[&Path], event: &str) {
     let event: String = scrub(dir, known, event.trim()).chars().take(2000).collect();
     let _ = append(dir, &format!("{} {}\n", stamp(), event.replace('\n', "\n    ")));
 }

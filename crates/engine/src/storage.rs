@@ -267,6 +267,9 @@ impl Manager {
 
     /// On a running Linux BIOS guest, create and restore include memory and device state.
     pub fn snapshot(&self, id: MachineId, name: &str, action: SnapshotAction) -> Result<(), String> {
+        if action == SnapshotAction::Create {
+            super::autosnap::user_name(name)?;
+        }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if self.is_running(id) {
             return self.live_snapshot(id, name, action);
@@ -278,6 +281,7 @@ impl Manager {
         if self.is_running(id) {
             return Err("Power off the guest to rename a snapshot.".into());
         }
+        super::autosnap::user_name(to)?;
         self.lease(id)?.rename_snapshot(from, to).map_err(|e| e.to_string())
     }
 }

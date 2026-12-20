@@ -95,6 +95,35 @@ fn disk_roundtrip_snapshot_and_exclusive_access() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 #[ignore = "requires qemu-img"]
+fn automatic_snapshots_prune_only_older_automatic_ones() {
+    use boxcraft_engine::SnapshotAction::Create;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut owner = Manager::open(Some(tmp.path().join("lab.json"))).unwrap();
+    let id = owner
+        .create(Definition { name: "sample".into(), disk_gib: 1, firmware: Firmware::Bios, ..Default::default() })
+        .unwrap();
+    owner.allocate_disk(id).unwrap();
+    owner.set_auto_snapshots(id, 2).unwrap();
+    assert!(owner.set_auto_snapshots(id, 33).is_err());
+    owner.snapshot(id, "Mine", Create).unwrap();
+    assert!(owner.snapshot(id, "Auto 2026-01-01 00.00.00", Create).is_err());
+    assert!(owner.rename_snapshot(id, "Mine", "Auto 2026-01-01 00.00.00").is_err());
+    let auto = |second: u8, keep| {
+        owner.lease(id).unwrap().auto_snapshot(&format!("Auto 2026-01-01 00.00.0{second}"), keep).unwrap()
+    };
+    assert!(auto(1, 2).is_empty());
+    assert!(auto(2, 2).is_empty());
+    owner.rename_snapshot(id, "Auto 2026-01-01 00.00.01", "Kept by me").unwrap();
+    assert!(auto(3, 2).is_empty());
+    assert_eq!(auto(4, 2), ["Auto 2026-01-01 00.00.02"]);
+    assert!(owner.lease(id).unwrap().auto_snapshot("Auto 2026-01-01 00.00.04", 2).is_err());
+    assert_eq!(auto(5, 1), ["Auto 2026-01-01 00.00.03", "Auto 2026-01-01 00.00.04"]);
+    assert_eq!(owner.snapshots(id).unwrap(), ["Mine", "Kept by me", "Auto 2026-01-01 00.00.05"]);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires qemu-img"]
 fn managed_disk_trash_preserves_owned_data_and_refuses_collisions() {
     use boxcraft_engine::{DiskRemoval, SnapshotAction};
     use std::os::unix::fs::symlink;

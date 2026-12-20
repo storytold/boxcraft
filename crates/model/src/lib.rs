@@ -130,6 +130,13 @@ pub struct Definition {
     pub display: DisplayAdapter,
     #[serde(default, skip_serializing_if = "Clipboard::is_off")]
     pub clipboard: Clipboard,
+    /// How many automatic snapshots to keep. One is taken before each start from disk. 0 is off.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub auto_snapshots: u8,
+}
+
+fn is_zero(count: &u8) -> bool {
+    *count == 0
 }
 
 impl Default for Definition {
@@ -145,6 +152,7 @@ impl Default for Definition {
             firmware: Firmware::default(),
             display: DisplayAdapter::default(),
             clipboard: Clipboard::default(),
+            auto_snapshots: 0,
         }
     }
 }
@@ -159,6 +167,8 @@ pub enum Invalid {
     Memory,
     #[error("Choose 1–1048576 GiB of disk space")]
     Disk,
+    #[error("Keep at most 32 automatic snapshots")]
+    AutoSnapshots,
     #[error("A machine with this name already exists")]
     Duplicate,
     #[error("Missing, duplicate or invalid managed disk identity")]
@@ -182,6 +192,8 @@ pub enum Invalid {
 }
 
 impl Definition {
+    pub const MAX_AUTO_SNAPSHOTS: u8 = 32;
+
     pub fn validate(&self) -> Result<(), Invalid> {
         for (label, value) in [("Name", &self.name), ("Guest OS", &self.guest)] {
             if value.is_empty()
@@ -200,6 +212,9 @@ impl Definition {
         }
         if !(1..=1_048_576).contains(&self.disk_gib) {
             return Err(Invalid::Disk);
+        }
+        if self.auto_snapshots > Self::MAX_AUTO_SNAPSHOTS {
+            return Err(Invalid::AutoSnapshots);
         }
         Ok(())
     }
@@ -304,6 +319,20 @@ mod tests {
         let unknown = untouched.replacen('{', "{\"display\":\"cirrus\",", 1);
         assert!(serde_json::from_str::<Definition>(&unknown).is_err());
         assert_eq!("VirtIO".parse(), Ok(DisplayAdapter::Virtio));
+    }
+
+    #[test]
+    fn automatic_snapshots_are_absent_while_off_and_bounded() {
+        let mut config = Definition { name: "Lab".into(), ..Default::default() };
+        let untouched = serde_json::to_string(&config).unwrap();
+        assert!(!untouched.contains("auto_snapshots"), "{untouched}");
+        config.auto_snapshots = 3;
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(saved.contains("\"auto_snapshots\":3"), "{saved}");
+        assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+        config.validate().unwrap();
+        config.auto_snapshots = Definition::MAX_AUTO_SNAPSHOTS + 1;
+        assert!(config.validate().is_err());
     }
 
     #[test]

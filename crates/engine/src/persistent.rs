@@ -192,6 +192,9 @@ mod linux {
             if self.is_running(id) {
                 return Err("This machine is running. Reconnect to it instead.".into());
             }
+            if setup.is_none() {
+                self.auto_snapshot(id);
+            }
             let lease = self.lease(id)?;
             let machine = self.get(id).map_err(|e| e.to_string())?;
             let config = &machine.config;

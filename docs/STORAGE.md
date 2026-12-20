@@ -104,6 +104,23 @@ Restoring such a snapshot into the running guest replaces its disk, memory and d
 - Renaming needs a powered-off guest and refuses a snapshot that holds memory, because saving it again would discard that memory.
 - QEMU refuses to save a guest with host USB or display devices assigned, or while the guest has a shared folder mounted. The guest keeps running.
 
+### Automatic snapshots
+
+On Linux x86-64 a BIOS disk guest can take a snapshot by itself before each start from disk. It is off by default. Turn it on per machine with the number of automatic snapshots to keep, from 1 to 32, on the desktop Snapshots page or from the CLI:
+
+```sh
+"$cli" auto-snapshot "$id" --keep 3
+"$cli" auto-snapshot "$id"            # show the setting
+"$cli" auto-snapshot "$id" --keep 0   # off, existing snapshots stay
+```
+
+- **When.** Each start from disk first saves the powered-off disk, then boots. The snapshot is named `Auto` with the UTC date and time, for example `Auto 2026-12-20 08.31.55`. It holds the disk as the last session left it and no memory. Guided setup and disposable ISO sessions take none.
+- **Retention.** The same edit deletes the oldest automatic snapshots beyond the number kept. Only names of exactly that form are deleted. A snapshot you created is never deleted, and renaming an automatic one keeps it for good. You cannot give a snapshot a name of that form yourself.
+- **Failure never blocks the start.** With less than 1 GiB free, or less than the disk file's size plus 1 GiB on a filesystem without reflinks, the snapshot is skipped. So is one that fails for any other reason, such as the 128-snapshot limit. The guest starts anyway and the troubleshooting log (`"$cli" log "$id"`) records `Automatic snapshot skipped` with the reason, or the name taken and the names pruned. There is no option to stop the start instead.
+- **Cost.** Like every offline snapshot edit, it works on a private copy of the disk file. On a filesystem without reflinks each start therefore copies the whole disk file first, which can take minutes for a large disk.
+- **No timed snapshots.** Nothing is saved while the guest runs. That needs a supervisor that outlives the app and the CLI, and BoxCraft has none. A guest left running for days gets no automatic snapshot until its next start.
+- A clone copies the setting with the other machine settings and starts with no snapshots. The setting is unavailable for UEFI disks, on Windows, where each snapshot is a full copy of the disk, and on Apple silicon.
+
 ## Make an independent copy
 
 ```sh

@@ -214,7 +214,7 @@ impl Desktop {
             Some(Page::Forwarding(rules)) => rules.show(ui, m),
             Some(Page::Shares(folders)) => folders.show(ui, m),
             Some(Page::Install(review)) => review.show(ui, m, self.manager.path()),
-            Some(Page::Snapshots(view)) => view.show(ui, &m.config.name),
+            Some(Page::Snapshots(view)) => view.show(ui, m),
             Some(Page::Clone(name)) => clone_view(ui, name, m, &self.manager),
             Some(Page::Log(log)) => log_view(ui, log, &m.config.name),
             Some(Page::Raw(raw)) => raw.show(ui, &m.config.name),
@@ -235,6 +235,15 @@ impl Desktop {
                 }
                 Err(error) => self.message = error.to_string(),
             },
+            Response::SaveAuto(keep) => {
+                self.message = match self.manager.set_auto_snapshots(id, keep) {
+                    Ok(()) if keep == 0 => "Automatic snapshots are off. Existing ones were kept.".into(),
+                    Ok(()) => {
+                        format!("The newest {keep} automatic snapshots will be kept, one taken before each start.")
+                    }
+                    Err(error) => error,
+                }
+            }
             Response::ChooseFolder => {
                 self.dialogs.ask(FileDialog::folder().title("Choose a host folder to share"), Pick::SharedFolder)
             }
@@ -346,6 +355,7 @@ pub(super) enum Response {
     SaveRules(Vec<boxcraft_engine::Forward>),
     SaveShares(Vec<boxcraft_engine::Share>),
     ChooseFolder,
+    SaveAuto(u8),
     SaveRaw(String),
     SaveLog,
     Run(Request),
@@ -361,8 +371,9 @@ pub(super) struct Snapshots {
 }
 
 impl Snapshots {
-    fn show(&mut self, ui: &mut Ui, machine: &str) -> Response {
-        heading(ui, &format!("{machine}   ·   Snapshots"));
+    fn show(&mut self, ui: &mut Ui, machine: &Machine) -> Response {
+        let keep = machine.config.auto_snapshots;
+        heading(ui, &format!("{}   ·   Snapshots", machine.config.name));
         caption(
             ui,
             if HYPERV_MANAGED_HOST {
@@ -443,6 +454,26 @@ impl Snapshots {
             }
         });
         caption(ui, "Start with a letter. Use up to 64 letters, numbers, spaces, dots, dashes or underscores.");
+        // Windows snapshots are full disk copies, so the policy is Linux-only.
+        if PERSISTENT_HOST {
+            ui.add_space(12.);
+            section(ui, "Automatic snapshots");
+            ui.horizontal_wrapped(|ui| {
+                for (label, count) in [("Off", 0), ("Keep 3", 3), ("Keep 5", 5), ("Keep 10", 10)] {
+                    let variant = if count == keep { Variant::PRIMARY } else { Variant::SECONDARY };
+                    if Button::new(label).variant(variant).show(ui).clicked() && count != keep {
+                        result = Response::SaveAuto(count);
+                    }
+                }
+            });
+            if ![0, 3, 5, 10].contains(&keep) {
+                caption(ui, &format!("Currently keeping the newest {keep}."));
+            }
+            caption(
+                ui,
+                "When on, BoxCraft saves the powered-off disk before each start from disk, named “Auto” with the date and time in UTC, and deletes the oldest automatic snapshots beyond the number kept. Snapshots you create or rename are never deleted. If space is low or the snapshot fails, the guest still starts and the troubleshooting log says why. Nothing is saved while the guest runs. Change this while the guest is powered off.",
+            );
+        }
         ui.add_space(12.);
         section(ui, "Disk snapshots");
         if self.names.is_empty() {
@@ -455,6 +486,9 @@ impl Snapshots {
                     ui.vertical(|ui| {
                         ui.set_width((ui.available_width() - 334.).max(150.));
                         Text::new(name.clone()).show(ui);
+                        if boxcraft_engine::is_automatic_snapshot(name) {
+                            caption(ui, "Automatic. Rename it to keep it from being replaced.");
+                        }
                     });
                     if action(ui, "Restore", "refresh", Variant::SECONDARY) {
                         self.confirm = Some((SnapshotAction::Restore, name.clone()));

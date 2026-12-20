@@ -64,6 +64,13 @@ impl DiskLease {
         platform::snapshot(&self, name, action)
     }
 
+    /// Save the powered-off disk as `name` and, in the same edit, delete the oldest automatic
+    /// snapshots beyond `keep`. Returns the deleted names. Other snapshots are never deleted.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn auto_snapshot(self, name: &str, keep: usize) -> Result<Vec<String>, Error> {
+        platform::auto_snapshot(&self, name, keep)
+    }
+
     /// The renamed snapshot keeps its disk contents and moves to the end of the list.
     pub fn rename_snapshot(self, from: &str, to: &str) -> Result<(), Error> {
         platform::rename_snapshot(&self, from, to)
@@ -95,6 +102,26 @@ pub fn validate_name(name: &str) -> Result<(), Error> {
         ));
     }
     Ok(())
+}
+
+/// "Auto 2026-12-20 08.31.55": the only names automatic snapshots get, and the only ones pruning deletes.
+pub fn is_automatic(name: &str) -> bool {
+    name.len() == 24
+        && name
+            .bytes()
+            .zip(*b"Auto 0000-00-00 00.00.00")
+            .all(|(c, t)| if t == b'0' { c.is_ascii_digit() } else { c == t })
+}
+
+#[test]
+fn only_exact_timestamp_names_count_as_automatic() {
+    assert!(is_automatic("Auto 2026-12-20 08.31.55"));
+    validate_name("Auto 2026-12-20 08.31.55").unwrap();
+    for name in
+        ["Auto", "auto 2026-12-20 08.31.55", "Auto 2026-12-20 08.31.55 kept", "Auto 2026-12-20 08:31:55", "Before"]
+    {
+        assert!(!is_automatic(name), "{name}");
+    }
 }
 
 pub struct VirtualBoxMetadata {
@@ -990,6 +1017,27 @@ mod platform {
             }
         };
         edit_snapshots(lease, names, &[(flag, name)])
+    }
+
+    pub(super) fn auto_snapshot(lease: &DiskLease, name: &str, keep: usize) -> Result<Vec<String>, Error> {
+        validate_name(name)?;
+        let mut names = lease.snapshots()?;
+        if names.iter().any(|n| n == name) {
+            return Err(Error::Disk("A snapshot with this name already exists".into()));
+        }
+        names.push(name.to_owned());
+        // The timestamp names sort by age.
+        let mut automatic: Vec<String> = names.iter().filter(|n| super::is_automatic(n)).cloned().collect();
+        automatic.sort_unstable();
+        automatic.truncate(automatic.len().saturating_sub(keep.max(1)));
+        names.retain(|n| !automatic.contains(n));
+        if names.len() > MAX_SNAPSHOTS {
+            return Err(Error::Disk("Snapshot limit reached".into()));
+        }
+        let mut steps = vec![("-c", name)];
+        steps.extend(automatic.iter().map(|old| ("-d", old.as_str())));
+        edit_snapshots(lease, names, &steps)?;
+        Ok(automatic)
     }
 
     pub(super) fn rename_snapshot(lease: &DiskLease, from: &str, to: &str) -> Result<(), Error> {

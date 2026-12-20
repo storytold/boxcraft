@@ -67,6 +67,7 @@ pub struct Editor {
     firmware: Firmware,
     display: DisplayAdapter,
     clipboard: Clipboard,
+    auto_snapshots: u8,
 }
 
 pub enum Event {
@@ -113,6 +114,7 @@ impl Editor {
             architecture: config.architecture,
             firmware: config.firmware,
             display: config.display,
+            auto_snapshots: config.auto_snapshots,
             clipboard: config.clipboard,
         }
     }
@@ -177,6 +179,7 @@ impl Editor {
             firmware: self.firmware,
             display: self.display,
             clipboard: self.clipboard,
+            auto_snapshots: self.auto_snapshots,
         };
         definition.validate().map_err(|err| err.to_string())?;
         Ok(definition)

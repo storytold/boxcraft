@@ -164,6 +164,13 @@ enum Command {
         #[arg(long, conflicts_with = "rule")]
         clear: bool,
     },
+    /// Show or set how many automatic snapshots a BIOS disk guest keeps (Linux x86-64). One is taken before each
+    /// start from disk and the oldest automatic ones are deleted. --keep 0 turns them off.
+    AutoSnapshot {
+        id: MachineId,
+        #[arg(long)]
+        keep: Option<u8>,
+    },
     /// Show or replace host folders a Linux x86-64 disk guest may mount. Repeat --folder docs=/host/folder
     /// (read-only) or docs:rw=/host/folder. Prints the mount command to run in the guest.
     Share {
@@ -330,6 +337,7 @@ impl Options {
                 to_guest: self.clipboard_to_guest.unwrap_or(current.clipboard.to_guest),
                 to_host: self.clipboard_to_host.unwrap_or(current.clipboard.to_host),
             },
+            auto_snapshots: current.auto_snapshots,
         }
     }
 }
@@ -439,6 +447,13 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             }
             json!({"id":id,"forwards":manager.get(id)?.forwards})
         }
+        Command::AutoSnapshot { id, keep } => {
+            let mut manager = open()?;
+            if let Some(keep) = keep {
+                manager.set_auto_snapshots(id, keep)?;
+            }
+            json!({"id":id,"keep":manager.get(id)?.config.auto_snapshots})
+        }
         Command::Share { id, folder, clear } => {
             let mut manager = open()?;
             if clear || !folder.is_empty() {
@@ -514,7 +529,10 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             } else if name.is_some() {
                 return Err("List does not take a snapshot name".into());
             }
-            json!({"snapshots":manager.snapshots(id)?})
+            let snapshots = manager.snapshots(id)?;
+            let automatic: Vec<_> =
+                snapshots.iter().filter(|name| boxcraft_engine::is_automatic_snapshot(name)).collect();
+            json!({"snapshots":snapshots,"automatic":automatic})
         }
         Command::Devices => json!(boxcraft_engine::devices()),
         Command::GpuReadiness => json!(boxcraft_engine::gpu_readiness()),
