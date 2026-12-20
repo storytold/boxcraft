@@ -15,6 +15,7 @@ pub(crate) fn attach(child: &mut Child) -> Result<Console, String> {
     std::thread::spawn(move || {
         // Dropping the console ends this loop and closes stdin. The script then powers off
         // and removes the VM it created.
+        let mut held = 0;
         for control in rx {
             let line = match control {
                 Control::Key(sym, down) => match crate::keys::virtual_key(sym) {
@@ -27,9 +28,8 @@ pub(crate) fn attach(child: &mut Child) -> Result<Console, String> {
                 Control::Shutdown => "shutdown".into(),
                 Control::Reset => "reset".into(),
                 Control::PowerOff => "off".into(),
-                // shortcut: no pointer yet. Hyper-V only moves a guest pointer through its
-                // synthetic mouse, which needs guest drivers. Add it with absolute positions.
-                Control::Eject | Control::Link(_) | Control::Pointer(..) | Control::Resize(..) => continue,
+                Control::Pointer(x, y, buttons) => pointer(&mut held, x, y, buttons),
+                Control::Eject | Control::Link(_) | Control::Resize(..) => continue,
             };
             if writeln!(stdin, "{line}").and_then(|()| stdin.flush()).is_err() {
                 break;
@@ -37,6 +37,24 @@ pub(crate) fn attach(child: &mut Child) -> Result<Console, String> {
         }
     });
     Ok(Console { tx, events, frame })
+}
+
+/// The console's mask is left 1, middle 2, right 4, wheel up 8 and wheel down 16. Hyper-V
+/// numbers the buttons left 1, right 2 and middle 3, and counts one wheel notch as 120.
+fn pointer(held: &mut u8, x: u16, y: u16, buttons: u8) -> String {
+    let mut lines = format!("move {x} {y}");
+    for (bit, index) in [(1, 1), (2, 3), (4, 2)] {
+        if (buttons ^ *held) & bit != 0 {
+            lines += &format!("\nbutton {index} {}", u8::from(buttons & bit != 0));
+        }
+    }
+    for (bit, delta) in [(8, 120), (16, -120)] {
+        if buttons & !*held & bit != 0 {
+            lines += &format!("\nwheel {delta}");
+        }
+    }
+    *held = buttons;
+    lines
 }
 
 fn read(stdout: ChildStdout, slot: &Mutex<Option<Frame>>, notices: &mpsc::Sender<Notice>) {
@@ -73,6 +91,9 @@ fn read(stdout: ChildStdout, slot: &Mutex<Option<Frame>>, notices: &mpsc::Sender
             Some("E") => {
                 let _ = notices.send(Notice::Error(line[1..].trim().to_owned()));
             }
+            Some("M") => {
+                let _ = notices.send(Notice::Message(line[1..].trim().to_owned()));
+            }
             _ => {}
         }
     }
@@ -96,4 +117,19 @@ fn decodes_rgb565_after_the_wmi_length_prefix() {
     let frame = decode(2, 2, &raw).unwrap();
     assert_eq!(frame.pixels, [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]);
     assert!(decode(2, 2, &raw[..6]).is_none());
+}
+
+#[test]
+fn pointer_sends_position_then_only_the_buttons_that_changed() {
+    let mut held = 0;
+    assert_eq!(pointer(&mut held, 10, 20, 0), "move 10 20");
+    assert_eq!(pointer(&mut held, 10, 20, 1), "move 10 20\nbutton 1 1");
+    // A drag keeps the left button down. Right is Hyper-V button 2 and middle is 3.
+    assert_eq!(pointer(&mut held, 30, 40, 1 | 4), "move 30 40\nbutton 2 1");
+    assert_eq!(pointer(&mut held, 30, 40, 2), "move 30 40\nbutton 1 0\nbutton 3 1\nbutton 2 0");
+    assert_eq!(pointer(&mut held, 30, 40, 0), "move 30 40\nbutton 3 0");
+    // The console presses and releases a wheel bit for each notch. Only the press scrolls.
+    assert_eq!(pointer(&mut held, 5, 6, 8), "move 5 6\nwheel 120");
+    assert_eq!(pointer(&mut held, 5, 6, 0), "move 5 6");
+    assert_eq!(pointer(&mut held, 5, 6, 16), "move 5 6\nwheel -120");
 }

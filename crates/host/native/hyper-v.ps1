@@ -50,6 +50,7 @@ try {
     $settings = Get-CimAssociatedInstance $system -ResultClassName Msvm_VirtualSystemSettingData |
         Where-Object VirtualSystemType -eq 'Microsoft:Hyper-V:System:Realized'
     $keyboard = Get-CimAssociatedInstance $system -ResultClassName Msvm_Keyboard
+    $mouse = Get-CimAssociatedInstance $system -ResultClassName Msvm_SyntheticMouse
     $out = [Console]::OpenStandardOutput()
     function Say($text) { $b = [Text.Encoding]::ASCII.GetBytes($text + "`n"); $out.Write($b, 0, $b.Length); $out.Flush() }
     $queue = [Collections.Concurrent.ConcurrentQueue[string]]::new()
@@ -60,13 +61,39 @@ try {
     }).AddArgument($queue)
     $null = $reader.BeginInvoke()
     Say 'N running'
-    $width = 0; $height = 0; $tick = 0; $paused = $false
+    $width = 0; $height = 0; $tick = 0; $paused = $false; $point = $null; $ready = $false; $warned = $false
     :session while ($true) {
         $line = $null
-        while ($queue.TryDequeue([ref]$line)) {
-            $part = $line -split ' '
+        while ($true) {
+            $more = $queue.TryDequeue([ref]$line)
+            $part = @(if ($more) { $line -split ' ' })
+            if ($part[0] -in 'move','button','wheel' -and -not $ready) {
+                # shortcut: synthetic mouse only, so a guest without Hyper-V's mouse driver gets no
+                # pointer. Add relative moves through Msvm_Ps2Mouse if Generation 1 guests need one.
+                if ($part[0] -ne 'move' -and -not $warned) {
+                    $warned = $true
+                    Say 'M No pointer: this guest has not started a Hyper-V mouse driver. Use the keyboard.'
+                }
+                continue
+            }
+            # Moves arrive faster than WMI takes them. Only the last one before another command is sent.
+            if ($part[0] -eq 'move') { $point = $part; continue }
             try {
+                if ($point) {
+                    $at = $point; $point = $null
+                    $null = Invoke-CimMethod -InputObject $mouse -MethodName SetAbsolutePosition -Arguments @{
+                        HorizontalPosition = [int32]$at[1]; VerticalPosition = [int32]$at[2] }
+                }
+                if (-not $more) { break }
                 switch ($part[0]) {
+                    'button' {
+                        $null = Invoke-CimMethod -InputObject $mouse -MethodName SetButtonState -Arguments @{
+                            ButtonIndex = [uint32]$part[1]; IsDown = $part[2] -eq '1' }
+                    }
+                    'wheel' {
+                        $null = Invoke-CimMethod -InputObject $mouse -MethodName SetScrollPosition -Arguments @{
+                            ScrollPositionDelta = [int32]$part[1] }
+                    }
                     'key' {
                         $method = if ($part[2] -eq '1') { 'PressKey' } else { 'ReleaseKey' }
                         $null = Invoke-CimMethod -InputObject $keyboard -MethodName $method -Arguments @{ keyCode = [uint32]$part[1] }
@@ -85,6 +112,9 @@ try {
         }
         if (($tick++ % 10) -eq 0) {
             if ((Get-VM -Id $machine.Id).State -eq 'Off') { break }
+            # Enabled (2) once a guest driver opens the synthetic mouse. Firmware and DOS never do.
+            $ready = (Get-CimInstance -InputObject $mouse).EnabledState -eq 2
+            if ($ready -and $warned) { $warned = $false; if (-not $paused) { Say 'N running' } }
             $head = Get-CimInstance -Namespace $ns -ClassName Msvm_VideoHead |
                 Where-Object { $_.SystemName -eq $guid -and $_.CurrentHorizontalResolution -gt 0 } | Select-Object -First 1
             if ($head) { $width = $head.CurrentHorizontalResolution; $height = $head.CurrentVerticalResolution }

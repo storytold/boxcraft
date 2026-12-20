@@ -63,6 +63,8 @@ On Linux the desktop displays one embedded guest at a time. For a disposable liv
 
 The live CLI keeps a separate GTK console on Linux, VMConnect on Windows and a native window on macOS. The macOS desktop reads frames from the Apple helper over a private socket pair. Embedded input targets a US keyboard. USB tablet input is enabled for modern guests. Legacy pointer behavior depends on guest drivers. Additional keyboard layouts, relative pointer games, guest clipboard sharing and saving running memory to disk remain future work.
 
+On Windows the desktop console sends the pointer to Hyper-V's synthetic mouse: absolute position, left, middle and right buttons pressed and released separately so drags work, and one wheel step per notch. Frames and input share one loop, so only the latest position before a click, key or frame is sent. A guest that has not loaded a Hyper-V mouse driver has no pointer. That covers boot menus, FreeDOS and older systems in a Generation 1 VM. The first click there says "No pointer" in the status line, and the keyboard still works.
+
 ## Guest resolution
 
 - **Linux/QEMU:** The embedded console follows guest-initiated framebuffer size changes. Resizing the BoxCraft window scales the existing image. With **View → Resize guest to window** it also sends an RFB SetDesktopSize request, which QEMU passes to a guest whose [display adapter](#operating-the-embedded-console) is VirtIO. The guest driver still has to accept it.
