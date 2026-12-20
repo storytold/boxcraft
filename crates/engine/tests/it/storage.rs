@@ -70,6 +70,15 @@ fn disk_roundtrip_snapshot_and_exclusive_access() {
     assert!(owner.snapshot(id, "Before", Create).is_err());
     assert_eq!(owner.snapshots(id).unwrap(), vec!["Before"]);
     run("write -P 0xaa 0 512");
+    owner.snapshot(id, "Other", Create).unwrap();
+    assert!(owner.rename_snapshot(id, "Before", "Other").is_err());
+    assert!(owner.rename_snapshot(id, "Missing", "Golden").is_err());
+    assert!(owner.rename_snapshot(id, "Before", "bad:name").is_err());
+    owner.rename_snapshot(id, "Before", "Golden").unwrap();
+    assert_eq!(owner.snapshots(id).unwrap(), vec!["Other", "Golden"]);
+    run("read -P 0xaa 0 512"); // the current disk is untouched
+    owner.snapshot(id, "Other", Delete).unwrap();
+    owner.rename_snapshot(id, "Golden", "Before").unwrap();
     owner.snapshot(id, "Before", Restore).unwrap();
     run("read -P 0x55 0 512");
     owner.snapshot(id, "Before", Delete).unwrap();

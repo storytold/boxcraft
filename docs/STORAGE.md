@@ -49,9 +49,11 @@ Start the guest, make a change, then shut it down. **Restoring discards every di
 
 To discard a saved point, use `"$cli" snapshot "$id" delete "Before upgrade" --confirm`. Deleting it leaves the active disk contents in place.
 
+To rename a saved point, use `"$cli" snapshot "$id" rename "Before upgrade" --to "Clean install"`, or **Rename** on the desktop Snapshots page. QEMU has no rename for an internal snapshot, so BoxCraft saves the same disk contents again under the new name and removes the old entry. The saved contents and the current disk stay the same. The renamed snapshot moves to the end of the list and QEMU records the time of the rename as its date.
+
 Each image supports up to 128 named snapshots. Names start with an ASCII letter, may contain ASCII letters, digits, spaces, dots, underscores and dashes, and must fit within 64 characters with no trailing space. Snapshots share the original disk file. Losing that file loses the snapshots too.
 
-Every create, restore and delete runs against a temporary copy in the same private directory. BoxCraft checks the resulting snapshot list, runs a read-only `qemu-img check` and verifies that the original disk and metadata lease still match. Only then does it replace the image atomically. The machine and disk IDs stay the same across that replacement. Keep external disk tools closed while BoxCraft is working.
+Every create, restore, delete and rename runs against a temporary copy in the same private directory. BoxCraft checks the resulting snapshot list, runs a read-only `qemu-img check` and verifies that the original disk and metadata lease still match. Only then does it replace the image atomically. The machine and disk IDs stay the same across that replacement. Keep external disk tools closed while BoxCraft is working.
 
 ## Make an independent copy
 

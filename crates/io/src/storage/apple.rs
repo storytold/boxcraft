@@ -187,6 +187,11 @@ pub(super) fn snapshot(_: &DiskLease, name: &str, _: SnapshotAction) -> Result<(
     unsupported()
 }
 
+pub(super) fn rename_snapshot(_: &DiskLease, _: &str, to: &str) -> Result<(), Error> {
+    super::validate_name(to)?;
+    unsupported()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

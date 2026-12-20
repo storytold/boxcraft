@@ -25,6 +25,7 @@ pub(super) enum Request {
     Connect,
     List,
     Snapshot(SnapshotAction, String),
+    Rename(String, String),
     Power(Control),
 }
 
@@ -56,7 +57,7 @@ impl Job {
             Request::Install { .. } => "Preparing guided setup…",
             Request::Connect => "Connecting to the running machine…",
             Request::List => "Reading disk snapshots…",
-            Request::Snapshot(..) => "Updating disk snapshots…",
+            Request::Snapshot(..) | Request::Rename(..) => "Updating disk snapshots…",
             Request::Power(_) => "Sending the power request…",
         };
         let phase = Arc::new(Mutex::new(text.to_owned()));
@@ -138,6 +139,10 @@ fn run(
         Request::List => manager.snapshots(id).map(Outcome::Snapshots),
         Request::Snapshot(operation, name) => {
             manager.snapshot(id, &name, operation)?;
+            manager.snapshots(id).map(Outcome::Snapshots)
+        }
+        Request::Rename(from, to) => {
+            manager.rename_snapshot(id, &from, &to)?;
             manager.snapshots(id).map(Outcome::Snapshots)
         }
     }
@@ -302,6 +307,7 @@ pub(super) struct Snapshots {
     names: Vec<String>,
     proposal: String,
     confirm: Option<(SnapshotAction, String)>,
+    rename: Option<(String, String)>,
 }
 
 impl Snapshots {
@@ -326,6 +332,27 @@ impl Snapshots {
                     && let Some((op, name)) = self.confirm.take()
                 {
                     result = Response::Run(Request::Snapshot(op, name));
+                }
+            });
+            return result;
+        }
+        if let Some((from, to)) = &mut self.rename {
+            Text::new(format!("Rename “{from}”. Its saved disk contents and the current disk stay unchanged."))
+                .show(ui);
+            ui.allocate_ui(egui::vec2(ui.available_width(), 32.), |ui| {
+                TextField::new("New snapshot name", Bind::bound(to)).sizing(Sizing::Fill).show(ui);
+            });
+            caption(ui, "Start with a letter. Use up to 64 letters, numbers, spaces, dots, dashes or underscores.");
+            let ready = !to.trim().is_empty() && to.trim() != from;
+            let mut result = Response::None;
+            ui.horizontal_wrapped(|ui| {
+                if Button::new("Cancel").show(ui).clicked() {
+                    self.rename = None;
+                }
+                if Button::new("Rename snapshot").variant(Variant::PRIMARY).enabled(ready).show(ui).clicked()
+                    && let Some((from, to)) = self.rename.take()
+                {
+                    result = Response::Run(Request::Rename(from, to.trim().to_owned()));
                 }
             });
             return result;
@@ -369,11 +396,14 @@ impl Snapshots {
             ui.push_id(name, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.vertical(|ui| {
-                        ui.set_width((ui.available_width() - 244.).max(150.));
+                        ui.set_width((ui.available_width() - 334.).max(150.));
                         Text::new(name.clone()).show(ui);
                     });
                     if action(ui, "Restore", "refresh", Variant::SECONDARY) {
                         self.confirm = Some((SnapshotAction::Restore, name.clone()));
+                    }
+                    if Button::new("Rename").variant(Variant::GHOST).show(ui).clicked() {
+                        self.rename = Some((name.clone(), name.clone()));
                     }
                     if action(ui, "Delete", "trash", Variant::GHOST) {
                         self.confirm = Some((SnapshotAction::Delete, name.clone()));

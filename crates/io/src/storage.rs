@@ -60,6 +60,11 @@ impl DiskLease {
     pub fn snapshot(self, name: &str, action: SnapshotAction) -> Result<(), Error> {
         platform::snapshot(&self, name, action)
     }
+
+    /// The renamed snapshot keeps its disk contents and moves to the end of the list.
+    pub fn rename_snapshot(self, from: &str, to: &str) -> Result<(), Error> {
+        platform::rename_snapshot(&self, from, to)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -164,6 +169,10 @@ mod platform {
     }
     pub(super) fn snapshot(_: &DiskLease, name: &str, _: SnapshotAction) -> Result<(), Error> {
         validate_name(name)?;
+        unsupported()
+    }
+    pub(super) fn rename_snapshot(_: &DiskLease, _: &str, to: &str) -> Result<(), Error> {
+        validate_name(to)?;
         unsupported()
     }
 }
@@ -875,13 +884,36 @@ mod platform {
                 "-d"
             }
         };
+        edit_snapshots(lease, names, &[(flag, name)])
+    }
+
+    pub(super) fn rename_snapshot(lease: &DiskLease, from: &str, to: &str) -> Result<(), Error> {
+        // validate_name rejects ':', so the parked current disk cannot collide with a user's name.
+        const PARK: &str = "boxcraft:rename";
+        validate_name(to)?;
+        let mut names = lease.snapshots()?;
+        if names.iter().any(|n| n == to) {
+            return Err(Error::Disk("A snapshot with this name already exists".into()));
+        }
+        let old = names.iter_mut().find(|n| *n == from).ok_or_else(|| Error::Disk("Snapshot not found".into()))?;
+        *old = to.to_owned();
+        // qemu-img cannot rename an internal snapshot. On the staged copy, park the current disk,
+        // save the old point again under the new name, then put the current disk back.
+        let steps = [("-c", PARK), ("-a", from), ("-c", to), ("-d", from), ("-a", PARK), ("-d", PARK)];
+        edit_snapshots(lease, names, &steps)
+    }
+
+    /// Run qemu-img snapshot steps on a private copy and publish it only when `names` is the result.
+    fn edit_snapshots(lease: &DiskLease, mut names: Vec<String>, steps: &[(&str, &str)]) -> Result<(), Error> {
         // Never run an in-place snapshot operation on the published image.
         // Keep the metadata lease through validation, replacement and flush.
         let stage = stage_snapshot(lease)?;
         if inspect(stage.path(), &lease.disk)? != lease.snapshots {
             return Err(Error::Disk("Snapshot list changed. Original disk preserved.".into()));
         }
-        command(&["snapshot", "-f", "qcow2", flag, name], stage.path())?;
+        for (flag, name) in steps {
+            command(&["snapshot", "-f", "qcow2", flag, name], stage.path())?;
+        }
         stage.as_file().sync_all()?;
         let mut actual = inspect(stage.path(), &lease.disk)?;
         names.sort_unstable();

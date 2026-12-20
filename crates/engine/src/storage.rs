@@ -231,4 +231,8 @@ impl Manager {
     pub fn snapshot(&self, id: MachineId, name: &str, action: SnapshotAction) -> Result<(), String> {
         self.lease(id)?.snapshot(name, action).map_err(|e| e.to_string())
     }
+
+    pub fn rename_snapshot(&self, id: MachineId, from: &str, to: &str) -> Result<(), String> {
+        self.lease(id)?.rename_snapshot(from, to).map_err(|e| e.to_string())
+    }
 }

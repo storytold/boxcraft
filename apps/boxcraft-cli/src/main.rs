@@ -23,6 +23,7 @@ enum Snapshot {
     Create,
     Restore,
     Delete,
+    Rename,
 }
 
 use serde_json::{Value, json};
@@ -184,11 +185,14 @@ enum Command {
     },
     /// Save a guest-only PNG without interrupting the desktop console.
     Capture { id: MachineId, file: PathBuf },
-    /// Work with offline BIOS disk snapshots. Restore and delete require --confirm.
+    /// Work with offline BIOS disk snapshots. Restore and delete require --confirm. Rename takes --to.
     Snapshot {
         id: MachineId,
         action: Snapshot,
         name: Option<String>,
+        /// New name for rename.
+        #[arg(long)]
+        to: Option<String>,
         #[arg(long)]
         confirm: bool,
     },
@@ -416,9 +420,14 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             )?;
             json!({"file":file,"width":frame.width,"height":frame.height})
         }
-        Command::Snapshot { id, action, name, confirm } => {
+        Command::Snapshot { id, action, name, to, confirm } => {
             let manager = open()?;
-            if !matches!(action, Snapshot::List) {
+            if matches!(action, Snapshot::Rename) {
+                let name = name.as_deref().ok_or("Enter a snapshot name")?;
+                manager.rename_snapshot(id, name, to.as_deref().ok_or("Add --to NEW_NAME")?)?;
+            } else if to.is_some() {
+                return Err("Only rename takes --to".into());
+            } else if !matches!(action, Snapshot::List) {
                 let op = match action {
                     Snapshot::Create => SnapshotAction::Create,
                     Snapshot::Restore if confirm => SnapshotAction::Restore,
