@@ -27,7 +27,11 @@ jobs:
       # dependency, a CLI stack overflow on Windows).
       # Ubuntu 26.04, not the suite's usual 24.04: the smoke tests use qemu-img options that
       # QEMU 8.2 on 24.04 does not have.
-      os: '["ubuntu-26.04","windows-latest","macos-latest"]'
+      # A push to main or a manual run from main builds its Linux leg on the cluster's trusted ARC
+      # runners, as figcraft and materialcraft do. That runner group only serves allow-listed
+      # workflows on main, so pull requests keep GitHub's runner. Windows and macOS have no cluster
+      # runner.
+      os: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && '["artcraft-k8s-main","windows-latest","macos-latest"]' || '["ubuntu-26.04","windows-latest","macos-latest"]' }}
       timeout-minutes: 90
       # QEMU disk tools, the system emulator and its firmware for the smoke tests, and the Wayland
       # headers the desktop clipboard links.
