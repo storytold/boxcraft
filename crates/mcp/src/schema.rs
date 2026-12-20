@@ -45,7 +45,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
         tool(
             "list_snapshots",
             "List snapshots",
-            "List disk snapshots while the VM is off.",
+            "List the disk snapshots of a BIOS guest, running or off.",
             machine(),
             Effect::ReadOnly,
         ),
@@ -144,7 +144,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             tool(
                 "snapshot",
                 "Manage snapshot",
-                "Manage a disk snapshot while the VM is off. Restore and delete require confirm.",
+                "Manage a BIOS disk snapshot. On a running guest, create and restore include memory. Restore and delete require confirm.",
                 snapshot,
                 Effect::Files,
             ),

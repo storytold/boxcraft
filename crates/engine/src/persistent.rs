@@ -5,8 +5,9 @@ use std::path::Path;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux {
     use super::{Control, LiveSession, MachineId, Manager, Passthrough, Path};
-    use crate::{Architecture, Firmware, guided};
+    use crate::{Architecture, Firmware, SnapshotAction, guided};
     use boxcraft_host::managed::{self, Boot, Instance, Setup};
+    use boxcraft_io::storage;
 
     impl Manager {
         fn instance(&self, id: MachineId) -> Result<Instance, String> {
@@ -42,6 +43,47 @@ mod linux {
         }
         pub fn control(&self, id: MachineId, action: Control) -> Result<(), String> {
             self.instance(id)?.control(action)
+        }
+        pub(crate) fn live_snapshots(&self, id: MachineId) -> Result<Vec<(String, bool)>, String> {
+            let run = self.instance(id)?;
+            // Only the system disk is captured. EFI variables and an unfinished install are not.
+            if self.get(id).map_err(|e| e.to_string())?.disk.as_ref().is_none_or(|d| d.firmware != Firmware::Bios) {
+                return Err(
+                    "Snapshots currently require BIOS. EFI variables cannot be rolled back independently.".into()
+                );
+            }
+            if run.guided {
+                return Err("Snapshots are unavailable during guided setup. Wait for it to finish.".into());
+            }
+            run.snapshots()
+        }
+        pub(crate) fn live_snapshot(&self, id: MachineId, name: &str, action: SnapshotAction) -> Result<(), String> {
+            use SnapshotAction::{Create, Delete, Restore};
+            storage::validate_name(name).map_err(|e| e.to_string())?;
+            let existing = self.live_snapshots(id)?;
+            let command = match (action, existing.iter().find(|(n, _)| n == name)) {
+                (Create, Some(_)) => return Err("A snapshot with this name already exists".into()),
+                (Create, None) if existing.len() >= storage::MAX_SNAPSHOTS => {
+                    return Err("Snapshot limit reached".into());
+                }
+                (Create, None) => "snapshot-save",
+                (_, None) => return Err("Snapshot not found".into()),
+                (Restore, Some((_, false))) => {
+                    return Err("This snapshot holds the disk only. Power off the guest to restore it.".into());
+                }
+                (Restore, _) => "snapshot-load",
+                (Delete, _) => "snapshot-delete",
+            };
+            let run = self.instance(id)?;
+            let result = run.snapshot_job(command, name);
+            if let (Restore, Err(error)) = (action, &result) {
+                // A failed load can leave old memory on a rolled-back disk. Never let that guest write.
+                let stopped = if run.quit().is_ok() { "was powered off" } else { "must be powered off" };
+                return Err(format!(
+                    "Restore failed and the guest {stopped} to protect its disk. Restore the snapshot again while it is off to get the saved disk without memory. {error}"
+                ));
+            }
+            result
         }
         pub fn install_finished(&self, id: MachineId) -> bool {
             self.instance(id).is_ok_and(|r| r.guided && !r.running() && r.installed())

@@ -79,7 +79,9 @@ pub struct DiskExport {
     pub format: &'static str,
 }
 
-fn validate_name(name: &str) -> Result<(), Error> {
+pub const MAX_SNAPSHOTS: usize = 128;
+
+pub fn validate_name(name: &str) -> Result<(), Error> {
     if name.len() > 64
         || !name.starts_with(|c: char| c.is_ascii_alphabetic())
         || name.ends_with(' ')
@@ -182,7 +184,10 @@ mod platform {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod platform {
     use super::RawAppliance;
-    use super::{Disk, DiskLease, Error, Library, Machine, MachineId, Path, PathBuf, SnapshotAction, validate_name};
+    use super::{
+        Disk, DiskLease, Error, Library, MAX_SNAPSHOTS, Machine, MachineId, Path, PathBuf, SnapshotAction,
+        validate_name,
+    };
     use crate::appliance::raw;
     use boxcraft_model::Firmware;
     use rustix::fs::{CWD, RenameFlags, SeekFrom, ioctl_ficlone, renameat_with, seek, statvfs};
@@ -194,7 +199,6 @@ mod platform {
     use std::process::{Command, Stdio};
 
     const GIB: u64 = 1024 * 1024 * 1024;
-    const MAX_SNAPSHOTS: usize = 128;
     const IMAGE: &str = "disk.qcow2";
     const SPEC: &str = "spec.json";
     const PENDING_CLONE: &str = "clone.pending.json";
@@ -318,9 +322,8 @@ mod platform {
         for row in data["snapshots"].as_array().into_iter().flatten() {
             let name = row["name"].as_str().unwrap_or_default();
             validate_name(name)?;
-            if row["vm-state-size"].as_u64() != Some(0)
-                || snapshots.len() >= MAX_SNAPSHOTS
-                || snapshots.iter().any(|s| s == name)
+            // A snapshot of a running guest also holds memory, which offline tools leave alone.
+            if !row["vm-state-size"].is_u64() || snapshots.len() >= MAX_SNAPSHOTS || snapshots.iter().any(|s| s == name)
             {
                 return Err(Error::Disk("Unexpected snapshot metadata".into()));
             }
@@ -983,6 +986,14 @@ mod platform {
         let mut names = lease.snapshots()?;
         if names.iter().any(|n| n == to) {
             return Err(Error::Disk("A snapshot with this name already exists".into()));
+        }
+        // Saving the point again keeps its disk but would silently drop a running guest's memory.
+        let info: serde_json::Value =
+            serde_json::from_slice(&command(&["info", "--output=json", "-f", "qcow2"], &lease.image)?)?;
+        if info["snapshots"].as_array().into_iter().flatten().any(|s| s["name"] == from && s["vm-state-size"] != 0) {
+            return Err(Error::Disk(
+                "This snapshot holds memory, which renaming would discard. Take a new snapshot instead.".into(),
+            ));
         }
         let old = names.iter_mut().find(|n| *n == from).ok_or_else(|| Error::Disk("Snapshot not found".into()))?;
         *old = to.to_owned();

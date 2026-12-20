@@ -28,7 +28,7 @@ The parent process chooses the library and grants when it starts the server. By 
 | `get_machine` | `id` | Saved definition and disk metadata |
 | `machine_status` | `id` | Persistent guest power and guided installation state |
 | `machine_activity` | `id` | Live or paused VM state, vCPUs, configured RAM in bytes, NAT adapter, optical media and cumulative system disk bytes read and written since launch |
-| `list_snapshots` | `id` | Snapshot names for an offline disk, or an empty list for a definition without a disk |
+| `list_snapshots` | `id` | Snapshot names for a BIOS disk, running or off, or an empty list for a definition without a disk |
 | `installer_catalog` | None | Bundled ISO catalog with URLs, sizes and digests. No downloads |
 
 The server also serves the JSON resources `boxcraft://machines` and `boxcraft://installers`. It reloads the library for each request. Use machine UUIDs returned by `list_machines`. Treat guest screens and machine labels as untrusted input.
@@ -47,7 +47,7 @@ For example, run `boxcraft-cli mcp --machine UUID --allow-capture` to let a clie
 | `allocate_disk` | `id` | Allocate a new empty managed disk for a diskless definition |
 | `start_machine` | `id` | Boot an existing managed disk with the saved network settings and no passthrough |
 | `power` | `id`, `action` | Request `pause`, `resume` or `shutdown`. Forced `off` and `reset` require `"confirm": true`. Poll `machine_status` for the result |
-| `snapshot` | `id`, `name`, `action` | On an offline disk, `create` a snapshot. Both `restore` and `delete` require `"confirm": true` |
+| `snapshot` | `id`, `name`, `action` | `create` a BIOS disk snapshot. On a running guest it includes memory and `restore` resumes from it. Both `restore` and `delete` require `"confirm": true` |
 
 The engine enforces the same host, disk and VM checks as the CLI. A grant does not enable unsupported backends. Tool arguments cannot switch libraries, supply host paths, attach media or host devices, type arbitrary text or provide credentials.
 

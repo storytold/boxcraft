@@ -334,7 +334,10 @@ pub(super) struct Snapshots {
 impl Snapshots {
     fn show(&mut self, ui: &mut Ui, machine: &str) -> Response {
         heading(ui, &format!("{machine}   ·   Snapshots"));
-        caption(ui, "Each snapshot records the powered-off disk. Memory and machine settings are excluded.");
+        caption(
+            ui,
+            "A snapshot of a powered-off guest records its disk. One taken while the guest runs in the background also records memory and devices, and restoring it there resumes from that moment.",
+        );
         ui.add_space(12.);
         if let Some((operation, name)) = &self.confirm {
             let restore = matches!(operation, SnapshotAction::Restore);
@@ -349,7 +352,7 @@ impl Snapshots {
                 if Button::new("Cancel").show(ui).clicked() {
                     self.confirm = None;
                 }
-                if action(ui, if restore { "Restore disk" } else { "Delete snapshot" }, "warning", Variant::DANGER)
+                if action(ui, if restore { "Restore" } else { "Delete snapshot" }, "warning", Variant::DANGER)
                     && let Some((op, name)) = self.confirm.take()
                 {
                     result = Response::Run(Request::Snapshot(op, name));

@@ -251,15 +251,28 @@ impl Manager {
         Ok(Some(lease))
     }
 
+    /// A running Linux BIOS guest answers over QMP. Otherwise the disk must be free.
     pub fn snapshots(&self, id: MachineId) -> Result<Vec<String>, String> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if self.is_running(id) {
+            return Ok(self.live_snapshots(id)?.into_iter().map(|(name, _)| name).collect());
+        }
         self.lease(id)?.snapshots().map_err(|e| e.to_string())
     }
 
+    /// On a running Linux BIOS guest, create and restore include memory and device state.
     pub fn snapshot(&self, id: MachineId, name: &str, action: SnapshotAction) -> Result<(), String> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if self.is_running(id) {
+            return self.live_snapshot(id, name, action);
+        }
         self.lease(id)?.snapshot(name, action).map_err(|e| e.to_string())
     }
 
     pub fn rename_snapshot(&self, id: MachineId, from: &str, to: &str) -> Result<(), String> {
+        if self.is_running(id) {
+            return Err("Power off the guest to rename a snapshot.".into());
+        }
         self.lease(id)?.rename_snapshot(from, to).map_err(|e| e.to_string())
     }
 }

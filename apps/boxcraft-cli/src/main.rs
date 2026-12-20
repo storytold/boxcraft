@@ -196,7 +196,7 @@ enum Command {
     },
     /// Save a guest-only PNG without interrupting the desktop console.
     Capture { id: MachineId, file: PathBuf },
-    /// Work with offline BIOS disk snapshots. Restore and delete require --confirm. Rename takes --to.
+    /// Work with BIOS disk snapshots. On a running guest they include memory. Restore and delete require --confirm. Rename takes --to and a powered-off guest.
     Snapshot {
         id: MachineId,
         action: Snapshot,

@@ -34,7 +34,7 @@ Open the running machine in the desktop and follow the installer. The ISO is rea
 
 ## Take and restore a snapshot
 
-Power off a BIOS guest first. Pausing the CPUs keeps the disk in use. A snapshot records disk contents only. Memory, guest devices, host settings and network preferences stay outside it. UEFI snapshots are unavailable because restoring a disk without its corresponding firmware variables could leave an inconsistent guest.
+With a BIOS guest powered off, a snapshot records disk contents only. Memory, guest devices, host settings and network preferences stay outside it. A running guest can be snapshotted with its memory, as described below. UEFI snapshots are unavailable because restoring a disk without its corresponding firmware variables could leave an inconsistent guest.
 
 ```sh
 "$cli" snapshot "$id" create "Before upgrade"
@@ -53,7 +53,20 @@ To rename a saved point, use `"$cli" snapshot "$id" rename "Before upgrade" --to
 
 Each image supports up to 128 named snapshots. Names start with an ASCII letter, may contain ASCII letters, digits, spaces, dots, underscores and dashes, and must fit within 64 characters with no trailing space. Snapshots share the original disk file. Losing that file loses the snapshots too.
 
-Every create, restore, delete and rename runs against a temporary copy in the same private directory. BoxCraft checks the resulting snapshot list, runs a read-only `qemu-img check` and verifies that the original disk and metadata lease still match. Only then does it replace the image atomically. The machine and disk IDs stay the same across that replacement. Keep external disk tools closed while BoxCraft is working.
+Every offline create, restore, delete and rename runs against a temporary copy in the same private directory. BoxCraft checks the resulting snapshot list, runs a read-only `qemu-img check` and verifies that the original disk and metadata lease still match. Only then does it replace the image atomically. The machine and disk IDs stay the same across that replacement. Keep external disk tools closed while BoxCraft is working.
+
+### Snapshot a running guest
+
+On Linux x86-64, the same commands work while a BIOS disk guest is running or paused, from the CLI, the MCP `snapshot` tool or **Machine → Snapshots…** for a guest running in the background. QEMU pauses the guest briefly and saves the disk state together with memory and device state inside `disk.qcow2`. The saved memory adds roughly the guest's used RAM to the file. BoxCraft does not check free space first. A full filesystem makes the save fail and leaves the guest running.
+
+Restoring such a snapshot into the running guest replaces its disk, memory and devices, so the guest continues from the saved moment. It keeps running, or stays paused, as it was before the restore. **Everything since the snapshot is lost, including unsaved work in memory.** Status and activity requests can fail for the moment a save or load takes.
+
+- UEFI guests and guided setup sessions are refused, because EFI variables and the installer's boot files are outside the snapshot.
+- A snapshot taken while powered off holds no memory. A running guest refuses to restore it. Power off first.
+- Restoring a memory snapshot while the guest is off restores only its disk, as if power had been cut at that moment. The guest then boots normally and may run a filesystem check.
+- Memory only loads into the same virtual hardware. If memory size, CPU count, network mode or attached media differ from when the snapshot was taken, the load fails. BoxCraft then powers the guest off so stale memory cannot write to the disk. Restore the snapshot again while off to get its disk contents.
+- Renaming needs a powered-off guest and refuses a snapshot that holds memory, because saving it again would discard that memory.
+- QEMU refuses to save a guest with host USB or display devices assigned, or while the guest has a shared folder mounted. The guest keeps running.
 
 ## Make an independent copy
 

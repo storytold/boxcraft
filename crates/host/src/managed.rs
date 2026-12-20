@@ -275,6 +275,40 @@ impl Instance {
         let counters = query("query-blockstats")?;
         sample(self.network, &status, &cpus, &memory, &blocks, &counters)
     }
+    /// Snapshots on the running guest's system disk, and whether each also holds memory.
+    pub fn snapshots(&self) -> Result<Vec<(String, bool)>, String> {
+        let _lock = lock(&self.dir, "command.lock")?;
+        let mut stream = self.monitor("commands").map_err(text)?;
+        snapshot_list(&request(&mut stream, "query-named-block-nodes").map_err(text)?)
+    }
+    /// Run `snapshot-save`, `snapshot-load` or `snapshot-delete` on the system disk and wait for the job.
+    /// Save and load include memory and device state. Only the system disk is covered, so the
+    /// caller must refuse guests with other writable state such as EFI variables.
+    pub fn snapshot_job(&self, command: &str, tag: &str) -> Result<(), String> {
+        let _lock = lock(&self.dir, "command.lock")?;
+        let mut stream = self.monitor("commands").map_err(text)?;
+        // QEMU answers nothing while it writes memory, which can outlast the usual timeout.
+        stream.get_ref().set_read_timeout(None).map_err(text)?;
+        // A fresh ID each time: a job left by an interrupted client must not block the next one.
+        let job = format!("snapshot-{}", MachineId::new_v4());
+        let mut arguments = json!({"job-id":job,"tag":tag,"devices":["system"]});
+        if command != "snapshot-delete" {
+            arguments["vmstate"] = json!("system");
+        }
+        execute(&mut stream, json!({"execute":command,"arguments":arguments})).map_err(text)?;
+        loop {
+            let jobs = request(&mut stream, "query-jobs").map_err(text)?;
+            let state = jobs
+                .as_array()
+                .and_then(|jobs| jobs.iter().find(|j| j["id"] == job.as_str()))
+                .ok_or("QEMU lost the snapshot job")?;
+            if state["status"] == "concluded" {
+                let _ = execute(&mut stream, json!({"execute":"job-dismiss","arguments":{"id":job}}));
+                return state["error"].as_str().map_or(Ok(()), |error| Err(error.to_owned()));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     fn stopped_state(&self) -> Result<Option<String>, String> {
         Ok(self.try_wait().map_err(text)?.map(|exit| if exit.success() { "off" } else { "interrupted" }.into()))
     }
@@ -567,6 +601,33 @@ fn stale_pid_is_not_an_orderly_exit_or_permission_to_control() {
     assert_eq!(session.state().unwrap(), "interrupted");
     assert_eq!(session.status_result(Err(io::ErrorKind::UnexpectedEof.into())).unwrap(), "interrupted");
     assert!(session.quit().is_err());
+}
+
+fn snapshot_list(nodes: &Value) -> Result<Vec<(String, bool)>, String> {
+    let invalid = "QEMU returned an incomplete snapshot list";
+    let disk = nodes
+        .as_array()
+        .and_then(|nodes| nodes.iter().find(|n| n["node-name"] == "system"))
+        .ok_or("The system disk is not attached to this session")?;
+    let mut list = Vec::new();
+    for row in disk["image"]["snapshots"].as_array().into_iter().flatten() {
+        let name = row["name"].as_str().ok_or(invalid)?;
+        list.push((name.to_owned(), row["vm-state-size"].as_u64().ok_or(invalid)? > 0));
+    }
+    Ok(list)
+}
+
+#[test]
+fn live_snapshot_list_reads_only_the_system_disk_and_marks_saved_memory() {
+    let nodes = json!([
+        {"node-name":"cdrom","image":{"snapshots":[{"name":"Other","vm-state-size":1}]}},
+        {"node-name":"system","image":{"snapshots":[
+            {"name":"Offline","vm-state-size":0},{"name":"Live","vm-state-size":4096}]}}
+    ]);
+    assert_eq!(snapshot_list(&nodes).unwrap(), [("Offline".to_owned(), false), ("Live".to_owned(), true)]);
+    assert!(snapshot_list(&json!([{"node-name":"system","image":{}}])).unwrap().is_empty());
+    assert!(snapshot_list(&json!([{"node-name":"cdrom"}])).is_err());
+    assert!(snapshot_list(&json!([{"node-name":"system","image":{"snapshots":[{"name":"Odd"}]}}])).is_err());
 }
 
 fn sample(

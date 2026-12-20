@@ -125,7 +125,7 @@ impl ToolbarState {
             ("boxcraft.eject", "Clear ISO", Eject, idle && media),
             ("boxcraft.forwarding", "Port forwarding…", Forwarding, idle && PERSISTENT_HOST),
             ("boxcraft.shares", "Shared folders…", Shares, idle && PERSISTENT_HOST),
-            ("boxcraft.snapshots", "Snapshots…", Snapshots, manage && snapshots),
+            ("boxcraft.snapshots", "Snapshots…", Snapshots, (manage || connect) && snapshots),
             ("boxcraft.clone", "Clone…", Clone, manage && disk && PERSISTENT_HOST),
             ("boxcraft.reveal", "Show disk folder", Reveal, available && disk),
             ("boxcraft.remove", "Remove…", Remove, idle),

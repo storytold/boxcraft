@@ -75,7 +75,12 @@ if ((frame == 30)); then echo "Disk guest banner missing" >&2; exit 1; fi
 boxcraft_test power "$machine" pause
 wait_for_state paused
 if boxcraft_test start "$machine" 2>second-start.log; then echo "Unexpected second launch" >&2; exit 1; fi
-if boxcraft_test snapshot "$machine" create Busy 2>active-snapshot.log; then echo "Snapshot accepted during use" >&2; exit 1; fi
+# A running guest is snapshotted with its memory. Its powered-off snapshot holds none to load.
+boxcraft_test snapshot "$machine" create Live | jq -e '.snapshots == ["Installed", "Live"]'
+if boxcraft_test snapshot "$machine" restore Installed --confirm 2>disk-only.log; then echo "Disk-only snapshot loaded live" >&2; exit 1; fi
+boxcraft_test snapshot "$machine" restore Live --confirm
+wait_for_state paused
+boxcraft_test snapshot "$machine" delete Live --confirm | jq -e '.snapshots == ["Installed"]'
 boxcraft_test capture "$machine" "$scratch/paused.png" | jq -e '.width > 0 and .height > 0'
 has_banner paused.png
 boxcraft_test power "$machine" resume
@@ -84,4 +89,4 @@ boxcraft_test snapshot "$machine" delete Installed --confirm | jq -e '.snapshots
 boxcraft_test start "$machine"
 boxcraft_test power "$machine" off --confirm
 wait_for_state off
-echo "Disk boot, restored marker, pause, capture, resume and power-off passed."
+echo "Disk boot, restored marker, pause, live snapshot, capture, resume and power-off passed."
