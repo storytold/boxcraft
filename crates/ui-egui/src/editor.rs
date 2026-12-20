@@ -1,7 +1,7 @@
 use super::{action, caption, heading};
 use boxcraft_engine::{
     Architecture, Clipboard, CpuModel, DataDisk, Definition, DisplayAdapter, Firmware, MachineId, Network, Processor,
-    SetupPlan, Status, compatibility,
+    Serial, SetupPlan, Status, compatibility,
 };
 use craft_theme::Variant;
 use craft_ui::buttons::Button;
@@ -79,6 +79,7 @@ pub struct Editor {
     tpm_missing: Option<String>,
     sockets: String,
     processor: Processor,
+    serial: Serial,
 }
 
 pub enum Event {
@@ -137,6 +138,7 @@ impl Editor {
             tpm_missing: boxcraft_engine::tpm_available().err(),
             sockets: config.processor.sockets.to_string(),
             processor: config.processor,
+            serial: config.serial,
         }
     }
 
@@ -206,6 +208,7 @@ impl Editor {
                 sockets: self.sockets.trim().parse().map_err(|_| "Enter a whole socket count")?,
                 ..self.processor
             },
+            serial: self.serial,
         };
         definition.validate().map_err(|err| err.to_string())?;
         Ok(definition)
@@ -418,6 +421,16 @@ impl Editor {
                     if let Some(reason) = self.tpm_missing.as_ref().filter(|_| self.tpm) {
                         caption(ui, reason);
                     }
+                }
+                // Only a QEMU disk boot has the port.
+                if super::PERSISTENT_HOST {
+                    ui.add_space(14.);
+                    super::section(ui, "Serial");
+                    choices(ui, "Serial port", &mut self.serial, Serial::ALL, Serial::label);
+                    caption(
+                        ui,
+                        "Off by default. Log file keeps what the guest writes to its first serial port in the VM's folder, up to 2 MiB, shown from the troubleshooting log page. Socket gives one local program at a time a private Unix socket in the VM's folder; boxcraft-cli serial-socket prints its path. Nothing listens on the network. Serial output can contain anything the guest prints, including passwords. Applies at the next start from disk, never during guided setup.",
+                    );
                 }
             }
             SettingsPage::Display => {

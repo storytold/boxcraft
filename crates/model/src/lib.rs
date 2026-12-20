@@ -68,6 +68,7 @@ macro_rules! choices {
 choices!(Firmware, Auto, Auto => "Auto", Bios => "BIOS", Uefi => "UEFI");
 choices!(DisplayAdapter, Auto, Auto => "Automatic", Vga => "Standard VGA", Virtio => "VirtIO");
 choices!(CpuModel, Host, Host => "Host passthrough", Baseline => "Baseline (Nehalem)");
+choices!(Serial, Off, Off => "Off", Log => "Log file", Socket => "Socket");
 choices!(Architecture, Native, Native => "Native", X86 => "x86 (32-bit)", X86_64 => "x86-64", Aarch64 => "Arm64");
 
 impl DisplayAdapter {
@@ -127,6 +128,12 @@ impl Processor {
     }
 }
 
+impl Serial {
+    pub fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
+}
+
 impl Architecture {
     pub fn resolved(self) -> Self {
         match self {
@@ -175,6 +182,9 @@ pub struct Definition {
     pub display: DisplayAdapter,
     #[serde(default, skip_serializing_if = "Clipboard::is_off")]
     pub clipboard: Clipboard,
+    /// One guest serial port for a QEMU disk boot on Linux: a capped log file or a private socket in the machine folder.
+    #[serde(default, skip_serializing_if = "Serial::is_off")]
+    pub serial: Serial,
     /// A TPM 2.0 device for disk guests on a Linux host. Left out while off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tpm: bool,
@@ -205,6 +215,7 @@ impl Default for Definition {
             auto_snapshots: 0,
             tpm: false,
             processor: Processor::default(),
+            serial: Serial::default(),
         }
     }
 }
@@ -527,6 +538,23 @@ mod tests {
         check(&machine).unwrap();
         machine.data_disks.push(data(1));
         assert!(matches!(check(&machine), Err(Invalid::DataDisk(_))));
+    }
+
+    #[test]
+    fn a_serial_port_is_absent_until_chosen_and_unknown_targets_fail_closed() {
+        let mut config = Definition::default();
+        let untouched = serde_json::to_string(&config).unwrap();
+        assert!(config.serial.is_off() && !untouched.contains("serial"), "{untouched}");
+        for (choice, text) in [(Serial::Log, "\"serial\":\"log\""), (Serial::Socket, "\"serial\":\"socket\"")] {
+            config.serial = choice;
+            let saved = serde_json::to_string(&config).unwrap();
+            assert!(saved.contains(text), "{saved}");
+            assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+        }
+        // A network target is never a valid choice.
+        let unknown = untouched.replacen('{', "{\"serial\":\"tcp\",", 1);
+        assert!(serde_json::from_str::<Definition>(&unknown).is_err());
+        assert_eq!("socket".parse(), Ok(Serial::Socket));
     }
 
     #[test]

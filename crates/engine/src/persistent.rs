@@ -90,6 +90,29 @@ mod linux {
             }
             managed::log::read(&self.disk_dir(id)?, id)
         }
+        /// The end of what the guest wrote to its serial port, without terminal control characters.
+        /// It can hold anything the guest printed, including secrets.
+        pub fn serial_log(&self, id: MachineId) -> Result<String, String> {
+            let machine = self.get(id).map_err(|err| err.to_string())?;
+            if machine.disk.is_none() {
+                return Err("No disk attached".into());
+            }
+            let text = managed::serial::read(&self.disk_dir(id)?)?;
+            if text.is_empty() && machine.config.serial != crate::Serial::Log {
+                return Err(
+                    "No serial log. Set this machine's serial port to Log file, then start it from disk.".into()
+                );
+            }
+            Ok(text)
+        }
+        /// The private socket a local tool connects to while a guest with a socket serial port runs.
+        pub fn serial_socket(&self, id: MachineId) -> Result<std::path::PathBuf, String> {
+            let machine = self.get(id).map_err(|err| err.to_string())?;
+            if machine.disk.is_none() || machine.config.serial != crate::Serial::Socket {
+                return Err("Set this machine's serial port to Socket and start it from disk.".into());
+            }
+            Ok(managed::serial::socket(&self.disk_dir(id)?))
+        }
         pub fn is_running(&self, id: MachineId) -> bool {
             self.instance(id).is_ok_and(|r| r.running())
         }
@@ -325,6 +348,12 @@ mod unsupported {
         }
         pub fn launch_log(&self, _: MachineId) -> Result<String, String> {
             unavailable()
+        }
+        pub fn serial_log(&self, _: MachineId) -> Result<String, String> {
+            Err("A guest serial port requires a Linux x86-64 host.".into())
+        }
+        pub fn serial_socket(&self, _: MachineId) -> Result<std::path::PathBuf, String> {
+            Err("A guest serial port requires a Linux x86-64 host.".into())
         }
         #[cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))]
         pub fn is_running(&self, _: MachineId) -> bool {

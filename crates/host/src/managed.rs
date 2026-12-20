@@ -549,6 +549,7 @@ fn optical(cmd: &mut Command, path: &Path, index: u8) -> Result<(), String> {
 }
 
 pub mod log;
+pub mod serial;
 
 pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
     let (dir, cfg) = (plan.dir, plan.config);
@@ -688,6 +689,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         cmd.args(["-nic", "none"]);
     }
     if plan.setup.is_none() {
+        cmd.args(serial::args(cfg.serial));
         for (index, share) in plan.shares.iter().enumerate() {
             cmd.arg("-virtfs").arg(virtfs(share, index)?);
         }
@@ -754,6 +756,7 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
         checked_path(plan.dir, "install.log", false).map_err(text)?;
     }
     let _guard = register(&run)?;
+    let serial_pipe = if run.guided { None } else { serial::prepare(plan.dir, cfg.serial)? };
     if wants_tpm(&plan) {
         start_tpm(plan.dir)?;
     }
@@ -770,6 +773,11 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
     // Once detached, QEMU closes stderr, so only its startup messages can be kept.
     let warnings = String::from_utf8_lossy(&output.stderr);
     log::record(plan.dir, known, &format!("QEMU started. {}", warnings.trim()));
+    if let Some(pipe) = serial_pipe
+        && let Err(error) = serial::drain(plan.dir, pipe)
+    {
+        log::record(plan.dir, known, &format!("The serial log is not being written. {error}"));
+    }
     run.attach().map_err(|err| format!("Guest launched. Reconnect to the console. {err}"))
 }
 
@@ -871,7 +879,7 @@ fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
 /// Take the startup lease, check the session entries QEMU will replace and record the new identity.
 fn register(run: &Instance) -> Result<File, String> {
     let guard = lock(&run.dir, "startup.lock")?;
-    for name in ["display", "commands", "monitor", "agent", TPM_SOCKET] {
+    for name in ["display", "commands", "monitor", "agent", TPM_SOCKET, serial::SOCKET] {
         checked_path(&run.dir, name, true).map_err(text)?;
     }
     checked_path(&run.dir, "qemu.pid", false).map_err(text)?;
@@ -1173,7 +1181,7 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
         path
     };
     let (image, iso, seed, kernel) = (file("disk.qcow2"), file("setup.iso"), file("seed.iso"), file("vmlinuz"));
-    let config = Definition::default();
+    let config = Definition { serial: boxcraft_model::Serial::Socket, ..Default::default() };
     // Parsed like a saved session, so fields added later keep their defaults.
     let run: Instance =
         serde_json::from_value(json!({"id":MachineId::nil(),"token":MachineId::nil(),"guided":true,"optical":true}))
@@ -1209,6 +1217,8 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
     assert!(!has(&once, "-kernel") && has(&once, "-no-reboot") && has(&once, "order=c,once=d"));
     let direct = args(Some(&kernel), false);
     assert!(has(&direct, "-kernel") && has(&direct, "-no-reboot") && has(&direct, "file:install.log"));
+    // The marker file is the only serial port of an install, whatever the machine's own setting.
+    assert!(!has(&disc, "serial0") && !has(&direct, "serial0"));
 }
 
 #[test]
@@ -1267,7 +1277,7 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     let devices = Passthrough::default();
     let forwards = [Forward { protocol: boxcraft_model::Transport::Tcp, host_port: 2222, guest_port: 22 }];
     let argv = |network: Network, setup: Option<bool>| {
-        let cfg = Definition { network, ..Default::default() };
+        let cfg = Definition { network, serial: boxcraft_model::Serial::Log, ..Default::default() };
         let path = Path::new("/nonexistent");
         let setup = setup.map(|online| Setup {
             kernel: Some(path),
@@ -1309,6 +1319,10 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     let has = |args: &[String], a: &str, b: &str| args.windows(2).any(|pair| pair[0] == a && pair[1] == b);
     // The saved NAT setting and its forwards apply to a disk boot only.
     assert!(has(&argv(Network::Nat, None), "-netdev", "user,id=nat0,hostfwd=tcp:127.0.0.1:2222-:22"));
+    // So does the saved serial port.
+    let disk = argv(Network::Nat, None);
+    assert!(has(&disk, "-chardev", "file,id=serial0,path=serial.fifo") && has(&disk, "-serial", "chardev:serial0"));
+    assert!(!argv(Network::Nat, Some(true)).iter().any(|arg| arg.contains("serial0")));
     let offline = argv(Network::Nat, Some(false));
     assert!(has(&offline, "-nic", "none") && !offline.iter().any(|arg| arg == "-netdev"));
     let online = argv(Network::Nat, Some(true));

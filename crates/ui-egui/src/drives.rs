@@ -16,6 +16,8 @@ pub(super) enum Page {
     Snapshots(Snapshots),
     Clone(String),
     Log(Result<String, String>),
+    /// What the guest wrote to its serial port. Reached from the troubleshooting log.
+    Serial(Result<String, String>),
     Raw(crate::raw::Raw),
 }
 
@@ -227,7 +229,10 @@ impl Desktop {
             Some(Page::Install(review)) => review.show(ui, m, self.manager.path()),
             Some(Page::Snapshots(view)) => view.show(ui, m),
             Some(Page::Clone(name)) => clone_view(ui, name, m, &self.manager),
-            Some(Page::Log(log)) => log_view(ui, log, &m.config.name),
+            Some(Page::Log(log)) => {
+                log_view(ui, log, &m.config.name, Some(m.config.serial == boxcraft_engine::Serial::Log))
+            }
+            Some(Page::Serial(log)) => log_view(ui, log, &m.config.name, None),
             Some(Page::Raw(raw)) => raw.show(ui, &m.config.name),
             None => return,
         };
@@ -267,14 +272,19 @@ impl Desktop {
                 (Err(error), _) => self.message = error,
             },
             Response::SaveLog => {
-                if let Some(Page::Log(Ok(text))) = &self.page {
-                    let name = format!("{} log.txt", m.config.name);
+                if let Some(Page::Log(Ok(text)) | Page::Serial(Ok(text))) = &self.page {
+                    let (title, suffix) = match self.page {
+                        Some(Page::Serial(_)) => ("Save serial log", "serial log"),
+                        _ => ("Save troubleshooting log", "log"),
+                    };
+                    let name = format!("{} {suffix}.txt", m.config.name);
                     self.dialogs.ask(
-                        FileDialog::save().title("Save troubleshooting log").file_name(name).filter("Text", &["txt"]),
+                        FileDialog::save().title(title).file_name(name).filter("Text", &["txt"]),
                         Pick::Log(text.clone()),
                     );
                 }
             }
+            Response::SerialLog => self.page = Some(Page::Serial(self.manager.serial_log(id))),
             Response::Run(request) => self.begin(id, request),
             Response::Back => self.select(Some(id)),
             Response::None => {}
@@ -377,6 +387,7 @@ pub(super) enum Response {
     SaveAuto(u8),
     SaveRaw(String),
     SaveLog,
+    SerialLog,
     Run(Request),
     None,
 }
@@ -530,11 +541,16 @@ pub(super) fn snapshots_supported(machine: &Machine) -> bool {
     machine.disk.as_ref().is_some_and(|d| HYPERV_MANAGED_HOST || d.firmware == Firmware::Bios)
 }
 
-fn log_view(ui: &mut Ui, log: &Result<String, String>, machine: &str) -> Response {
-    heading(ui, &format!("Troubleshooting log   ·   {machine}"));
+/// `serial` is None on the serial log page, and otherwise says whether to offer that page.
+fn log_view(ui: &mut Ui, log: &Result<String, String>, machine: &str, serial: Option<bool>) -> Response {
+    heading(ui, &format!("{}   ·   {machine}", if serial.is_some() { "Troubleshooting log" } else { "Serial log" }));
     caption(
         ui,
-        "Records when this VM was started, asked to stop or failed to start, and what QEMU printed while starting.          Host paths outside the VM's folder are hidden. The guest screen, keystrokes and passwords are never recorded.          Kept in the VM's folder, up to 128 KiB.",
+        if serial.is_none() {
+            "The last 64 KiB this VM's guest wrote to its serial port, with the end of the previous boot first. The guest chooses this text, so it can contain passwords or keys. Read it before you copy or save it. Kept in the VM's folder, up to 2 MiB. Open this page again to refresh it."
+        } else {
+            "Records when this VM was started, asked to stop or failed to start, and what QEMU printed while starting.          Host paths outside the VM's folder are hidden. The guest screen, keystrokes and passwords are never recorded.          Kept in the VM's folder, up to 128 KiB."
+        },
     );
     ui.add_space(12.);
     let mut result = Response::None;
@@ -551,9 +567,15 @@ fn log_view(ui: &mut Ui, log: &Result<String, String>, machine: &str) -> Respons
         if log.as_ref().is_ok_and(|text| !text.is_empty()) && action(ui, "Save log…", "save", Variant::SECONDARY) {
             result = Response::SaveLog;
         }
+        if serial == Some(true) && action(ui, "Serial log", "file", Variant::SECONDARY) {
+            result = Response::SerialLog;
+        }
     });
     ui.separator();
     match log {
+        Ok(text) if text.is_empty() && serial.is_none() => {
+            caption(ui, "The guest has written nothing to its serial port yet.")
+        }
         Ok(text) if text.is_empty() => caption(ui, "Nothing recorded yet. Entries appear after the next start."),
         Ok(text) => drop(ui.label(egui::RichText::new(text).monospace())),
         Err(error) => drop(Text::new(error.clone()).show(ui)),

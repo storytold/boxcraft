@@ -31,6 +31,7 @@ pub use boxcraft_io::{Appliance, inspect};
 use boxcraft_model::Library;
 pub use boxcraft_model::{
     Architecture, Clipboard, CpuModel, Definition, DisplayAdapter, Firmware, Machine, MachineId, Network, Processor,
+    Serial,
 };
 
 #[derive(Debug, Error)]

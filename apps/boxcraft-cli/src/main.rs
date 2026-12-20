@@ -2,8 +2,8 @@
 mod rpc;
 
 use boxcraft_engine::{
-    Architecture, Definition, DisplayAdapter, Firmware, Host, MachineId, Manager, Network, check_vm_creation, inspect,
-    plan_install,
+    Architecture, Definition, DisplayAdapter, Firmware, Host, MachineId, Manager, Network, Serial, check_vm_creation,
+    inspect, plan_install,
 };
 use boxcraft_engine::{Control, SnapshotAction};
 use boxcraft_provider::{self as remote, Power};
@@ -200,6 +200,12 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Print the last 64 KiB a disk guest wrote to its serial port (Linux x86-64, serial set to log).
+    /// The guest chooses this text. It can contain secrets.
+    SerialLog { id: MachineId },
+    /// Print the private Unix socket of a disk guest's serial port (Linux x86-64, serial set to socket).
+    /// Connect a local tool to it while the guest runs. One client at a time.
+    SerialSocket { id: MachineId },
     /// Read CPU count, memory, disk I/O counters and device presence for the current boot.
     Activity { id: MachineId },
     /// Show or replace local NAT port rules. Repeat --rule tcp:2222:22 to set multiple rules.
@@ -370,6 +376,9 @@ struct Options {
     /// internal guests of this library, no host or outside access) or bridged (saved, cannot start). Linux disk guests.
     #[arg(long)]
     network: Option<Network>,
+    /// Guest serial port for a QEMU disk boot on Linux: off, log (a capped file) or socket (a private Unix socket).
+    #[arg(long)]
+    serial: Option<Serial>,
     /// true or false. Let the desktop console send host clipboard text to a guest running spice-vdagent.
     #[arg(long)]
     clipboard_to_guest: Option<bool>,
@@ -398,6 +407,7 @@ impl Options {
                 nested: self.nested.or(current.processor.nested),
                 model: self.cpu_model.unwrap_or(current.processor.model),
             },
+            serial: self.serial.unwrap_or(current.serial),
             clipboard: boxcraft_engine::Clipboard {
                 to_guest: self.clipboard_to_guest.unwrap_or(current.clipboard.to_guest),
                 to_host: self.clipboard_to_host.unwrap_or(current.clipboard.to_host),
@@ -551,6 +561,16 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 }
                 None => json!({"dry_run": true, "files": files}),
             }
+        }
+        Command::SerialLog { id } => {
+            let log = open()?.serial_log(id)?;
+            json!({"id":id,"lines":log.lines().collect::<Vec<_>>()})
+        }
+        Command::SerialSocket { id } => {
+            let manager = open()?;
+            let socket = manager.serial_socket(id)?;
+            // QEMU leaves the socket file behind when it stops.
+            json!({"id":id,"listening":manager.is_running(id) && socket.exists(),"socket":socket})
         }
         Command::Activity { id } => json!({"id":id,"activity":open()?.activity(id)?}),
         Command::Status { id } => {
