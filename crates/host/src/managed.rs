@@ -580,8 +580,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             "-display",
             "none",
             "-device",
-            // VGA-compatible, and the only adapter here that takes a display size from the console.
-            if legacy { "VGA" } else { "virtio-vga" },
+            super::live::display_device(cfg),
             "-qmp",
             "unix:monitor,server=on,wait=off",
             "-qmp",

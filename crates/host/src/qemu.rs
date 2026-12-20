@@ -270,7 +270,7 @@ fn receive(
                         && let Some(notes) = notes
                     {
                         let _ = notes.send(Notice::Error(
-                            "This guest's display adapter cannot follow the console size. 32-bit guests and guests started by an older BoxCraft keep a fixed adapter."
+                            "Standard VGA cannot follow the console size. Power the guest off and choose VirtIO under Settings → Display."
                                 .into(),
                         ));
                     }

@@ -64,7 +64,23 @@ macro_rules! choices {
 }
 
 choices!(Firmware, Auto, Auto => "Auto", Bios => "BIOS", Uefi => "UEFI");
+choices!(DisplayAdapter, Auto, Auto => "Automatic", Vga => "Standard VGA", Virtio => "VirtIO");
 choices!(Architecture, Native, Native => "Native", X86 => "x86 (32-bit)", X86_64 => "x86-64", Aarch64 => "Arm64");
+
+impl DisplayAdapter {
+    pub fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+
+    /// The adapter a QEMU guest gets. Automatic keeps plain VGA for 32-bit guests, which rarely have a VirtIO driver.
+    pub fn resolved(self, architecture: Architecture) -> Self {
+        match self {
+            Self::Auto if architecture.resolved() == Architecture::X86 => Self::Vga,
+            Self::Auto => Self::Virtio,
+            chosen => chosen,
+        }
+    }
+}
 
 impl Architecture {
     pub fn resolved(self) -> Self {
@@ -89,6 +105,9 @@ pub struct Definition {
     pub architecture: Architecture,
     #[serde(default)]
     pub firmware: Firmware,
+    // Left out while Automatic, so an untouched library still opens in builds that predate the setting.
+    #[serde(default, skip_serializing_if = "DisplayAdapter::is_auto")]
+    pub display: DisplayAdapter,
 }
 
 impl Default for Definition {
@@ -102,6 +121,7 @@ impl Default for Definition {
             network: Network::default(),
             architecture: Architecture::default(),
             firmware: Firmware::default(),
+            display: DisplayAdapter::default(),
         }
     }
 }
@@ -237,5 +257,38 @@ impl Library {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_automatic_display_is_absent_and_a_chosen_one_round_trips() {
+        let mut config = Definition::default();
+        let untouched = serde_json::to_string(&config).unwrap();
+        assert!(!untouched.contains("display"), "{untouched}");
+        assert_eq!(serde_json::from_str::<Definition>(&untouched).unwrap(), config);
+        for (choice, text) in
+            [(DisplayAdapter::Vga, "\"display\":\"vga\""), (DisplayAdapter::Virtio, "\"display\":\"virtio\"")]
+        {
+            config.display = choice;
+            let saved = serde_json::to_string(&config).unwrap();
+            assert!(saved.contains(text), "{saved}");
+            assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+        }
+        let unknown = untouched.replacen('{', "{\"display\":\"cirrus\",", 1);
+        assert!(serde_json::from_str::<Definition>(&unknown).is_err());
+        assert_eq!("VirtIO".parse(), Ok(DisplayAdapter::Virtio));
+    }
+
+    #[test]
+    fn automatic_display_follows_the_architecture_and_a_choice_overrides_it() {
+        use {Architecture::*, DisplayAdapter::*};
+        assert_eq!(Auto.resolved(X86), Vga);
+        assert_eq!(Auto.resolved(X86_64), Virtio);
+        assert_eq!(Vga.resolved(X86_64), Vga);
+        assert_eq!(Virtio.resolved(X86), Virtio);
     }
 }

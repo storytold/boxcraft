@@ -303,7 +303,7 @@ fn command(config: &Definition, path: &str, embedded: bool) -> std::process::Com
         "-display",
         if embedded { "none" } else { "gtk" },
         "-device",
-        if legacy { "VGA" } else { "virtio-vga" },
+        display_device(config),
         "-nic",
         "none",
         "-boot",
@@ -318,6 +318,33 @@ fn command(config: &Definition, path: &str, embedded: bool) -> std::process::Com
     .stdin(Stdio::null())
     .stdout(Stdio::null());
     cmd
+}
+
+/// QEMU's device for the machine's display setting. Only virtio-vga takes a display size from the console.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn display_device(config: &Definition) -> &'static str {
+    match config.display.resolved(config.architecture) {
+        boxcraft_model::DisplayAdapter::Vga => "VGA",
+        _ => "virtio-vga",
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn display_setting_picks_the_qemu_device() {
+    use boxcraft_model::DisplayAdapter::{Auto, Vga, Virtio};
+    for (architecture, display, device) in [
+        (Architecture::X86_64, Auto, "virtio-vga"),
+        (Architecture::X86_64, Vga, "VGA"),
+        (Architecture::X86_64, Virtio, "virtio-vga"),
+        (Architecture::X86, Auto, "VGA"),
+        (Architecture::X86, Virtio, "virtio-vga"),
+    ] {
+        let config = Definition { architecture, display, ..Default::default() };
+        let cmd = command(&config, "/tmp/live.iso", true);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert!(args.windows(2).any(|pair| pair[0] == "-device" && pair[1] == device), "{architecture:?} {display:?}");
+    }
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]

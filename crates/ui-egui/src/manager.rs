@@ -736,16 +736,13 @@ impl Desktop {
                     "cube",
                     &[("Guest OS", &cfg.guest), ("Architecture", cfg.architecture.resolved().label())],
                 );
-                group(
-                    ui,
-                    "System",
-                    "settings",
-                    &[
-                        ("Memory", &format!("{} MiB", cfg.memory_mib)),
-                        ("Processors", &cfg.cpus.to_string()),
-                        ("Firmware", fw),
-                    ],
-                );
+                let (memory, cpus) = (format!("{} MiB", cfg.memory_mib), cfg.cpus.to_string());
+                let mut system = vec![("Memory", memory.as_str()), ("Processors", &cpus), ("Firmware", fw)];
+                // Only QEMU reads the display adapter setting.
+                if super::PERSISTENT_HOST {
+                    system.push(("Display", cfg.display.resolved(cfg.architecture).label()));
+                }
+                group(ui, "System", "settings", &system);
                 if attached {
                     let optical = match sample.as_ref() {
                         Some(s) if s.optical_media => ("Optical drive", "Installer ISO inserted"),

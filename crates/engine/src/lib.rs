@@ -26,7 +26,7 @@ pub use boxcraft_io::guided;
 pub use boxcraft_io::osinfo;
 pub use boxcraft_io::{Appliance, inspect};
 use boxcraft_model::Library;
-pub use boxcraft_model::{Architecture, Definition, Firmware, Machine, MachineId, Network};
+pub use boxcraft_model::{Architecture, Definition, DisplayAdapter, Firmware, Machine, MachineId, Network};
 
 #[derive(Debug, Error)]
 pub enum Error {

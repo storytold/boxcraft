@@ -1,5 +1,7 @@
 use super::{action, caption, heading};
-use boxcraft_engine::{Architecture, Definition, Firmware, MachineId, Network, SetupPlan, Status, compatibility};
+use boxcraft_engine::{
+    Architecture, Definition, DisplayAdapter, Firmware, MachineId, Network, SetupPlan, Status, compatibility,
+};
 use craft_theme::Variant;
 use craft_ui::buttons::Button;
 use craft_ui::choice::Segmented;
@@ -37,6 +39,7 @@ enum SettingsPage {
     #[default]
     General,
     Hardware,
+    Display,
     Storage,
     Network,
 }
@@ -62,6 +65,7 @@ pub struct Editor {
     network: Network,
     architecture: Architecture,
     firmware: Firmware,
+    display: DisplayAdapter,
 }
 
 pub enum Event {
@@ -107,6 +111,7 @@ impl Editor {
             network: config.network,
             architecture: config.architecture,
             firmware: config.firmware,
+            display: config.display,
         }
     }
 
@@ -168,6 +173,7 @@ impl Editor {
             network: self.network,
             architecture: self.architecture,
             firmware: self.firmware,
+            display: self.display,
         };
         definition.validate().map_err(|err| err.to_string())?;
         Ok(definition)
@@ -334,18 +340,30 @@ impl Editor {
         heading(ui, "Machine settings");
         caption(ui, &self.suggested.name);
         ui.add_space(12.);
-        let sections = [
+        let mut sections = vec![
             Entry::new(SettingsPage::General, "General"),
             Entry::new(SettingsPage::Hardware, "Hardware"),
             Entry::new(SettingsPage::Storage, "Storage"),
             Entry::new(SettingsPage::Network, "Network"),
         ];
+        // Only QEMU reads the adapter. Hyper-V and Apple guests get their backend's own display.
+        if super::PERSISTENT_HOST {
+            sections.insert(2, Entry::new(SettingsPage::Display, "Display"));
+        }
         Segmented::new("Settings section", Bind::bound(&mut self.settings_page), &sections).show(ui);
         ui.separator();
         ui.add_space(8.);
         match self.settings_page {
             SettingsPage::General => self.general(ui),
             SettingsPage::Hardware => self.hardware(ui),
+            SettingsPage::Display => {
+                choices(ui, "Adapter", &mut self.display, DisplayAdapter::ALL, DisplayAdapter::label);
+                readout(ui, "This machine gets", self.display.resolved(self.architecture).label());
+                caption(
+                    ui,
+                    "Standard VGA is the compatible choice for guests without a VirtIO display driver. Resize guest to window needs VirtIO. Automatic gives 64-bit guests VirtIO and 32-bit guests Standard VGA. The setting applies at the next start.",
+                );
+            }
             SettingsPage::Storage => self.storage(ui, event),
             SettingsPage::Network => {
                 if super::MANAGED_DISK_HOST {

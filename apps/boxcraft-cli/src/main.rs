@@ -2,7 +2,8 @@
 mod rpc;
 
 use boxcraft_engine::{
-    Architecture, Definition, Firmware, Host, MachineId, Manager, Network, check_vm_creation, inspect, plan_install,
+    Architecture, Definition, DisplayAdapter, Firmware, Host, MachineId, Manager, Network, check_vm_creation, inspect,
+    plan_install,
 };
 use boxcraft_engine::{Control, SnapshotAction};
 use boxcraft_provider::{self as remote, Power};
@@ -295,6 +296,9 @@ struct Options {
     /// auto, bios or uefi
     #[arg(long)]
     firmware: Option<Firmware>,
+    /// Display adapter for QEMU guests on Linux: auto, vga or virtio. Resize-to-window needs virtio.
+    #[arg(long)]
+    display: Option<DisplayAdapter>,
     /// disconnected, nat, host-only or bridged
     #[arg(long)]
     network: Option<Network>,
@@ -309,6 +313,7 @@ impl Options {
             memory_mib: self.memory_mib.unwrap_or(current.memory_mib),
             disk_gib: self.disk_gib.unwrap_or(current.disk_gib),
             firmware: self.firmware.unwrap_or(current.firmware),
+            display: self.display.unwrap_or(current.display),
             architecture: self.architecture.unwrap_or(current.architecture),
             network: self.network.unwrap_or(current.network),
         }
