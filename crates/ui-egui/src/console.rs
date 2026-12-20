@@ -298,9 +298,10 @@ impl Running {
             self.release();
             self.transfer = Some(file);
         }
+        let disk = self.session.has_disk();
         let mode = if self.session.installing() {
             "Guided install"
-        } else if persistent {
+        } else if disk {
             "Virtual disk"
         } else {
             "Live ISO"
@@ -368,13 +369,13 @@ impl Running {
                 ui.add_space(5.);
                 if self.closing || self.confirm.is_some() {
                     let reset = self.confirm == Some(Control::Reset);
-                    let label = if self.closing && persistent {
+                    let label = if self.closing && disk {
                         "Close BoxCraft? Cutting power can damage the guest disk."
                     } else if self.closing {
                         "Close BoxCraft and power off this guest? All live changes will be lost."
                     } else if reset {
                         "Reset the guest now? Unsaved work will be lost."
-                    } else if persistent {
+                    } else if disk {
                         "Cut power? Unsaved work will be lost and the guest disk may be damaged."
                     } else {
                         "Cut power to this guest? All live changes will be lost."
@@ -452,8 +453,14 @@ impl Running {
                         } else {
                             "Fit"
                         };
-                        let engine = if cfg!(target_os = "windows") { "Hyper-V" } else { "KVM" };
-                        let network = if self.session.has_network() { "NAT" } else { "Offline" };
+                        let engine = if cfg!(target_os = "windows") {
+                            "Hyper-V"
+                        } else if cfg!(target_os = "macos") {
+                            "Apple Virtualization"
+                        } else {
+                            "KVM"
+                        };
+                        let network = if self.session.online() { "NAT" } else { "Offline" };
                         let keys = if self.captured {
                             "US keyboard"
                         } else if self.fullscreen {

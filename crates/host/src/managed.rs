@@ -393,7 +393,7 @@ impl Instance {
         let writer = stream.get_ref().try_clone().map_err(text)?;
         let display = socket(&self.dir, "display").map_err(text)?;
         let console = qemu::attach(Writer(writer), stream, move || Ok(display), guard, Some(notice));
-        Ok(LiveSession { process: Process::Managed(self), console: Some(console) })
+        Ok(LiveSession { process: Process::Managed(self), console: Some(console), disk: None })
     }
 }
 

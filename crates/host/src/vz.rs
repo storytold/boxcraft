@@ -1,0 +1,179 @@
+//! Apple Virtualization frames and input through the Swift helper, drawn by BoxCraft's own console.
+use super::{Control, Frame, Notice};
+use std::io::{BufRead, BufReader, Read};
+use std::sync::{Mutex, mpsc};
+
+/// The helper's standard output is one end of a socket pair. Frames come back on it and
+/// command lines go out on it, which leaves standard input free for the disk lease.
+#[cfg(target_os = "macos")]
+pub(crate) fn spawn(mut command: std::process::Command) -> Result<super::LiveSession, String> {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    let (mut ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
+    let input = ours.try_clone().map_err(|e| e.to_string())?;
+    let child = command
+        .stdout(std::os::fd::OwnedFd::from(theirs))
+        .spawn()
+        .map_err(|e| format!("Cannot start the Apple VM console ({e})"))?;
+    // Only the helper may hold its end, so that its exit ends the reader.
+    drop(command);
+    let (tx, rx) = mpsc::sync_channel::<Control>(256);
+    let (notices, events) = mpsc::channel();
+    let frame = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&frame);
+    std::thread::spawn(move || read(input, &slot, &notices));
+    std::thread::spawn(move || {
+        for control in rx {
+            if let Some(line) = line(control)
+                && writeln!(ours, "{line}").is_err()
+            {
+                break;
+            }
+        }
+        // Dropping the console ends this loop. End of input tells the helper to power the
+        // guest off, remove its temporary files and exit.
+        let _ = ours.shutdown(std::net::Shutdown::Write);
+    });
+    Ok(super::LiveSession::local(child, Some(super::Console { tx, events, frame })))
+}
+
+fn line(control: Control) -> Option<String> {
+    Some(match control {
+        Control::Key(sym, down) => format!("key {} {}", crate::keys::mac_key(sym)?, u8::from(down)),
+        Control::Pointer(x, y, buttons) => format!("pointer {x} {y} {buttons}"),
+        Control::CtrlAltDel => "cad".into(),
+        Control::Pause => "pause".into(),
+        Control::Resume => "resume".into(),
+        Control::Shutdown => "shutdown".into(),
+        Control::Reset => "reset".into(),
+        Control::PowerOff => "off".into(),
+        Control::Eject | Control::Link(_) | Control::Resize(..) => return None,
+    })
+}
+
+fn read(input: impl Read, slot: &Mutex<Option<Frame>>, notices: &mpsc::Sender<Notice>) {
+    let mut input = BufReader::with_capacity(1 << 20, input);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if input.read_line(&mut line).map_or(true, |read| read == 0) {
+            return;
+        }
+        let mut parts = line.split_whitespace();
+        match parts.next() {
+            Some("F") => {
+                let mut number = || parts.next().and_then(|n| n.parse::<usize>().ok());
+                let (Some(width), Some(height), Some(length)) = (number(), number(), number()) else { return };
+                // The viewer's own canvas limit bounds what the helper can make us allocate.
+                if width == 0 || height == 0 || width > 8192 || height > 8192 || length != width * height * 4 {
+                    return;
+                }
+                let mut pixels = vec![0; length];
+                if input.read_exact(&mut pixels).is_err() {
+                    return;
+                }
+                // BGRA with an unused fourth byte becomes opaque RGBA.
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    *pixel = [pixel[2], pixel[1], pixel[0], 255];
+                }
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some(Frame { width, height, pixels });
+                }
+            }
+            Some("N") => {
+                let notice = if parts.next() == Some("paused") { Notice::Paused } else { Notice::Running };
+                let _ = notices.send(notice);
+            }
+            Some("E") => {
+                let _ = notices.send(Notice::Error(line[1..].trim().to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn reads_frames_and_notices_and_stops_at_a_bad_header() {
+    let slot = Mutex::new(None);
+    let (notices, events) = mpsc::channel();
+    let mut stream = b"N running\nF 2 1 8\n".to_vec();
+    stream.extend([1, 2, 3, 0, 4, 5, 6, 0]);
+    stream.extend(b"N paused\nE No  display\nF 9000 1 36000\nN running\n");
+    read(&stream[..], &slot, &notices);
+    let frame = slot.lock().unwrap().take().unwrap();
+    assert_eq!((frame.width, frame.height), (2, 1));
+    assert_eq!(frame.pixels, [3, 2, 1, 255, 6, 5, 4, 255]);
+    assert!(matches!(events.try_recv(), Ok(Notice::Running)));
+    assert!(matches!(events.try_recv(), Ok(Notice::Paused)));
+    assert!(matches!(events.try_recv(), Ok(Notice::Error(text)) if text == "No  display"));
+    assert!(events.try_recv().is_err());
+    read(&b"F 2 2 8\n12345678"[..], &slot, &notices);
+    assert!(slot.lock().unwrap().is_none());
+}
+
+#[test]
+fn controls_become_helper_lines() {
+    assert_eq!(line(Control::Key(0x61, true)).as_deref(), Some("key 0 1"));
+    assert_eq!(line(Control::Key(0xff0d, false)).as_deref(), Some("key 36 0"));
+    assert_eq!(line(Control::Key(0x1f600, true)), None);
+    assert_eq!(line(Control::Pointer(640, 400, 5)).as_deref(), Some("pointer 640 400 5"));
+    assert_eq!(line(Control::PowerOff).as_deref(), Some("off"));
+    assert_eq!(line(Control::Link(true)), None);
+}
+
+/// Opt-in: boots BOXCRAFT_TEST_ISO, an Arm64 EFI Linux image with a text login, without a window.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore]
+fn apple_console_roundtrip() {
+    use std::time::{Duration, Instant};
+    let iso = std::env::var_os("BOXCRAFT_TEST_ISO").expect("set BOXCRAFT_TEST_ISO");
+    let config = boxcraft_model::Definition { name: "Smoke".into(), memory_mib: 1024, ..Default::default() };
+    let mut session = crate::boot_desktop(&config, std::path::Path::new(&iso), &Default::default()).unwrap();
+    let console = session.console().unwrap();
+    let lit =
+        |frame: &Frame| frame.pixels.as_chunks::<4>().0.iter().filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0).count();
+    let wait = |what: &str, seconds: u64, done: &dyn Fn(&Frame) -> bool| {
+        let until = Instant::now() + Duration::from_secs(seconds);
+        loop {
+            if let Some(Notice::Error(e)) = console.next_event() {
+                panic!("{e}");
+            }
+            if let Some(frame) = console.frame()
+                && done(&frame)
+            {
+                return frame;
+            }
+            assert!(Instant::now() < until, "no frame with {what}");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    };
+    let type_keys = |syms: &[u32]| {
+        for &sym in syms {
+            console.send(Control::Key(sym, true)).unwrap();
+            console.send(Control::Key(sym, false)).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    wait("a picture", 30, &|frame| lit(frame) > 0);
+    // Let the boot text settle, then compare a quiet screen before and after typing.
+    std::thread::sleep(Duration::from_secs(25));
+    let before = lit(&wait("a settled picture", 5, &|_| true));
+    type_keys(&[0x72, 0x6f, 0x6f, 0x74]);
+    wait("typed text", 10, &|frame| lit(frame) > before);
+    for (action, expected) in [(Control::Pause, "paused"), (Control::Resume, "running")] {
+        console.send(action).unwrap();
+        let notice = console.events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!((&notice, expected), (Notice::Paused, "paused") | (Notice::Running, "running")), "{notice:?}");
+    }
+    console.send(Control::PowerOff).unwrap();
+    for _ in 0..200 {
+        if let Some(status) = session.try_wait().unwrap() {
+            assert!(status.success());
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("the helper kept running after power off");
+}

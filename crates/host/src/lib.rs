@@ -19,6 +19,8 @@ pub use live::{boot_with_devices, compatibility};
 #[path = "native.rs"]
 mod platform;
 pub use live::{LiveSession, boot_live};
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod vz;
 use std::env::consts::{ARCH, OS};
 
 /// A point-in-time, path-free sample of a running managed guest. Disk

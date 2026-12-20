@@ -2,6 +2,22 @@
 use super::{Control, Frame, LiveSession, MachineId, Manager, Passthrough};
 use std::path::Path;
 
+impl Manager {
+    /// Start from disk with the console the desktop draws. Other callers keep `start`, which
+    /// opens the separate Apple console window.
+    pub fn start_desktop(
+        &self,
+        id: MachineId,
+        iso: Option<&Path>,
+        devices: &Passthrough,
+    ) -> Result<LiveSession, String> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        return self.apple_start(id, iso, devices, true);
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        self.start(id, iso, devices)
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux {
     use super::{Control, LiveSession, MachineId, Manager, Passthrough, Path};
@@ -244,13 +260,23 @@ mod unsupported {
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         pub fn start(&self, id: MachineId, iso: Option<&Path>, devices: &Passthrough) -> Result<LiveSession, String> {
+            self.apple_start(id, iso, devices, false)
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        pub(super) fn apple_start(
+            &self,
+            id: MachineId,
+            iso: Option<&Path>,
+            devices: &Passthrough,
+            embedded: bool,
+        ) -> Result<LiveSession, String> {
             if !devices.is_empty() {
                 return Err("Device passthrough is unavailable for Apple VM disks".into());
             }
             let lease = self.lease(id)?;
             let (efi, lock) = lease.apple_boot_files().map_err(|e| e.to_string())?;
             let machine = self.get(id).map_err(|e| e.to_string())?;
-            boxcraft_host::boot_apple_disk(&machine.config, iso, &efi, lock)
+            boxcraft_host::boot_apple_disk(&machine.config, iso, &efi, lock, embedded)
         }
         pub fn install(
             &mut self,

@@ -47,24 +47,26 @@ Hold **Ctrl+Alt** to release guest input first. The guest has priority while cap
 | F10 | Focus the console menu bar. Use arrows and Enter to select a command. |
 | F11 | Toggle full screen. |
 
-## Using the native Mac console
+## The Mac console
 
-The guest opens in a separate window titled after the machine. Its toolbar reports the actual VM state. Click the display or choose **Focus Guest** to send input to it, and use **Full Screen** to expand the native console. **Manager** switches to the launching BoxCraft window without stopping or hiding the guest. It is not shown when the console was launched from the CLI.
+On macOS the desktop shows the guest in the embedded console above, for a live ISO and for a disk guest. Keyboard, pointer buttons, wheel, **Keys**, **Ctrl+Alt+Del**, **Pause**, **Screenshot**, **Shut down** and **Power off** work as on Linux. Hold **Control+Option** to release input. **Reset** cuts power and starts the same machine again, because Apple's framework has no reset. **Shut down** presses the virtual power button, so a guest without a power-button handler keeps running. The session ends with the console: there is no **Detach console**, **Keep running** or **Devices** menu, and closing BoxCraft powers the guest off after confirmation. The guest display starts at 1024 × 768 and follows resolution changes the guest makes. How a graphical guest's pointer is drawn has not been checked yet. See [how the frames are obtained](HOSTS.md#macos-handoff-test).
+
+The CLI opens the guest in a separate native window titled after the machine. Its toolbar reports the actual VM state. Click the display or choose **Focus Guest** to send input to it, and use **Full Screen** to expand the native console. **Manager** switches to the launching BoxCraft window without stopping or hiding the guest. It is not shown when the console was launched from the CLI.
 
 **Pause** freezes the machine in memory and **Resume** continues it. **Shut Down** asks the guest to shut down and leaves the window open until the guest stops. If it does not respond, **Power Off…** requires a separate confirmation and can lose guest data. Closing the native console or quitting its process through its app menu offers the available shutdown choices; cancel leaves the guest running. The footer reports whether the VM has a writable disk, read-only ISO and NAT, or is an offline live preview.
 
-These controls are available with the Apple backend on macOS 13 and later. The embedded Linux console's key sequences, screenshots, reset, removable-device editing and detach/reconnect are not available in the native Mac console.
+These controls are available with the Apple backend on macOS 13 and later. The embedded console's key sequences, screenshots and reset are not available in the native window.
 
 ## Transport and scope
 
 On Linux the desktop displays one embedded guest at a time. For a disposable live boot, QEMU starts stopped. BoxCraft negotiates [QMP](https://www.qemu.org/docs/master/interop/qmp-spec.html) over child stdio and a private [RFB 3.8](https://www.rfc-editor.org/rfc/rfc6143.html) display connection, then resumes the CPUs. The display socket is inside a mode-0700 temporary directory. Persistent guests use private Unix sockets for the display and QMP, with separate monitor and command connections. The control and display protocols open no TCP listeners. The raw display reader bounds dimensions, validates rectangles and replaces the previous frame.
 
-The live CLI keeps a separate GTK console. Hyper-V and Apple use their own console windows. Embedded input targets a US keyboard. USB tablet input is enabled for modern guests. Legacy pointer behavior depends on guest drivers. Additional keyboard layouts, relative pointer games, guest clipboard sharing and saving running memory to disk remain future work.
+The live CLI keeps a separate GTK console on Linux, VMConnect on Windows and a native window on macOS. The macOS desktop reads frames from the Apple helper over a private socket pair. Embedded input targets a US keyboard. USB tablet input is enabled for modern guests. Legacy pointer behavior depends on guest drivers. Additional keyboard layouts, relative pointer games, guest clipboard sharing and saving running memory to disk remain future work.
 
 ## Guest resolution
 
 - **Linux/QEMU:** The embedded console follows guest-initiated framebuffer size changes. Resizing the BoxCraft window scales the existing image. With **View → Resize guest to window** it also sends an RFB SetDesktopSize request, which QEMU passes to a guest whose [display adapter](#operating-the-embedded-console) is VirtIO. The guest driver still has to accept it.
-- **macOS/Apple Virtualization:** On macOS 14 and later, resizing the console requests a new resolution from the guest. The guest display driver still has to accept it. On macOS 13, there is no resize request.
+- **macOS/Apple Virtualization:** The embedded console follows guest-initiated size changes and scales the image like Linux. In the CLI's native window on macOS 14 and later, resizing requests a new resolution from the guest. The guest display driver still has to accept it. On macOS 13, there is no resize request.
 - **Windows/Hyper-V:** VMConnect owns display sizing. Resizing depends on the guest and session mode; BoxCraft does not force Enhanced Session Mode or change host settings.
 
 ## What we verified in BoxCraft

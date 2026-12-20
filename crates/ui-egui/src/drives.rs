@@ -135,7 +135,7 @@ fn run(
                 }
                 manager.allocate_disk(id)?;
             }
-            manager.start(id, installer.as_deref(), &devices).map(Outcome::Console)
+            manager.start_desktop(id, installer.as_deref(), &devices).map(Outcome::Console)
         }
         Request::Install { iso, account } => {
             manager.install(id, &iso, &account.user, &account.host, &account.password, progress).map(Outcome::Console)

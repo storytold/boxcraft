@@ -533,7 +533,7 @@ impl ShellApp for Desktop {
                         } else {
                             "Installation stopped before completion. The disk has been kept.".into()
                         }
-                    } else if active.session.persistent() {
+                    } else if active.session.has_disk() {
                         "Machine powered off. Changes are saved on the virtual disk.".into()
                     } else {
                         "Live session ended".into()

@@ -8,6 +8,8 @@ use boxcraft_model::{Architecture, Definition, Firmware};
 pub struct LiveSession {
     pub(crate) process: Process,
     pub(crate) console: Option<super::Console>,
+    /// A writable Apple disk, and whether it has NAT. The session still ends with its console.
+    pub(crate) disk: Option<bool>,
 }
 
 pub(crate) enum Process {
@@ -29,6 +31,17 @@ impl Drop for LiveSession {
                 {
                     self.console = None;
                 }
+                // The Apple helper does the same and removes its temporary files, within seconds.
+                #[cfg(target_os = "macos")]
+                {
+                    self.console = None;
+                    for _ in 0..60 {
+                        if !matches!(child.try_wait(), Ok(None)) {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
                 #[cfg(not(target_os = "windows"))]
                 {
                     let _ = child.kill();
@@ -42,7 +55,15 @@ impl Drop for LiveSession {
 
 impl LiveSession {
     pub(crate) fn local(child: Child, console: Option<super::Console>) -> Self {
-        Self { process: Process::Local(child), console }
+        Self { process: Process::Local(child), console, disk: None }
+    }
+    /// Changes outlive the session on a virtual disk.
+    pub fn has_disk(&self) -> bool {
+        self.persistent() || self.disk.is_some()
+    }
+    /// The guest has a NAT adapter, whether or not its cable can be toggled from the console.
+    pub fn online(&self) -> bool {
+        self.has_network() || self.disk == Some(true)
     }
     pub fn persistent(&self) -> bool {
         !matches!(self.process, Process::Local(_))
@@ -157,8 +178,6 @@ fn launch(
     embedded: bool,
 ) -> Result<LiveSession, String> {
     use std::process::Stdio;
-    // Only Hyper-V has a console BoxCraft draws itself here. The Apple helper opens its own.
-    let embedded = cfg!(target_os = "windows") && embedded;
     let path = iso.to_str().ok_or("Expected a Unicode image path")?;
     #[cfg(target_os = "windows")]
     let path = path.strip_prefix(r"\\?\").unwrap_or(path);
@@ -184,6 +203,11 @@ fn launch(
         let console = super::hyperv::attach(&mut child)?;
         return Ok(LiveSession::local(child, Some(console)));
     }
+    #[cfg(target_os = "macos")]
+    if embedded {
+        command.stdin(Stdio::null());
+        return super::vz::spawn(command);
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -198,6 +222,7 @@ pub fn boot_apple_disk(
     iso: Option<&Path>,
     efi: &Path,
     lock: std::fs::File,
+    embedded: bool,
 ) -> Result<LiveSession, String> {
     use boxcraft_model::Network;
     use std::process::Stdio;
@@ -208,7 +233,7 @@ pub fn boot_apple_disk(
         Network::Nat => true,
         _ => return Err("Apple VM disks support disconnected or NAT networking".into()),
     };
-    let mut cmd = super::platform::command("disk")?;
+    let mut cmd = super::platform::command(if embedded { "disk-console" } else { "disk" })?;
     cmd.arg(&config.name)
         .env("BOXCRAFT_FIRMWARE", firmware.label())
         .env("BOXCRAFT_CPUS", config.cpus.to_string())
@@ -224,6 +249,11 @@ pub fn boot_apple_disk(
             return Err("Choose a regular .iso file".into());
         }
         cmd.env("BOXCRAFT_ISO", iso);
+    }
+    if embedded {
+        let mut session = super::vz::spawn(cmd)?;
+        session.disk = Some(nat);
+        return Ok(session);
     }
     cmd.spawn()
         .map(|child| LiveSession::local(child, None))

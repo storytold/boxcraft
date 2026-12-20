@@ -120,6 +120,67 @@ pub(crate) fn virtual_key(sym: u32) -> Option<u8> {
     })
 }
 
+/// The macOS virtual key code for an X keysym from the console, for the Apple helper's events.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn mac_key(sym: u32) -> Option<u16> {
+    const LETTERS: [u16; 26] =
+        [0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6];
+    const DIGITS: [u16; 10] = [29, 18, 19, 20, 21, 23, 22, 26, 28, 25];
+    const FUNCTION: [u16; 12] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111];
+    Some(match sym {
+        0x61..=0x7a => LETTERS[(sym - 0x61) as usize],
+        0x41..=0x5a => LETTERS[(sym - 0x41) as usize],
+        0x30..=0x39 => DIGITS[(sym - 0x30) as usize],
+        0xffbe..=0xffc9 => FUNCTION[(sym - 0xffbe) as usize],
+        0x20 => 49,
+        0xff08 => 51,
+        0xff09 => 48,
+        0xff0d => 36,
+        0xff1b => 53,
+        0xff50 => 115,
+        0xff51 => 123,
+        0xff52 => 126,
+        0xff53 => 124,
+        0xff54 => 125,
+        0xff55 => 116,
+        0xff56 => 121,
+        0xff57 => 119,
+        0xff61 => 105,
+        0xff63 => 114,
+        0xffff => 117,
+        0xffe1 => 56,
+        0xffe2 => 60,
+        0xffe3 => 59,
+        0xffe4 => 62,
+        0xffe9 => 58,
+        0xffea => 61,
+        0xffeb => 55,
+        0x2d => 27,
+        0x3d => 24,
+        0x5b => 33,
+        0x5d => 30,
+        0x5c => 42,
+        0x3b => 41,
+        0x27 => 39,
+        0x2c => 43,
+        0x2e => 47,
+        0x2f => 44,
+        0x60 => 50,
+        _ => return None,
+    })
+}
+
+#[test]
+fn console_keysyms_map_to_mac_key_codes() {
+    assert_eq!(mac_key(0x61), Some(0));
+    assert_eq!(mac_key(0x5a), Some(6));
+    assert_eq!(mac_key(0x30), Some(29));
+    assert_eq!(mac_key(0xff0d), Some(36));
+    assert_eq!(mac_key(0xffc9), Some(111));
+    assert_eq!(mac_key(0xffe1), Some(56));
+    assert_eq!(mac_key(0x1f600), None);
+}
+
 #[test]
 fn console_keysyms_map_to_windows_virtual_keys() {
     assert_eq!(virtual_key(0x61), Some(0x41));

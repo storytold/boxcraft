@@ -227,16 +227,7 @@ final class Console: NSObject, NSApplicationDelegate, NSWindowDelegate, VZVirtua
         guard !ended else { return }
         ended = true
         observation?.invalidate()
-        if let error {
-            failed = true
-            FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
-        }
-        NSApp.stop(nil)
-        // Wake the event loop even when the stop came from a VM callback.
-        if let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero,
-            modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0) {
-            NSApp.postEvent(event, atStart: true)
-        }
+        failed = leaveLoop(error)
     }
 
     func guestDidStop(_ virtualMachine: VZVirtualMachine) { end() }
@@ -254,6 +245,224 @@ final class Console: NSObject, NSApplicationDelegate, NSWindowDelegate, VZVirtua
         return true
     }
     func windowWillClose(_ notification: Notification) { end() }
+}
+
+/// Stops the event loop, reports the error and says whether there was one.
+private func leaveLoop(_ error: Error?) -> Bool {
+    if let error { FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8)) }
+    NSApp.stop(nil)
+    // Wake the event loop even when the stop came from a VM callback.
+    if let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero,
+        modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0) {
+        NSApp.postEvent(event, atStart: true)
+    }
+    return error != nil
+}
+
+/// The console BoxCraft's desktop draws itself. The view sits in a window that is never shown,
+/// which is enough for Virtualization to put the guest framebuffer on a layer as an IOSurface.
+/// Frames leave on the socket inherited as standard output: "F width height bytes" plus BGRA
+/// rows. Command lines arrive on the same socket, and its end of input powers the guest off.
+/// Standard input stays free for the disk lease.
+final class Embedded: NSObject, VZVirtualMachineDelegate {
+    private let machine: VZVirtualMachine
+    private let view = VZVirtualMachineView(frame: NSRect(x: 0, y: 0, width: 1024, height: 768))
+    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1024, height: 768),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+    private var observation: NSKeyValueObservation?
+    private var last = Data()
+    private var size = (0, 0)
+    private var blind = 0
+    private var modifiers: NSEvent.ModifierFlags = []
+    private var buttons = 0
+    private var ended = false
+    var failed = false
+
+    init(_ vm: VZVirtualMachine) {
+        machine = vm
+        super.init()
+        signal(SIGPIPE, SIG_IGN)
+        view.virtualMachine = vm
+        window.contentView = view
+        window.makeFirstResponder(view)
+        vm.delegate = self
+        observation = vm.observe(\.state, options: [.new]) { [weak self] vm, _ in
+            if vm.state == .running { self?.say("N running") }
+            if vm.state == .paused { self?.say("N paused") }
+        }
+        Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.capture() }
+        Thread.detachNewThread { [weak self] in
+            var pending = [UInt8](), chunk = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let count = read(STDOUT_FILENO, &chunk, chunk.count)
+                if count < 0 && errno == EINTR { continue }
+                if count <= 0 || pending.count > 4096 { break }
+                pending += chunk[..<count]
+                while let end = pending.firstIndex(of: 10) {
+                    let line = String(decoding: pending[..<end], as: UTF8.self)
+                    pending.removeSubrange(...end)
+                    DispatchQueue.main.async { self?.command(line) }
+                }
+            }
+            DispatchQueue.main.async { self?.command("off") }
+        }
+    }
+
+    private func send(_ data: Data) {
+        data.withUnsafeBytes { raw in
+            var sent = 0
+            while sent < raw.count {
+                let count = write(STDOUT_FILENO, raw.baseAddress! + sent, raw.count - sent)
+                if count < 0 && errno == EINTR { continue }
+                // A closed socket also ends the reader, which powers the guest off.
+                if count <= 0 { return }
+                sent += count
+            }
+        }
+    }
+
+    private func say(_ text: String) {
+        send(Data((text.split(whereSeparator: \.isNewline).joined(separator: " ") + "\n").utf8))
+    }
+
+    private func report(_ result: Result<Void, Error>) {
+        if case .failure(let error) = result { say("E " + error.localizedDescription) }
+    }
+
+    private func surface(_ layer: CALayer?) -> IOSurface? {
+        guard let layer else { return nil }
+        if let contents = layer.contents, CFGetTypeID(contents as CFTypeRef) == IOSurfaceGetTypeID() {
+            return (contents as! IOSurface)
+        }
+        for child in layer.sublayers ?? [] {
+            if let found = surface(child) { return found }
+        }
+        return nil
+    }
+
+    private func capture() {
+        guard machine.state == .running else { return }
+        guard let surface = surface(view.layer), surface.pixelFormat == kCVPixelFormatType_32BGRA,
+              surface.width > 0, surface.height > 0
+        else {
+            blind += 1
+            // Ten seconds of a running guest with no readable framebuffer layer.
+            if blind == 200 { say("E This macOS version does not give BoxCraft the guest display.") }
+            return
+        }
+        let width = surface.width, height = surface.height, stride = surface.bytesPerRow
+        guard stride >= width * 4, surface.allocationSize >= stride * (height - 1) + width * 4 else { return }
+        surface.lock(options: .readOnly, seed: nil)
+        let base = surface.baseAddress.assumingMemoryBound(to: UInt8.self)
+        var frame = Data(capacity: width * height * 4)
+        for row in 0..<height { frame.append(base + row * stride, count: width * 4) }
+        surface.unlock(options: .readOnly, seed: nil)
+        if frame == last && size == (width, height) { return }
+        size = (width, height)
+        last = frame
+        say("F \(width) \(height) \(frame.count)")
+        send(frame)
+    }
+
+    private func command(_ line: String) {
+        let part = line.split(separator: " ")
+        let number = { (index: Int) in part.count > index ? Int(part[index]) ?? 0 : 0 }
+        switch part.first {
+        case "key": key(UInt16(clamping: number(1)), number(2) == 1)
+        case "cad":
+            for (code, down) in [(59, true), (58, true), (117, true), (117, false), (58, false), (59, false)] {
+                key(UInt16(code), down)
+            }
+        case "pointer": pointer(number(1), number(2), number(3))
+        case "pause": if machine.canPause { machine.pause(completionHandler: report) }
+        case "resume": if machine.canResume { machine.resume(completionHandler: report) }
+        case "shutdown":
+            do { try machine.requestStop() } catch { say("E " + error.localizedDescription) }
+        case "reset":
+            // Virtualization has no reset. Cutting power and starting again is the same to the guest.
+            guard machine.canStop else { return }
+            machine.stop { [weak self] error in
+                guard let self else { return }
+                if let error { self.say("E " + error.localizedDescription) } else {
+                    self.machine.start(completionHandler: self.report)
+                }
+            }
+        case "off":
+            if machine.canStop { machine.stop { [weak self] _ in self?.end() } } else { end() }
+        default: break
+        }
+    }
+
+    private func key(_ code: UInt16, _ down: Bool) {
+        // The general flag plus the left or right device bit that IOKit's IOLLEvent.h documents.
+        let flags: [UInt16: UInt] = [
+            56: 0x20002, 60: 0x20004, 59: 0x40001, 62: 0x42000, 58: 0x80020, 61: 0x80040, 55: 0x100008, 54: 0x100010,
+        ]
+        let flag = flags[code].map { NSEvent.ModifierFlags(rawValue: $0) }
+        if let flag {
+            if down { modifiers.insert(flag) } else { modifiers.remove(flag) }
+        }
+        guard let event = NSEvent.keyEvent(
+            with: flag != nil ? .flagsChanged : down ? .keyDown : .keyUp, location: .zero,
+            modifierFlags: modifiers, timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+            isARepeat: false, keyCode: code)
+        else { return }
+        if flag != nil { view.flagsChanged(with: event) } else if down { view.keyDown(with: event) } else {
+            view.keyUp(with: event)
+        }
+    }
+
+    /// Guest pixel coordinates from the top left, and a mask of left 1, middle 2, right 4,
+    /// wheel up 8 and wheel down 16.
+    private func pointer(_ x: Int, _ y: Int, _ mask: Int) {
+        guard size.0 > 0, size.1 > 0 else { return }
+        // Only a Quartz event carries a button number, and it is placed on the screen. The hidden
+        // window sits at the screen origin, so screen and window coordinates are the same.
+        let bounds = view.bounds, top = CGDisplayBounds(CGMainDisplayID()).height - bounds.height
+        let spot = CGPoint(x: CGFloat(x) * bounds.width / CGFloat(size.0),
+                           y: top + CGFloat(y) * bounds.height / CGFloat(size.1))
+        let post = { (type: CGEventType, button: CGMouseButton, deliver: (NSEvent) -> Void) in
+            if let quartz = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: spot, mouseButton: button),
+               let event = NSEvent(cgEvent: quartz) { deliver(event) }
+        }
+        let held = buttons
+        buttons = mask & 7
+        if held & 1 != 0 { post(.leftMouseDragged, .left, view.mouseDragged) }
+        else if held & 4 != 0 { post(.rightMouseDragged, .right, view.rightMouseDragged) }
+        else if held & 2 != 0 { post(.otherMouseDragged, .center, view.otherMouseDragged) }
+        else { post(.mouseMoved, .left, view.mouseMoved) }
+        let changed = held ^ buttons
+        if changed & 1 != 0 {
+            buttons & 1 != 0 ? post(.leftMouseDown, .left, view.mouseDown) : post(.leftMouseUp, .left, view.mouseUp)
+        }
+        if changed & 4 != 0 {
+            buttons & 4 != 0 ? post(.rightMouseDown, .right, view.rightMouseDown)
+                             : post(.rightMouseUp, .right, view.rightMouseUp)
+        }
+        if changed & 2 != 0 {
+            buttons & 2 != 0 ? post(.otherMouseDown, .center, view.otherMouseDown)
+                             : post(.otherMouseUp, .center, view.otherMouseUp)
+        }
+        if mask & 24 != 0,
+           let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1,
+                               wheel1: mask & 8 != 0 ? 12 : -12, wheel2: 0, wheel3: 0),
+           let event = NSEvent(cgEvent: wheel) { view.scrollWheel(with: event) }
+    }
+
+    func didStart(_ result: Result<Void, Error>) {
+        if case .failure(let error) = result { end(error) }
+    }
+
+    private func end(_ error: Error? = nil) {
+        guard !ended else { return }
+        ended = true
+        observation?.invalidate()
+        failed = leaveLoop(error)
+    }
+
+    func guestDidStop(_ virtualMachine: VZVirtualMachine) { end() }
+    func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) { end(error) }
 }
 
 private func storageError(_ message: String) -> NSError {
@@ -312,7 +521,8 @@ private func networkDevice(_ efi: URL) throws -> VZVirtioNetworkDeviceConfigurat
 func run(_ action: String, machineName: String?) throws -> Bool {
     guard VZVirtualMachine.isSupported else { fail("Virtualization is unavailable on this Mac.") }
     if action == "probe" { return true }
-    let persistent = action == "disk"
+    let persistent = action.hasPrefix("disk")
+    let embedded = action.hasSuffix("console")
     let env = ProcessInfo.processInfo.environment
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("BoxCraft-" + UUID().uuidString)
     if !persistent { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false) }
@@ -332,7 +542,7 @@ func run(_ action: String, machineName: String?) throws -> Bool {
         return true
     }
     let media = env["BOXCRAFT_ISO"]
-    guard persistent || (action == "live" && media != nil),
+    guard persistent || media != nil,
           let cpus = Int(env["BOXCRAFT_CPUS"] ?? ""), let mib = UInt64(env["BOXCRAFT_MIB"] ?? ""),
           mib <= 16777216, env["BOXCRAFT_FIRMWARE"] == "UEFI" else { fail("Invalid VM configuration.") }
     config.cpuCount = cpus
@@ -355,8 +565,16 @@ func run(_ action: String, machineName: String?) throws -> Bool {
     config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
     try config.validate()
     let app = NSApplication.shared
-    app.setActivationPolicy(.regular)
     let vm = VZVirtualMachine(configuration: config)
+    if embedded {
+        // No Dock icon, menu bar or window: the desktop that started this helper shows the guest.
+        app.setActivationPolicy(.prohibited)
+        let console = Embedded(vm)
+        DispatchQueue.main.async { vm.start(completionHandler: console.didStart) }
+        app.run()
+        return !console.failed
+    }
+    app.setActivationPolicy(.regular)
     let console = Console(vm, title: consoleTitle(machineName), persistent: persistent,
                           hasISO: media != nil, hasNetwork: !config.networkDevices.isEmpty)
     app.delegate = console
@@ -371,7 +589,8 @@ func run(_ action: String, machineName: String?) throws -> Bool {
 do {
     let arguments = CommandLine.arguments.dropFirst()
     guard let action = arguments.first,
-          arguments.count == 1 || (["live", "disk"].contains(action) && arguments.count == 2)
-    else { fail("Expected probe, check, live or disk [machine name].") }
+          ["probe", "check", "live", "disk", "console", "disk-console"].contains(action),
+          arguments.count == 1 || (!["probe", "check"].contains(action) && arguments.count == 2)
+    else { fail("Expected probe, check, live, disk, console or disk-console [machine name].") }
     exit(try run(action, machineName: arguments.dropFirst().first) ? 0 : 1)
 } catch { fail(error.localizedDescription) }

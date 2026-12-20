@@ -7,7 +7,7 @@ Live media opens without a persistent guest disk or a configured network adapter
 | Linux x86-64 | KVM with QEMU. The desktop has an [embedded console](CONSOLE.md). CLI live opens GTK. | Booted FreeDOS 1.4 through legacy BIOS, Alpine x86 through BIOS and Debian 13.8 through both BIOS and UEFI. |
 | Linux Arm64 | KVM | Probe only, live boot pending. |
 | Windows x64 | Hyper-V with VMConnect. Generation 1 for BIOS and Generation 2 for UEFI. | Rust host code cross-checked. Windows execution, cleanup and console handoff pending. |
-| macOS 13+ | Apple Virtualization.framework with VZVirtualMachineView. EFI, native architecture only. | Rust host code cross-checked. Swift build, signing and guest tests pending on Mac. |
+| macOS 13+ | Apple Virtualization.framework. The desktop has the [embedded console](CONSOLE.md). The CLI opens a native window. EFI, native architecture only. | On macOS 27 with Apple silicon, Alpine 3.25 Arm64 booted from an ISO and from a writable disk without any helper window. Frames, keyboard, pointer, pause, reset and power-off went through the helper. The desktop window itself has not been inspected on a Mac. |
 
 ## Linux
 
@@ -73,5 +73,14 @@ Use an existing Hyper-V installation with management tools, Windows PowerShell, 
 Run `cargo build --workspace --locked` and `scripts/build-apple.sh` with Xcode command line tools. For a release build use `scripts/build-apple.sh release`. The Rust adapter looks for the helper beside the executable. The script signs that helper locally with the virtualization entitlement. Distribution signing and notarization are separate work.
 
 For a local app bundle with the BoxCraft icon in Finder and the Dock, run `scripts/bundle-macos.sh` after those builds, then `open target/debug/BoxCraft.app`. For release-profile builds, pass `release` to both scripts and open the bundle under `target/release`. The bundle includes the CLI and signed virtualization helper. It does not install or replace an app in Applications.
+
+The desktop does not open a helper window. It starts the helper with `console` or `disk-console`, and the helper keeps its `VZVirtualMachineView` in a window that is never shown. Virtualization still attaches the guest framebuffer to one of the view's layers as an IOSurface, and the helper copies changed frames from it about twenty times a second. This uses public AppKit, Core Animation and IOSurface calls only, and needs no Screen Recording permission. It does depend on how the view arranges its layers, which Apple does not document. If a macOS release changes that, the console reports that it has no guest display instead of showing a blank picture, and the CLI window still works. Frames and command lines share one socket inherited as the helper's standard output, because standard input carries the disk lease. Keys and pointer events are delivered to the view as ordinary AppKit events. Closing the socket powers the guest off and removes the temporary EFI store. The CLI `live` and `start` commands keep the separate window.
+
+Build the helper, place a copy beside the test binary and run the opt-in transport test with a trusted Arm64 EFI Linux image that boots to a text login:
+
+```sh
+scripts/build-apple.sh && cp target/debug/boxcraft-vz target/debug/deps/
+BOXCRAFT_TEST_ISO=/path/to/arm64.iso cargo test --locked -p boxcraft-host apple_console_roundtrip -- --ignored
+```
 
 Run host and check before starting a native Linux EFI ISO. The [Swift helper](../crates/host/native/main.swift) uses [Apple's Linux VM model](https://developer.apple.com/documentation/virtualization/running-gui-linux-in-a-virtual-machine-on-a-mac), read-only USB mass storage, temporary EFI variables, Virtio graphics and virtual input. Verify unsupported hosts, wrong architecture, CPU/memory limits, focus, shutdown, closing the window and removal of temporary storage. x86 BIOS on Apple silicon requires a different provider.

@@ -6,7 +6,7 @@ On Linux, install QEMU with KVM support and `qemu-img`. UEFI guests also need a 
 
 ## Install on Apple silicon
 
-In **New machine**, select an Arm64 UEFI installer ISO, set the disk size, then choose **Create and Install…**. Choose NAT in the machine's Network settings when the installer needs internet access. The installer opens in a native console and can write to the virtual disk. After it shuts down, choose **Start from disk** or clear the ISO and choose **Start VM**.
+In **New machine**, select an Arm64 UEFI installer ISO, set the disk size, then choose **Create and Install…**. Choose NAT in the machine's Network settings when the installer needs internet access. The installer opens in the embedded console and can write to the virtual disk. After it shuts down, choose **Start from disk** or clear the ISO and choose **Start VM**.
 
 **Live preview** is separate and does not attach a writable disk or network. Linux-only features such as guided setup, snapshots, cloning, host port forwarding and shared folders are not available on Apple silicon.
 
