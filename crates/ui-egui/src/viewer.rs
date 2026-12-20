@@ -50,8 +50,8 @@ impl View {
                 if MenuItem::new("Actual size").radio_mark(self.actual).show(ui).ran {
                     pick.set(Some(Choice::Actual));
                 }
-                // Only QEMU's display takes a size request. Hyper-V shares this console.
-                if cfg!(target_os = "linux")
+                // QEMU's display and Apple's framework take a size request. Hyper-V shares this console.
+                if cfg!(any(target_os = "linux", target_os = "macos"))
                     && MenuItem::new("Resize guest to window").radio_mark(self.follow).show(ui).ran
                 {
                     pick.set(Some(Choice::Follow));

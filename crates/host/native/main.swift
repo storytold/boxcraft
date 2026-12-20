@@ -387,6 +387,14 @@ final class Embedded: NSObject, VZVirtualMachineDelegate {
                     self.machine.start(completionHandler: self.report)
                 }
             }
+        case "resize":
+            // The guest's display driver decides whether to follow, as with any monitor change.
+            guard #available(macOS 14.0, *) else { return say("M Resize guest to window needs macOS 14 or later.") }
+            guard number(1) >= 320, number(2) >= 200 else { return }
+            do {
+                try machine.graphicsDevices.first?.displays.first?.reconfigure(
+                    sizeInPixels: CGSize(width: number(1), height: number(2)))
+            } catch { say("M " + error.localizedDescription) }
         case "off":
             if machine.canStop { machine.stop { [weak self] _ in self?.end() } } else { end() }
         default: break
@@ -420,8 +428,10 @@ final class Embedded: NSObject, VZVirtualMachineDelegate {
         // Only a Quartz event carries a button number, and it is placed on the screen. The hidden
         // window sits at the screen origin, so screen and window coordinates are the same.
         let bounds = view.bounds, top = CGDisplayBounds(CGMainDisplayID()).height - bounds.height
-        let spot = CGPoint(x: CGFloat(x) * bounds.width / CGFloat(size.0),
-                           y: top + CGFloat(y) * bounds.height / CGFloat(size.1))
+        // The view fits the guest display inside its own shape and centers it.
+        let scale = min(bounds.width / CGFloat(size.0), bounds.height / CGFloat(size.1))
+        let spot = CGPoint(x: (bounds.width - CGFloat(size.0) * scale) / 2 + CGFloat(x) * scale,
+                           y: top + (bounds.height - CGFloat(size.1) * scale) / 2 + CGFloat(y) * scale)
         let post = { (type: CGEventType, button: CGMouseButton, deliver: (NSEvent) -> Void) in
             if let quartz = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: spot, mouseButton: button),
                let event = NSEvent(cgEvent: quartz) { deliver(event) }

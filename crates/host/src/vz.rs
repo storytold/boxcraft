@@ -48,7 +48,8 @@ fn line(control: Control) -> Option<String> {
         Control::Shutdown => "shutdown".into(),
         Control::Reset => "reset".into(),
         Control::PowerOff => "off".into(),
-        Control::Eject | Control::Link(_) | Control::Resize(..) | Control::Paste => return None,
+        Control::Resize(width, height) => format!("resize {width} {height}"),
+        Control::Eject | Control::Link(_) | Control::Paste => return None,
     })
 }
 
@@ -88,6 +89,9 @@ fn read(input: impl Read, slot: &Mutex<Option<Frame>>, notices: &mpsc::Sender<No
             Some("E") => {
                 let _ = notices.send(Notice::Error(line[1..].trim().to_owned()));
             }
+            Some("M") => {
+                let _ = notices.send(Notice::Message(line[1..].trim().to_owned()));
+            }
             _ => {}
         }
     }
@@ -99,7 +103,7 @@ fn reads_frames_and_notices_and_stops_at_a_bad_header() {
     let (notices, events) = mpsc::channel();
     let mut stream = b"N running\nF 2 1 8\n".to_vec();
     stream.extend([1, 2, 3, 0, 4, 5, 6, 0]);
-    stream.extend(b"N paused\nE No  display\nF 9000 1 36000\nN running\n");
+    stream.extend(b"N paused\nE No  display\nM Needs macOS 14\nF 9000 1 36000\nN running\n");
     read(&stream[..], &slot, &notices);
     let frame = slot.lock().unwrap().take().unwrap();
     assert_eq!((frame.width, frame.height), (2, 1));
@@ -107,6 +111,7 @@ fn reads_frames_and_notices_and_stops_at_a_bad_header() {
     assert!(matches!(events.try_recv(), Ok(Notice::Running)));
     assert!(matches!(events.try_recv(), Ok(Notice::Paused)));
     assert!(matches!(events.try_recv(), Ok(Notice::Error(text)) if text == "No  display"));
+    assert!(matches!(events.try_recv(), Ok(Notice::Message(text)) if text == "Needs macOS 14"));
     assert!(events.try_recv().is_err());
     read(&b"F 2 2 8\n12345678"[..], &slot, &notices);
     assert!(slot.lock().unwrap().is_none());
@@ -118,6 +123,7 @@ fn controls_become_helper_lines() {
     assert_eq!(line(Control::Key(0xff0d, false)).as_deref(), Some("key 36 0"));
     assert_eq!(line(Control::Key(0x1f600, true)), None);
     assert_eq!(line(Control::Pointer(640, 400, 5)).as_deref(), Some("pointer 640 400 5"));
+    assert_eq!(line(Control::Resize(1280, 800)).as_deref(), Some("resize 1280 800"));
     assert_eq!(line(Control::PowerOff).as_deref(), Some("off"));
     assert_eq!(line(Control::Link(true)), None);
 }
@@ -167,6 +173,9 @@ fn apple_console_roundtrip() {
         let notice = console.events.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!((&notice, expected), (Notice::Paused, "paused") | (Notice::Running, "running")), "{notice:?}");
     }
+    // A Linux text console follows a display smaller than the one it booted with. Needs macOS 14.
+    console.send(Control::Resize(800, 600)).unwrap();
+    wait("the requested size", 10, &|frame| (frame.width, frame.height) == (800, 600));
     console.send(Control::PowerOff).unwrap();
     for _ in 0..200 {
         if let Some(status) = session.try_wait().unwrap() {
