@@ -21,27 +21,33 @@ enum Mode {
 
 pub(super) struct Review {
     iso: Option<PathBuf>,
+    recipe: Option<&'static guided::Recipe>,
     mode: Mode,
     account: Account,
     repeat: Zeroizing<String>,
     error: String,
 }
 
-fn guided_eligibility(config: &Definition) -> Result<(), &'static str> {
+fn guided_eligibility(config: &Definition, recipe: Option<&guided::Recipe>) -> Result<(), String> {
+    let recipe = recipe.ok_or_else(guided::media_error)?;
     if config.architecture.resolved() != Architecture::X86_64 || config.firmware == Firmware::Uefi {
-        return Err("Guided setup requires x86-64 with BIOS firmware.");
+        return Err("Guided setup requires x86-64 with BIOS firmware.".into());
     }
-    if config.memory_mib < 2048 || config.cpus < 2 || config.disk_gib < 12 {
-        return Err("For guided setup, choose at least 2 CPUs, 2048 MiB memory and a 12 GiB disk in Settings.");
+    if config.memory_mib < recipe.memory_mib || config.cpus < recipe.cpus || config.disk_gib < recipe.disk_gib {
+        return Err(format!("{} Change them in Settings.", recipe.requirements()));
     }
     Ok(())
 }
 
 impl Review {
     pub fn new(machine: &Machine, iso: Option<PathBuf>) -> Self {
-        let suggest = machine.disk.is_none()
-            && machine.config.guest.eq_ignore_ascii_case("Ubuntu Server")
-            && guided_eligibility(&machine.config).is_ok();
+        // Size alone names the candidate recipe. The engine verifies the digest before any disk exists.
+        let recipe = iso.as_deref().and_then(guided::recipe_for);
+        Self::with_recipe(machine, iso, recipe)
+    }
+
+    fn with_recipe(machine: &Machine, iso: Option<PathBuf>, recipe: Option<&'static guided::Recipe>) -> Self {
+        let suggest = machine.disk.is_none() && guided_eligibility(&machine.config, recipe).is_ok();
         let mode = match (&iso, suggest) {
             (None, _) => Mode::Blank,
             (Some(_), true) => Mode::Guided,
@@ -49,6 +55,7 @@ impl Review {
         };
         Self {
             iso,
+            recipe,
             mode,
             account: Account { host: "boxcraft".into(), ..Default::default() },
             repeat: Default::default(),
@@ -77,7 +84,7 @@ impl Review {
             if machine.disk.is_some() {
                 return Err("Guided setup can only use a new virtual disk.".into());
             }
-            guided_eligibility(&machine.config)?;
+            guided_eligibility(&machine.config, self.recipe)?;
             let account = &self.account;
             if account.user.is_empty() {
                 return Err("Enter a username.".into());
@@ -111,7 +118,7 @@ impl Review {
         }
         ui.add_space(5.);
         if !existing && self.iso.is_some() {
-            let eligibility = guided_eligibility(cfg);
+            let eligibility = guided_eligibility(cfg, self.recipe);
             ui.horizontal_wrapped(|ui| {
                 for (mode, name) in
                     [(Mode::Guided, "Guided setup"), (Mode::Manual, "Manual install"), (Mode::Blank, "Blank disk")]
@@ -130,15 +137,13 @@ impl Review {
             });
             if !super::PERSISTENT_HOST {
                 caption(ui, "Follow the ISO installer in the console.");
-            } else if let Err(why) = eligibility {
+            } else if let Err(why) = &eligibility {
                 caption(ui, why);
             }
         }
-        if self.mode == Mode::Guided {
-            caption(
-                ui,
-                "Only Ubuntu Server 24.04.5 amd64 is supported. The full image is verified before creating a disk.",
-            );
+        let recipe = self.recipe.filter(|_| self.mode == Mode::Guided);
+        if let Some(recipe) = recipe {
+            caption(ui, &format!("Recipe   ·   {}. The full image is verified before creating a disk.", recipe.name()));
             section(ui, "Guest account");
             field(ui, "Username", &mut self.account.user, "Lowercase username", false);
             field(ui, "Hostname", &mut self.account.host, "Computer name", false);
@@ -205,14 +210,16 @@ impl Review {
             Text::new(self.error.clone()).show(ui);
         }
         let mut result = Response::None;
-        let verb = match self.mode {
-            Mode::Blank => "Create disk",
-            Mode::Guided => "Install Ubuntu Server",
-            Mode::Manual if existing => "Boot ISO with disk",
-            Mode::Manual => "Create disk and boot ISO",
+        let verb = match (self.mode, recipe) {
+            (Mode::Blank, _) => "Create disk".into(),
+            (Mode::Guided, Some(recipe)) => format!("Install {}", recipe.os),
+            (Mode::Guided, None) => "Install".into(),
+            (Mode::Manual, _) if existing => "Boot ISO with disk".into(),
+            (Mode::Manual, _) => "Create disk and boot ISO".into(),
         };
         ui.horizontal_wrapped(|ui| {
-            if action(ui, verb, "drive", if existing { Variant::DANGER } else { Variant::PRIMARY }) {
+            let variant = if existing { Variant::DANGER } else { Variant::PRIMARY };
+            if Button::new(verb).icon(IconId::new("drive")).variant(variant).show(ui).clicked() {
                 match self.submit(machine) {
                     Err(message) => self.error = message,
                     Ok(request) => result = Response::Run(request),
@@ -262,7 +269,7 @@ mod tests {
     #[test]
     fn changing_setup_method_discards_guest_passwords() {
         let machine = ubuntu();
-        let mut review = Review::new(&machine, Some("linux.iso".into()));
+        let mut review = Review::with_recipe(&machine, Some("linux.iso".into()), guided::RECIPES.first().copied());
         assert_eq!(review.mode, Mode::Guided);
         review.account.user = "learner".into();
         review.account.password.push_str("only-a-fixture");
@@ -278,7 +285,7 @@ mod tests {
     #[test]
     fn disk_ownership_blocks_guided_and_blank_requests_even_after_review() {
         let mut machine = ubuntu();
-        let mut review = Review::new(&machine, Some("ubuntu.iso".into()));
+        let mut review = Review::with_recipe(&machine, Some("ubuntu.iso".into()), guided::RECIPES.first().copied());
         machine.disk = Some(boxcraft_engine::Disk {
             id: MachineId::new_v4(),
             gib: machine.config.disk_gib,
@@ -288,7 +295,7 @@ mod tests {
         assert!(review.submit(&machine).is_err());
         review.choose(Mode::Blank);
         assert!(review.submit(&machine).is_err());
-        let mut manual = Review::new(&machine, Some("ubuntu.iso".into()));
+        let mut manual = Review::with_recipe(&machine, Some("ubuntu.iso".into()), guided::RECIPES.first().copied());
         assert_eq!(manual.mode, Mode::Manual);
         assert!(matches!(manual.submit(&machine), Ok(Request::Start { installer: Some(_), .. })));
     }
@@ -296,7 +303,7 @@ mod tests {
     #[test]
     fn guided_request_moves_the_password_out_of_the_desktop() {
         let machine = ubuntu();
-        let mut review = Review::new(&machine, Some("ubuntu.iso".into()));
+        let mut review = Review::with_recipe(&machine, Some("ubuntu.iso".into()), guided::RECIPES.first().copied());
         review.account.user = "student".into();
         review.account.password.push_str("only-a-fixture");
         review.repeat.push_str("only-a-fixture");
@@ -313,11 +320,16 @@ mod tests {
         let mut machine = ubuntu();
         let mut review = Review::new(&machine, None);
         assert!(matches!(review.submit(&machine), Ok(Request::Allocate)));
+        // Guided setup stays off without a recipe for the media, whatever the guest is called.
+        assert_eq!(Review::new(&machine, Some("ubuntu.iso".into())).mode, Mode::Manual);
+        for recipe in guided::RECIPES {
+            assert_eq!(Review::with_recipe(&machine, Some("any.iso".into()), Some(recipe)).mode, Mode::Guided);
+        }
         machine.config.firmware = Firmware::Uefi;
-        let review = Review::new(&machine, Some("linux.iso".into()));
+        let review = Review::with_recipe(&machine, Some("linux.iso".into()), guided::RECIPES.first().copied());
         assert_eq!(review.mode, Mode::Manual);
         machine.config.firmware = Firmware::Bios;
         machine.config.memory_mib = 256;
-        assert!(guided_eligibility(&machine.config).is_err());
+        assert!(guided_eligibility(&machine.config, guided::RECIPES.first().copied()).is_err());
     }
 }

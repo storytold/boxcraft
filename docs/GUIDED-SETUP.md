@@ -22,6 +22,8 @@ For an existing powered-off machine, **Settings** separates General, Hardware, S
 4. Follow the console or detach and reconnect. The [Ubuntu autoinstall recipe](https://canonical-subiquity.readthedocs-hosted.com/en/latest/reference/autoinstall-reference.html) uses a separate NoCloud seed with a salted password hash. Host staging files are removed after launch. The guest may retain copies of installer data. The installer reports completion and powers off. A missing completion marker leaves the disk available for inspection.
 5. Choose **Start from disk**, sign in, save a file and shut down cleanly. A second disk boot should keep the file. The installer cannot run unattended against an existing disk. Choose manual setup for other releases or firmware.
 
+The review names the recipe it matched. Media without a recipe keeps **Guided setup** disabled and lists the exact images that have one.
+
 ![The Ubuntu Server guided installer asking for an account and showing the target disk, offline network and storage directory before installation](ubuntu-setup.png)
 
 For a headless install, start with a new definition in a Bash shell. Keep the password out of the command line. Open the same library in the desktop to reconnect during installation or at login.
@@ -41,11 +43,24 @@ unset guest_password
 "$cli" start "$id"
 ```
 
+### Install Debian unattended
+
+The same steps install **Debian 13.8 netinst** for amd64 from **Download ISO**. It needs x86-64, BIOS, one CPU, 1024 MiB RAM and a new disk of at least 8 GiB. **Install Debian** boots the text installer with a [preseed file](https://www.debian.org/releases/trixie/amd64/apbs02.en.html) appended to its initrd, so no second disc is attached.
+
+The netinst disc carries only the base system and the install runs with no network. The result is a console system with the account you entered in the sudo group, a locked root account, GRUB on the whole disk, the US keyboard, an English locale and UTC. No desktop, SSH server or standard task is installed. The recipe writes the Debian archive and security sources into the guest and enables DHCP on its first Ethernet adapter, so a later NAT boot can run `sudo apt update` and install more.
+
+```bash
+"$cli" create "Debian lab" --iso /path/to/debian-13.8.0-amd64-netinst.iso --firmware bios
+printf '%s\n' "$guest_password" | "$cli" install "$id" /path/to/debian-13.8.0-amd64-netinst.iso --user labuser --hostname lab --password-stdin
+```
+
 ### Boot and networking checks
 
 On Linux KVM, we verified a disk-only boot, non-root login, a saved marker after a cold restart and no installer or seed in the disk boot. The CLI reports a successful install only after the guest writes its completion marker and QEMU exits. Sign in to verify the account.
 
 A [late command](https://canonical-subiquity.readthedocs-hosted.com/en/latest/reference/autoinstall-reference.html#late-commands) writes a [Netplan configuration](https://netplan.readthedocs.io/en/stable/netplan-yaml/) for the virtual e1000 adapter inside the new guest. DHCP is optional at boot. A [systemd unit condition](https://manpages.ubuntu.com/manpages/noble/man5/systemd.unit.5.html) skips the network wait when the guest has only loopback. Switching a powered-off VM from Disconnected to NAT then enables DHCP on the next boot. No host network settings change. Older guests retain their original configuration.
+
+For the Debian recipe on Linux KVM, at its minimum hardware, we verified the unattended install to the completion marker and power-off, no staging directory left in `/var/tmp` or `/dev/shm`, a disk-only boot to a login prompt, sign-in as the new account, `sudo`, a file kept across a cold restart, and after switching to NAT a DHCP lease and `apt-get update` against the Debian archive. Interrupted installs were not exercised.
 
 ### Repeat the full test
 
@@ -60,6 +75,35 @@ The test creates a private library, a disposable disk and a random guest-only pa
 ### Resource recommendations
 
 Blank definitions and unknown media start with **1 vCPU, 2 GiB RAM and 30 GiB disk**, matching the [GNOME Boxes 50.2 fallback](https://github.com/GNOME/gnome-boxes/blob/47570fdb97e59a9ee65bcfbdeacb3df4c3cb4a38/src/os-database.vala#L22-L41). The [Boxes assistant](https://github.com/GNOME/gnome-boxes/blob/47570fdb97e59a9ee65bcfbdeacb3df4c3cb4a38/src/assistant/assistant.vala#L98-L118) prefers recommendations from OS metadata. BoxCraft uses its own editable profiles for known media. Ubuntu Server defaults to two CPUs, 4 GiB of RAM and a 30 GiB disk. Smaller disks are allowed, including the 8 GiB Alpine profile. The starting size is a proposed logical capacity. Existing definitions keep their values.
+
+## Add a recipe
+
+A recipe is one file in `crates/io/src/guided/` plus its name in one list. The shared code in `crates/io/src/guided.rs` verifies the image, extracts the kernel and initrd, hashes the password, owns the private directories and removes them. The engine, CLI and desktop pick the recipe from the image and need no change.
+
+1. **Pin the image.** The ISO must be a row in `crates/io/src/images.rs` with its size and SHA-256. Add the row first if it is missing, following [the catalog notes](CATALOG.md).
+2. **Copy `crates/io/src/guided/debian.rs`** (answers inside the initrd) or `ubuntu.rs` (answers on a second disc) to `yourdistro.rs` and fill in `RECIPE`:
+
+   | Field | Meaning |
+   | --- | --- |
+   | `os`, `release` | Shown in the review, the install button, progress and errors. |
+   | `image`, `sha256` | Catalog ID and the digest again. The second pin means a catalog refresh cannot move a recipe onto media nobody tested. |
+   | `cpus`, `memory_mib`, `disk_gib` | Smallest hardware you actually installed on. The engine and the review refuse less. |
+   | `kernel`, `initrd`, `append` | Paths inside the ISO and the kernel command line. End `append` with `---`. |
+   | `stage` | Your function. It renders the answer file and returns what to attach. |
+
+3. **Write `stage`.** It receives `Stage { dir, initrd, account, hash }`. `dir` is a private directory on `/dev/shm`; write nowhere else. `hash` is a salted SHA-512 crypt of the password. Return `Staged { seed, initrd }`:
+   - `seed_iso(dir, label, files)` builds a second disc, attached read-only as the second optical drive. Use it for NoCloud, Kickstart `OEMDRV` or AutoYaST media.
+   - `initrd_with(stage, files)` returns a copy of the initrd with your files added at its root. Use it for preseed and similar.
+4. **Keep the answer file inside the contract.** Install offline from the disc alone, with no mirror or update step. Partition only `/dev/sda`. Create the account from `account.user` and `hash`; never write the plain password when the installer accepts a hash. Finish by writing the line `BOXCRAFT_INSTALLED` to `/dev/ttyS0` (`guided::MARKER`) and powering off. That line plus the QEMU exit is how completion is detected; a reboot would also stop the guest, without the line.
+5. **Register it.** Add the file name to `recipes!(ubuntu, debian, yourdistro);` in `crates/io/src/guided.rs`.
+6. **Test.** Add a unit test for the rendered answer text beside the recipe. The registry tests already check the pin, the architecture and that no two recipes share an image size. Then install on a real KVM guest with a scratch `--library` and synthetic credentials, boot from disk, sign in, and check that no `boxcraft-setup-*` directory remains in `/var/tmp` or `/dev/shm`. Record what you saw in this file and in [the feature matrix](FEATURES.md).
+
+Limits of the current shape, to extend when a recipe needs them:
+
+- Every recipe boots the installer kernel directly on x86-64 BIOS with the ISO as the first optical drive. An installer that must boot its own loader (Windows Setup, UEFI-only media) needs `kernel` made optional in `Recipe` and in `Setup` in `crates/host/src/managed.rs`.
+- Seed media is an ISO. A floppy needs a drive added in `managed::start`.
+- The guest runs with `-no-reboot`, so an installer that restarts midway stops there.
+- All recipes ask for the same username, hostname and password, checked by `guided::validate`. A product key or edition needs a new field in `Account` and in the review.
 
 ## Target workflow across guest families
 
@@ -79,7 +123,7 @@ Blank definitions and unknown media start with **1 vCPU, 2 GiB RAM and 30 GiB di
 
 | Release gate | Family | Input and proof |
 | --- | --- | --- |
-| M1 first installed guest | Ubuntu Server LTS, first tested amd64 release | Use [Subiquity autoinstall and NoCloud](https://canonical-subiquity.readthedocs-hosted.com/en/latest/howto/autoinstall-quickstart.html) with a separate seed and a supported boot path. Verify a non-root account, disk boot, ejection and offline behavior. Do not assume desktop media accepts the same settings. |
+| M1 first installed guest | Ubuntu Server LTS and Debian netinst, first tested amd64 releases | Use [Subiquity autoinstall and NoCloud](https://canonical-subiquity.readthedocs-hosted.com/en/latest/howto/autoinstall-quickstart.html) with a separate seed and a supported boot path. Verify a non-root account, disk boot, ejection and offline behavior. Do not assume desktop media accepts the same settings. |
 | M2 desktop labs | Windows 11 and supported Windows Server editions | Use [Windows Setup answer files](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/update-windows-settings-and-scripts-create-your-own-answer-file-sxs?view=windows-11) generated via craft-xml. Select the reviewed image index, provision UEFI and vTPM and test setup, reboot and tools. Hand off interactive OOBE steps when required. |
 | M2 Linux breadth | Fedora, RHEL-compatible systems, Ubuntu Desktop, Debian and openSUSE | Version-test [Kickstart](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/10/html/automatically_installing_rhel/adding-the-kickstart-file-to-a-uefi-http-or-pxe-installation-source), Subiquity, preseed and AutoYaST recipes separately. Keep manual installs available on unsupported releases. |
 | M3 expansion | Other editions, ARM and custom images | Add a capability-tested recipe per family. Handle guest drivers and unattended tools independently. Version preset changes and keep a manual fallback. |

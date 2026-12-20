@@ -27,7 +27,8 @@ use std::{
 pub struct Setup<'a> {
     pub kernel: &'a Path,
     pub initrd: &'a Path,
-    pub seed: &'a Path,
+    pub append: &'a str,
+    pub seed: Option<&'a Path>,
 }
 pub struct Boot<'a> {
     pub id: MachineId,
@@ -532,7 +533,7 @@ pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
     known.extend(plan.optical);
     known.extend(plan.shares.iter().map(|share| Path::new(&share.path)));
     known.extend(plan.efi.iter().flat_map(|(code, vars)| [code.as_path(), vars.as_path()]));
-    known.extend(plan.setup.iter().flat_map(|s| [s.kernel, s.initrd, s.seed]));
+    known.extend(plan.setup.iter().flat_map(|s| [Some(s.kernel), Some(s.initrd), s.seed]).flatten());
     if let Ok(run) = Instance::load(dir, plan.id) {
         log::note_stop(dir, &run);
     }
@@ -631,10 +632,12 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         }
     }
     if let Some(setup) = &plan.setup {
-        optical(&mut cmd, setup.seed, 3)?;
+        if let Some(seed) = setup.seed {
+            optical(&mut cmd, seed, 3)?;
+        }
         cmd.arg("-kernel").arg(setup.kernel).arg("-initrd").arg(setup.initrd).args([
             "-append",
-            "autoinstall console=tty0 ---",
+            setup.append,
             "-serial",
             "file:install.log",
             "-no-reboot",

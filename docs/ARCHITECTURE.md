@@ -106,9 +106,9 @@ A Linux disk boot passes each saved share to QEMU as a virtio-9p export with `se
 
 ## Guided installation
 
-The [Ubuntu Server recipe](GUIDED-SETUP.md) accepts the pinned 24.04.5 amd64 ISO on a diskless x86-64 BIOS definition. It validates the account and host, copies the source into a private directory under `/var/tmp`, checks size and SHA-256 and extracts the installer kernel and initrd with xorriso. OpenSSL reads the password over stdin. A temporary NoCloud seed under `/dev/shm` carries the password hash. The engine allocates the disk only after preparation.
+[Recipes](GUIDED-SETUP.md#add-a-recipe) live one per file in `crates/io/src/guided/`. Each pins one catalog ISO by ID and SHA-256 and states its minimum hardware, installer kernel, initrd, command line and a staging function. The file size picks a candidate recipe for the review; only the digest authorizes it. The shared code validates the account and host on a diskless x86-64 BIOS definition, copies the source into a private directory under `/var/tmp`, checks size and SHA-256 and extracts the installer kernel and initrd with xorriso. OpenSSL reads the password over stdin. The recipe writes the password hash under `/dev/shm`, as a NoCloud seed disc for Ubuntu Server 24.04.5 or as a preseed file appended to the initrd for Debian 13.8. The engine allocates the disk only after preparation.
 
-The installer runs offline with read-only source and seed drives. The client removes the staging directories on normal return from launch or preparation failure. A serial marker and observed process exit inform the setup status. First login and cleanup after abrupt client termination require separate checks. Failed installations keep their disk, and retries cannot silently repartition it.
+The installer runs offline with read-only source and seed drives. Every recipe ends by writing one marker line to the serial port and powering off. The client removes the staging directories on normal return from launch or preparation failure. A serial marker and observed process exit inform the setup status. First login and cleanup after abrupt client termination require separate checks. Failed installations keep their disk, and retries cannot silently repartition it.
 
 ## Longer-term design
 

@@ -107,7 +107,7 @@ mod linux {
             }
             Some(
                 match (run.running(), run.installed()) {
-                    (true, false) => "Installing Ubuntu Server offline",
+                    (true, false) => "Installing offline",
                     (true, true) => "Finishing setup and shutting down",
                     (false, true) => "Setup finished. Start from disk to check your login.",
                     (false, false) => "Setup stopped before completion was confirmed. The disk was kept.",
@@ -160,25 +160,32 @@ mod linux {
             if machine.disk.is_some() {
                 return Err("Guided installation requires a new disk. Existing disks cannot be selected.".into());
             }
+            let recipe = guided::recipe_for(iso).ok_or_else(guided::media_error)?;
             let cfg = &machine.config;
             if cfg.architecture.resolved() != Architecture::X86_64
                 || crate::compatibility(cfg)? != Firmware::Bios
-                || cfg.cpus < 2
-                || cfg.memory_mib < 2048
-                || cfg.disk_gib < 12
+                || cfg.cpus < recipe.cpus
+                || cfg.memory_mib < recipe.memory_mib
+                || cfg.disk_gib < recipe.disk_gib
             {
-                return Err("Ubuntu Server guided setup needs x86-64, BIOS, two CPUs, 2048 MiB memory and a 12 GiB disk or larger.".into());
+                return Err(recipe.requirements());
             }
             managed::preflight(cfg, true)?;
-            let prepared = guided::prepare(iso, user, hostname, password, progress)?;
+            let account = guided::Account { user, hostname, password };
+            let prepared = guided::prepare(recipe, iso, &account, progress)?;
             if !progress("Creating a new private disk…") {
                 return Err("Cancelled before disk allocation".into());
             }
             self.allocate_disk(id)?;
-            if !progress("Starting Ubuntu Server setup…") {
+            if !progress(&format!("Starting {} setup…", recipe.os)) {
                 return Err("Setup cancelled. The new empty disk was kept.".into());
             }
-            let setup = Setup { kernel: &prepared.kernel, initrd: &prepared.initrd, seed: &prepared.seed };
+            let setup = Setup {
+                kernel: &prepared.kernel,
+                initrd: &prepared.initrd,
+                append: prepared.append,
+                seed: prepared.seed.as_deref(),
+            };
             self.launch(id, Some(&prepared.iso), &Passthrough::default(), Some(setup))
         }
     }

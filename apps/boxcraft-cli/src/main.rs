@@ -135,7 +135,7 @@ enum Command {
         #[arg(long)]
         gpu: Option<String>,
     },
-    /// Install the catalog Ubuntu Server image unattended onto a new disk. Read one password line from a pipe.
+    /// Install a catalog image that has a guided recipe unattended onto a new disk. Read one password line from a pipe.
     Install {
         id: MachineId,
         iso: PathBuf,
@@ -396,7 +396,8 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 }
                 true
             })?;
-            json!({"id":id,"state":manager.machine_state(id)?,"install":manager.install_state(id)})
+            let recipe = boxcraft_engine::guided::recipe_for(&iso).map(|recipe| recipe.name());
+            json!({"id":id,"state":manager.machine_state(id)?,"install":manager.install_state(id),"recipe":recipe})
         }
         Command::Log { id } => {
             let log = open()?.launch_log(id)?;

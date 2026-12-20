@@ -1,9 +1,10 @@
-//! One offline Ubuntu Server recipe. Labels and filenames are never proof of eligibility.
+//! Offline unattended install recipes, one file each. Labels and filenames are never proof of eligibility.
 mod boot;
 pub use boot::{BootModes, boot_modes};
 
 use crate::catalog;
 use std::{
+    fmt::Write as _,
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -12,10 +13,92 @@ use std::{
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
-// Pin approval to the tested release, so refreshing the download catalog alone
-// cannot enable unattended partitioning for a different installer.
-const APPROVED_ISO: &str = "97f3d7ffb032c3eb3b23d2c8be9cc76e60c2c1f2c0146ba5ba9fe01cafae0fd8";
-const MEDIA_ERROR: &str = "Guided install requires the exact Ubuntu Server 24.04.5 amd64 image from Download ISO. Choose manual install for other media.";
+macro_rules! recipes {
+    ($($file:ident),*) => {
+        $(mod $file;)*
+        pub static RECIPES: &[&Recipe] = &[$(&$file::RECIPE),*];
+    };
+}
+// Register a recipe by adding its file name here. See docs/GUIDED-SETUP.md.
+recipes!(ubuntu, debian);
+
+/// Every answer file writes this line to the first serial port and then powers
+/// the guest off. The host reads it back from the install log.
+pub const MARKER: &str = "BOXCRAFT_INSTALLED";
+
+pub struct Recipe {
+    pub os: &'static str,
+    pub release: &'static str,
+    /// Catalog image ID, with the digest pinned again here so refreshing the
+    /// download catalog alone cannot enable unattended partitioning for an
+    /// installer nobody tested.
+    pub image: &'static str,
+    pub sha256: &'static str,
+    /// Minimum hardware. Every recipe so far needs x86-64 with BIOS.
+    pub cpus: u16,
+    pub memory_mib: u32,
+    pub disk_gib: u32,
+    /// Installer kernel and initrd inside the ISO, booted directly with `append`.
+    pub kernel: &'static str,
+    pub initrd: &'static str,
+    pub append: &'static str,
+    /// Writes the answer file into private memory-backed storage.
+    stage: fn(&Stage) -> Result<Staged, String>,
+}
+
+pub struct Account<'a> {
+    pub user: &'a str,
+    pub hostname: &'a str,
+    pub password: &'a str,
+}
+
+/// What a recipe gets to stage its answers. `hash` is a salted SHA-512 crypt of the password.
+struct Stage<'a> {
+    dir: &'a Path,
+    initrd: &'a Path,
+    account: &'a Account<'a>,
+    hash: &'a str,
+}
+
+/// Files the recipe wrote under `Stage::dir`: a second disc, a replacement initrd, or both.
+#[derive(Default)]
+struct Staged {
+    seed: Option<PathBuf>,
+    initrd: Option<PathBuf>,
+}
+
+impl Recipe {
+    pub fn name(&self) -> String {
+        format!("{} {}", self.os, self.release)
+    }
+    fn media(&self) -> Option<&'static catalog::Image> {
+        catalog::IMAGES.iter().find(|i| i.id == self.image && i.iso_sha256 == self.sha256)
+    }
+    pub fn requirements(&self) -> String {
+        format!(
+            "{} guided setup needs x86-64, BIOS, {} CPU{}, {} MiB memory and a {} GiB disk or larger.",
+            self.os,
+            self.cpus,
+            if self.cpus == 1 { "" } else { "s" },
+            self.memory_mib,
+            self.disk_gib
+        )
+    }
+}
+
+/// A cheap candidate by exact size. Only the digest check in `prepare` authorizes an install.
+pub fn recipe_for(iso: &Path) -> Option<&'static Recipe> {
+    let size = iso.metadata().ok().filter(|m| m.is_file())?.len();
+    RECIPES.iter().copied().find(|r| r.media().is_some_and(|i| i.iso_size == size))
+}
+
+pub fn media_error() -> String {
+    let names: Vec<_> = RECIPES.iter().map(|r| r.name()).collect();
+    format!(
+        "Guided install requires one of these exact images from Download ISO: {}. Choose manual install for other media.",
+        names.join(", ")
+    )
+}
 
 /// Owns the staged files. Drop after QEMU opens its read-only drives, or on abort.
 /// There is intentionally no Debug or Serialize implementation.
@@ -23,7 +106,8 @@ pub struct Prepared {
     pub iso: PathBuf,
     pub kernel: PathBuf,
     pub initrd: PathBuf,
-    pub seed: PathBuf,
+    pub append: &'static str,
+    pub seed: Option<PathBuf>,
     _media: TempDir,
     _answers: TempDir,
 }
@@ -118,90 +202,54 @@ fn private_dir(parent: &str) -> Result<TempDir, String> {
     builder.tempdir_in(parent).map_err(|err| format!("Cannot prepare private storage in {parent} ({err})"))
 }
 
-fn write_seed(dir: &Path, user: &str, hostname: &str, password: &str) -> Result<(), String> {
-    let encoded = password_hash(password)?;
-    let hash = std::str::from_utf8(&encoded).map_err(|_| "Invalid OpenSSL output.")?;
-    // Subiquity sees no NIC during offline setup. Give the emulated e1000
-    // DHCP on later NAT boots and skip wait-online when only loopback exists.
-    let answers = Zeroizing::new(format!("#cloud-config
-autoinstall:
-  version: 1
-  refresh-installer:
-    update: false
-  apt:
-    fallback: offline-install
-    geoip: false
-  identity:
-    hostname: '{hostname}'
-    username: '{user}'
-    password: '{hash}'
-  storage:
-    layout:
-      name: direct
-  shutdown: poweroff
-  user-data:
-    runcmd:
-      - [rm, -f, /var/log/installer/autoinstall-user-data, /var/lib/cloud/instance/user-data.txt, /var/lib/cloud/instance/user-data.txt.i]
-  late-commands:
-    - |
-      set -eu
-      umask 077
-      mkdir -p /target/etc/netplan
-      cat > /target/etc/netplan/60-boxcraft.yaml <<'NETPLAN'
-      network:
-        version: 2
-        ethernets:
-          boxcraft:
-            match:
-              driver: e1000
-            dhcp4: true
-            optional: true
-      NETPLAN
-      unit=/target/etc/systemd/system/systemd-networkd-wait-online.service.d
-      mkdir -p \"$unit\"
-      cat > \"$unit/boxcraft.conf\" <<'UNIT'
-      [Unit]
-      ConditionPathExistsGlob=/sys/class/net/*/device
-      UNIT
-    - echo BOXCRAFT_INSTALLED >/dev/ttyS0
-"));
-    let user_data = dir.join("user-data");
-    let meta_data = dir.join("meta-data");
-    let failure = "Cannot write a private answer file in /dev/shm.";
-    fs::write(&user_data, answers.as_bytes()).map_err(|_| failure)?;
-    fs::write(&meta_data, format!("instance-id: boxcraft-{}\n", boxcraft_model::MachineId::new_v4()))
-        .map_err(|_| failure)?;
-    run_xorriso(
-        dir,
-        &["-as", "mkisofs", "-quiet", "-V", "cidata", "-J", "-r", "-o", "seed.iso", "user-data", "meta-data"],
-    )?;
-    fs::remove_file(user_data)
-        .and_then(|_| fs::remove_file(meta_data))
-        .map_err(|_| "Cannot remove temporary answer files.")?;
-    Ok(())
+/// Builds an ISO 9660 disc with this volume label from in-memory files.
+fn seed_iso(dir: &Path, label: &str, files: &[(&str, &[u8])]) -> Result<PathBuf, String> {
+    let mut args = vec!["-as", "mkisofs", "-quiet", "-V", label, "-J", "-r", "-o", "seed.iso"];
+    for (name, data) in files {
+        fs::write(dir.join(name), data).map_err(|_| "Cannot write a private answer file in /dev/shm.")?;
+        args.push(name);
+    }
+    run_xorriso(dir, &args)?;
+    for (name, _) in files {
+        fs::remove_file(dir.join(name)).map_err(|_| "Cannot remove temporary answer files.")?;
+    }
+    Ok(dir.join("seed.iso"))
+}
+
+/// Copies the installer initrd and appends these files at its root as a second
+/// `newc` cpio archive. The kernel unpacks concatenated archives in order.
+fn initrd_with(stage: &Stage, files: &[(&str, &[u8])]) -> Result<PathBuf, String> {
+    let mut data = fs::read(stage.initrd).map_err(|_| "Cannot read the installer initial RAM disk.")?;
+    data.resize(data.len().next_multiple_of(4), 0);
+    for (inode, (name, content)) in files.iter().chain(&[("TRAILER!!!", &[][..])]).enumerate() {
+        let mut header = format!("070701{:08X}{:08X}", inode + 1, 0o100600);
+        for field in [0, 0, 1, 0, content.len(), 0, 0, 0, 0, name.len() + 1, 0] {
+            write!(header, "{field:08X}").expect("string");
+        }
+        for part in [[header.as_bytes(), name.as_bytes(), &[0]].concat().as_slice(), content] {
+            data.extend_from_slice(part);
+            data.resize(data.len().next_multiple_of(4), 0);
+        }
+    }
+    let path = stage.dir.join("initrd");
+    fs::write(&path, data).map_err(|_| "Cannot write a private initial RAM disk in /dev/shm.")?;
+    Ok(path)
 }
 
 pub fn prepare(
+    recipe: &Recipe,
     iso: &Path,
-    user: &str,
-    hostname: &str,
-    password: &str,
+    account: &Account,
     progress: &mut dyn FnMut(&str) -> bool,
 ) -> Result<Prepared, String> {
-    validate(user, hostname, password)?;
+    validate(account.user, account.hostname, account.password)?;
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return Err("Guided install currently requires Linux x86-64.".into());
     }
-    let image = catalog::IMAGES
-        .iter()
-        .find(|i| i.id == "ubuntu-server" && i.iso_sha256 == APPROVED_ISO)
-        .ok_or("The current catalog has no supported guided installer.")?;
-    if !iso.is_file() {
-        return Err(MEDIA_ERROR.into());
-    }
+    let image = recipe.media().filter(|_| iso.is_file()).ok_or_else(media_error)?;
     let source = File::open(iso).map_err(|e| format!("Cannot open installer ({e})"))?;
     if !source.metadata().is_ok_and(|m| m.is_file() && m.len() == image.iso_size) {
-        return Err(MEDIA_ERROR.into());
+        return Err(media_error());
     }
     let media = private_dir("/var/tmp")?;
     let iso = media.path().join("source.iso");
@@ -213,7 +261,7 @@ pub fn prepare(
             return true;
         }
         last = Some(percent);
-        progress(&format!("Verifying Ubuntu Server 24.04.5 · {percent}%"))
+        progress(&format!("Verifying {} · {percent}%", recipe.name()))
     })
     .map_err(|e| {
         if e.is::<std::io::Error>() {
@@ -221,7 +269,7 @@ pub fn prepare(
         } else if e.to_string() == "Cancelled" {
             "Cancelled".into()
         } else {
-            MEDIA_ERROR.into()
+            media_error()
         }
     })?;
     if !progress("Extracting installer kernel and initial RAM disk") {
@@ -235,10 +283,10 @@ pub fn prepare(
             "-indev",
             "source.iso",
             "-extract",
-            "/casper/vmlinuz",
+            recipe.kernel,
             "vmlinuz",
             "-extract",
-            "/casper/initrd",
+            recipe.initrd,
             "initrd",
         ],
     )?;
@@ -246,18 +294,28 @@ pub fn prepare(
     let initrd = media.path().join("initrd");
     for artifact in [&kernel, &initrd] {
         if !artifact.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
-            return Err(MEDIA_ERROR.into());
+            return Err(media_error());
         }
     }
     if !progress("Preparing private installation media") {
         return Err("Cancelled".into());
     }
     let answers = private_dir("/dev/shm")?;
-    write_seed(answers.path(), user, hostname, password)?;
+    let encoded = password_hash(account.password)?;
+    let hash = std::str::from_utf8(&encoded).map_err(|_| "Invalid OpenSSL output.")?;
+    let staged = (recipe.stage)(&Stage { dir: answers.path(), initrd: &initrd, account, hash })?;
     if !progress("Installation media ready") {
         return Err("Cancelled".into());
     }
-    Ok(Prepared { iso, kernel, initrd, seed: answers.path().join("seed.iso"), _media: media, _answers: answers })
+    Ok(Prepared {
+        iso,
+        kernel,
+        initrd: staged.initrd.unwrap_or(initrd),
+        append: recipe.append,
+        seed: staged.seed,
+        _media: media,
+        _answers: answers,
+    })
 }
 
 #[cfg(test)]
@@ -296,24 +354,66 @@ mod tests {
 
     #[test]
     fn changing_the_catalog_requires_a_reviewed_recipe() {
-        let image = catalog::IMAGES.iter().find(|image| image.id == "ubuntu-server").unwrap();
-        assert_eq!(image.iso_sha256, APPROVED_ISO);
-        assert_eq!(image.arch, boxcraft_model::Architecture::X86_64);
+        let mut sizes = std::collections::HashSet::new();
+        for recipe in RECIPES {
+            let image = catalog::IMAGES.iter().find(|image| image.id == recipe.image).unwrap();
+            assert_eq!(image.iso_sha256, recipe.sha256, "{}", recipe.name());
+            assert_eq!(image.arch, boxcraft_model::Architecture::X86_64);
+            // Size picks the candidate recipe, so no two recipes may share one.
+            assert!(sizes.insert(image.iso_size));
+            assert!(recipe.append.ends_with("---") && recipe.cpus > 0 && recipe.disk_gib > 0);
+            assert!(media_error().contains(&recipe.name()));
+        }
+    }
+
+    #[test]
+    fn size_selects_a_candidate_recipe_and_nothing_else_does() {
+        let root = tempfile::tempdir().unwrap();
+        for recipe in RECIPES {
+            // The name of a different installer must not matter.
+            let path = root.path().join("FD14LIVE.iso");
+            let file = File::create(&path).unwrap();
+            file.set_len(recipe.media().unwrap().iso_size).unwrap();
+            assert!(std::ptr::eq(recipe_for(&path).unwrap(), *recipe));
+            file.set_len(recipe.media().unwrap().iso_size - 1).unwrap();
+            assert!(recipe_for(&path).is_none());
+        }
+        assert!(recipe_for(root.path()).is_none());
+        assert!(recipe_for(&root.path().join("ubuntu-24.04.5-live-server-amd64.iso")).is_none());
+    }
+
+    #[test]
+    fn appended_initrd_is_an_aligned_newc_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let initrd = dir.path().join("source");
+        fs::write(&initrd, b"12345").unwrap();
+        let account = Account { user: "tester", hostname: "lab", password: "" };
+        let stage = Stage { dir: dir.path(), initrd: &initrd, account: &account, hash: "" };
+        let data = fs::read(initrd_with(&stage, &[("preseed.cfg", b"abc")]).unwrap()).unwrap();
+        assert!(data.starts_with(b"12345\0\0\x00070701") && data.len().is_multiple_of(4));
+        let header = std::str::from_utf8(&data[8..118]).unwrap();
+        assert_eq!(&header[14..22], "00008180");
+        assert_eq!((&header[54..62], &header[94..102]), ("00000003", "0000000C"));
+        assert_eq!(&data[118..136], b"preseed.cfg\0\0\0abc\0");
+        assert_eq!(&data[136..142], b"070701");
+        assert!(data[136..].windows(11).any(|name| name == b"TRAILER!!!\0"));
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn misleading_name_and_cancellation_never_authorize_extraction() {
-        let image = catalog::IMAGES.iter().find(|image| image.id == "ubuntu-server").unwrap();
+        let recipe = RECIPES[0];
+        let image = recipe.media().unwrap();
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join(image.filename);
         fs::write(&source, b"fake image").unwrap();
         let password = "memory-only test!";
-        let result = prepare(&source, "tester", "lab", password, &mut |_| panic!("must not start"));
-        assert!(matches!(result, Err(e) if e == MEDIA_ERROR));
+        let account = Account { user: "tester", hostname: "lab", password };
+        let result = prepare(recipe, &source, &account, &mut |_| panic!("must not start"));
+        assert!(matches!(result, Err(e) if e == media_error()));
         // A sparse fixture lets us reach the first cancellation point without reading any media.
         File::options().write(true).open(&source).unwrap().set_len(image.iso_size).unwrap();
-        let result = prepare(&source, "tester", "lab", password, &mut |message| {
+        let result = prepare(recipe, &source, &account, &mut |message| {
             assert!(message.contains("Verifying") && !message.contains(password));
             false
         });
@@ -329,13 +429,14 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let path = PathBuf::from(std::env::var_os("BOXCRAFT_UBUNTU_ISO").expect("set BOXCRAFT_UBUNTU_ISO"));
         let password = "memory-only test!";
-        let prepared = prepare(&path, "tester", "boxcraft-test", password, &mut |status| {
+        let account = Account { user: "tester", hostname: "boxcraft-test", password };
+        let prepared = prepare(recipe_for(&path).unwrap(), &path, &account, &mut |status| {
             assert!(!status.contains(password));
             true
         })
         .unwrap();
         let parent = prepared.iso.parent().unwrap().to_owned();
-        let answers = prepared.seed.parent().unwrap().to_owned();
+        let answers = prepared.seed.as_ref().unwrap().parent().unwrap().to_owned();
         for dir in [&parent, &answers] {
             assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
         }

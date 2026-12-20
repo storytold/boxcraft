@@ -36,7 +36,7 @@ The [desktop reference audit](REFERENCE-AUDIT.md) separates hands-on observation
 | ID | Reference | Behavior and acceptance example | Stage | Status |
 | --- | --- | --- | --- | --- |
 | VM01 | V W3 W12 | Typical and custom creation, OS detection and editable hardware summary. Review a blank disk, a manual installer or a guided install before writing. Verify that switching modes preserves hardware overrides. | M1 | Partial |
-| VM02 | V W3 | [Guided setup](GUIDED-SETUP.md) can stage and launch the pinned Ubuntu Server 24.04.5 amd64 installer offline on a fresh BIOS disk. Manual and deferred paths remain available. Verify first login, cleanup and recovery across interruptions. | M1 | Partial |
+| VM02 | V W3 | [Guided setup](GUIDED-SETUP.md) picks a recipe from the verified image and names it in the review. Recipes: pinned Ubuntu Server 24.04.5 amd64 (autoinstall seed disc) and Debian 13.8 amd64 netinst (preseed in the initrd), both offline on a fresh BIOS disk. Other media keeps Guided setup disabled; manual and deferred paths remain available. Verify first login, cleanup and recovery across interruptions for each recipe. | M1 | Partial |
 | VM11 | Craft | [ISO catalog](CATALOG.md) with pinned downloads, integrity checks, local reuse and setup suggestions. Verify an archived FreeDOS image and keep an existing destination intact. | M0 | Working |
 | VM10 | V W3 | Complete the unattended recipe matrix with edition, locale, product key, account and tools setup from image, physical media or network. | M2 | Planned |
 | VM03 | V W3 W11 | Windows 11 suggestions and persistent UEFI variables on Linux. Secure Boot, vTPM and guest VBS pending. Reboot through setup without losing keys or firmware variables. | M2 | Partial |
