@@ -8,25 +8,37 @@ use std::sync::{
     mpsc::{self, Receiver, TryRecvError},
 };
 use std::time::Instant;
+use zeroize::Zeroizing;
 
 pub(super) enum Page {
     Forwarding(network::Rules),
     Shares(shares::Folders),
     Install(Review),
+    /// Recorded traffic files, and the one whose deletion awaits confirmation.
+    Captures(Result<Vec<boxcraft_engine::TrafficCapture>, String>, Option<String>),
     Snapshots(Snapshots),
     Clone(String),
+    Encryption(crate::encryption::Form),
     Log(Result<String, String>),
     /// What the guest wrote to its serial port. Reached from the troubleshooting log.
     Serial(Result<String, String>),
     Raw(crate::raw::Raw),
+    RemoteDisplay(crate::remote_display::Page),
 }
 
 pub(super) enum Request {
     Allocate,
     Recover,
     Clone(String),
-    Start { installer: Option<PathBuf>, devices: Passthrough },
-    Install { iso: PathBuf, account: Account, online: bool },
+    Start {
+        installer: Option<PathBuf>,
+        devices: Passthrough,
+    },
+    Install {
+        iso: PathBuf,
+        account: Account,
+        online: bool,
+    },
     Connect,
     List,
     Snapshot(SnapshotAction, String),
@@ -35,14 +47,28 @@ pub(super) enum Request {
     Resize(u32),
     AddDataDisk(u32),
     RemoveDataDisk(MachineId),
+    AllocateEncrypted(Zeroizing<String>),
+    /// Start an encrypted disk. The passphrase is used for this start and dropped.
+    Unlock {
+        installer: Option<PathBuf>,
+        devices: Passthrough,
+        passphrase: Zeroizing<String>,
+    },
+    /// Encrypt (new only), decrypt (old only) or change the passphrase.
+    Encryption {
+        old: Option<Zeroizing<String>>,
+        new: Option<Zeroizing<String>>,
+    },
 }
 
 enum Outcome {
-    Power(Control),
+    /// The request and, after a resume, what happened to the guest clock.
+    Power(Control, String),
     Allocated,
     Recovered,
     Resized(u32),
     DataDisks(&'static str),
+    Encryption(&'static str),
     Cloned(MachineId),
     Console(LiveSession),
     Snapshots(Vec<String>),
@@ -55,15 +81,20 @@ pub(super) struct Job {
     phase: Arc<Mutex<String>>,
     cancel: Option<Arc<AtomicBool>>,
     result: Receiver<ResultOfJob>,
+    /// A start from disk, after which a saved remote display asks for its password.
+    start: bool,
 }
 
 impl Job {
     fn launch(library: PathBuf, machine: Machine, request: Request) -> Self {
         let text = match &request {
-            Request::Allocate => "Creating a virtual disk…",
+            Request::Allocate | Request::AllocateEncrypted(_) => "Creating a virtual disk…",
+            Request::Encryption { .. } => {
+                "Rewriting and verifying the virtual disk. Large disks may take a few minutes."
+            }
             Request::Recover => "Checking the disk before recovery…",
             Request::Clone(_) => "Copying the virtual disk. Large disks may take a few minutes.",
-            Request::Start { .. } => "Starting the machine…",
+            Request::Start { .. } | Request::Unlock { .. } => "Starting the machine…",
             Request::Install { .. } => "Preparing guided setup…",
             Request::Connect => "Connecting to the running machine…",
             Request::List => "Reading disk snapshots…",
@@ -75,6 +106,7 @@ impl Job {
         };
         let phase = Arc::new(Mutex::new(text.to_owned()));
         let cancel = matches!(request, Request::Install { .. }).then(|| Arc::new(AtomicBool::new(false)));
+        let start = matches!(request, Request::Start { .. });
         let (sender, result) = mpsc::channel();
         let message = Arc::clone(&phase);
         let stop = cancel.clone();
@@ -89,7 +121,7 @@ impl Job {
             let result = run(&expected, &library, request, update);
             let _ = sender.send(result);
         });
-        Self { machine, phase, cancel, result }
+        Self { machine, phase, cancel, result, start }
     }
 
     pub fn show(&self, ui: &mut Ui) {
@@ -132,6 +164,21 @@ fn run(
     }
     match request {
         Request::Allocate => manager.allocate_disk(id).map(|_| Outcome::Allocated),
+        Request::AllocateEncrypted(passphrase) => {
+            manager.allocate_encrypted_disk(id, &passphrase).map(|_| Outcome::Allocated)
+        }
+        Request::Unlock { installer, devices, passphrase } => {
+            manager.start_encrypted(id, installer.as_deref(), &devices, &passphrase).map(Outcome::Console)
+        }
+        Request::Encryption { old, new } => manager
+            .set_disk_passphrase(id, old.as_ref().map(|p| p.as_str()), new.as_ref().map(|p| p.as_str()))
+            .map(|()| {
+                Outcome::Encryption(match (old, new) {
+                    (Some(_), Some(_)) => "Passphrase changed.",
+                    (Some(_), None) => "Encryption removed. The disk is stored unencrypted.",
+                    _ => "Disk encrypted. Its passphrase is needed at every start and is not saved.",
+                })
+            }),
         Request::Recover => manager.recover_disk(id).map(|_| Outcome::Recovered),
         Request::Clone(name) => manager.clone_machine(id, name).map(Outcome::Cloned),
         Request::Start { installer, devices } => {
@@ -153,7 +200,16 @@ fn run(
             manager.install(id, &iso, &account, online, progress).map(Outcome::Console)
         }
         Request::Connect => manager.reconnect(id).map(Outcome::Console),
-        Request::Power(action) => manager.control(id, action).map(|()| Outcome::Power(action)),
+        Request::Power(action) => manager.control(id, action).map(|()| {
+            // A paused guest's clock stood still.
+            let clock = match action {
+                Control::Resume => {
+                    manager.sync_time(id).map_or_else(|e| e, |()| "Guest clock set from this computer.".into())
+                }
+                _ => String::new(),
+            };
+            Outcome::Power(action, clock)
+        }),
         Request::Resize(gib) => manager.resize_disk(id, gib).map(|disk| Outcome::Resized(disk.gib)),
         Request::AddDataDisk(gib) => manager
             .add_data_disk(id, gib)
@@ -210,6 +266,15 @@ impl Desktop {
             self.message = "Finish or detach the current session first.".into();
             return;
         }
+        // Every start of an encrypted disk first asks for its passphrase.
+        if PERSISTENT_HOST
+            && let Request::Start { installer, devices } = &request
+            && self.manager.disk_encrypted(id) == Ok(true)
+        {
+            self.message.clear();
+            self.page = Some(Page::Encryption(crate::encryption::Form::unlock(installer.clone(), devices.clone())));
+            return;
+        }
         if let Ok(machine) = self.manager.get(id) {
             self.message.clear();
             self.job = Some(Job::launch(self.manager.path().to_owned(), machine.clone(), request));
@@ -227,13 +292,16 @@ impl Desktop {
             Some(Page::Forwarding(rules)) => rules.show(ui, m),
             Some(Page::Shares(folders)) => folders.show(ui, m),
             Some(Page::Install(review)) => review.show(ui, m, self.manager.path()),
+            Some(Page::Captures(list, confirm)) => captures_view(ui, list, confirm, &m.config.name),
             Some(Page::Snapshots(view)) => view.show(ui, m),
             Some(Page::Clone(name)) => clone_view(ui, name, m, &self.manager),
+            Some(Page::Encryption(form)) => form.show(ui, m, &mut self.message),
             Some(Page::Log(log)) => {
                 log_view(ui, log, &m.config.name, Some(m.config.serial == boxcraft_engine::Serial::Log))
             }
             Some(Page::Serial(log)) => log_view(ui, log, &m.config.name, None),
             Some(Page::Raw(raw)) => raw.show(ui, &m.config.name),
+            Some(Page::RemoteDisplay(page)) => page.show(ui, m),
             None => return,
         };
         match response {
@@ -258,6 +326,20 @@ impl Desktop {
                         format!("The newest {keep} automatic snapshots will be kept, one taken before each start.")
                     }
                     Err(error) => error,
+                }
+            }
+            Response::Captures(delete) => {
+                if let Some(name) = delete {
+                    self.message = match self.manager.delete_capture(id, &name) {
+                        Ok(()) => format!("Deleted {name}"),
+                        Err(error) => error,
+                    };
+                }
+                self.page = Some(Page::Captures(self.manager.captures(id), None));
+            }
+            Response::RevealCaptures => {
+                if let Ok(dir) = self.manager.captures_dir(id) {
+                    self.reveal(dir);
                 }
             }
             Response::ChooseFolder => {
@@ -286,8 +368,47 @@ impl Desktop {
             }
             Response::SerialLog => self.page = Some(Page::Serial(self.manager.serial_log(id))),
             Response::Run(request) => self.begin(id, request),
-            Response::Back => self.select(Some(id)),
+            Response::RemoteDisplay(action) => {
+                use crate::remote_display::Action;
+                let result = match action {
+                    Action::On { setting, password, exposure_confirmed } => {
+                        self.manager.set_remote_display(id, Some(setting)).map_err(|e| e.to_string()).and_then(|()| {
+                            if !self.manager.is_running(id) {
+                                return Ok("Remote display saved. BoxCraft asks for the password after the next start from disk.".into());
+                            }
+                            let opened = self.manager.open_remote_display(id, &password, exposure_confirmed);
+                            opened.map(|address| {
+                                format!("Remote display listening on {address}. The password was not saved.")
+                            })
+                        })
+                    }
+                    Action::Off => self.manager.turn_off_remote_display(id).map(|()| {
+                        "Remote display turned off. Nothing listens and its clients were disconnected.".into()
+                    }),
+                };
+                match (result, &mut self.page) {
+                    (Ok(message), _) => {
+                        self.leave_page(id);
+                        self.message = message;
+                    }
+                    (Err(error), Some(Page::RemoteDisplay(page))) => {
+                        page.listening = self.manager.remote_display(id).ok().flatten();
+                        page.error = error;
+                    }
+                    (Err(error), _) => self.message = error,
+                }
+            }
+            Response::Back => self.leave_page(id),
             Response::None => {}
+        }
+    }
+
+    /// Close the page. One that interrupted a start continues to the console.
+    fn leave_page(&mut self, id: MachineId) {
+        let resume = matches!(&self.page, Some(Page::RemoteDisplay(page)) if page.at_start);
+        self.select(Some(id));
+        if resume && let Some(running) = &mut self.session {
+            running.visible = running.session.console().is_some();
         }
     }
 
@@ -305,6 +426,7 @@ impl Desktop {
             };
             let id = job.machine.id;
             let name = job.machine.config.name.clone();
+            let started = job.start;
             self.job = None;
             let reload = self.manager.reload();
             self.next_probe = None;
@@ -320,7 +442,7 @@ impl Desktop {
                 Ok(Outcome::Resized(gib)) => {
                     format!("Disk resized to {gib} GiB. Extend the partitions and filesystems inside the guest.")
                 }
-                Ok(Outcome::DataDisks(text)) => text.into(),
+                Ok(Outcome::DataDisks(text) | Outcome::Encryption(text)) => text.into(),
                 Ok(Outcome::Cloned(copy)) => {
                     if self.manager.get(copy).is_ok() {
                         self.filter.clear();
@@ -330,23 +452,36 @@ impl Desktop {
                 }
                 Ok(Outcome::Console(session)) => {
                     self.starts = self.manager.last_starts();
-                    self.session = Some(Running::new(id, name, session));
+                    // A saved remote display stays closed until its password is given for this session.
+                    let ask = started && PERSISTENT_HOST && session.persistent() && !session.installing();
+                    let mut running = Running::new(id, name, session);
+                    if ask
+                        && self.selection == Some(id)
+                        && let Ok(machine) = self.manager.get(id)
+                        && machine.config.remote_display.is_some()
+                    {
+                        let mut page = crate::remote_display::Page::new(machine, true, None);
+                        page.at_start = true;
+                        self.page = Some(Page::RemoteDisplay(page));
+                        running.visible = false;
+                    }
+                    self.session = Some(running);
                     String::new()
                 }
                 Ok(Outcome::Snapshots(names)) => {
                     self.page = Some(Page::Snapshots(Snapshots { names, ..Default::default() }));
                     String::new()
                 }
-                Ok(Outcome::Power(action)) => {
+                Ok(Outcome::Power(action, clock)) => {
                     self.meter = Default::default();
-                    match action {
+                    let done = match action {
                         Control::Pause => "Machine paused. It keeps its memory and its disk open.",
                         Control::Resume => "Machine resumed.",
                         Control::Shutdown => "Shutdown requested. The guest decides when to power off.",
                         Control::Reset => "Machine reset.",
                         _ => "Machine powered off.",
-                    }
-                    .into()
+                    };
+                    format!("{done} {clock}").trim_end().to_owned()
                 }
                 Err(error) => error,
             };
@@ -385,10 +520,14 @@ pub(super) enum Response {
     SaveRules(Vec<boxcraft_engine::Forward>),
     SaveShares(Vec<boxcraft_engine::Share>),
     ChooseFolder,
+    /// Read the captures again, after deleting the named one.
+    Captures(Option<String>),
+    RevealCaptures,
     SaveAuto(u8),
     SaveRaw(String),
     SaveLog,
     SerialLog,
+    RemoteDisplay(crate::remote_display::Action),
     Run(Request),
     None,
 }
@@ -550,7 +689,7 @@ fn log_view(ui: &mut Ui, log: &Result<String, String>, machine: &str, serial: Op
         if serial.is_none() {
             "The last 64 KiB this VM's guest wrote to its serial port, with the end of the previous boot first. The guest chooses this text, so it can contain passwords or keys. Read it before you copy or save it. Kept in the VM's folder, up to 2 MiB. Open this page again to refresh it."
         } else {
-            "Records when this VM was started, asked to stop or failed to start, and what QEMU printed while starting.          Host paths outside the VM's folder are hidden. The guest screen, keystrokes and passwords are never recorded.          Kept in the VM's folder, up to 128 KiB."
+            "Records when this VM was started, asked to stop or failed to start, and what QEMU printed while starting. Host paths outside the VM's folder are hidden. The guest screen, keystrokes and passwords are never recorded. Kept in the VM's folder, up to 128 KiB."
         },
     );
     ui.add_space(12.);
@@ -584,6 +723,65 @@ fn log_view(ui: &mut Ui, log: &Result<String, String>, machine: &str, serial: Op
     result
 }
 
+fn captures_view(
+    ui: &mut Ui,
+    list: &Result<Vec<boxcraft_engine::TrafficCapture>, String>,
+    confirm: &mut Option<String>,
+    machine: &str,
+) -> Response {
+    heading(ui, &format!("Traffic captures   ·   {machine}"));
+    caption(
+        ui,
+        &format!(
+            "Network traffic recorded from this VM's console with Devices → Start traffic capture, as pcap files for Wireshark or tcpdump. A capture holds everything the guest sent and received, including passwords, cookies and personal data sent without encryption. Keep the files private and read them before you share one. Each stops at {} and a VM keeps up to 16. They stay in the VM's folder, move to Trash with it and are never copied into a clone or a support bundle.",
+            activity::bytes(boxcraft_engine::CAPTURE_LIMIT)
+        ),
+    );
+    ui.add_space(12.);
+    let mut result = Response::None;
+    ui.horizontal_wrapped(|ui| {
+        if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
+            result = Response::Back;
+        }
+        if action(ui, "Refresh", "refresh", Variant::SECONDARY) {
+            result = Response::Captures(None);
+        }
+        if list.as_ref().is_ok_and(|list| !list.is_empty()) && action(ui, "Show folder", "folder", Variant::SECONDARY) {
+            result = Response::RevealCaptures;
+        }
+    });
+    ui.separator();
+    match list {
+        Ok(list) if list.is_empty() => caption(ui, "No captures yet."),
+        Ok(list) => {
+            for capture in list {
+                ui.push_id(&capture.name, |ui| {
+                    ui.horizontal(|ui| {
+                        Text::new(capture.name.clone()).show(ui);
+                        caption(ui, &activity::bytes(capture.bytes));
+                        if capture.recording {
+                            Badge::new("Recording").show(ui);
+                        } else if confirm.as_ref() != Some(&capture.name) {
+                            if action(ui, "Delete…", "trash", Variant::GHOST) {
+                                *confirm = Some(capture.name.clone());
+                            }
+                        } else {
+                            if action(ui, "Delete for good", "trash", Variant::DANGER) {
+                                result = Response::Captures(confirm.take());
+                            }
+                            if action(ui, "Cancel", "x_circle", Variant::SECONDARY) {
+                                *confirm = None;
+                            }
+                        }
+                    })
+                });
+            }
+        }
+        Err(error) => drop(Text::new(error.clone()).show(ui)),
+    }
+    result
+}
+
 fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manager) -> Response {
     heading(ui, &format!("Clone   ·   {}", source.config.name));
     caption(
@@ -598,11 +796,12 @@ fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manage
     ui.add_space(12.);
     section(ui, "Full clone");
     Text::new(format!(
-        "{} GiB {}   ·   {} MiB memory   ·   {} virtual CPUs",
+        "{} GiB {}   ·   {} MiB memory   ·   {} {}",
         source.config.disk_gib,
-        if HYPERV_MANAGED_HOST { "VHDX" } else { "QCOW2" },
+        super::DISK_FORMAT,
         source.config.memory_mib,
-        source.config.cpus
+        source.config.cpus,
+        super::virtual_cpus(source.config.cpus)
     ))
     .show(ui);
     caption(

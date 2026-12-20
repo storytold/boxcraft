@@ -23,7 +23,7 @@ fn resolve(mut share: Share) -> Result<Share, Error> {
     Ok(share)
 }
 
-// Uses a Unix symlink, and shares only launch on Linux.
+// Uses a Unix symlink, and shares only launch on Linux and macOS.
 #[cfg(all(test, unix))]
 mod tests {
     use super::{Manager, Share};

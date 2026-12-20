@@ -18,13 +18,19 @@ pub(super) enum Choice {
     Fit,
     Actual,
     Follow,
+    /// Start or stop recording the guest's network traffic.
+    Traffic(bool),
     Center,
     Eject,
+    /// Change the floppy disk (true) or eject it.
+    Floppy(bool),
     Network(bool),
     /// Set the guest's memory target to this percentage of its configured memory.
     Memory(u32),
     Paste,
     Copy,
+    TypeText,
+    Monitor(usize),
 }
 
 impl View {
@@ -42,6 +48,12 @@ impl View {
                         pick.set(Some(Choice::Keys(chord)));
                     }
                 }
+                // Key presses, not clipboard sharing: nothing in the guest takes part.
+                if options.type_text
+                    && MenuItem::new("Type clipboard text").enabled(options.active && !options.blocked).show(ui).ran
+                {
+                    pick.set(Some(Choice::TypeText));
+                }
             }),
             MenuTitle::new("View", |ui| {
                 if MenuItem::new("Fit to window").radio_mark(!self.actual && !self.follow).show(ui).ran {
@@ -50,8 +62,8 @@ impl View {
                 if MenuItem::new("Actual size").radio_mark(self.actual).show(ui).ran {
                     pick.set(Some(Choice::Actual));
                 }
-                // Only QEMU's display takes a size request. Hyper-V shares this console.
-                if cfg!(target_os = "linux")
+                // QEMU's display and Apple's framework take a size request. Hyper-V shares this console.
+                if cfg!(any(target_os = "linux", target_os = "macos"))
                     && MenuItem::new("Resize guest to window").radio_mark(self.follow).show(ui).ran
                 {
                     pick.set(Some(Choice::Follow));
@@ -59,14 +71,28 @@ impl View {
                 if MenuItem::new("Center display").enabled(self.actual).show(ui).ran {
                     pick.set(Some(Choice::Center));
                 }
+                if let Some(shown) = options.monitor {
+                    for (head, label) in ["Monitor 1", "Monitor 2"].into_iter().enumerate() {
+                        if MenuItem::new(label).radio_mark(shown == head).enabled(!options.blocked).show(ui).ran {
+                            pick.set(Some(Choice::Monitor(head)));
+                        }
+                    }
+                }
             }),
         ];
-        if options.optical || options.network || options.balloon || options.paste || options.copy {
+        if options.optical || options.floppy || options.network || options.balloon || options.paste || options.copy {
             titles.push(MenuTitle::new("Devices", |ui| {
                 if options.optical
                     && MenuItem::new("Eject installer ISO").enabled(options.active && !options.blocked).show(ui).ran
                 {
                     pick.set(Some(Choice::Eject));
+                }
+                if options.floppy {
+                    for (label, change) in [("Change floppy disk…", true), ("Eject floppy disk", false)] {
+                        if MenuItem::new(label).enabled(options.active && !options.blocked).show(ui).ran {
+                            pick.set(Some(Choice::Floppy(change)));
+                        }
+                    }
                 }
                 if options.network {
                     for (label, on) in [("Connect network", true), ("Disconnect network", false)] {
@@ -74,6 +100,14 @@ impl View {
                             pick.set(Some(Choice::Network(on)));
                         }
                     }
+                }
+                if let Some(recording) = options.traffic
+                    && MenuItem::new(if recording { "Stop traffic capture" } else { "Start traffic capture" })
+                        .enabled(!options.blocked)
+                        .show(ui)
+                        .ran
+                {
+                    pick.set(Some(Choice::Traffic(!recording)));
                 }
                 if options.balloon {
                     for (label, percent) in [

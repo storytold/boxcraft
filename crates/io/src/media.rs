@@ -15,7 +15,22 @@ const MAX: u64 = 1024 * 1024;
 struct Saved {
     version: u32,
     optical: BTreeMap<MachineId, PathBuf>,
+    // Left out while empty, so a library without floppies stays readable by builds that predate them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    floppy: BTreeMap<MachineId, Floppy>,
 }
+
+/// The floppy image kept in a machine's drive A: on this computer.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Floppy {
+    pub image: PathBuf,
+    /// The guest may write to the image file. Otherwise the disk is write-protected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writable: bool,
+}
+
+use boxcraft_model::FLOPPY_BYTES;
 
 fn sibling(library: &Path, suffix: &str) -> PathBuf {
     let mut name = library.as_os_str().to_owned();
@@ -69,15 +84,58 @@ pub fn set_optical(
     if let Some(iso) = &iso {
         check_iso(iso)?;
     }
+    update(library, known, |saved| match iso {
+        Some(iso) => drop(saved.optical.insert(id, iso)),
+        None => drop(saved.optical.remove(&id)),
+    })
+}
+
+/// The floppy image saved for a machine on this computer, if any. The file is not opened.
+pub fn floppy(library: &Path, id: MachineId) -> Result<Option<Floppy>, Error> {
+    Ok(read(library)?.floppy.remove(&id))
+}
+
+/// A floppy image must be an existing regular file of a standard floppy size. Only its size is read:
+/// the image is never mounted, parsed or run. A link to one is accepted.
+pub fn check_floppy(path: &Path) -> Result<(), Error> {
+    let size = path.metadata().ok().filter(|meta| meta.is_file()).map(|meta| meta.len());
+    if !path.is_absolute() || path.to_str().is_none() || !size.is_some_and(|size| FLOPPY_BYTES.contains(&size)) {
+        return Err(Error::Disk(format!(
+            "{} is not an existing raw floppy image of a standard size, from 160 KB to 2.88 MB",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Save or clear one machine's floppy image. Entries for machines `known` no longer reports are dropped.
+pub fn set_floppy(
+    library: &Path,
+    id: MachineId,
+    floppy: Option<(&Path, bool)>,
+    known: impl Fn(MachineId) -> bool,
+) -> Result<(), Error> {
+    let floppy = match floppy {
+        Some((image, writable)) => Some(Floppy { image: std::path::absolute(image)?, writable }),
+        None => None,
+    };
+    if let Some(floppy) = &floppy {
+        check_floppy(&floppy.image)?;
+    }
+    update(library, known, |saved| match floppy {
+        Some(floppy) => drop(saved.floppy.insert(id, floppy)),
+        None => drop(saved.floppy.remove(&id)),
+    })
+}
+
+fn update(library: &Path, known: impl Fn(MachineId) -> bool, change: impl FnOnce(&mut Saved)) -> Result<(), Error> {
     // The inventory's lock file also serializes writers of this file.
     let lock = File::options().create(true).truncate(false).write(true).open(sibling(library, ".lock"))?;
     let _guard = Locked::try_new(lock)?;
     let mut saved = read(library)?;
     saved.optical.retain(|machine, _| known(*machine));
-    match iso {
-        Some(iso) => saved.optical.insert(id, iso),
-        None => saved.optical.remove(&id),
-    };
+    saved.floppy.retain(|machine, _| known(*machine));
+    change(&mut saved);
     craft_atomic::atomic_write(&sibling(library, ".media.json"), &serde_json::to_vec_pretty(&saved)?)?;
     Ok(())
 }
@@ -112,5 +170,42 @@ mod tests {
         std::fs::write(sibling(&library, ".media.json"), b"{\"version\":2,\"optical\":{}}").unwrap();
         assert!(optical(&library, id).is_err());
         assert!(set_optical(&library, id, None, |_| true).is_err());
+    }
+
+    #[test]
+    fn a_saved_floppy_is_checked_by_size_alone_and_leaves_an_untouched_file_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("lab.json");
+        let (id, gone) = (MachineId::new_v4(), MachineId::new_v4());
+        let iso = dir.path().join("disc.iso");
+        std::fs::write(&iso, b"disc").unwrap();
+        set_optical(&library, id, Some(&iso), |_| true).unwrap();
+        let before = std::fs::read(sibling(&library, ".media.json")).unwrap();
+        assert!(!String::from_utf8_lossy(&before).contains("floppy"), "no floppy key until one is saved");
+        let image = |name: &str, bytes: u64| {
+            let path = dir.path().join(name);
+            File::create(&path).unwrap().set_len(bytes).unwrap();
+            path
+        };
+        for bad in
+            [image("short.img", 1_474_559), image("empty.img", 0), image("big.img", 4_000_000), dir.path().into()]
+        {
+            assert!(set_floppy(&library, id, Some((&bad, false)), |_| true).is_err(), "{}", bad.display());
+        }
+        assert_eq!(std::fs::read(sibling(&library, ".media.json")).unwrap(), before);
+        for (name, bytes) in [("a.img", 1_474_560), ("old.ima", 368_640), ("dmf.vfd", 1_720_320), ("ed", 2_949_120)] {
+            let path = image(name, bytes);
+            set_floppy(&library, id, Some((&path, name == "a.img")), |_| true).unwrap();
+            assert_eq!(floppy(&library, id).unwrap(), Some(Floppy { image: path, writable: name == "a.img" }));
+        }
+        set_floppy(&library, gone, Some((&dir.path().join("a.img"), false)), |_| true).unwrap();
+        set_floppy(&library, id, None, |machine| machine != gone).unwrap();
+        assert_eq!((floppy(&library, id).unwrap(), floppy(&library, gone).unwrap()), (None, None));
+        assert_eq!(optical(&library, id).unwrap(), Some(iso), "the saved disc is kept");
+        assert_eq!(std::fs::read(sibling(&library, ".media.json")).unwrap(), before);
+        // The saved path is not trusted later: the caller checks it again before use.
+        set_floppy(&library, id, Some((&dir.path().join("a.img"), false)), |_| true).unwrap();
+        std::fs::remove_file(dir.path().join("a.img")).unwrap();
+        assert!(check_floppy(&floppy(&library, id).unwrap().unwrap().image).is_err());
     }
 }

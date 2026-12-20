@@ -2,13 +2,13 @@
 
 A machine definition costs only its inventory entry. A **live ISO** starts a disposable guest without a writable disk. A **disk guest** can install an operating system and keep its changes between boots. Linux x86-64 uses a sparse QCOW2 image per machine. Apple silicon uses a private sparse raw image and keeps its EFI variables separately. Windows uses one dynamically expanding VHDX per machine with Hyper-V.
 
-On Linux, install QEMU with KVM support and `qemu-img`. UEFI guests also need a matching raw OVMF code and variable template pair. See [host setup](HOSTS.md) and [console controls](CONSOLE.md). Use a private local library on a filesystem with enough room for the eventual disk contents and snapshots.
+On Linux, install QEMU with KVM support and `qemu-img`. UEFI guests also need a firmware code file and its variables template, which BoxCraft [finds or you name yourself](HOSTS.md#uefi-firmware). See [host setup](HOSTS.md) and [console controls](CONSOLE.md). Use a private local library on a filesystem with enough room for the eventual disk contents and snapshots.
 
 ## Install on Apple silicon
 
 In **New machine**, select an Arm64 UEFI installer ISO, set the disk size, then choose **Create and Install…**. Choose NAT in the machine's Network settings when the installer needs internet access. The installer opens in the embedded console and can write to the virtual disk. After it shuts down, choose **Start from disk** or clear the ISO and choose **Start VM**.
 
-**Live preview** is separate and does not attach a writable disk or network. Guided setup, snapshots, cloning, host port forwarding and shared folders are not available on Apple silicon.
+**Live preview** is separate and does not attach a writable disk or network. Guided setup, snapshots, cloning and host port forwarding are not available on Apple silicon. Outside Linux x86-64, `boxcraft-cli forward --rule` refuses to save a rule, and on Windows `share --folder` refuses a folder, because nothing would apply them. Showing and `--clear` still work, and entries saved on Linux are kept. [Shared folders](#share-a-host-folder-with-a-linux-guest) are.
 
 ## Install on Windows
 
@@ -26,7 +26,7 @@ The CLI shows the guest in VMConnect and `start` waits until that window closes 
 Each boot uses a temporary Hyper-V VM that attaches the disk and is removed afterwards. The disk stays. This has consequences:
 
 - **The guest runs only while its console is open.** Closing the console, the desktop or VMConnect cuts power, so shut the guest down first. There is no background running or reconnect.
-- **UEFI boot entries are not kept between boots.** The firmware starts the disk through its fallback loader, `\EFI\BOOT\BOOTX64.EFI`. Windows, Ubuntu, Fedora and Alpine install that file. A guest that only registers its own firmware entry, which is Debian's default, will not start from the disk until its loader is also installed to the removable media path. BIOS guests are not affected.
+- **UEFI boot entries are not kept between boots.** The firmware starts the disk through its fallback loader, `\EFI\BOOT\BOOTX64.EFI`. Windows, Ubuntu, Fedora and Alpine install that file. Debian 13.8 does too: its installer wrote `\EFI\BOOT` on this host and the installed system started from the disk. A guest that only registers its own firmware entry, as a plain `grub-install` does, has its loader under `\EFI\<name>` alone. Before a start from disk without an installer ISO, BoxCraft attaches such a disk to Windows for a moment, without a drive letter, and copies that folder's `shimx64.efi`, `grubx64.efi` or `systemd-bootx64.efi` and the files beside it to `\EFI\BOOT`. It does this only when the fallback loader is missing and exactly one folder holds a loader, and it changes nothing else on the disk. A disk with two such folders is left alone and will not start until one loader is installed to the removable media path. This was checked with an Alpine install rearranged to that layout. BIOS guests are not affected.
 - **Secure Boot is off and there is no TPM**, so Windows 11 Setup is not supported.
 - **NAT uses Hyper-V's Default Switch.** Set the machine's network to NAT, in **Settings → Network** or with `boxcraft-cli edit MACHINE_ID --network nat`, to give the next disk boot one adapter there, also while an installer ISO is attached. Disconnected, the default, gives the guest no adapter. BoxCraft changes nothing in the host's network and refuses to start if the switch is missing. See the [Windows host notes](HOSTS.md#windows-handoff-test) for the cable command and guest drivers.
 - **There is no port forwarding.** Saved rules are kept but not applied. Programs on this computer can connect to the guest's own address instead.
@@ -212,6 +212,27 @@ On Linux x86-64, the ISO you choose for a machine is remembered on this computer
 
 The path is kept in `lab.json.media.json` beside the inventory, not inside it, so a library copied to another computer carries no host paths. Before each start BoxCraft checks that the saved file still exists and is a regular `.iso` file. If it is not, the start is refused with the path, until you choose another disc or remove it. A running guest can still eject the disc for its session with `device ID eject`.
 
+## Use floppy images
+
+On Linux x86-64, a machine with a system disk can have one floppy drive, A:, for installers and boot disks that come on floppies. It is absent until you save an image, so a machine without one starts exactly as before. In the desktop, **Settings → Storage → Floppy drive → Choose floppy image…** saves it and **Remove floppy** forgets it. From the CLI:
+
+```sh
+"$cli" floppy "$id" --image /path/to/disk1.img
+"$cli" floppy "$id"
+"$cli" floppy "$id" --image /path/to/work-copy.img --writable
+"$cli" floppy "$id" --clear
+```
+
+The image must be a raw floppy image of a standard size: 160, 180, 320 or 360 KB, 720 KB, 1.2, 1.44 or 2.88 MB, or the 1.68 MB DMF and 1.72 and 1.84 MB extended formats some installers ship on. BoxCraft reads only the size of the file. It never mounts, parses or runs an image. The guest sees a write-protected disk unless you tick **Let the guest write to this image** or pass `--writable`, and then it writes straight into your file, so give it a copy you can lose.
+
+A floppy in the drive boots before the disk and before an installer disc, as on a real PC. A start with an empty drive goes on to the disk. Remove the floppy when the installer is done, or the guest boots the floppy again at its next restart. A disk that is not bootable stops at the guest's own "Non-System disk" message until you eject it and press a key.
+
+**Change disks while the guest runs.** A guest started with a floppy keeps the drive for that session. When an installer asks for the next disk, run `floppy ID --image disk2.img` again or choose **Devices → Change floppy disk…** in the console, then answer the installer. `floppy ID --clear` and **Devices → Eject floppy disk** empty the drive. The output field `changed_in_running_guest` says whether a running guest got the change. Each change is also what the next start uses. A guest started without a floppy has no drive: save an image and start it again.
+
+The path is kept in `lab.json.media.json` beside the inventory, like the saved disc, and is checked again before each start. A missing or resized file refuses the start with its path. Guided setup, live ISO sessions and software emulation have no floppy drive. Hyper-V and Apple guests are not offered one.
+
+On QEMU 11.1, MS-DOS 6.22 was installed this way from its three setup disks with a change at each prompt and then started from the disk with the drive empty, and Windows 3.1 was installed on it from six disks. The FreeDOS 1.4 Floppy Edition started from its boot disk, partitioned and formatted the disk and took its first package disk. OS/2 Warp 4 started from its Installation Diskette with the CD attached and took Diskette 1, then did not go on at the prompt for Diskette 2, which is not yet explained. In the desktop, Settings showed a saved image and stored the write choice, and **Eject floppy disk** emptied the drive of a running guest. **Choose floppy image…** and **Change floppy disk…** open the system file dialog, which the test display did not have, so picking a file there is unchecked. There is no second drive (B:).
+
 ## Reach a guest service over NAT
 
 Power off the machine before changing its network mode or rules. This example forwards TCP port 2222 on the host to port 22 in the guest, then displays the saved rules.
@@ -239,24 +260,32 @@ Both modes are for Linux x86-64 disk guests and take effect at the next start.
 
 **Internal** connects the guest to the other running Internal guests of the same library and to nothing else. There is no DHCP server, so give each guest an address yourself, for example `ip addr add 10.9.0.1/24 dev eth0`, or use the IPv6 link-local addresses the guests assign themselves. A guest that waits for DHCP at boot starts a little slower. This computer has no address on that network and port forwarding rules are not applied. The traffic stays on this computer's loopback interface, but other programs on this computer can join it. See [security](../SECURITY.md).
 
+**A slow link** can be simulated on a Linux x86-64 disk guest in NAT, Host-only or Internal mode. **Settings → Network → Hold packets (ms)**, or `"$cli" edit "$id" --network-delay-ms 100`, makes QEMU hold the adapter's packets in both directions and release them together every 100 ms from the next start. `"$cli" network-delay "$id" 100` changes a running guest at once for that session, and `0` turns it off. A reply from another machine arrives between one and two intervals later than it would have, 1.5 on average. A reply from QEMU's own gateway address `10.0.2.2` arrives up to one interval later. Transfers slow down sharply, to about 2 MB/s at 20 ms and 0.3 MB/s at 100 ms in a test download, but that is a side effect you cannot set. There is no fixed latency, bandwidth limit, packet loss or per-direction setting: QEMU has no mechanism for those that works without administrator rights.
+
 **Bridged** can be saved but does not start. Putting a guest directly on the LAN needs a bridge interface on the host and a privileged helper, such as `qemu-bridge-helper` with the bridge allowed in `/etc/qemu/bridge.conf`. BoxCraft runs as an ordinary user and does not set those up or use them.
 
 ## Share a host folder with a Linux guest
 
-On Linux x86-64, a disk guest can be offered up to 8 host folders. Power off the machine first. Each folder gets a tag of 1 to 31 letters, digits, hyphens or underscores, and is read-only unless you add `:rw`.
+On Linux x86-64 and on Apple silicon, a disk guest can be offered up to 8 host folders. Power off the machine first. Each folder gets a tag of 1 to 31 letters, digits, hyphens or underscores, and is read-only unless you add `:rw`.
 
 ```sh
 "$cli" share "$id" --folder docs=/home/me/Documents --folder scratch:rw=/home/me/scratch
 "$cli" share "$id"
 ```
 
-The output lists each share with a `guest_mount` command. BoxCraft does not mount anything in the guest. After the next start from disk, run that command inside a Linux guest whose kernel has 9p over virtio (the `9p` and `9pnet_virtio` modules):
+The output lists each share with a `guest_mount` command. BoxCraft does not mount anything in the guest. After the next start from disk, run that command inside a Linux guest. On a Linux host the guest's kernel needs 9p over virtio (the `9p` and `9pnet_virtio` modules):
 
 ```sh
 sudo mkdir -p /mnt/docs && sudo mount -t 9p -o trans=virtio,version=9p2000.L,ro docs /mnt/docs
 ```
 
-In the desktop, choose **Machine → Shared folders…**, add folders, then copy the command shown under each row. Each edit replaces the entire list, and `--clear` removes all of it. BoxCraft resolves links when saving and stores the real folder. A folder that is missing, replaced by a link or moved blocks the next start until you review the list. Tags and folders must be unique within the machine, and `/` cannot be shared. QEMU enforces read-only on the host side, so remounting in the guest does not make it writable. Clones start with no shared folders. Live ISO sessions and guided installation never receive host folders. Windows guests, automatic mounting and the Apple and Hyper-V hosts are not supported.
+On macOS, Apple's Virtualization framework serves the folders over virtiofs, so the guest's kernel needs the `virtiofs` module and the command is:
+
+```sh
+sudo mkdir -p /mnt/docs && sudo mount -t virtiofs -o ro docs /mnt/docs
+```
+
+In the desktop, choose **Machine → Shared folders…**, add folders, then copy the command shown under each row. Each edit replaces the entire list, and `--clear` removes all of it. BoxCraft resolves links when saving and stores the real folder. A folder that is missing, replaced by a link or moved blocks the next start until you review the list. Tags and folders must be unique within the machine, and `/` cannot be shared. QEMU and Apple's framework enforce read-only on the host side, so remounting in the guest does not make it writable. On macOS, files the guest creates in a writable folder belong to your account. Clones start with no shared folders. Live ISO sessions and guided installation never receive host folders. Windows guests, automatic mounting and the Hyper-V host are not supported.
 
 A writable folder lets the guest create, change and delete files there with your host account's permissions. Files keep the numeric owner the host assigns, so guest users may see unfamiliar owners. Links the guest creates appear as real links on the host. See [security boundaries](../SECURITY.md).
 
@@ -280,6 +309,39 @@ The TPM's keys and counters are kept in the `tpm` folder of the machine folder, 
 
 Back up the `tpm` folder together with the disk. There is no reset command, no endorsement certificate and no migration of the state to another host. The setting is hidden on Windows and macOS, and a machine that has it on does not start there.
 
+## Encrypt a disk
+
+On Linux x86-64 a machine's system disk can be encrypted at rest with LUKS inside its QCOW2 file. BoxCraft never saves the passphrase. It asks at every start, and a lost passphrase cannot be recovered.
+
+- **Create a disk encrypted.** Choose **Disk encryption…** from the machine menu before the machine has a disk, or pipe one line: `printf '%s\n' "$passphrase" | "$cli" disk "$id" --encrypt-stdin`.
+- **Encrypt, decrypt or change the passphrase** of a powered-off disk on the same page, or with `"$cli" disk-encryption "$id" --encrypt`, `--decrypt` or `--change`. Each reads the passphrase as one line from a pipe. `--change` reads the current one and then the new one. Without a flag the command prints whether the disk is encrypted. Delete the disk's snapshots and remove its data disks first.
+- **Start** from the desktop, which asks in a masked field, or with `printf '%s\n' "$passphrase" | "$cli" start "$id" --passphrase-stdin`. A wrong or missing passphrase starts nothing. The [MCP server](MCP.md) cannot start an encrypted machine because it accepts no secrets.
+
+A passphrase is one line of 1 to 512 bytes without control characters. Encrypting or decrypting writes a new image beside the old one, compares the two sector for sector, checks the new one and only then renames it over the old one, so a failure or a wrong passphrase leaves the disk as it was. An interrupted run can leave a file beginning with `encrypting-` or `snapshot-`, which BoxCraft never boots. Changing the passphrase adds a keyslot for the new one and erases the old one on a private copy published the same way. The data key stays the same, so a copy of the file made earlier still opens with the old passphrase.
+
+The library records nothing about encryption: the image header says whether the disk is encrypted. qemu-img and QEMU read the passphrase from their standard input through a secret object, so it never appears in a process argument, an environment variable, the troubleshooting log or a support bundle. Only a passphrase change needs a second secret, which is held in an unnamed, already deleted file in memory-backed `/dev/shm` and read through BoxCraft's own file descriptor.
+
+What is and is not covered:
+
+- **Covered:** the guest-visible contents of the system disk file `disk.qcow2`.
+- **Not covered:** the guest's memory while it runs, the EFI variables file `vars.fd`, TPM state, the serial log, screenshots, the troubleshooting log and the machine's name and settings. QEMU holds the key in memory while the guest runs.
+- **Not wiped:** encrypting an existing disk frees the old unencrypted file without overwriting it, so its blocks can remain in the filesystem's free space. Create the disk encrypted to avoid that. Decrypting writes the contents to the host unencrypted.
+
+Other disk operations with an encrypted disk:
+
+| Operation | Behavior |
+| --- | --- |
+| Snapshots, powered off or running with memory, and automatic snapshots | Refused. An automatic snapshot is skipped with a line in the troubleshooting log and the guest still starts. |
+| Clone, resize, disk export, appliance export | Refused. Remove the encryption, do the operation, then encrypt again. |
+| Data disks | Refused, because a data disk would not be encrypted. A machine with data disks cannot be encrypted. |
+| Import | Imported disks arrive unencrypted and can be encrypted afterwards. Encrypted VMware and VirtualBox inputs are refused as before. |
+| Guided setup | Creates an unencrypted disk. Encrypt it after the install. |
+| Boot installer, saved optical disc, NAT, shares, TPM | Work as usual after the passphrase is entered. |
+| Trash | Moves the folder. The disk stays encrypted. |
+| Recover an interrupted allocation | Works. The image is inspected but not checked, because a check needs the passphrase. |
+
+Remembering the passphrase in a system keyring, unattended unlock and key files are out of scope. Encryption was exercised with a BIOS test guest only, not with UEFI or an installed operating system. Windows and macOS hosts do not offer it.
+
 ## Where the files live
 
 For an inventory called `lab.json`, storage lives under `lab.json.machines/<machine-uuid>/`. The directory is private to the current user.
@@ -296,6 +358,7 @@ For an inventory called `lab.json`, storage lives under `lab.json.machines/<mach
 | `boxcraft.log`, `boxcraft.log.1` | Troubleshooting log of recent launches, at most 64 KiB each |
 | `serial.log`, `serial.log.1`, `serial.fifo` | Guest serial output when the serial port is set to Log file, at most 1 MiB each, and the pipe QEMU writes it to |
 | `serial` | Unix socket of the guest serial port when it is set to Socket |
+| `captures/` | Traffic captures as `.pcap` files named after their UTC start time, at most 256 MiB each and 16 per machine, and a `.pcap.fifo` pipe beside the one being recorded |
 
 Existing version 1 inventories remain readable. The next successful write upgrades the inventory to version 2. The disk records resolved architecture, firmware and logical capacity when allocated. Architecture and firmware become fixed while attached, and the capacity can only [grow](#grow-a-disk). Removing a machine from the library preserves its files. Keep backups of the inventory and corresponding powered-off machine directories together. Re-registering an arbitrarily removed disk is outside the current workflow.
 
@@ -306,6 +369,7 @@ Snapshot edits try a filesystem reflink first. Without reflink support, BoxCraft
 ## Failure and recovery
 
 - **Serial output** is off until you choose **Settings → Hardware → Serial** or `"$cli" edit UUID --serial log`. It applies to the next start from disk on Linux x86-64, never to guided setup. `"$cli" serial-log UUID` prints the last 64 KiB, with the end of the previous boot first. A new start moves the current file to `serial.log.1`. With `--serial socket`, `"$cli" serial-socket UUID` prints the socket path and whether the guest is running, and a local tool such as `socat - UNIX-CONNECT:serial` run inside the machine folder talks to the port. One client is served at a time. The guest must use its first serial port itself, for example with `console=ttyS0` on a Linux kernel command line. See [security](../SECURITY.md) before sharing serial output.
+- **Traffic captures** record a running Linux disk guest's network adapter into a pcap file for Wireshark or `tcpdump -r`. `"$cli" capture-traffic UUID start` begins one in the machine folder's `captures` folder and `stop` ends it; `list` prints names, sizes and the folder, and `delete NAME` removes a finished one. A capture also ends when the guest stops or the file reaches 256 MiB, a machine keeps at most 16, and a start needs 256 MiB plus 1 GiB free. Packet times in a capture started long after power-on run ahead by the guest's running time. A capture holds everything the guest sent and received, see [security](../SECURITY.md) before sharing one.
 - **A guest that will not start or stopped unexpectedly** leaves lines in its troubleshooting log. Read it with `"$cli" log UUID` or choose Troubleshooting log from the machine menu, where Copy log puts the text on the clipboard. Each entry has a UTC time. The log records start requests with CPU count, memory, firmware and network mode, start failures with the messages QEMU printed while starting, shutdown, reset and power-off requests, and an exit noticed at the next start or read. Host paths outside the machine folder are replaced with `<host path>`. The command line, guest screen, serial output, keystrokes and passwords are not recorded. QEMU detaches after startup, so later QEMU messages are not captured. When the file reaches 64 KiB it becomes `boxcraft.log.1` and replaces the previous one. To hand the log and a description of the host to someone else, choose **Support bundle** from the Help menu or run `"$cli" support-bundle FILE.zip`, with `--machine UUID` for one machine. Both show every entry first (`--dry-run` in the CLI) and replace your home, library and shared-folder paths and MAC addresses. See [what a bundle holds](../SECURITY.md).
 - **Disk busy** means another operation may hold the metadata lease or QEMU may still own the image. Check the machine status and reconnect or shut down the guest. The OS releases a process’s locks on exit. Keep lock files in place.
 - **Interrupted allocation** can leave a complete disk directory next to a definition that still has no disk. Choose **File → Reload library**, select that machine and choose **Recover disk**. The equivalent CLI command is `"$cli" disk "$id" --recover`. Recovery checks the saved identity, boot settings, firmware and image before attaching it. It leaves the machine powered off.
@@ -316,7 +380,7 @@ Snapshot edits try a filesystem reflink first. Without reflink support, BoxCraft
 
 ## Verification
 
-Run these opt-in tests on Linux x86-64 with `qemu-img`, `qemu-io`, `flock`, QEMU with TCG and a supported OVMF pair. Use a temporary filesystem with sparse file support and at least 1 GiB free. The smoke script also uses KVM. Fixtures and test disks are created in temporary directories.
+Run these opt-in tests on Linux x86-64 with `qemu-img`, `qemu-io`, `flock`, QEMU with TCG and [UEFI firmware BoxCraft can find](HOSTS.md#uefi-firmware). Use a temporary filesystem with sparse file support and at least 1 GiB free. The smoke script also uses KVM. Fixtures and test disks are created in temporary directories.
 
 ```sh
 cargo test --locked -p boxcraft-io --lib storage:: -- --include-ignored
@@ -345,7 +409,7 @@ In the desktop app, choose **Inspect appliance**, open the OVF or OVA, then choo
     boxcraft-cli inspect appliance.ova
     boxcraft-cli import-appliance appliance.ova --architecture x86_64 --firmware bios --trust-source
 
-Choose the source VM's architecture and firmware; an imported machine gets the standard CPU and memory defaults. Its disk is rounded up to a whole GiB with zero-filled padding. UEFI requires a local OVMF pair and starts with fresh variables. OVF descriptors must declare one virtual system and one supported disk, referenced by a plain adjacent filename. For VMDK, the descriptor must use the streamOptimized format URI and the virtual capacity must match the disk. OVA members must be simple regular files; the disk is capped at 128 GiB. Allow free space for both the staged raw bytes and the new disk.
+Choose the source VM's architecture and firmware; an imported machine gets the standard CPU and memory defaults. Its disk is rounded up to a whole GiB with zero-filled padding. UEFI requires [firmware on the host](HOSTS.md#uefi-firmware) and starts with fresh variables. OVF descriptors must declare one virtual system and one supported disk, referenced by a plain adjacent filename. For VMDK, the descriptor must use the streamOptimized format URI and the virtual capacity must match the disk. OVA members must be simple regular files; the disk is capped at 128 GiB. Allow free space for both the staged raw bytes and the new disk.
 
 `--trust-source` is required because BoxCraft does not authenticate manifests or signatures during import. Do not import untrusted appliances. Split or parent-backed VMDK, QCOW2-container appliances, links, external URLs, multi-VM appliances and hardware/network import are not supported in this workflow. The preview remains read-only until you explicitly choose Import. macOS and Windows builds can preview OVF/OVA; managed appliance import is Linux x86-64 only.
 
@@ -383,7 +447,7 @@ To copy a trusted cold VirtualBox machine, place its standalone disk beside its 
 boxcraft-cli import-virtualbox ./Guest.vbox --architecture x86_64 --trust-source
 ```
 
-The import preserves the name, CPU count, RAM and supported BIOS/EFI firmware. For persistent UEFI, install a matching raw OVMF firmware pair on the host (the `ovmf` package on Ubuntu). Select `x86` or `x86_64` explicitly because the VirtualBox x86 platform alone does not specify the guest bitness. This is a powered-off copy with no inherited network, MAC address, port forwards, device/controller model, boot order, EFI variables or removable media. Only files owned by the importing user are accepted, and the source is left unchanged. Test the new VM before removing its source.
+The import preserves the name, CPU count, RAM and supported BIOS/EFI firmware. For persistent UEFI, the host needs [UEFI firmware](HOSTS.md#uefi-firmware) (the `ovmf` package on Ubuntu). Select `x86` or `x86_64` explicitly because the VirtualBox x86 platform alone does not specify the guest bitness. This is a powered-off copy with no inherited network, MAC address, port forwards, device/controller model, boot order, EFI variables or removable media. Only files owned by the importing user are accepted, and the source is left unchanged. Test the new VM before removing its source.
 
 ### Import a cold VMware machine
 

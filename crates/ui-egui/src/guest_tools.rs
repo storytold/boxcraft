@@ -51,7 +51,7 @@ pub(super) fn show(ui: &mut Ui, guest: &str, agent: Option<&activity::Guest>) {
         None => caption(
             ui,
             &format!(
-                "No install commands for the guest OS \"{guest}\". Look for both packages in the guest's package manager."
+                "No install commands for the guest OS \"{guest}\". Look for the packages above in the guest's package manager."
             ),
         ),
     }

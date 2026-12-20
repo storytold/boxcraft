@@ -100,6 +100,14 @@ impl LiveSession {
             Process::Managed(runtime) => runtime.guided,
         }
     }
+    /// The guest has a floppy drive whose disk can be changed while it runs.
+    pub fn has_floppy(&self) -> bool {
+        match &self.process {
+            Process::Local(_) => false,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Process::Managed(r) => r.floppy && !r.guided,
+        }
+    }
     pub fn has_network(&self) -> bool {
         match &self.process {
             // The Hyper-V console can pull the cable of its NAT adapter. The Apple helper cannot.
@@ -178,6 +186,8 @@ fn nat_adapter_address_is_stable_per_machine_and_the_hyperv_script_leaves_the_ho
     // The script may attach to the Default Switch. It must not make or change switches, NAT or firewall rules.
     let script = include_str!("../native/hyper-v.ps1").to_ascii_lowercase();
     assert!(script.contains("c08cb7b8-9b3c-408e-8e30-5e16a3aeb444"));
+    // Stop-VM -Force cuts the power of a guest without the shutdown service, so only the cleanup may call it.
+    assert_eq!(script.matches("stop-vm").count(), script.matches("-turnoff").count());
     for verb in ["new-", "set-", "remove-", "add-", "enable-", "disable-", "rename-"] {
         for noun in ["vmswitch", "netnat", "netfirewall", "netipaddress", "netadapter ", "netipinterface", "netroute"] {
             assert!(!script.contains(&format!("{verb}{noun}")), "{verb}{noun}");
@@ -369,9 +379,47 @@ pub fn boot_hyperv_disk(
     Ok(LiveSession { process: Process::Local(child), console: None, disk: Some(nat), _disk_lock: Some(lock) })
 }
 
+/// Each saved folder as the helper reads it: `tag=/folder`, or `tag:rw=/folder` when writable.
+/// The engine saved a resolved folder, so a link or a missing folder means it changed since review.
+#[cfg(any(all(test, unix), all(target_os = "macos", target_arch = "aarch64")))]
+fn apple_shares(shares: &[boxcraft_model::Share]) -> Result<Vec<String>, String> {
+    let checked = |share: &boxcraft_model::Share| {
+        share.validate().map_err(|e| e.to_string())?;
+        let path = Path::new(&share.path);
+        if !path.is_dir() || path.canonicalize().ok().as_deref() != Some(path) {
+            return Err(format!("Shared folder {} is missing or has moved. Review the shared folders.", share.tag));
+        }
+        Ok(share.to_string())
+    };
+    shares.iter().take(boxcraft_model::Share::MAX).map(checked).collect()
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn apple_shares_are_read_only_unless_asked_and_must_still_be_the_saved_folder() {
+    use boxcraft_model::Share;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap().join("a=b");
+    std::fs::create_dir(&dir).unwrap();
+    let folder = dir.to_str().unwrap();
+    let share =
+        |tag: &str, path: &Path, read_only| Share { tag: tag.into(), path: path.to_str().unwrap().into(), read_only };
+    assert_eq!(
+        apple_shares(&[share("docs", &dir, true), share("work", &dir, false)]).unwrap(),
+        [format!("docs={folder}"), format!("work:rw={folder}")]
+    );
+    assert!(apple_shares(&[]).unwrap().is_empty());
+    let link = dir.with_file_name("link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    for bad in [share("docs", &link, true), share("docs", &dir.join("missing"), true), share("docs:rw", &dir, true)] {
+        assert!(apple_shares(&[share("ok", &dir, true), bad]).is_err());
+    }
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub fn boot_apple_disk(
     config: &Definition,
+    shares: &[boxcraft_model::Share],
     iso: Option<&Path>,
     efi: &Path,
     lock: std::fs::File,
@@ -402,6 +450,13 @@ pub fn boot_apple_disk(
             return Err("Choose a regular .iso file".into());
         }
         cmd.env("BOXCRAFT_ISO", iso);
+    }
+    let shares = apple_shares(shares)?;
+    for index in 0..boxcraft_model::Share::MAX {
+        match shares.get(index) {
+            Some(share) => cmd.env(format!("BOXCRAFT_SHARE_{index}"), share),
+            None => cmd.env_remove(format!("BOXCRAFT_SHARE_{index}")),
+        };
     }
     if embedded {
         let mut session = super::vz::spawn(cmd)?;
@@ -451,21 +506,10 @@ fn prepare(
     nested_allowed(config)?;
     let mut cmd = command(config, iso.to_str().ok_or("Expected a UTF-8 image path")?);
     if firmware == Firmware::Uefi {
-        // Stateless ROM or immutable code plus a temporary QEMU overlay for the variable store.
-        if Path::new("/usr/share/edk2/ovmf/OVMF.stateless.fd").is_file() {
-            cmd.args(["-bios", "/usr/share/edk2/ovmf/OVMF.stateless.fd"]);
-        } else {
-            let (code, vars) = [
-                ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
-                ("/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_VARS.fd"),
-            ]
-            .into_iter()
-            .find(|(a, b)| Path::new(a).is_file() && Path::new(b).is_file())
-            .ok_or("Install OVMF firmware for UEFI boot")?;
-            cmd.arg("-drive")
-                .arg(format!("if=pflash,format=raw,unit=0,readonly=on,file={code}"))
-                .arg("-drive")
-                .arg(format!("if=pflash,format=raw,unit=1,snapshot=on,file={vars}"));
+        // Immutable code plus a temporary QEMU overlay over the variables template.
+        let pair = boxcraft_model::firmware::pick()?;
+        for (unit, file, mode) in [(0, &pair.code, "readonly=on"), (1, &pair.vars, "snapshot=on")] {
+            cmd.arg("-drive").arg(crate::pflash(unit, file, mode)?);
         }
     }
     add_devices(&mut cmd, devices)?;
@@ -477,8 +521,8 @@ fn prepare(
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn command(config: &Definition, path: &str) -> std::process::Command {
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new("qemu-system-x86_64");
+    use std::process::Stdio;
+    let mut cmd = boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuX86_64);
     // QEMU parses commas in -drive even when the OS passes one argument.
     // Explicit raw + an absolute local path prevent format and URI probing.
     let media = format!("media=cdrom,readonly=on,format=raw,file={}", path.replace(',', ",,"));

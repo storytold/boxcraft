@@ -48,7 +48,8 @@ fn line(control: Control) -> Option<String> {
         Control::Shutdown => "shutdown".into(),
         Control::Reset => "reset".into(),
         Control::PowerOff => "off".into(),
-        Control::Eject | Control::Link(_) | Control::Resize(..) | Control::Paste => return None,
+        Control::Resize(width, height) => format!("resize {width} {height}"),
+        Control::Eject | Control::Link(_) | Control::Paste | Control::Monitor(_) => return None,
     })
 }
 
@@ -88,6 +89,9 @@ fn read(input: impl Read, slot: &Mutex<Option<Frame>>, notices: &mpsc::Sender<No
             Some("E") => {
                 let _ = notices.send(Notice::Error(line[1..].trim().to_owned()));
             }
+            Some("M") => {
+                let _ = notices.send(Notice::Message(line[1..].trim().to_owned()));
+            }
             _ => {}
         }
     }
@@ -99,7 +103,7 @@ fn reads_frames_and_notices_and_stops_at_a_bad_header() {
     let (notices, events) = mpsc::channel();
     let mut stream = b"N running\nF 2 1 8\n".to_vec();
     stream.extend([1, 2, 3, 0, 4, 5, 6, 0]);
-    stream.extend(b"N paused\nE No  display\nF 9000 1 36000\nN running\n");
+    stream.extend(b"N paused\nE No  display\nM Needs macOS 14\nF 9000 1 36000\nN running\n");
     read(&stream[..], &slot, &notices);
     let frame = slot.lock().unwrap().take().unwrap();
     assert_eq!((frame.width, frame.height), (2, 1));
@@ -107,6 +111,7 @@ fn reads_frames_and_notices_and_stops_at_a_bad_header() {
     assert!(matches!(events.try_recv(), Ok(Notice::Running)));
     assert!(matches!(events.try_recv(), Ok(Notice::Paused)));
     assert!(matches!(events.try_recv(), Ok(Notice::Error(text)) if text == "No  display"));
+    assert!(matches!(events.try_recv(), Ok(Notice::Message(text)) if text == "Needs macOS 14"));
     assert!(events.try_recv().is_err());
     read(&b"F 2 2 8\n12345678"[..], &slot, &notices);
     assert!(slot.lock().unwrap().is_none());
@@ -118,6 +123,7 @@ fn controls_become_helper_lines() {
     assert_eq!(line(Control::Key(0xff0d, false)).as_deref(), Some("key 36 0"));
     assert_eq!(line(Control::Key(0x1f600, true)), None);
     assert_eq!(line(Control::Pointer(640, 400, 5)).as_deref(), Some("pointer 640 400 5"));
+    assert_eq!(line(Control::Resize(1280, 800)).as_deref(), Some("resize 1280 800"));
     assert_eq!(line(Control::PowerOff).as_deref(), Some("off"));
     assert_eq!(line(Control::Link(true)), None);
 }
@@ -167,6 +173,9 @@ fn apple_console_roundtrip() {
         let notice = console.events.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!((&notice, expected), (Notice::Paused, "paused") | (Notice::Running, "running")), "{notice:?}");
     }
+    // A Linux text console follows a display smaller than the one it booted with. Needs macOS 14.
+    console.send(Control::Resize(800, 600)).unwrap();
+    wait("the requested size", 10, &|frame| (frame.width, frame.height) == (800, 600));
     console.send(Control::PowerOff).unwrap();
     for _ in 0..200 {
         if let Some(status) = session.try_wait().unwrap() {
@@ -176,4 +185,59 @@ fn apple_console_roundtrip() {
         std::thread::sleep(Duration::from_millis(25));
     }
     panic!("the helper kept running after power off");
+}
+
+/// Opt-in: boots BOXCRAFT_TEST_ISO as a disk guest with one read-only and one writable folder.
+/// The guest copies a host file inside the writable folder and must fail to write to the other.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore]
+fn apple_shared_folder_roundtrip() {
+    use boxcraft_model::Share;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+    let iso = std::env::var_os("BOXCRAFT_TEST_ISO").expect("set BOXCRAFT_TEST_ISO");
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let machine = root.join("0190a5c1-7a3e-7d2b-9c41-5e8f00a1b2c3");
+    let (docs, work) = (root.join("docs"), root.join("work"));
+    for dir in [&machine, &docs, &work] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let private = |name: &str| {
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(machine.join(name)).unwrap()
+    };
+    private("disk.raw").set_len(1 << 30).unwrap();
+    private("apple-disk.json");
+    let lock = std::fs::File::open(machine.join("apple-disk.json")).unwrap();
+    std::fs::write(work.join("host.txt"), "from the host").unwrap();
+    let share = |tag: &str, path: &std::path::Path, read_only| Share {
+        tag: tag.into(),
+        path: path.to_str().unwrap().into(),
+        read_only,
+    };
+    let shares = [share("docs", &docs, true), share("work", &work, false)];
+    let config = boxcraft_model::Definition { name: "Shares".into(), memory_mib: 1024, ..Default::default() };
+    let iso = std::path::Path::new(&iso);
+    let session = crate::boot_apple_disk(&config, &shares, Some(iso), &machine.join("apple-efi"), lock, true).unwrap();
+    let console = session.console().unwrap();
+    let type_line = |text: &str| {
+        for sym in text.bytes().map(u32::from).chain([0xff0d]) {
+            console.send(Control::Key(sym, true)).unwrap();
+            console.send(Control::Key(sym, false)).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    std::thread::sleep(Duration::from_secs(40));
+    type_line("root");
+    std::thread::sleep(Duration::from_secs(2));
+    type_line("modprobe virtiofs; mount -t virtiofs docs /media; mount -t virtiofs work /mnt");
+    type_line("cp /mnt/host.txt /media/refused.txt; cp /mnt/host.txt /mnt/guest.txt");
+    let until = Instant::now() + Duration::from_secs(30);
+    while !work.join("guest.txt").is_file() {
+        assert!(Instant::now() < until, "the guest wrote nothing to the writable folder");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(std::fs::read_to_string(work.join("guest.txt")).unwrap(), "from the host");
+    assert_eq!(std::fs::read_dir(&docs).unwrap().count(), 0);
 }

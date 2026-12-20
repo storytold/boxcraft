@@ -10,7 +10,7 @@ mod live;
 pub use console::{Console, Control, Frame, Notice};
 pub use devices::{Device, Gpu, GpuReadiness, GroupMember, Passthrough, devices, gpu_readiness};
 pub use emulation::boot_emulated;
-pub use keys::GuestKey;
+pub use keys::{GuestKey, TYPE_LIMIT, typed_keys};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use live::boot_apple_disk;
 pub use live::boot_desktop;
@@ -44,9 +44,12 @@ pub struct Activity {
     pub optical_media: bool,
     pub read_bytes: u64,
     pub written_bytes: u64,
+    /// The address and port where other VNC clients can reach this guest. Absent while the remote display is closed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_display: Option<String>,
 }
 
-/// What the QEMU guest agent in a running guest reports. The guest writes every field.
+/// What the QEMU guest agent or Hyper-V's key-value daemon in a running guest reports. The guest writes every field.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct GuestInfo {
     pub os: String,
@@ -99,6 +102,16 @@ impl Host {
         }
     }
 }
+
+/// One pcap file in a machine's captures folder. Its contents are whatever the guest sent and received.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TrafficCapture {
+    pub name: String,
+    pub bytes: u64,
+    pub recording: bool,
+}
+/// A traffic capture stops by itself at this size.
+pub const CAPTURE_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// The CPU flag of the host's virtualization extension when the kernel lets KVM guests use it, or why they cannot.
 pub fn nested_virtualization() -> Result<&'static str, String> {
@@ -191,8 +204,19 @@ mod platform {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod managed;
 
-const NO_SWTPM: &str =
-    "The TPM needs swtpm, which was not found on PATH. Install the swtpm package, or turn the TPM off in Settings.";
+/// A flash drive argument for a firmware file the host owner installed, in that file's own format.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn pflash(unit: u8, file: &std::path::Path, mode: &str) -> Result<String, String> {
+    let (format, _) = boxcraft_model::firmware::image(file)
+        .map_err(|e| format!("Cannot read UEFI firmware {} ({e})", file.display()))?;
+    Ok(format!(
+        "if=pflash,unit={unit},format={},{mode},file={}",
+        format.name(),
+        file.to_str().ok_or("Use UTF-8 paths")?.replace(',', ",,")
+    ))
+}
+
+const NO_SWTPM: &str = "The TPM needs swtpm, which was not found with BoxCraft or on PATH. Install the swtpm package, or turn the TPM off in Settings.";
 
 /// Whether this host can give a disk guest a TPM 2.0 device, with the reason when it cannot.
 pub fn tpm_available() -> Result<(), String> {
@@ -201,22 +225,7 @@ pub fn tpm_available() -> Result<(), String> {
             "BoxCraft provides a TPM on Linux x86-64 hosts only. Turn the TPM off to start this machine here.".into()
         );
     }
-    swtpm_on(std::env::var_os("PATH").as_deref())
-}
-
-fn swtpm_on(path: Option<&std::ffi::OsStr>) -> Result<(), String> {
-    let found = path.is_some_and(|path| std::env::split_paths(path).any(|dir| dir.join("swtpm").is_file()));
-    if found { Ok(()) } else { Err(NO_SWTPM.into()) }
-}
-
-#[test]
-fn a_missing_swtpm_is_reported_with_what_to_install() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = std::env::join_paths([dir.path()]).unwrap();
-    assert!(swtpm_on(Some(&path)).unwrap_err().contains("Install the swtpm package"));
-    assert!(swtpm_on(None).is_err());
-    std::fs::write(dir.path().join("swtpm"), "").unwrap();
-    assert_eq!(swtpm_on(Some(&path)), Ok(()));
+    boxcraft_model::tools::find(boxcraft_model::tools::Tool::Swtpm).map(drop).ok_or_else(|| NO_SWTPM.into())
 }
 
 /// Open the system tool that fixes the given unavailable reason. Nothing changes without the user.

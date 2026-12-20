@@ -114,6 +114,9 @@ host; the [Status](#status) table says what Windows and macOS can do.
   Choose **Show console** to return. On Linux, with a disk guest you can also choose **Keep
   running** when closing the app, then **Reconnect** after reopening it, or pause, shut down or
   power off the background guest from the manager.
+- **A remote display, off by default.** On Linux, **Machine → Remote display** can let another VNC
+  client view and control a running disk guest. It is weakly protected, so read
+  [its limits](docs/CONSOLE.md#remote-display) first.
 - **Managed disks** keep changes between boots. On Linux x86-64, BoxCraft uses sparse QCOW2,
   supports BIOS snapshots, with memory when the guest is running, and full clones, can grow a disk
   and add data disks, and can take an opt-in automatic snapshot before each start. On Windows a
@@ -123,12 +126,14 @@ host; the [Status](#status) table says what Windows and macOS can do.
 - **Networking.** A machine starts disconnected. On Linux a disk guest can use NAT with TCP and
   UDP port forwards on the host's loopback address, Host-only, or an Internal segment shared with
   the library's other Internal guests. On Windows NAT uses Hyper-V's Default Switch, without port
-  forwarding. On Apple silicon NAT is optional. Bridged networking does not start on any host.
+  forwarding. On Apple silicon NAT is optional. Bridged networking does not start on any host. On
+  Linux a running disk guest's traffic can be recorded to a pcap file for Wireshark or tcpdump.
 - **Guest integration, off until you turn it on.** On Linux a disk guest can mount host folders
   with a printed command, exchange clipboard text in the directions you allow, receive a file
   dropped on its console, play sound through the host, write its serial port to a log or a private
   socket, and have a TPM 2.0 device. Clipboard text needs spice-vdagent in the guest and file
-  transfer needs qemu-guest-agent, which BoxCraft names but does not install.
+  transfer needs qemu-guest-agent, which BoxCraft names but does not install. On Windows the
+  console can type the host clipboard's text into any guest as key presses.
 - **Bring machines in, take disks out.** Every desktop host can preview OVF and descriptor-first
   OVA metadata. On Linux x86-64, BoxCraft can also import a trusted appliance with one raw or
   stream-optimized VMDK disk. From the CLI it can import a standalone VDI, VHD or sparse VMDK, or
@@ -185,7 +190,7 @@ hypervisor, and the manager itself needs no hypervisor. To boot a guest, the hos
 
 | Host | To boot a guest |
 | --- | --- |
-| Linux x86-64 | An account that can access `/dev/kvm`, and `qemu-system-x86_64` with VNC support and SeaBIOS. Install `qemu-img` for disk operations and OVMF for UEFI. Guided setup also needs xorriso, OpenSSL and temporary space for a verified copy of the installer. |
+| Linux x86-64 | An account that can access `/dev/kvm`, and `qemu-system-x86_64` with VNC support and SeaBIOS. Install `qemu-img` for disk operations and, for UEFI, OVMF when QEMU did not bring [its own firmware](docs/HOSTS.md#uefi-firmware). Guided setup also needs xorriso, OpenSSL and temporary space for a verified copy of the installer. |
 | Windows x64 | Hyper-V turned on, with its management tools, and an account allowed to manage local Hyper-V VMs. BoxCraft never enables the feature or elevates itself. |
 | macOS 13 or newer | Xcode command line tools. Run `scripts/build-apple.sh` after the build to make and sign the virtualization helper. |
 
@@ -253,7 +258,7 @@ BoxCraft is an experiment. Milestone M1, a first installed guest on Linux x86-64
 | --- | --- | --- | --- |
 | **Linux x86-64** | KVM through QEMU, drawn in BoxCraft's console | Everything under [What works today](#what-works-today). We installed Ubuntu Server unattended and 32-bit Alpine manually, then signed in again after a cold boot. We also booted Debian 13.8 with BIOS and UEFI and reached the FreeDOS 1.4 shell. | USB and spare VFIO GPU assignment need physical hardware tests. Secure Boot, suspend to disk and UEFI snapshots are pending. |
 | **Windows x64** | Hyper-V, drawn in BoxCraft's own console in the desktop. The CLI shows the guest in VMConnect. | Experimental. Live ISO boot, managed VHDX disks with BIOS or UEFI, snapshots and clones of a powered-off disk, and NAT through the Default Switch. | Guided setup, port forwarding, appliance and disk import and export, device passthrough and background running. The guest runs only while its console is open. No Secure Boot or TPM. |
-| **macOS, Apple silicon** | Apple's Virtualization framework, drawn in BoxCraft's own console in the desktop. The CLI opens a native window. | Arm64 EFI guests from an ISO or a persistent disk, with optional NAT. | Guided setup, snapshots, clones, port forwarding, shared folders and background running. Native architecture only. |
+| **macOS, Apple silicon** | Apple's Virtualization framework, drawn in BoxCraft's own console in the desktop. The CLI opens a native window. | Arm64 EFI guests from an ISO or a persistent disk, with optional NAT and shared folders. | Guided setup, snapshots, clones, port forwarding and background running. Native architecture only. |
 | **Linux Arm64** | KVM | Host probe only. | Booting a guest. |
 
 **What's missing everywhere:**
@@ -277,6 +282,7 @@ and what remains.
 | [Console](docs/CONSOLE.md) | Input capture, keys, view modes, devices, clipboard, sound and detaching |
 | [Storage and networking](docs/STORAGE.md) | Disks, snapshots, clones, NAT and port forwarding, shared folders, TPM, import, export and recovery |
 | [Host setup](docs/HOSTS.md) | Linux, Windows and macOS requirements, limits and test notes, USB and GPU passthrough, software emulation |
+| [Guest compatibility](docs/GUESTS.md) | Which operating systems were booted on which host, and how far each got |
 | [MCP server](docs/MCP.md) | Client configuration, tools and grants |
 | [REST API](docs/REST.md) | Opt-in loopback HTTP API: token, routes, grants and errors |
 | [SSH provider](docs/REMOTE.md) | Using another computer's library and guests |

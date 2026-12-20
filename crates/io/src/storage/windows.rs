@@ -72,8 +72,17 @@ fn new_vhdx(image: &Path, bytes: u64) -> Result<(), Error> {
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr);
         let reason = detail.lines().find(|line| !line.trim().is_empty()).unwrap_or("no reason given");
+        // Hyper-V gives no reason for a path it finds too long, the one cause seen so far.
+        let length = image.as_os_str().len();
+        let hint = if length >= 260 {
+            format!(
+                " The disk path has {length} characters and Hyper-V takes fewer than 260. Keep the library in a folder with a shorter path."
+            )
+        } else {
+            String::new()
+        };
         return Err(Error::Disk(format!(
-            "Hyper-V could not create the disk: {}",
+            "Hyper-V could not create the disk: {}{hint}",
             reason.chars().take(220).collect::<String>()
         )));
     }

@@ -57,6 +57,8 @@ impl Manager {
             config: &machine.config,
             dir: &lease.dir,
             image: &lease.image,
+            // The preview names the secret object. It never holds a passphrase.
+            key: lease.encrypted.then_some(""),
             data: &lease.data,
             forwards: &machine.forwards,
             shares: &machine.shares,
@@ -64,6 +66,7 @@ impl Manager {
             devices: &Default::default(),
             optical: None,
             installer: false,
+            floppy: None,
             setup: None,
         })
     }
@@ -144,7 +147,7 @@ mod tests {
         assert!(error.contains("attached disk fixes"), "{error}");
         manager.set_raw_config(id, &raw.replace("\"cpus\": 1", "\"cpus\": 2")).unwrap();
         let argv = manager.qemu_preview(id).unwrap();
-        assert_eq!(argv[0], "qemu-system-x86_64");
+        assert!(argv[0].ends_with("qemu-system-x86_64"), "{}", argv[0]);
         assert!(argv.windows(2).any(|pair| pair == ["-smp", "2"]));
         assert!(argv.contains(&"BoxCraft-SESSION".to_owned()));
         assert!(!dir.path().read_dir().unwrap().flatten().any(|e| e.path().join("runtime.json").exists()));

@@ -1,7 +1,11 @@
 //! Host-independent VM intent and explicit managed disk identities.
+pub mod firmware;
 mod network;
+mod remote;
 mod share;
+pub mod tools;
 pub use network::{Forward, Transport};
+pub use remote::RemoteDisplay;
 pub use share::Share;
 use std::collections::HashSet;
 
@@ -65,10 +69,17 @@ macro_rules! choices {
     }
 }
 
+/// Sizes of a raw floppy image, in bytes: 160K to 2.88M, with the 1.68M DMF and the 1.72M and 1.84M
+/// extended formats that Windows and OS/2 installers ship on.
+pub const FLOPPY_BYTES: [u64; 11] =
+    [163_840, 184_320, 327_680, 368_640, 737_280, 1_228_800, 1_474_560, 1_720_320, 1_763_328, 1_884_160, 2_949_120];
+
 choices!(Firmware, Auto, Auto => "Auto", Bios => "BIOS", Uefi => "UEFI");
 choices!(DisplayAdapter, Auto, Auto => "Automatic", Vga => "Standard VGA", Virtio => "VirtIO");
 choices!(CpuModel, Host, Host => "Host passthrough", Baseline => "Baseline (Nehalem)");
 choices!(Serial, Off, Off => "Off", Log => "Log file", Socket => "Socket");
+// What the guest's hardware clock reads at boot. UTC is what QEMU gives when nothing is asked.
+choices!(Clock, Utc, Utc => "UTC", Local => "Host local time");
 // "Added" keeps the order machines were saved in, so an untouched list looks as it always did.
 choices!(Sort, Added, Added => "Date added", Name => "Name", Started => "Last started");
 choices!(Architecture, Native, Native => "Native", X86 => "x86 (32-bit)", X86_64 => "x86-64", Aarch64 => "Arm64");
@@ -130,6 +141,12 @@ impl Processor {
     }
 }
 
+impl Clock {
+    fn is_utc(&self) -> bool {
+        *self == Self::Utc
+    }
+}
+
 impl Serial {
     pub fn is_off(&self) -> bool {
         *self == Self::Off
@@ -182,6 +199,9 @@ pub struct Definition {
     // Left out while Automatic, so an untouched library still opens in builds that predate the setting.
     #[serde(default, skip_serializing_if = "DisplayAdapter::is_auto")]
     pub display: DisplayAdapter,
+    /// Guest monitors on a QEMU disk boot on Linux: 1 or 2. Left out while 1.
+    #[serde(default = "one_monitor", skip_serializing_if = "is_one_monitor")]
+    pub monitors: u8,
     #[serde(default, skip_serializing_if = "Clipboard::is_off")]
     pub clipboard: Clipboard,
     /// One guest serial port for a QEMU disk boot on Linux: a capped log file or a private socket in the machine folder.
@@ -204,6 +224,12 @@ pub struct Definition {
     /// Start even when the host reports less available memory than the guest is given.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overcommit: bool,
+    /// Hold the adapter's packets and release them together every this many milliseconds on a Linux disk boot. 0 is off.
+    #[serde(default, skip_serializing_if = "no_delay")]
+    pub network_delay_ms: u16,
+    /// A password-protected VNC listener for other clients while a Linux disk guest runs. Left out while off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_display: Option<RemoteDisplay>,
     // Organisation only, never read by a hypervisor. Each is left out while empty, so an untouched library stays byte-identical.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
@@ -212,6 +238,15 @@ pub struct Definition {
     pub group: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub favorite: bool,
+    /// Start this machine in the background when the desktop opens or `autostart` runs. Left out while off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub autostart: bool,
+    /// The hardware clock of a QEMU disk guest on Linux. Left out while UTC.
+    #[serde(default, skip_serializing_if = "Clock::is_utc")]
+    pub clock: Clock,
+    /// Closing the desktop window leaves this guest running without asking. Left out while off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_running_on_close: bool,
 }
 
 /// The least memory a balloon may leave a guest configured with `memory_mib`: a quarter, and never under 256 MiB.
@@ -221,6 +256,18 @@ pub fn balloon_floor_mib(memory_mib: u32) -> u32 {
 
 fn is_zero(count: &u8) -> bool {
     *count == 0
+}
+
+fn no_delay(ms: &u16) -> bool {
+    *ms == 0
+}
+
+fn one_monitor() -> u8 {
+    1
+}
+
+fn is_one_monitor(count: &u8) -> bool {
+    *count == 1
 }
 
 impl Default for Definition {
@@ -235,6 +282,7 @@ impl Default for Definition {
             architecture: Architecture::default(),
             firmware: Firmware::default(),
             display: DisplayAdapter::default(),
+            monitors: 1,
             clipboard: Clipboard::default(),
             auto_snapshots: 0,
             tpm: false,
@@ -243,9 +291,14 @@ impl Default for Definition {
             sound: false,
             balloon: false,
             overcommit: false,
+            network_delay_ms: 0,
+            remote_display: None,
             notes: String::new(),
             group: String::new(),
             favorite: false,
+            autostart: false,
+            clock: Clock::default(),
+            keep_running_on_close: false,
         }
     }
 }
@@ -266,6 +319,10 @@ pub enum Invalid {
     Disk,
     #[error("Keep at most 32 automatic snapshots")]
     AutoSnapshots,
+    #[error("Choose a network delay of 0–1000 ms")]
+    NetworkDelay,
+    #[error("{0}")]
+    Monitors(&'static str),
     #[error("A machine with this name already exists")]
     Duplicate,
     #[error("Missing, duplicate or invalid managed disk identity")]
@@ -280,6 +337,8 @@ pub enum Invalid {
     ForwardPorts,
     #[error("Choose up to 32 port forwards per machine")]
     ForwardLimit,
+    #[error("Choose a remote display port from 1024 to 65535")]
+    RemotePort,
     #[error("Multiple rules use {0} host port {1}")]
     ForwardConflict(Transport, u16),
     #[error("{0}")]
@@ -292,6 +351,8 @@ pub enum Invalid {
 
 impl Definition {
     pub const MAX_AUTO_SNAPSHOTS: u8 = 32;
+    /// The range measured against a guest. Longer holds mostly time connections out.
+    pub const MAX_NETWORK_DELAY_MS: u16 = 1000;
 
     pub fn validate(&self) -> Result<(), Invalid> {
         for (label, value) in [("Name", &self.name), ("Guest OS", &self.guest), ("Group", &self.group)] {
@@ -320,6 +381,25 @@ impl Definition {
         }
         if self.auto_snapshots > Self::MAX_AUTO_SNAPSHOTS {
             return Err(Invalid::AutoSnapshots);
+        }
+        if self.network_delay_ms > Self::MAX_NETWORK_DELAY_MS {
+            return Err(Invalid::NetworkDelay);
+        }
+        if let Some(remote) = &self.remote_display {
+            remote.validate()?;
+        }
+        match self.monitors {
+            1 => {}
+            2 if self.architecture.resolved() == Architecture::X86 => {
+                return Err(Invalid::Monitors("A second monitor is offered for 64-bit guests only. Choose 1 monitor."));
+            }
+            2 if self.display.resolved(self.architecture) != DisplayAdapter::Virtio => {
+                return Err(Invalid::Monitors(
+                    "A second monitor needs the VirtIO display adapter. Choose VirtIO or Automatic under Display, or 1 monitor.",
+                ));
+            }
+            2 => {}
+            _ => return Err(Invalid::Monitors("Choose 1 or 2 monitors")),
         }
         Ok(())
     }
@@ -612,6 +692,46 @@ mod tests {
     }
 
     #[test]
+    fn the_network_delay_is_absent_until_set_and_bounded() {
+        let mut config = Definition { name: "Lab".into(), ..Default::default() };
+        let untouched = serde_json::to_string(&config).unwrap();
+        assert!(!untouched.contains("network_delay"), "{untouched}");
+        config.network_delay_ms = Definition::MAX_NETWORK_DELAY_MS;
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(saved.contains("\"network_delay_ms\":1000"), "{saved}");
+        assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+        config.validate().unwrap();
+        config.network_delay_ms += 1;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn a_second_monitor_is_absent_until_chosen_and_needs_a_64_bit_virtio_display() {
+        let mut config = Definition { name: "Two".into(), ..Default::default() };
+        let untouched = serde_json::to_string(&config).unwrap();
+        assert!(config.monitors == 1 && !untouched.contains("monitors"), "{untouched}");
+        assert_eq!(serde_json::from_str::<Definition>(&untouched).unwrap().monitors, 1);
+        config.monitors = 2;
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(saved.contains("\"monitors\":2"), "{saved}");
+        assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+        for display in [DisplayAdapter::Auto, DisplayAdapter::Virtio] {
+            assert!(Definition { display, ..config.clone() }.validate().is_ok());
+        }
+        let refused = |config: Definition| config.validate().unwrap_err().to_string();
+        assert!(
+            refused(Definition { display: DisplayAdapter::Vga, ..config.clone() }).contains("VirtIO display adapter")
+        );
+        for display in [DisplayAdapter::Auto, DisplayAdapter::Virtio] {
+            let legacy = Definition { architecture: Architecture::X86, display, ..config.clone() };
+            assert!(refused(legacy).contains("64-bit guests only"));
+        }
+        for monitors in [0, 3] {
+            assert!(refused(Definition { monitors, ..config.clone() }).contains("1 or 2 monitors"));
+        }
+    }
+
+    #[test]
     fn sound_is_off_and_absent_until_chosen() {
         let mut config = Definition::default();
         let untouched = serde_json::to_string(&config).unwrap();
@@ -666,6 +786,23 @@ mod tests {
         let dated = serde_json::to_string(&machine(Some(5))).unwrap();
         assert_eq!(serde_json::from_str::<Machine>(&dated).unwrap().created, Some(5));
         assert_eq!("started".parse(), Ok(Sort::Started));
+    }
+
+    #[test]
+    fn power_settings_are_absent_until_chosen_and_unknown_clocks_fail_closed() {
+        let mut config = Definition::default();
+        let untouched = serde_json::to_string(&config).unwrap();
+        for field in ["autostart", "clock", "keep_running_on_close"] {
+            assert!(!untouched.contains(field), "{untouched}");
+        }
+        config.autostart = true;
+        config.clock = Clock::Local;
+        config.keep_running_on_close = true;
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(saved.contains(r#""autostart":true,"clock":"local","keep_running_on_close":true"#), "{saved}");
+        assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+        assert!(serde_json::from_str::<Definition>(&untouched.replacen('{', "{\"clock\":\"guest\",", 1)).is_err());
+        assert_eq!("local".parse(), Ok(Clock::Local));
     }
 
     #[test]

@@ -6,6 +6,7 @@ mod console;
 mod download;
 mod drives;
 mod editor;
+mod encryption;
 mod guest_icons;
 mod guest_tools;
 mod install;
@@ -13,7 +14,10 @@ mod manager;
 mod network;
 mod raw;
 mod remote;
+mod remote_display;
 mod shares;
+#[cfg(test)]
+mod shots;
 mod viewer;
 use boxcraft_engine::{Control, Device, Passthrough};
 use console::Running;
@@ -47,13 +51,28 @@ static NESTED: std::sync::LazyLock<Result<&'static str, String>> =
 const APPLE_MANAGED_HOST: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 // Hyper-V runs a managed disk in BoxCraft's own console, with NAT on the Default Switch and no forwarding.
 const HYPERV_MANAGED_HOST: bool = cfg!(all(target_os = "windows", target_arch = "x86_64"));
+// QEMU offers host folders over virtio-9p and Apple's framework over virtiofs. Hyper-V has neither.
+const SHARES_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST;
 const MANAGED_DISK_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST || HYPERV_MANAGED_HOST;
+/// What this host's managed disk is, as shown beside its capacity.
+const DISK_FORMAT: &str = if HYPERV_MANAGED_HOST {
+    "VHDX"
+} else if APPLE_MANAGED_HOST {
+    "raw image"
+} else {
+    "QCOW2"
+};
+fn virtual_cpus(cpus: u16) -> &'static str {
+    if cpus == 1 { "virtual CPU" } else { "virtual CPUs" }
+}
 // Offline snapshots and full clones: QCOW2 on Linux, whole VHDX copies on Windows.
 const DISK_COPY_HOST: bool = PERSISTENT_HOST || HYPERV_MANAGED_HOST;
 const DISK_NETWORK_HOST: bool = MANAGED_DISK_HOST;
 
 enum Pick {
     Installer(Option<MachineId>),
+    /// A floppy image for the open settings, or for the drive of the running machine named here.
+    Floppy(Option<MachineId>),
     Appliance,
     SharedFolder,
     /// The log text shown when Save was chosen, so the file matches what the user read.
@@ -96,6 +115,32 @@ pub struct Desktop {
     job: Option<drives::Job>,
     background: std::collections::HashSet<MachineId>,
     next_probe: Option<std::time::Instant>,
+    /// Results of the starts made when the window opened, then the names started and the failures so far.
+    autostart: Option<(AutostartResults, Vec<String>, Vec<String>)>,
+}
+
+/// A machine name and how its start went.
+type AutostartResults = std::sync::mpsc::Receiver<(String, Result<(), String>)>;
+
+/// The status line for the machines started when the window opened.
+fn autostart_line(started: &[String], failed: &[String]) -> String {
+    let mut parts = Vec::new();
+    if !started.is_empty() {
+        parts.push(format!("Autostart: {} started in the background.", started.join(", ")));
+    }
+    parts.extend(failed.iter().map(|failure| format!("Autostart could not start {}.", failure.trim_end_matches('.'))));
+    parts.join("  ")
+}
+
+#[test]
+fn the_autostart_line_names_what_started_and_every_failure() {
+    let (web, db) = ("Web".to_owned(), "Database: The disk is in use".to_owned());
+    assert_eq!(autostart_line(&[], &[]), "");
+    assert_eq!(autostart_line(&[web.clone(), "Mail".into()], &[]), "Autostart: Web, Mail started in the background.");
+    assert_eq!(
+        autostart_line(&[web], &[db]),
+        "Autostart: Web started in the background.  Autostart could not start Database: The disk is in use."
+    );
 }
 
 impl Desktop {
@@ -117,7 +162,7 @@ impl Desktop {
                 set: ComponentSet::Creative,
             },
         );
-        let ctx = ctx.clone();
+        let (ctx, egui_ctx) = (ctx.clone(), ctx.clone());
         let mut desktop = Self {
             #[cfg(target_os = "macos")]
             native_menu: Self::install_native_menu(&ctx),
@@ -149,7 +194,21 @@ impl Desktop {
             background: Default::default(),
             next_probe: None,
             preview: None,
+            autostart: None,
         };
+        // Only a QEMU guest on Linux keeps running without a console. No console opens and the selection stays.
+        if PERSISTENT_HOST && desktop.manager.machines().iter().any(|m| m.config.autostart) {
+            let (sender, results) = std::sync::mpsc::channel();
+            let (path, ctx) = (desktop.manager.path().to_owned(), egui_ctx);
+            std::thread::spawn(move || {
+                let Ok(manager) = Manager::open(Some(path)) else { return };
+                let _ = manager.autostart(boxcraft_engine::AUTOSTART_DELAY, &mut |machine, result| {
+                    let _ = sender.send((machine.config.name.clone(), result));
+                    ctx.request_repaint();
+                });
+            });
+            desktop.autostart = Some((results, Vec::new(), Vec::new()));
+        }
         if PERSISTENT_HOST {
             // Discs saved on this computer. A missing file is reported when the machine starts.
             let saved =
@@ -336,7 +395,8 @@ impl Desktop {
         let setup = detail.as_deref().and_then(|reason| {
             if reason.contains("Hyper-V is not enabled") {
                 Some((
-                    "Open Windows Features",
+                    // "Open Windows Features" does not fit the side panel.
+                    "Windows Features",
                     [
                         "1. Open Windows Features and approve the prompt.",
                         "2. Tick Hyper-V, then choose OK.",
@@ -377,7 +437,7 @@ impl Desktop {
     }
 
     fn reveal(&mut self, dir: PathBuf) {
-        self.message = format!("Disk folder: {}", dir.display());
+        self.message = format!("Folder: {}", dir.display());
         // The file manager can take seconds to answer. Keep it off the frame loop.
         std::thread::spawn(move || craft_platform::open::reveal(&dir));
     }
@@ -387,6 +447,33 @@ impl Desktop {
             FileDialog::open().title("Choose a trusted installer image").filter("ISO image", &["iso"]),
             Pick::Installer(machine),
         );
+    }
+
+    fn choose_floppy(&mut self, machine: Option<MachineId>) {
+        self.dialogs.ask(
+            FileDialog::open()
+                .title("Choose a trusted floppy image")
+                .filter("Floppy image", &["img", "ima", "flp", "vfd", "dsk"])
+                .filter("All files", &["*"]),
+            Pick::Floppy(machine),
+        );
+    }
+
+    /// Put another disk, or none, in the drive of the running machine and remember it. The write
+    /// protection chosen in Settings is kept.
+    fn swap_floppy(&mut self, id: MachineId, image: Option<PathBuf>) {
+        let writable = self.manager.floppy(id).ok().flatten().is_some_and(|floppy| floppy.writable);
+        let name = image.as_ref().and_then(|image| image.file_name()).map(|name| name.to_string_lossy().into_owned());
+        let text = match self.manager.set_floppy(id, image.as_deref().map(|image| (image, writable))) {
+            Ok(_) if name.is_none() => "Floppy ejected".to_owned(),
+            Ok(true) => format!("Floppy changed to {}", name.unwrap_or_default()),
+            Ok(false) => "Floppy saved for the next start".to_owned(),
+            Err(error) => error,
+        };
+        match &mut self.session {
+            Some(active) if active.id == id => active.note(text),
+            _ => self.message = text,
+        }
     }
 
     pub fn preview_appliance(&mut self, path: PathBuf) {
@@ -444,11 +531,19 @@ impl Desktop {
             self.manager.create(config).map_err(|err| err.to_string())?
         };
         let iso = editor.iso.clone();
+        let floppy = (editor.fixed_disk && PERSISTENT_HOST).then(|| editor.floppy.clone());
         self.filter.clear();
         self.select(Some(id));
         self.message = "Machine definition saved".into();
         if iso.as_ref() != self.media.get(&id) {
             self.set_media(id, iso);
+        }
+        if let Some(floppy) = floppy
+            && self.manager.floppy(id).ok().flatten().map(|saved| (saved.image, saved.writable)) != floppy
+            && let Err(error) =
+                self.manager.set_floppy(id, floppy.as_ref().map(|(image, writable)| (image.as_path(), *writable)))
+        {
+            self.message = error;
         }
         if let Some(gib) = grow {
             self.begin(id, drives::Request::Resize(gib));
@@ -563,6 +658,7 @@ impl Desktop {
             match event {
                 Some(Event::Catalog) => self.catalog = Some(Default::default()),
                 Some(Event::ChooseIso) => self.choose_iso(None),
+                Some(Event::ChooseFloppy) => self.choose_floppy(None),
                 Some(Event::AddDataDisk(gib)) => {
                     if let Some(id) = self.editor.as_ref().and_then(|editor| editor.id) {
                         self.begin(id, drives::Request::AddDataDisk(gib));
@@ -619,6 +715,13 @@ impl ShellApp for Desktop {
                     if let Some(path) = paths.into_iter().next() {
                         match pick {
                             Pick::Installer(id) => self.attach(id, path),
+                            Pick::Floppy(Some(id)) => self.swap_floppy(id, Some(path)),
+                            Pick::Floppy(None) => {
+                                if let Some(editor) = &mut self.editor {
+                                    let writable = editor.floppy.as_ref().is_some_and(|(_, writable)| *writable);
+                                    editor.floppy = Some((path, writable));
+                                }
+                            }
                             Pick::Appliance => self.preview_appliance(path),
                             Pick::Log(text) => {
                                 self.message = match std::fs::write(&path, text) {
@@ -647,11 +750,43 @@ impl ShellApp for Desktop {
                 _ => {}
             }
         }
+        if let Some((results, started, failed)) = &mut self.autostart {
+            let mut done = false;
+            loop {
+                match results.try_recv() {
+                    Ok((name, Ok(()))) => started.push(name),
+                    Ok((name, Err(error))) => failed.push(format!("{name}: {error}")),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        done = true;
+                        break;
+                    }
+                }
+                self.message = autostart_line(started, failed);
+                self.starts = self.manager.last_starts();
+                self.next_probe = None;
+            }
+            if done {
+                self.autostart = None;
+            }
+        }
+        match self.session.as_mut().and_then(|active| Some((active.id, active.floppy_request.take()?))) {
+            Some((id, true)) => self.choose_floppy(Some(id)),
+            Some((id, false)) => self.swap_floppy(id, None),
+            None => {}
+        }
         #[cfg(target_os = "macos")]
         self.poll_native_menu(ctx);
         self.poll_storage(ctx);
         self.poll_appliance_import(ctx);
         if let Some(active) = &mut self.session {
+            // The saved choice answers the close question before it is asked.
+            if ctx.input(|i| i.viewport().close_requested())
+                && active.session.persistent()
+                && self.manager.get(active.id).is_ok_and(|m| m.config.keep_running_on_close)
+            {
+                active.keep_running();
+            }
             active.update(ctx);
             match active.session.try_wait() {
                 Ok(None) => {
@@ -708,8 +843,17 @@ impl ShellApp for Desktop {
         if let Some(running) = &mut self.session
             && running.visible
         {
-            running.meter = Default::default();
+            if PERSISTENT_HOST && running.session.persistent() {
+                // Keep sampling while the console shows, so its status line can say when the guest is exposed.
+                let sample = running.meter.sample(ui.ctx(), &self.manager, running.id);
+                running.exposed = sample.and_then(|sample| sample.remote_display.clone());
+            } else {
+                running.meter = Default::default();
+            }
             let view = self.views.entry(running.id).or_default();
+            if PERSISTENT_HOST {
+                running.sync_traffic(&self.manager);
+            }
             running.show(ui, self.manager.path(), view);
             return;
         }

@@ -5,7 +5,8 @@ use crate::{
     console::qemu,
     live::{Process, add_devices},
 };
-use boxcraft_model::{Architecture, Clipboard, Definition, Forward, MachineId, Network, Share};
+use boxcraft_model::tools::{self, Tool};
+use boxcraft_model::{Architecture, Clipboard, Clock, Definition, Forward, MachineId, Network, Share};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -21,7 +22,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub struct Setup<'a> {
@@ -40,6 +41,8 @@ pub struct Boot<'a> {
     pub config: &'a Definition,
     pub dir: &'a Path,
     pub image: &'a Path,
+    /// The passphrase of a LUKS-encrypted system disk. QEMU reads it from its standard input.
+    pub key: Option<&'a str>,
     /// Data disks, attached after the system disk in the drive slots it and the optical drives leave free.
     pub data: &'a [PathBuf],
     pub forwards: &'a [Forward],
@@ -49,6 +52,8 @@ pub struct Boot<'a> {
     pub optical: Option<&'a Path>,
     /// Boot the disc once before the disk. Otherwise the disc is only inserted.
     pub installer: bool,
+    /// The image in drive A: and whether the guest may write to it. A floppy boots before the disk and the disc.
+    pub floppy: Option<(&'a Path, bool)>,
     pub setup: Option<Setup<'a>>,
 }
 
@@ -60,6 +65,9 @@ pub struct Instance {
     id: MachineId,
     pub guided: bool,
     pub optical: bool,
+    /// This QEMU process has a floppy drive, so its disk can be changed while it runs.
+    #[serde(default)]
+    pub floppy: bool,
     #[serde(default)]
     pub network: bool,
     /// The sharing this QEMU process was started with, not the saved setting.
@@ -299,6 +307,40 @@ impl Instance {
         }
         Ok(())
     }
+    /// Replace the packet delay of this session's adapter without a restart. 0 removes it.
+    pub fn network_delay(&self, ms: u16) -> Result<(), String> {
+        if !self.network || self.guided {
+            return Err("This device is not available in the current session".into());
+        }
+        let _lock = lock(&self.dir, "command.lock")?;
+        let mut stream = self.monitor("commands").map_err(text)?;
+        // Removing the filter releases what it holds. A session without one is not an error.
+        match execute(&mut stream, json!({"execute":"object-del","arguments":{"id":"delay0"}})) {
+            Err(e) if !e.to_string().contains("not found") => return Err(text(e)),
+            _ => {}
+        }
+        if ms > 0 {
+            execute(&mut stream, json!({"execute":"object-add","arguments":delay(ms)})).map_err(text)?;
+        }
+        Ok(())
+    }
+    /// Change the disk in drive A: of the running guest, or eject it with `None`. The saved setting is left alone.
+    pub fn change_floppy(&self, floppy: Option<(&Path, bool)>) -> Result<(), String> {
+        if !self.floppy {
+            return Err(
+                "This session was started without a floppy drive. Save a floppy image, then start the machine again."
+                    .into(),
+            );
+        }
+        let value = match floppy {
+            Some((path, writable)) => qemu::insert_floppy(&floppy_image(path)?, writable),
+            None => qemu::eject_floppy(),
+        };
+        let _lock = lock(&self.dir, "command.lock")?;
+        let mut stream = self.monitor("commands").map_err(text)?;
+        execute(&mut stream, value).map_err(text)?;
+        Ok(())
+    }
     pub fn activity(&self) -> Result<crate::Activity, String> {
         let _lock = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(text)?;
@@ -308,13 +350,16 @@ impl Instance {
         let memory = query("query-memory-size-summary")?;
         let blocks = query("query-block")?;
         let counters = query("query-blockstats")?;
+        let remote = query("query-vnc-servers").ok().and_then(|servers| remote::listening(&servers));
         let balloon = if self.balloon {
             let stats = json!({"execute":"qom-get","arguments":{"path":BALLOON_PATH,"property":"guest-stats"}});
             Some((query("query-balloon")?, execute(&mut stream, stats).map_err(text)?))
         } else {
             None
         };
-        sample(self.network, &status, &cpus, &memory, &blocks, &counters, balloon.as_ref())
+        let mut activity = sample(self.network, &status, &cpus, &memory, &blocks, &counters, balloon.as_ref())?;
+        activity.remote_display = remote.map(|address| address.to_string());
+        Ok(activity)
     }
     /// Ask the guest's balloon driver to leave the guest `mib` MiB. Returns what the guest holds right
     /// after the request; a guest gives memory back over seconds, and one without the driver never does.
@@ -466,6 +511,12 @@ impl Instance {
         let (_lock, mut stream) = self.agent_channel()?;
         exec(&mut stream, command, Duration::from_secs(60))
     }
+    /// Sets the guest's clock from this computer's through the guest agent. A paused guest's clock stands still,
+    /// so call this after a resume. A guest without the agent is left alone and the reason is returned.
+    pub fn sync_time(&self) -> Result<(), String> {
+        let (_lock, mut stream) = self.agent_channel()?;
+        set_time(&mut stream)
+    }
     pub fn attach(self) -> Result<LiveSession, String> {
         let guard = lock(&self.dir, "console.lock")?;
         let mut stream = self.monitor("monitor").map_err(text)?;
@@ -479,7 +530,10 @@ impl Instance {
         stream.get_ref().set_read_timeout(None).map_err(text)?;
         let writer = stream.get_ref().try_clone().map_err(text)?;
         let display = socket(&self.dir, "display").map_err(text)?;
-        let console = qemu::attach(Writer(writer), stream, move || Ok(display), guard, Some(notice), self.clipboard);
+        // Only a guest started with two monitors listens here. A socket left by an earlier start refuses.
+        let second = socket(&self.dir, SECOND_DISPLAY).ok();
+        let console =
+            qemu::attach(Writer(writer), stream, move || Ok(display), second, guard, Some(notice), self.clipboard);
         Ok(LiveSession { process: Process::Managed(self), console: Some(console), disk: None })
     }
 }
@@ -539,6 +593,21 @@ fn agent_limited(stream: &mut Monitor, name: &str, arguments: Value, limit: u64)
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::UnexpectedEof => NO_AGENT.into(),
         _ => format!("Guest agent: {}", e.to_string().chars().take(200).collect::<String>()),
     })
+}
+
+/// What a guest without the agent gets in place of a time correction.
+pub const TIME_SYNC_NEEDS_AGENT: &str =
+    "The guest clock was not set. Time sync needs qemu-guest-agent running in the guest.";
+
+fn set_time(stream: &mut Monitor) -> Result<(), String> {
+    sync(stream).map_err(|_| TIME_SYNC_NEEDS_AGENT)?;
+    // Read the host clock after the guest answered, so a slow answer does not date the value.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(text)?.as_nanos() as u64;
+    match agent(stream, "guest-set-time", json!({"time":now})) {
+        Ok(_) => Ok(()),
+        Err(error) if error == NO_AGENT => Err(TIME_SYNC_NEEDS_AGENT.into()),
+        Err(error) => Err(format!("The guest clock was not set. {error}")),
+    }
 }
 
 /// An answer to this proves a guest agent is running.
@@ -714,6 +783,28 @@ fn a_file_reaches_the_guest_agent_and_a_silent_guest_is_reported() {
     );
     let (mut host, _guest) = pair();
     assert_eq!(transfer(&mut host, b"abc", "/tmp/a").unwrap_err(), NO_AGENT);
+    // Time sync sends the host clock in nanoseconds, and a silent or refusing guest is reported, not retried.
+    let (mut host, mut guest) = pair();
+    let fake = std::thread::spawn(move || {
+        let mut times = Vec::new();
+        while let Ok(call) = read_message(&mut guest) {
+            let answer = match call["execute"].as_str().unwrap() {
+                "guest-sync" => json!({"return":call["arguments"]["id"]}),
+                _ if times.is_empty() => json!({"return":{}}),
+                _ => json!({"error":{"class":"GenericError","desc":"denied"}}),
+            };
+            times.extend(call["arguments"]["time"].as_u64());
+            writeln!(guest.get_mut(), "{answer}").unwrap();
+        }
+        times
+    });
+    let before = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+    assert_eq!(set_time(&mut host), Ok(()));
+    assert_eq!(set_time(&mut host).unwrap_err(), "The guest clock was not set. Guest agent: denied");
+    drop(host);
+    assert!(fake.join().unwrap()[0] >= before);
+    let (mut host, _guest) = pair();
+    assert_eq!(set_time(&mut host).unwrap_err(), TIME_SYNC_NEEDS_AGENT);
 }
 
 #[test]
@@ -798,7 +889,7 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
     }
     // A missing QEMU is reported by the launch itself.
     if let (true, false, Ok(out)) =
-        (cfg.sound, guided, Command::new("qemu-system-x86_64").args(["-audiodev", "help"]).output())
+        (cfg.sound, guided, tools::command(Tool::QemuX86_64).args(["-audiodev", "help"]).output())
     {
         let server = std::env::var_os("PULSE_SERVER").is_some()
             || std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("pulse/native").exists());
@@ -866,6 +957,15 @@ fn sound_preflight_names_the_missing_backend() {
     );
 }
 
+/// The resolved path of a floppy image. Only its size is read.
+fn floppy_image(path: &Path) -> Result<String, String> {
+    let file = path.canonicalize().map_err(text)?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file() && boxcraft_model::FLOPPY_BYTES.contains(&meta.len())) {
+        return Err("Choose a raw floppy image of a standard size, from 160 KB to 2.88 MB".into());
+    }
+    Ok(file.to_str().ok_or("Use UTF-8 paths")?.to_owned())
+}
+
 fn optical(cmd: &mut Command, path: &Path, index: u8) -> Result<(), String> {
     let file = path.canonicalize().map_err(text)?;
     regular(&file).map_err(text)?;
@@ -878,7 +978,9 @@ fn optical(cmd: &mut Command, path: &Path, index: u8) -> Result<(), String> {
     Ok(())
 }
 
+pub mod capture;
 pub mod log;
+pub mod remote;
 pub mod serial;
 
 pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
@@ -921,7 +1023,12 @@ pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
 /// The QEMU invocation for a plan. Building it starts nothing and writes nothing.
 fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     let cfg = plan.config;
-    let mut cmd = Command::new("qemu-system-x86_64");
+    let mut cmd = tools::command(Tool::QemuX86_64);
+    // A disk boot gets the closed remote display, ahead of BoxCraft's own display: QEMU's
+    // display-update acts on the display created first. Guided setup never has one.
+    if plan.setup.is_none() {
+        cmd.args(remote::ARGS);
+    }
     let legacy = cfg.architecture.resolved() == Architecture::X86;
     let (cpu, smp) = super::live::processor_args(cfg, crate::nested_virtualization().ok());
     cmd.current_dir(plan.dir)
@@ -945,7 +1052,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             "-display",
             "none",
             "-device",
-            super::live::display_device(cfg),
+            if two_monitors(plan) { TWO_HEADS } else { super::live::display_device(cfg) },
             "-qmp",
             "unix:monitor,server=on,wait=off",
             "-qmp",
@@ -960,15 +1067,21 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             "-device",
             "virtserialport,chardev=agent,name=org.qemu.guest_agent.0",
             "-boot",
-            if plan.optical.is_some() && plan.installer { "order=c,once=d,menu=on" } else { "order=c,menu=on" },
-        ])
-        .arg("-blockdev")
-        .arg(
-            json!({"driver":"qcow2","node-name":"system","backing":null,
-            "file":{"driver":"file","filename":plan.image.to_str().ok_or("Use UTF-8 disk paths")?,"locking":"on"}})
-            .to_string(),
-        )
-        .args(["-device", "ide-hd,bus=ide.0,unit=0,drive=system"]);
+            match (run.floppy, plan.optical.is_some() && plan.installer) {
+                // As on a real PC, a floppy in the drive boots first. The guest falls through to the disk when it is ejected.
+                (true, _) => "order=ac,menu=on",
+                (false, true) => "order=c,once=d,menu=on",
+                (false, false) => "order=c,menu=on",
+            },
+        ]);
+    let mut system = json!({"driver":"qcow2","node-name":"system","backing":null,
+            "file":{"driver":"file","filename":plan.image.to_str().ok_or("Use UTF-8 disk paths")?,"locking":"on"}});
+    if plan.key.is_some() {
+        // The arguments only name the secret. `launch` writes the passphrase to standard input.
+        cmd.args(["-object", "secret,id=disk-key,file=/dev/stdin"]);
+        system["encrypt"] = json!({"format":"luks","key-secret":"disk-key"});
+    }
+    cmd.arg("-blockdev").arg(system.to_string()).args(["-device", "ide-hd,bus=ide.0,unit=0,drive=system"]);
     // Q35 has six one-drive ports and the optical drives use ports 2 and 3. A legacy PC has two
     // two-drive channels, and the optical drives fill the second.
     let slots: &[(u8, u8)] = if legacy { &[(0, 1)] } else { &[(1, 0), (4, 0), (5, 0)] };
@@ -989,15 +1102,29 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         cmd.args(["-device", "qemu-xhci,id=pointer", "-device", "usb-tablet,bus=pointer.0"]);
     }
     if let Some((code, vars)) = plan.efi {
-        for (n, file, mode) in [(0, code, "on"), (1, vars, "off")] {
-            cmd.arg("-drive").arg(format!(
-                "if=pflash,unit={n},format=raw,readonly={mode},file={}",
-                file.to_str().ok_or("Use UTF-8 paths")?.replace(',', ",,")
-            ));
-        }
+        cmd.arg("-drive").arg(crate::pflash(0, code, "readonly=on")?);
+        // The private variables file is always raw. A guest can write it, so its format is never probed.
+        cmd.arg("-drive").arg(format!(
+            "if=pflash,unit=1,format=raw,readonly=off,file={}",
+            vars.to_str().ok_or("Use UTF-8 paths")?.replace(',', ",,")
+        ));
     }
     if let Some(path) = plan.optical {
         optical(&mut cmd, path, 2)?;
+    }
+    // QEMU's own default is base=utc, so an untouched machine keeps the arguments it always had.
+    if cfg.clock == Clock::Local {
+        cmd.args(["-rtc", "base=localtime"]);
+    }
+    if let Some((path, writable)) = plan.floppy.filter(|_| run.floppy) {
+        cmd.arg("-drive").arg(format!(
+            "if=floppy,index=0,id=floppy0,format=raw,readonly={},file={}",
+            if writable { "off" } else { "on" },
+            floppy_image(path)?.replace(',', ",,")
+        ));
+    }
+    if two_monitors(plan) {
+        cmd.args(["-vnc", "unix:display2,display=video0,head=1"]);
     }
     if !run.clipboard.is_off() {
         cmd.args(VDAGENT);
@@ -1021,6 +1148,9 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         };
         cmd.args(["-netdev", &netdev, "-device"])
             .arg(format!("e1000,id=nic0,netdev=nat0,mac={}", super::live::mac(run.id)));
+        if plan.setup.is_none() && cfg.network_delay_ms > 0 {
+            cmd.arg("-object").arg(delay(cfg.network_delay_ms).to_string());
+        }
     } else {
         cmd.args(["-nic", "none"]);
     }
@@ -1057,6 +1187,7 @@ pub fn preview(plan: &Boot<'_>) -> Result<Vec<String>, String> {
         id: plan.id,
         guided: false,
         optical: false,
+        floppy: plan.floppy.is_some(),
         network: wants_network(plan.config, None),
         clipboard: plan.config.clipboard,
         live: false,
@@ -1083,6 +1214,7 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
         id: plan.id,
         guided: plan.setup.is_some(),
         optical: plan.optical.is_some(),
+        floppy: plan.floppy.is_some() && plan.setup.is_none(),
         network: wants_network(cfg, plan.setup.as_ref()),
         clipboard: if plan.setup.is_some() { Clipboard::default() } else { cfg.clipboard },
         live: false,
@@ -1098,7 +1230,19 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
     if wants_tpm(&plan) {
         start_tpm(plan.dir)?;
     }
-    let output = cmd.stdin(Stdio::null()).output().map_err(|e| format!("Cannot start QEMU ({e})"));
+    let output = match plan.key {
+        None => cmd.stdin(Stdio::null()).output(),
+        Some(key) => {
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().and_then(|mut child| {
+                if let Some(mut pipe) = child.stdin.take() {
+                    // A QEMU that failed early has closed the pipe. Its exit status reports that.
+                    let _ = pipe.write_all(key.as_bytes());
+                }
+                child.wait_with_output()
+            })
+        }
+    }
+    .map_err(|e| format!("Cannot start QEMU ({e})"));
     if !output.as_ref().is_ok_and(|output| output.status.success()) {
         // swtpm leaves when its only client does. Without QEMU, be that client.
         drop(socket(plan.dir, TPM_SOCKET));
@@ -1106,6 +1250,9 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
     let output = output?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
+        if error.contains("Invalid password") {
+            return Err("Wrong passphrase. The machine was not started.".into());
+        }
         return Err(format!("QEMU startup failed. {}", error.trim().chars().take(550).collect::<String>()));
     }
     // Once detached, QEMU closes stderr, so only its startup messages can be kept.
@@ -1117,6 +1264,57 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
         log::record(plan.dir, known, &format!("The serial log is not being written. {error}"));
     }
     run.attach().map_err(|err| format!("Guest launched. Reconnect to the console. {err}"))
+}
+
+/// The private socket of the second monitor, beside `display` in the machine folder.
+const SECOND_DISPLAY: &str = "display2";
+const TWO_HEADS: &str = "virtio-vga,id=video0,max_outputs=2";
+
+/// A second monitor is for a disk boot on the VirtIO adapter. Guided setup and a start from the installer
+/// disc keep one: an installer mirrors its picture, and the pointer mapping assumes an extended desktop.
+fn two_monitors(plan: &Boot<'_>) -> bool {
+    plan.config.monitors == 2
+        && super::live::display_device(plan.config) == "virtio-vga"
+        && plan.setup.is_none()
+        && !(plan.installer && plan.optical.is_some())
+}
+
+#[test]
+fn a_second_monitor_gets_its_own_private_socket_on_a_disk_boot_only() {
+    let (dir, devices) = (Path::new("/nonexistent"), Passthrough::default());
+    let two = Definition { monitors: 2, ..Default::default() };
+    let boot = |config, setup| Boot {
+        id: MachineId::nil(),
+        config,
+        dir,
+        image: dir,
+        data: &[],
+        forwards: &[],
+        shares: &[],
+        efi: None,
+        devices: &devices,
+        optical: None,
+        installer: false,
+        setup,
+        key: None,
+        floppy: None,
+    };
+    let args = preview(&boot(&two, None)).unwrap();
+    let has = |a: &str, b: &str| args.windows(2).any(|pair| pair[0] == a && pair[1] == b);
+    assert!(has("-device", TWO_HEADS) && has("-vnc", "unix:display"), "{args:?}");
+    assert!(has("-vnc", "unix:display2,display=video0,head=1") && !args.iter().any(|arg| arg.contains("tcp")));
+    // An untouched machine starts with the arguments it always had.
+    let plain = Definition::default();
+    let one = preview(&boot(&plain, None)).unwrap();
+    assert!(!one.iter().any(|arg| arg.contains("display2") || arg.contains("max_outputs")), "{one:?}");
+    let disc = Some(Path::new("/nonexistent.iso"));
+    assert!(two_monitors(&Boot { optical: disc, ..boot(&two, None) }));
+    assert!(!two_monitors(&Boot { optical: disc, installer: true, ..boot(&two, None) }));
+    let setup = Setup { kernel: None, initrd: None, restarts: true, append: "", seed: None, online: false };
+    assert!(!two_monitors(&boot(&two, Some(setup))));
+    let vga = Definition { display: boxcraft_model::DisplayAdapter::Vga, ..two.clone() };
+    assert!(!two_monitors(&boot(&vga, None)));
+    assert!(checked_path(dir, SECOND_DISPLAY, true).is_ok());
 }
 
 // QEMU relays clipboard text between its display server and a spice-vdagent in the guest over
@@ -1159,7 +1357,7 @@ fn start_tpm(dir: &Path) -> Result<(), String> {
         return Err("Unexpected TPM state entry. Check the machine directory.".into());
     }
     // Relative paths: swtpm keeps this working directory, and its options split on commas.
-    let output = Command::new("swtpm")
+    let output = tools::command(Tool::Swtpm)
         .current_dir(dir)
         .args(["socket", "--tpm2", "--daemon", "--tpmstate"])
         .arg(format!("dir={TPM_STATE},mode=0600"))
@@ -1189,6 +1387,7 @@ fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
         config,
         dir,
         image: dir,
+        key: None,
         data: &[],
         forwards: &[],
         shares: &[],
@@ -1196,6 +1395,7 @@ fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
         devices: &devices,
         optical: None,
         installer: false,
+        floppy: None,
         setup,
     };
     let setup = Setup { kernel: None, initrd: None, restarts: true, append: "", seed: None, online: false };
@@ -1205,6 +1405,11 @@ fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
     assert!(!with.contains("tcp"), "{with}");
     assert!(!args(&boot(&plain, None)).contains("tpm"));
     assert!(wants_tpm(&boot(&cfg, None)) && !wants_tpm(&boot(&cfg, Some(setup))));
+    // An encrypted disk names a secret read from standard input. The passphrase is never an argument.
+    let keyed = args(&Boot { key: Some("synthetic-passphrase"), ..boot(&plain, None) });
+    assert!(keyed.contains("-object secret,id=disk-key,file=/dev/stdin"), "{keyed}");
+    assert!(keyed.contains(r#""encrypt":{"format":"luks","key-secret":"disk-key"}"#), "{keyed}");
+    assert!(!keyed.contains("synthetic") && !args(&boot(&plain, None)).contains("secret"));
     // A link in place of the state folder is refused before swtpm could follow it.
     let elsewhere = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(elsewhere.path(), dir.join(TPM_STATE)).unwrap();
@@ -1217,7 +1422,7 @@ fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
 /// Take the startup lease, check the session entries QEMU will replace and record the new identity.
 fn register(run: &Instance) -> Result<File, String> {
     let guard = lock(&run.dir, "startup.lock")?;
-    for name in ["display", "commands", "monitor", "agent", TPM_SOCKET, serial::SOCKET] {
+    for name in ["display", SECOND_DISPLAY, "commands", "monitor", "agent", TPM_SOCKET, serial::SOCKET] {
         checked_path(&run.dir, name, true).map_err(text)?;
     }
     checked_path(&run.dir, "qemu.pid", false).map_err(text)?;
@@ -1256,6 +1461,7 @@ pub(crate) fn headless(mut cmd: Command, dir: &Path, id: MachineId, emulated: bo
         id,
         guided: false,
         optical: false,
+        floppy: false,
         network: false,
         clipboard: Default::default(),
         live: true,
@@ -1304,6 +1510,13 @@ fn a_headless_session_is_named_and_reachable_only_through_private_sockets() {
         ]
     );
     assert_eq!(cmd.get_current_dir(), Some(Path::new("/x")));
+}
+
+/// QEMU's filter-buffer holds every packet of the adapter, in both directions, and releases them together
+/// each interval. It is not a fixed latency and has no rate or loss setting. `position=head` keeps it on the
+/// outer side of any filter added without a position, so a capture there sees packets when the guest does.
+fn delay(ms: u16) -> Value {
+    json!({"qom-type":"filter-buffer","id":"delay0","netdev":"nat0","queue":"all","position":"head","interval":u32::from(ms) * 1000})
 }
 
 /// Guided setup ignores the saved network: offline unless its recipe downloads packages.
@@ -1489,6 +1702,7 @@ fn sample(
         optical_media,
         read_bytes: bytes("rd_bytes")?,
         written_bytes: bytes("wr_bytes")?,
+        remote_display: None,
     })
 }
 
@@ -1567,6 +1781,7 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
             config: &config,
             dir: dir.path(),
             image: &image,
+            key: None,
             data: &[],
             forwards: &[],
             shares: &[],
@@ -1574,6 +1789,7 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
             devices: &Passthrough::default(),
             optical: Some(&iso),
             installer: true,
+            floppy: None,
             setup: Some(setup),
         };
         let cmd = command(&plan, &run).unwrap();
@@ -1615,6 +1831,7 @@ fn data_disks_fill_the_free_drive_slots_and_a_saved_disc_is_inserted_without_boo
             config: &config,
             dir: dir.path(),
             image: &image,
+            key: None,
             data,
             forwards: &[],
             shares: &[],
@@ -1622,6 +1839,7 @@ fn data_disks_fill_the_free_drive_slots_and_a_saved_disc_is_inserted_without_boo
             devices: &Passthrough::default(),
             optical: Some(&iso),
             installer,
+            floppy: None,
             setup: None,
         };
         command(&plan, &run).map(|cmd| cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>())
@@ -1640,6 +1858,8 @@ fn data_disks_fill_the_free_drive_slots_and_a_saved_disc_is_inserted_without_boo
     }
     // A saved disc is inserted but the disk boots. Only an installer start boots the disc once.
     assert!(has(&modern, "order=c,menu=on") && !has(&modern, "once=d"));
+    // An untouched clock adds nothing, which leaves QEMU's UTC base.
+    assert!(!has(&modern, "-rtc"));
     assert!(has(&args(Architecture::X86_64, &data, true).unwrap(), "order=c,once=d"));
     let legacy = args(Architecture::X86, &data[..1], false).unwrap();
     assert!(has(&legacy, "ide-hd,bus=ide.0,unit=1,drive=data0"));
@@ -1651,7 +1871,14 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     let devices = Passthrough::default();
     let forwards = [Forward { protocol: boxcraft_model::Transport::Tcp, host_port: 2222, guest_port: 22 }];
     let argv = |network: Network, setup: Option<bool>| {
-        let cfg = Definition { network, serial: boxcraft_model::Serial::Log, sound: true, ..Default::default() };
+        let cfg = Definition {
+            network,
+            serial: boxcraft_model::Serial::Log,
+            sound: true,
+            network_delay_ms: 50,
+            clock: Clock::Local,
+            ..Default::default()
+        };
         let path = Path::new("/nonexistent");
         let setup = setup.map(|online| Setup {
             kernel: Some(path),
@@ -1668,6 +1895,7 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
             id: MachineId::nil(),
             guided: true,
             optical: false,
+            floppy: false,
             network,
             clipboard: Default::default(),
             live: false,
@@ -1679,6 +1907,7 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
             config: &cfg,
             dir: path,
             image: path,
+            key: None,
             data: &[],
             forwards: &forwards,
             shares: &[],
@@ -1686,6 +1915,7 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
             devices: &devices,
             optical: None,
             installer: false,
+            floppy: None,
             setup,
         };
         let cmd = command(&plan, &run).unwrap();
@@ -1698,6 +1928,8 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     let disk = argv(Network::Nat, None);
     assert!(has(&disk, "-chardev", "file,id=serial0,path=serial.fifo") && has(&disk, "-serial", "chardev:serial0"));
     assert!(!argv(Network::Nat, Some(true)).iter().any(|arg| arg.contains("serial0")));
+    // A host-local clock is asked for by name.
+    assert!(has(&disk, "-rtc", "base=localtime"));
     // A disk boot with sound plays through an output-only codec and opens no capture stream. An install has no card.
     assert!(has(&disk, "-audiodev", "pa,id=sound,in.voices=0") && has(&disk, "-device", "hda-output,audiodev=sound"));
     assert!(!disk.iter().any(|arg| arg.contains("hda-duplex") || arg.contains("hda-micro")));
@@ -1705,6 +1937,19 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     // Only a session started with a balloon has the device.
     assert!(has(&disk, BALLOON[0], BALLOON[1]));
     assert!(!argv(Network::Nat, Some(true)).iter().any(|arg| arg.contains("balloon")));
+    // The saved delay is one filter-buffer on the adapter, in microseconds, and never part of an install.
+    let filter = r#"{"id":"delay0","interval":50000,"netdev":"nat0","position":"head","qom-type":"filter-buffer","queue":"all"}"#;
+    assert!(has(&disk, "-object", filter));
+    assert!(!argv(Network::Nat, Some(true)).iter().any(|arg| arg.contains("filter-buffer")));
+    // A disk boot has the closed, password-only remote display, created before BoxCraft's own display,
+    // and nothing in the arguments names an address or a password. Guided setup has no such display.
+    let vnc: Vec<_> = disk.iter().filter(|arg| arg.contains("unix:display") || arg.contains("id=remote")).collect();
+    assert_eq!(vnc, ["none,id=remote,password=on", "unix:display"]);
+    assert_eq!(disk.iter().filter(|arg| *arg == "-vnc").count(), 2);
+    for setup in [false, true] {
+        let install = argv(Network::Nat, Some(setup));
+        assert!(has(&install, "-vnc", "unix:display") && install.iter().filter(|arg| *arg == "-vnc").count() == 1);
+    }
     let offline = argv(Network::Nat, Some(false));
     assert!(has(&offline, "-nic", "none") && !offline.iter().any(|arg| arg == "-netdev"));
     let online = argv(Network::Nat, Some(true));
@@ -1714,9 +1959,70 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
         (Network::HostOnly, "user,id=nat0,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22".to_owned()),
         (Network::Internal, internal(Path::new("/"))),
     ] {
-        assert!(has(&argv(mode, None), "-netdev", &disk));
+        assert!(has(&argv(mode, None), "-netdev", &disk) && has(&argv(mode, None), "-object", filter));
         assert!(
             has(&argv(mode, Some(false)), "-nic", "none") && has(&argv(mode, Some(true)), "-netdev", "user,id=nat0")
         );
     }
+}
+
+#[test]
+fn a_floppy_is_drive_a_boots_first_and_is_write_protected_unless_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let sized = |name: &str, bytes: u64| {
+        let path = dir.path().join(name);
+        fs::File::create(&path).unwrap().set_len(bytes).unwrap();
+        path
+    };
+    let (image, iso, disk, odd) =
+        (sized("disk.qcow2", 0), sized("setup.iso", 0), sized("boot,1.img", 1_474_560), sized("odd.img", 1_000_000));
+    let config = Definition::default();
+    let args = |floppy: Option<(&Path, bool)>, optical: Option<&Path>, guided: bool| {
+        let run: Instance = serde_json::from_value(
+            json!({"id":MachineId::nil(),"token":MachineId::nil(),"guided":guided,"optical":optical.is_some(),"floppy":floppy.is_some() && !guided}),
+        )
+        .unwrap();
+        let plan = Boot {
+            id: run.id,
+            config: &config,
+            dir: dir.path(),
+            image: &image,
+            data: &[],
+            forwards: &[],
+            shares: &[],
+            efi: None,
+            devices: &Passthrough::default(),
+            optical,
+            installer: optical.is_some(),
+            floppy,
+            setup: None,
+            key: None,
+        };
+        command(&plan, &run).map(|cmd| cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>())
+    };
+    let has = |args: &[String], part: &str| args.iter().any(|arg| arg.contains(part));
+    // No floppy: the arguments are those of a machine saved before the setting existed.
+    let none = args(None, Some(&iso), false).unwrap();
+    assert!(!has(&none, "floppy") && has(&none, "order=c,once=d,menu=on"));
+    let protected = args(Some((&disk, false)), Some(&iso), false).unwrap();
+    assert!(
+        has(&protected, "if=floppy,index=0,id=floppy0,format=raw,readonly=on,file=") && has(&protected, "boot,,1.img")
+    );
+    assert!(
+        has(&protected, "order=ac,menu=on") && !has(&protected, "once=d"),
+        "the floppy boots before the installer disc"
+    );
+    assert!(has(&args(Some((&disk, true)), None, false).unwrap(), "id=floppy0,format=raw,readonly=off"));
+    // A session recorded without a drive, such as guided setup, gets none.
+    assert!(!has(&args(Some((&disk, false)), None, true).unwrap(), "floppy"));
+    for bad in [odd.as_path(), dir.path(), &dir.path().join("missing.img")] {
+        assert!(args(Some((bad, false)), None, false).is_err(), "{}", bad.display());
+    }
+    assert_eq!(qemu::eject_floppy()["arguments"], json!({"device":"floppy0","force":true}));
+    let insert = qemu::insert_floppy("/a.img", false);
+    assert_eq!(
+        (insert["execute"].as_str(), insert["arguments"]["read-only-mode"].as_str()),
+        (Some("blockdev-change-medium"), Some("read-only"))
+    );
+    assert_eq!(qemu::insert_floppy("/a.img", true)["arguments"]["read-only-mode"], "read-write");
 }

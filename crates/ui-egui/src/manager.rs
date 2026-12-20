@@ -20,8 +20,10 @@ enum Command {
     Install,
     Snapshots,
     Clone,
+    Encryption,
     Forwarding,
     Shares,
+    RemoteDisplay,
     RawConfig,
     Connect,
     Detach,
@@ -35,6 +37,7 @@ enum Command {
     PowerOff,
     Reveal,
     Log,
+    Captures,
     Support,
 }
 
@@ -44,8 +47,8 @@ impl Command {
         use Command::*;
         match self {
             Start | StartDisk | Install | Connect | Console | Pause | Shutdown | Reset | PowerOff => 1,
-            Settings | Media | Eject | Forwarding | Shares | RawConfig => 2,
-            Snapshots | Clone | Reveal | Log => 3,
+            Settings | Media | Eject | Forwarding | Shares | RemoteDisplay | RawConfig => 2,
+            Snapshots | Clone | Encryption | Reveal | Log | Captures => 3,
             Remove => 4,
             _ => 0,
         }
@@ -104,7 +107,7 @@ impl ToolbarState {
         }
     }
 
-    fn machine_items(self) -> [(&'static str, &'static str, Command, bool); 21] {
+    fn machine_items(self) -> Vec<(&'static str, &'static str, Command, bool)> {
         use Command::*;
         let Self { available, idle, disk, media, console, start, manage, snapshots, connect, paused, .. } = self;
         [
@@ -134,14 +137,21 @@ impl ToolbarState {
             ("boxcraft.media", "Choose ISO…", Media, idle),
             ("boxcraft.eject", "Clear ISO", Eject, idle && media),
             ("boxcraft.forwarding", "Port forwarding…", Forwarding, idle && PERSISTENT_HOST),
-            ("boxcraft.shares", "Shared folders…", Shares, idle && PERSISTENT_HOST),
+            ("boxcraft.shares", "Shared folders…", Shares, idle && SHARES_HOST),
+            // Works on a running guest too. Other hosts have no remote display, so they do not list it.
+            ("boxcraft.remote-display", "Remote display…", RemoteDisplay, available && disk && PERSISTENT_HOST),
             ("boxcraft.raw-config", "Edit configuration…", RawConfig, idle),
             ("boxcraft.snapshots", "Snapshots…", Snapshots, (manage || connect) && snapshots),
             ("boxcraft.clone", "Clone…", Clone, manage && disk && DISK_COPY_HOST),
+            ("boxcraft.encryption", "Disk encryption…", Encryption, manage && PERSISTENT_HOST),
             ("boxcraft.reveal", "Show disk folder", Reveal, available && disk),
+            ("boxcraft.captures", "Traffic captures…", Captures, available && disk && PERSISTENT_HOST),
             ("boxcraft.log", "Troubleshooting log…", Log, available && disk && PERSISTENT_HOST),
             ("boxcraft.remove", "Remove…", Remove, idle),
         ]
+        .into_iter()
+        .filter(|item| PERSISTENT_HOST || !matches!(item.2, RemoteDisplay | Captures))
+        .collect()
     }
 
     fn context_items(self) -> impl Iterator<Item = (&'static str, Command)> {
@@ -190,6 +200,8 @@ impl Desktop {
                     editor.fixed_disk = m.disk.is_some();
                     editor.disk_usage = self.manager.disk_usage(id).ok();
                     editor.iso = self.media.get(&id).cloned();
+                    editor.floppy =
+                        self.manager.floppy(id).ok().flatten().map(|floppy| (floppy.image, floppy.writable));
                     editor.data_disks = m.data_disks.clone();
                     editor.data_disk_limit = m.data_disk_limit();
                     self.editor = Some(editor);
@@ -204,6 +216,11 @@ impl Desktop {
             Command::Log => {
                 if let Some(id) = selected {
                     self.page = Some(drives::Page::Log(self.manager.launch_log(id)));
+                }
+            }
+            Command::Captures => {
+                if let Some(id) = selected {
+                    self.page = Some(drives::Page::Captures(self.manager.captures(id), None));
                 }
             }
             Command::Pause | Command::Shutdown => {
@@ -231,6 +248,15 @@ impl Desktop {
                     self.page = Some(drives::Page::Shares(shares::Folders::new(&m.shares)));
                 }
             }
+            Command::RemoteDisplay => {
+                if let Some(id) = selected
+                    && let Ok(m) = self.manager.get(id)
+                {
+                    let listening = self.manager.remote_display(id).ok().flatten();
+                    let page = crate::remote_display::Page::new(m, self.manager.is_running(id), listening);
+                    self.page = Some(drives::Page::RemoteDisplay(page));
+                }
+            }
             Command::RawConfig => {
                 if let Some(id) = selected {
                     match crate::raw::Raw::new(&self.manager, id) {
@@ -245,6 +271,16 @@ impl Desktop {
                 {
                     let prefix: String = m.config.name.chars().take(75).collect();
                     self.page = Some(drives::Page::Clone(format!("{prefix} copy")));
+                }
+            }
+            Command::Encryption => {
+                if let Some(id) = selected {
+                    match self.manager.disk_encrypted(id) {
+                        Ok(encrypted) => {
+                            self.page = Some(drives::Page::Encryption(crate::encryption::Form::new(encrypted)))
+                        }
+                        Err(error) => self.message = error,
+                    }
                 }
             }
             Command::Detach => {
@@ -609,6 +645,8 @@ impl Desktop {
             .unwrap_or_default();
         let paused = background && self.meter.paused();
         let running = self.session.as_ref().filter(|s| s.id == id);
+        // A Hyper-V guest reports through its console instead of an agent socket.
+        let agent = agent.or_else(|| running.and_then(|s| s.guest.clone()).map(Ok));
         ui.horizontal_wrapped(|ui| {
             heading(ui, &cfg.name);
             Badge::new(self.status(id)).show(ui);
@@ -776,6 +814,16 @@ impl Desktop {
             let noun = if m.forwards.len() == 1 { "rule" } else { "rules" };
             format!("{}   ·   {} {noun}", cfg.network.label(), m.forwards.len())
         };
+        // What QEMU reports wins over the saved setting, and a running guest is never called closed before it answers.
+        let listening = sample.as_ref().map(|sample| sample.remote_display.as_deref());
+        let saved = cfg.remote_display.map(|s| std::net::SocketAddr::new(s.address(), s.port));
+        let remote = match (listening, saved, background || running.is_some()) {
+            (Some(Some(address)), ..) => Some(format!("Listening on {address}   ·   Weak password, not encrypted")),
+            (Some(None), Some(saved), _) => Some(format!("Not listening   ·   Set to {saved}")),
+            (None, Some(saved), true) => Some(format!("Checking…   ·   Set to {saved}")),
+            (None, Some(saved), false) => Some(format!("Off until started   ·   {saved}")),
+            _ => None,
+        };
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(column);
@@ -803,6 +851,9 @@ impl Desktop {
                 if super::PERSISTENT_HOST {
                     system.insert(2, ("CPU", &cpu));
                     system.push(("Display", cfg.display.resolved(cfg.architecture).label()));
+                    if cfg.monitors == 2 {
+                        system.push(("Monitors", "2"));
+                    }
                     if cfg.tpm {
                         system.push(("TPM", "2.0"));
                     }
@@ -849,8 +900,11 @@ impl Desktop {
                         &[("Planned mode", &network), ("Live session", "Offline   ·   Rules inactive")],
                     );
                 }
-                // These packages only apply to the QEMU path.
-                if PERSISTENT_HOST {
+                if let Some(remote) = &remote {
+                    group(ui, "Remote display", "monitor", &[("VNC", remote)]);
+                }
+                // The engine names QEMU's packages or Hyper-V's daemons for this host. Apple guests have neither.
+                if PERSISTENT_HOST || HYPERV_MANAGED_HOST {
                     guest_tools::show(ui, &cfg.guest, agent.as_ref());
                 }
             });
@@ -1012,7 +1066,7 @@ impl Desktop {
             if PERSISTENT_HOST && action(ui, "Port forwarding…", "network", Variant::SECONDARY) {
                 self.execute(Command::Forwarding);
             }
-            if PERSISTENT_HOST && action(ui, "Shared folders…", "folder", Variant::SECONDARY) {
+            if SHARES_HOST && action(ui, "Shared folders…", "folder", Variant::SECONDARY) {
                 self.execute(Command::Shares);
             }
             if cfg!(all(target_os = "linux", target_arch = "x86_64"))
@@ -1071,11 +1125,7 @@ impl Desktop {
     }
 
     pub(super) fn poll_native_menu(&mut self, ctx: &Context) {
-        use Command::*;
-
-        let in_console = self.session.as_ref().is_some_and(|r| r.visible);
-        let blocked =
-            self.remote.is_open() || self.busy() || self.dialogs.is_open() || self.dialogs.queued() != 0 || in_console;
+        let blocked = self.native_menu_blocked();
         let state = self.toolbar_state(!blocked);
         let Some(menu) = &mut self.native_menu else { return };
         menu.set_gate(craft_menu::Gate::default().modal(blocked));
@@ -1085,21 +1135,44 @@ impl Desktop {
 
         // At most one app command per pass: opening a dialog or setup must not allow a
         // second queued click to run against the previous state.
-        if let Some(command) = clicks.into_iter().find_map(|command| match command.id.as_str() {
-            "boxcraft.new" if !blocked => Some(New),
-            "boxcraft.download" if !blocked => Some(Download),
-            "boxcraft.home" if !blocked => Some(Home),
-            "boxcraft.inspect" if !blocked => Some(Inspect),
-            "boxcraft.reload" if !blocked => Some(Reload),
-            "boxcraft.about" | "boxcraft.help" if !blocked => Some(About),
-            "boxcraft.support" if !blocked => Some(Support),
-            id => state
-                .machine_items()
-                .into_iter()
-                .find_map(|(action, _, command, enabled)| (action == id && enabled).then_some(command)),
-        }) {
+        if let Some(command) = clicks.into_iter().find_map(|command| native_command(&command.id, blocked, state)) {
             self.execute(command);
         }
+    }
+
+    fn native_menu_blocked(&self) -> bool {
+        let in_console = self.session.as_ref().is_some_and(|r| r.visible);
+        self.remote.is_open() || self.busy() || self.dialogs.is_open() || self.dialogs.queued() != 0 || in_console
+    }
+
+    /// For the offscreen walk, which cannot click the system menu bar: run what this native menu
+    /// item runs. False while the item is unavailable.
+    #[cfg(test)]
+    pub(super) fn choose_native_menu_item(&mut self, id: &str) -> bool {
+        let blocked = self.native_menu_blocked();
+        let command = native_command(id, blocked, self.toolbar_state(!blocked));
+        if let Some(command) = command {
+            self.execute(command);
+        }
+        command.is_some()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn native_command(id: &str, blocked: bool, state: ToolbarState) -> Option<Command> {
+    use Command::*;
+    match id {
+        "boxcraft.new" if !blocked => Some(New),
+        "boxcraft.download" if !blocked => Some(Download),
+        "boxcraft.home" if !blocked => Some(Home),
+        "boxcraft.inspect" if !blocked => Some(Inspect),
+        "boxcraft.reload" if !blocked => Some(Reload),
+        "boxcraft.about" | "boxcraft.help" if !blocked => Some(About),
+        "boxcraft.support" if !blocked => Some(Support),
+        id => state
+            .machine_items()
+            .into_iter()
+            .find_map(|(action, _, command, enabled)| (action == id && enabled).then_some(command)),
     }
 }
 
@@ -1248,4 +1321,5 @@ fn row_context_lists_only_the_available_machine_actions() {
     assert!(groups.is_sorted(), "{groups:?}");
     let stored = commands(ToolbarState { available: true, disk: true, connect: true, ..Default::default() });
     assert!(stored.contains(&Command::Reveal), "a running guest can still show where its disk lives");
+    assert_eq!(stored.contains(&Command::Captures), PERSISTENT_HOST, "only QEMU on Linux records traffic");
 }

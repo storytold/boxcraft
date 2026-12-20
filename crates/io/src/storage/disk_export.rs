@@ -5,7 +5,6 @@ use std::fs::{self, File, Permissions};
 use std::io::{self, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MAX_EXPORT_GIB: u32 = 128;
@@ -74,7 +73,7 @@ pub(super) fn export(lease: &DiskLease, destination: &Path) -> Result<DiskExport
     // Keep the exact final basename in the staged container's descriptor.
     let image = stage.path().join(file_name);
     let driver = format.driver();
-    let mut convert = Command::new("qemu-img");
+    let mut convert = boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg);
     convert.args(["convert", "-f", "qcow2", "-O", driver]);
     if let Some(options) = format.options() {
         convert.args(["-o", options]);
@@ -91,7 +90,10 @@ pub(super) fn export(lease: &DiskLease, destination: &Path) -> Result<DiskExport
         return Err(Error::Disk("Invalid export format, capacity, or external extent".into()));
     }
     platform::run(
-        Command::new("qemu-img").args(["compare", "-q", "-f", "qcow2", "-F", driver]).arg(&lease.image).arg(&image),
+        boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg)
+            .args(["compare", "-q", "-f", "qcow2", "-F", driver])
+            .arg(&lease.image)
+            .arg(&image),
     )?;
     platform::recheck(lease)?;
     file.set_permissions(Permissions::from_mode(0o600))?;
@@ -159,7 +161,7 @@ pub(super) fn export_appliance(
     };
     let image = output.join(appliance::DISK_NAME);
     platform::run(
-        Command::new("qemu-img")
+        boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg)
             .args(["convert", "-c", "-f", "qcow2", "-O", "vmdk", "-o", "subformat=streamOptimized"])
             .arg(&lease.image)
             .arg(&image),
@@ -180,7 +182,10 @@ pub(super) fn export_appliance(
     }
     drop(disk);
     platform::run(
-        Command::new("qemu-img").args(["compare", "-q", "-f", "qcow2", "-F", "vmdk"]).arg(&lease.image).arg(&image),
+        boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg)
+            .args(["compare", "-q", "-f", "qcow2", "-F", "vmdk"])
+            .arg(&lease.image)
+            .arg(&image),
     )?;
     let ovf = appliance::descriptor(config, lease.disk.architecture, virtual_bytes, length)?;
     if mode == ApplianceExport::LooseOvf {

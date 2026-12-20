@@ -67,7 +67,7 @@ mod linux {
                 let _ = std::fs::remove_dir_all(dir);
             }
         }
-        fn instance(&self, id: MachineId) -> Result<Instance, String> {
+        pub(crate) fn instance(&self, id: MachineId) -> Result<Instance, String> {
             if let Some(live) = self.live_instance(id) {
                 return Ok(live);
             }
@@ -117,6 +117,42 @@ mod linux {
             }
             Ok(managed::serial::socket(&self.disk_dir(id)?))
         }
+        /// The machine folder of a disk guest and its session, which may have ended.
+        fn capture_home(&self, id: MachineId) -> Result<(std::path::PathBuf, Option<Instance>), String> {
+            if self.get(id).map_err(|err| err.to_string())?.disk.is_none() {
+                return Err("No disk attached".into());
+            }
+            let dir = self.disk_dir(id)?;
+            let run = Instance::load(&dir, id).ok().filter(Instance::running);
+            Ok((dir, run))
+        }
+        /// Where this machine's captures are kept. The folder exists once a capture has started.
+        pub fn captures_dir(&self, id: MachineId) -> Result<std::path::PathBuf, String> {
+            Ok(self.capture_home(id)?.0.join(managed::capture::DIR))
+        }
+        /// Recorded network traffic of this machine, oldest first. The files can hold passwords,
+        /// cookies and personal data the guest sent or received without encryption.
+        pub fn captures(&self, id: MachineId) -> Result<Vec<crate::TrafficCapture>, String> {
+            let (dir, run) = self.capture_home(id)?;
+            managed::capture::list(&dir, run.is_some())
+        }
+        /// Start or stop recording a running disk guest's network traffic into a new pcap file in
+        /// its private folder. A capture ends by itself at `CAPTURE_LIMIT` or when the guest stops.
+        pub fn capture_traffic(&self, id: MachineId, start: bool) -> Result<Vec<crate::TrafficCapture>, String> {
+            let (dir, run) = self.capture_home(id)?;
+            let run = run.ok_or("Start this machine from disk before capturing its traffic")?;
+            if start {
+                storage::free_space(&dir, crate::CAPTURE_LIMIT + (1 << 30)).map_err(|e| e.to_string())?;
+                run.capture_start()?;
+            } else {
+                run.capture_stop()?;
+            }
+            self.captures(id)
+        }
+        pub fn delete_capture(&self, id: MachineId, name: &str) -> Result<(), String> {
+            let (dir, run) = self.capture_home(id)?;
+            managed::capture::delete(&dir, name, run.is_some())
+        }
         pub fn is_running(&self, id: MachineId) -> bool {
             self.instance(id).is_ok_and(|r| r.running())
         }
@@ -140,6 +176,25 @@ mod linux {
         }
         pub fn control(&self, id: MachineId, action: Control) -> Result<(), String> {
             self.instance(id)?.control(action)
+        }
+        /// Change the packet delay of a running disk guest for this session. 0 removes it.
+        /// The saved setting is untouched and applies again at the next start.
+        pub fn network_delay(&self, id: MachineId, ms: u16) -> Result<(), String> {
+            if ms > crate::Definition::MAX_NETWORK_DELAY_MS {
+                return Err(boxcraft_model::Invalid::NetworkDelay.to_string());
+            }
+            self.instance(id)?.network_delay(ms)
+        }
+        /// Whether the running guest has a floppy drive whose disk can be changed.
+        pub fn has_floppy_drive(&self, id: MachineId) -> bool {
+            self.instance(id).is_ok_and(|run| run.floppy && run.running())
+        }
+        /// Put the saved change into the drive of a guest that is running with one. False when nothing runs with a drive.
+        pub(crate) fn swap_floppy(&self, id: MachineId, floppy: Option<(&Path, bool)>) -> Result<bool, String> {
+            match self.instance(id) {
+                Ok(run) if run.floppy && run.running() => run.change_floppy(floppy).map(|()| true),
+                _ => Ok(false),
+            }
         }
         pub(crate) fn live_snapshots(&self, id: MachineId) -> Result<Vec<(String, bool)>, String> {
             let run = self.instance(id)?;
@@ -199,6 +254,11 @@ mod linux {
         pub fn guest_exec(&self, id: MachineId, command: &[String]) -> Result<crate::GuestExec, String> {
             self.instance(id)?.guest_exec(command)
         }
+        /// Sets a running guest's clock from this computer's through qemu-guest-agent. BoxCraft cannot see the
+        /// host sleep, so call it after a resume from pause or after the host wakes.
+        pub fn sync_time(&self, id: MachineId) -> Result<(), String> {
+            self.instance(id)?.sync_time()
+        }
         pub fn install_finished(&self, id: MachineId) -> bool {
             self.instance(id).is_ok_and(|r| r.guided && !r.running() && r.installed())
         }
@@ -219,7 +279,18 @@ mod linux {
             )
         }
         pub fn start(&self, id: MachineId, iso: Option<&Path>, devices: &Passthrough) -> Result<LiveSession, String> {
-            self.launch(id, iso, devices, None)
+            self.launch(id, iso, devices, None, None)
+        }
+        /// Start an encrypted disk. The passphrase reaches QEMU on its standard input only, and
+        /// a wrong one starts nothing.
+        pub fn start_encrypted(
+            &self,
+            id: MachineId,
+            iso: Option<&Path>,
+            devices: &Passthrough,
+            passphrase: &str,
+        ) -> Result<LiveSession, String> {
+            self.launch(id, iso, devices, None, Some(passphrase))
         }
         fn launch(
             &self,
@@ -227,6 +298,7 @@ mod linux {
             optical: Option<&Path>,
             devices: &Passthrough,
             setup: Option<Setup<'_>>,
+            passphrase: Option<&str>,
         ) -> Result<LiveSession, String> {
             if self.is_running(id) {
                 return Err("This machine is running. Reconnect to it instead.".into());
@@ -235,11 +307,28 @@ mod linux {
                 self.auto_snapshot(id);
             }
             let lease = self.lease(id)?;
+            if lease.encrypted != passphrase.is_some() {
+                return Err(if lease.encrypted {
+                    "This disk is encrypted. Enter its passphrase to start the machine."
+                } else {
+                    "This disk is not encrypted. Start it without a passphrase."
+                }
+                .into());
+            }
             let machine = self.get(id).map_err(|e| e.to_string())?;
             let config = &machine.config;
             // An installer boots its disc once. Otherwise the saved disc is inserted and the disk boots.
             let installer = optical.is_some();
             let saved = if installer { None } else { self.optical(id)? };
+            let floppy = if setup.is_some() { None } else { self.floppy(id)? };
+            if let Some(floppy) =
+                floppy.as_ref().filter(|floppy| boxcraft_io::media::check_floppy(&floppy.image).is_err())
+            {
+                return Err(format!(
+                    "The saved floppy image {} is missing or is not a raw floppy image of a standard size. Choose another or remove it in Settings, Storage.",
+                    floppy.image.display()
+                ));
+            }
             if let Some(disc) = saved.as_ref().filter(|disc| boxcraft_io::media::check_iso(disc).is_err()) {
                 return Err(format!(
                     "The saved disc {} is missing or is not a regular .iso file. Choose another disc or remove it in Settings, Storage.",
@@ -251,6 +340,7 @@ mod linux {
                 config,
                 dir: &lease.dir,
                 image: &lease.image,
+                key: passphrase,
                 data: &lease.data,
                 forwards: &machine.forwards,
                 shares: &machine.shares,
@@ -258,6 +348,7 @@ mod linux {
                 devices,
                 optical: optical.or(saved.as_deref()),
                 installer,
+                floppy: floppy.as_ref().map(|floppy| (floppy.image.as_path(), floppy.writable)),
                 setup,
             });
             // QEMU has opened all files and acquired its own exclusive image locks.
@@ -310,7 +401,7 @@ mod linux {
                 seed: prepared.seed.as_deref(),
                 online: recipe.online.is_some(),
             };
-            self.launch(id, Some(&prepared.iso), &Passthrough::default(), Some(setup))
+            self.launch(id, Some(&prepared.iso), &Passthrough::default(), Some(setup), None)
         }
         /// Unverified against real Windows media, so neither the desktop nor the CLI calls this.
         /// Boots the installer disc on BIOS with an answer disc and lets Setup restart the guest.
@@ -347,7 +438,7 @@ mod linux {
                 seed: Some(&prepared.seed),
                 online: false,
             };
-            self.launch(id, Some(iso), &Passthrough::default(), Some(setup))
+            self.launch(id, Some(iso), &Passthrough::default(), Some(setup), None)
         }
     }
 }
@@ -355,8 +446,9 @@ mod linux {
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 mod unsupported {
     use super::{Control, LiveSession, MachineId, Manager, Passthrough, Path};
+    const NO_CAPTURE: &str = "Capturing guest traffic requires a Linux x86-64 host.";
     fn unavailable<T>() -> Result<T, String> {
-        Err("Disk boot requires a Linux x86-64 host.".into())
+        Err("BoxCraft offers this on Linux x86-64 hosts only. On Windows and macOS, use the console of a running guest in the desktop.".into())
     }
     impl Manager {
         pub fn activity(&self, _: MachineId) -> Result<crate::Activity, String> {
@@ -373,6 +465,18 @@ mod unsupported {
         }
         pub fn serial_log(&self, _: MachineId) -> Result<String, String> {
             Err("A guest serial port requires a Linux x86-64 host.".into())
+        }
+        pub fn captures_dir(&self, _: MachineId) -> Result<std::path::PathBuf, String> {
+            Err(NO_CAPTURE.into())
+        }
+        pub fn captures(&self, _: MachineId) -> Result<Vec<crate::TrafficCapture>, String> {
+            Err(NO_CAPTURE.into())
+        }
+        pub fn capture_traffic(&self, _: MachineId, _: bool) -> Result<Vec<crate::TrafficCapture>, String> {
+            Err(NO_CAPTURE.into())
+        }
+        pub fn delete_capture(&self, _: MachineId, _: &str) -> Result<(), String> {
+            Err(NO_CAPTURE.into())
         }
         pub fn serial_socket(&self, _: MachineId) -> Result<std::path::PathBuf, String> {
             Err("A guest serial port requires a Linux x86-64 host.".into())
@@ -411,6 +515,15 @@ mod unsupported {
         pub fn control(&self, _: MachineId, _: Control) -> Result<(), String> {
             unavailable()
         }
+        pub fn network_delay(&self, _: MachineId, _: u16) -> Result<(), String> {
+            unavailable()
+        }
+        pub fn has_floppy_drive(&self, _: MachineId) -> bool {
+            false
+        }
+        pub(crate) fn swap_floppy(&self, _: MachineId, _: Option<(&Path, bool)>) -> Result<bool, String> {
+            Ok(false)
+        }
         pub fn send_file(&self, _: MachineId, _: &Path, _: &str) -> Result<u64, String> {
             Err("Sending a file to a guest requires a Linux x86-64 host.".into())
         }
@@ -422,6 +535,9 @@ mod unsupported {
         }
         pub fn guest_exec(&self, _: MachineId, _: &[String]) -> Result<crate::GuestExec, String> {
             Err("Guest agent operations require a Linux x86-64 host.".into())
+        }
+        pub fn sync_time(&self, _: MachineId) -> Result<(), String> {
+            Err("Setting a guest's clock requires a Linux x86-64 host.".into())
         }
         pub fn reconnect(&self, _: MachineId) -> Result<LiveSession, String> {
             unavailable()
@@ -441,6 +557,15 @@ mod unsupported {
             }
         }
         pub fn end_live(&self, _: MachineId) {}
+        pub fn start_encrypted(
+            &self,
+            _: MachineId,
+            _: Option<&Path>,
+            _: &Passthrough,
+            _: &str,
+        ) -> Result<LiveSession, String> {
+            Err("Disk encryption requires a Linux x86-64 host".into())
+        }
         #[cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))]
         pub fn start(&self, _: MachineId, _: Option<&Path>, _: &Passthrough) -> Result<LiveSession, String> {
             unavailable()
@@ -494,7 +619,8 @@ mod unsupported {
             if machine.config.tpm {
                 boxcraft_host::tpm_available()?;
             }
-            boxcraft_host::boot_apple_disk(&machine.config, iso, &efi, lock, embedded).inspect(|_| self.note_start(id))
+            boxcraft_host::boot_apple_disk(&machine.config, &machine.shares, iso, &efi, lock, embedded)
+                .inspect(|_| self.note_start(id))
         }
         pub fn install(
             &mut self,
@@ -517,7 +643,53 @@ mod unsupported {
     }
 }
 
+/// Pause between two automatic starts, so the guests do not all boot at once.
+pub const AUTOSTART_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[test]
+fn only_marked_machines_are_pending_and_the_flag_changes_without_a_disk_lease() {
+    use crate::Definition;
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+    let mut add = |name: &str, autostart| {
+        manager.create(Definition { name: name.into(), autostart, ..Default::default() }).unwrap()
+    };
+    let (_plain, marked, later) = (add("Plain", false), add("Marked", true), add("Later", false));
+    assert_eq!(manager.autostart_pending(), [marked]);
+    let config =
+        Definition { autostart: true, keep_running_on_close: true, ..manager.get(later).unwrap().config.clone() };
+    manager.update(later, config).unwrap();
+    assert_eq!(manager.autostart_pending(), [marked, later]);
+}
+
 impl Manager {
+    /// Powered-off machines marked autostart, in saved order.
+    pub fn autostart_pending(&self) -> Vec<MachineId> {
+        self.machines().iter().filter(|m| m.config.autostart && !self.is_running(m.id)).map(|m| m.id).collect()
+    }
+
+    /// Start each of them from disk in the background, one after another with `pause` in between. Every result
+    /// is reported and a failure does not stop the rest. Only a Linux QEMU guest outlives its caller, so other
+    /// hosts start nothing. Nothing calls this before the user runs a client: there is no system service.
+    pub fn autostart(
+        &self,
+        pause: std::time::Duration,
+        report: &mut dyn FnMut(&crate::Machine, Result<(), String>),
+    ) -> Result<(), String> {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err("Autostart is available for disk guests on a Linux x86-64 host.".into());
+        }
+        for (n, id) in self.autostart_pending().into_iter().enumerate() {
+            if n > 0 {
+                std::thread::sleep(pause);
+            }
+            if let Ok(machine) = self.get(id) {
+                report(machine, self.start_foreground(id, None, &Passthrough::default()).map(drop));
+            }
+        }
+        Ok(())
+    }
+
     /// Start a disk guest for a caller that waits for it. Only Hyper-V differs: its guest is
     /// shown in VMConnect and is powered off and removed when the session ends.
     pub fn start_foreground(

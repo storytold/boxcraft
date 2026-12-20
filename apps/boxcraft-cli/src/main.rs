@@ -20,6 +20,14 @@ enum DeviceAction {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum Traffic {
+    Start,
+    Stop,
+    List,
+    Delete,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum Snapshot {
     List,
     Create,
@@ -137,6 +145,24 @@ enum Command {
         id: MachineId,
         #[arg(long)]
         recover: bool,
+        /// Create the disk encrypted (Linux x86-64). Read one passphrase line from a pipe. It is not saved.
+        #[arg(long, conflicts_with = "recover")]
+        encrypt_stdin: bool,
+    },
+    /// Show whether a machine's disk is encrypted, or change that while it is powered off (Linux x86-64).
+    /// Passphrases are read as lines from a pipe and never saved. Memory, snapshots with memory
+    /// and EFI variables are not covered, and the old copy of the disk is not wiped from free space.
+    DiskEncryption {
+        id: MachineId,
+        /// Encrypt the disk. Read the new passphrase.
+        #[arg(long)]
+        encrypt: bool,
+        /// Remove the encryption. Read the current passphrase.
+        #[arg(long, conflicts_with_all = ["encrypt", "change"])]
+        decrypt: bool,
+        /// Change the passphrase. Read the current passphrase, then the new one.
+        #[arg(long, conflicts_with = "encrypt")]
+        change: bool,
     },
     /// Grow a powered-off managed disk to a larger capacity (Linux x86-64). Never shrinks. Delete its snapshots first.
     Resize { id: MachineId, gib: u32 },
@@ -170,6 +196,9 @@ enum Command {
         usb: Option<String>,
         #[arg(long)]
         gpu: Option<String>,
+        /// Unlock an encrypted disk (Linux x86-64). Read one passphrase line from a pipe.
+        #[arg(long)]
+        passphrase_stdin: bool,
     },
     /// Install a catalog image that has a guided recipe unattended onto a new disk. Read one password line from a pipe.
     Install {
@@ -185,6 +214,13 @@ enum Command {
         #[arg(long)]
         online: bool,
     },
+    /// Start every powered-off machine marked with --autostart true, in the background, one after another (Linux
+    /// x86-64 disk guests). BoxCraft has no service that runs before login: call this from your own login script.
+    /// A machine that fails to start is listed under `failed` and the others still start.
+    Autostart,
+    /// Set a running disk guest's clock from this computer's, for example after the host slept (Linux x86-64).
+    /// The guest must run qemu-guest-agent. `power UUID resume` does this by itself.
+    SyncTime { id: MachineId },
     /// Query the persistent session and last installer state.
     Status { id: MachineId },
     /// Print the troubleshooting log of a disk guest: start, stop and failure lines and QEMU startup messages.
@@ -212,6 +248,27 @@ enum Command {
     /// Set the memory target in MiB of a running Linux disk guest started with --balloon true, between a quarter
     /// of its memory (256 MiB at least) and all of it. Prints what the guest holds right after; `activity` follows it.
     Memory { id: MachineId, mib: u32 },
+    /// Show, set or turn off the remote display of a Linux disk guest: a VNC listener for other clients.
+    /// VNC's password is weak (8 characters) and the traffic is not encrypted, so keep 127.0.0.1 and use an SSH
+    /// tunnel. --port saves the setting and opens nothing. --password-stdin opens it on a running guest with one
+    /// 8-character line from a pipe, and is needed again after each start: the password is never saved.
+    RemoteDisplay {
+        id: MachineId,
+        /// Host port from 1024 to 65535.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1024..))]
+        port: Option<u16>,
+        /// Listen on this IP address instead of 127.0.0.1. Opening it then needs --expose-to-network every time.
+        #[arg(long, requires = "port")]
+        address: Option<std::net::IpAddr>,
+        /// Accept that other computers can reach the guest's screen and keyboard at the saved address.
+        #[arg(long, requires = "password_stdin")]
+        expose_to_network: bool,
+        #[arg(long)]
+        password_stdin: bool,
+        /// Stop listening, disconnect the clients and clear the setting.
+        #[arg(long, conflicts_with_all = ["port", "password_stdin"])]
+        off: bool,
+    },
     /// Show or replace local NAT port rules. Repeat --rule tcp:2222:22 to set multiple rules.
     Forward {
         id: MachineId,
@@ -227,7 +284,7 @@ enum Command {
         #[arg(long)]
         keep: Option<u8>,
     },
-    /// Show or replace host folders a Linux x86-64 disk guest may mount. Repeat --folder docs=/host/folder
+    /// Show or replace host folders a disk guest may mount on a Linux x86-64 or Apple silicon host. Repeat --folder docs=/host/folder
     /// (read-only) or docs:rw=/host/folder. Prints the mount command to run in the guest.
     Share {
         id: MachineId,
@@ -236,8 +293,25 @@ enum Command {
         #[arg(long, conflicts_with = "folder")]
         clear: bool,
     },
+    /// Show the floppy image kept in a machine's drive A: on this computer, save one or clear it (Linux x86-64 disk guests).
+    /// A start from disk boots the floppy first. A guest running with a floppy drive gets the new disk, or an empty
+    /// drive, at once: use this to swap disks during an installation. Write-protected unless --writable.
+    Floppy {
+        id: MachineId,
+        /// A raw image of a standard floppy size. Only its size is read.
+        #[arg(long)]
+        image: Option<PathBuf>,
+        /// Let the guest write to the image file.
+        #[arg(long, requires = "image")]
+        writable: bool,
+        #[arg(long, conflicts_with = "image")]
+        clear: bool,
+    },
     /// Connect or disconnect the virtual cable, or request optical ejection.
     Device { id: MachineId, action: DeviceAction },
+    /// Change the packet delay of a running Linux disk guest now, for this session only: packets are held and
+    /// released together every MS milliseconds, 0 (off) to 1000. Save it with edit --network-delay-ms.
+    NetworkDelay { id: MachineId, ms: u16 },
     /// Send a power command to a disk guest. Off and reset require --confirm.
     Power {
         id: MachineId,
@@ -266,6 +340,11 @@ enum Command {
     },
     /// Save a guest-only PNG without interrupting the desktop console.
     Capture { id: MachineId, file: PathBuf },
+    /// Record a running disk guest's network traffic as a pcap file for tcpdump or Wireshark (Linux x86-64).
+    /// Files go to the captures folder inside the machine's private folder and stop at 256 MiB.
+    /// They hold everything the guest sent and received, including passwords and personal data
+    /// sent without encryption. Keep them private. Delete takes the file name that list prints.
+    CaptureTraffic { id: MachineId, action: Traffic, name: Option<String> },
     /// Copy one host file of up to 64 MiB to a new path in a running disk guest.
     /// The guest must run qemu-guest-agent.
     SendFile { id: MachineId, file: PathBuf, guest_path: String },
@@ -414,10 +493,17 @@ struct Options {
     /// Display adapter for QEMU guests on Linux: auto, vga or virtio. Resize-to-window needs virtio.
     #[arg(long)]
     display: Option<DisplayAdapter>,
+    /// 1 or 2 guest monitors for a QEMU disk boot on Linux. 2 needs a 64-bit guest on the virtio display adapter.
+    #[arg(long)]
+    monitors: Option<u8>,
     /// disconnected, nat, host-only (forwarded ports only, no outside access), internal (a segment shared with other
     /// internal guests of this library, no host or outside access) or bridged (saved, cannot start). Linux disk guests.
     #[arg(long)]
     network: Option<Network>,
+    /// Hold the adapter's packets and release them together every this many milliseconds, 0 (off) to 1000.
+    /// Linux disk guests, from the next start. It adds a varying delay and slows transfers; it is not a bandwidth limit.
+    #[arg(long)]
+    network_delay_ms: Option<u16>,
     /// Guest serial port for a QEMU disk boot on Linux: off, log (a capped file) or socket (a private Unix socket).
     #[arg(long)]
     serial: Option<Serial>,
@@ -440,6 +526,16 @@ struct Options {
     /// true or false. Start a Linux disk guest even when the host has less memory available than the guest is given.
     #[arg(long)]
     overcommit: Option<bool>,
+    /// true or false. Start this Linux disk guest in the background when the BoxCraft desktop opens or
+    /// `boxcraft-cli autostart` runs. Nothing starts before login.
+    #[arg(long)]
+    autostart: Option<bool>,
+    /// Hardware clock of a QEMU disk guest on Linux: utc (the default) or local (host local time, which Windows expects).
+    #[arg(long)]
+    clock: Option<boxcraft_engine::Clock>,
+    /// true or false. Closing the desktop window leaves this Linux disk guest running without asking.
+    #[arg(long)]
+    keep_running_on_close: Option<bool>,
     /// Free-text description of up to 2000 characters. Pass an empty string to clear it.
     #[arg(long)]
     notes: Option<String>,
@@ -461,6 +557,7 @@ impl Options {
             disk_gib: self.disk_gib.unwrap_or(current.disk_gib),
             firmware: self.firmware.unwrap_or(current.firmware),
             display: self.display.unwrap_or(current.display),
+            monitors: self.monitors.unwrap_or(current.monitors),
             architecture: self.architecture.unwrap_or(current.architecture),
             network: self.network.unwrap_or(current.network),
             processor: boxcraft_engine::Processor {
@@ -472,6 +569,8 @@ impl Options {
             sound: self.sound.unwrap_or(current.sound),
             balloon: self.balloon.unwrap_or(current.balloon),
             overcommit: self.overcommit.unwrap_or(current.overcommit),
+            network_delay_ms: self.network_delay_ms.unwrap_or(current.network_delay_ms),
+            remote_display: current.remote_display,
             clipboard: boxcraft_engine::Clipboard {
                 to_guest: self.clipboard_to_guest.unwrap_or(current.clipboard.to_guest),
                 to_host: self.clipboard_to_host.unwrap_or(current.clipboard.to_host),
@@ -481,8 +580,25 @@ impl Options {
             notes: self.notes.unwrap_or(current.notes),
             group: self.group.unwrap_or(current.group),
             favorite: self.favorite.unwrap_or(current.favorite),
+            autostart: self.autostart.unwrap_or(current.autostart),
+            clock: self.clock.unwrap_or(current.clock),
+            keep_running_on_close: self.keep_running_on_close.unwrap_or(current.keep_running_on_close),
         }
     }
+}
+
+/// Read exactly `count` passphrase lines from a pipe, never from a terminal or an argument.
+fn passphrases(count: usize) -> Result<Vec<Zeroizing<String>>, Box<dyn std::error::Error>> {
+    if std::io::stdin().is_terminal() {
+        return Err("Supply the passphrase through a pipe, one line each".into());
+    }
+    let mut input = Zeroizing::new(String::new());
+    std::io::stdin().lock().take(2048).read_to_string(&mut input)?;
+    let lines: Vec<_> = input.lines().map(|line| Zeroizing::new(line.to_owned())).collect();
+    if lines.len() != count || lines.iter().any(|line| line.is_empty()) {
+        return Err(format!("Supply exactly {count} passphrase line(s) through a pipe").into());
+    }
+    Ok(lines)
 }
 
 fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
@@ -540,10 +656,25 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Download { id, directory } => {
             json!({"iso":boxcraft_engine::catalog::download(&id,&directory,&mut |_,_,_|true).map_err(|e|e.to_string())?})
         }
-        Command::Disk { id, recover } => {
+        Command::Disk { id, recover, encrypt_stdin } => {
             let mut manager = open()?;
-            let disk = if recover { manager.recover_disk(id)? } else { manager.allocate_disk(id)? };
-            json!({"disk":disk,"directory":manager.disk_dir(id)?})
+            let disk = if recover {
+                manager.recover_disk(id)?
+            } else if encrypt_stdin {
+                manager.allocate_encrypted_disk(id, &passphrases(1)?[0])?
+            } else {
+                manager.allocate_disk(id)?
+            };
+            json!({"disk":disk,"directory":manager.disk_dir(id)?,"encrypted":manager.disk_encrypted(id)?})
+        }
+        Command::DiskEncryption { id, encrypt, decrypt, change } => {
+            let manager = open()?;
+            if encrypt || decrypt || change {
+                let lines = passphrases(if change { 2 } else { 1 })?;
+                let (first, last) = (Some(lines[0].as_str()), lines.last().map(|line| line.as_str()));
+                manager.set_disk_passphrase(id, first.filter(|_| !encrypt), last.filter(|_| !decrypt))?;
+            }
+            json!({"id":id,"encrypted":manager.disk_encrypted(id)?})
         }
         Command::Resize { id, gib } => json!({"id":id,"disk":open()?.resize_disk(id, gib)?}),
         Command::DataDisk { id, add, remove, confirm } => {
@@ -567,10 +698,22 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             }
             json!({"id":id,"optical":manager.optical(id)?})
         }
-        Command::Start { id, installer, usb, gpu } => {
+        Command::Floppy { id, image, writable, clear } => {
             let manager = open()?;
-            let session =
-                manager.start_foreground(id, installer.as_deref(), &boxcraft_engine::Passthrough { usb, gpu })?;
+            let changed = match (&image, clear) {
+                (None, false) => None,
+                _ => Some(manager.set_floppy(id, image.as_deref().map(|image| (image, writable)))?),
+            };
+            json!({"id":id,"floppy":manager.floppy(id)?,"changed_in_running_guest":changed})
+        }
+        Command::Start { id, installer, usb, gpu, passphrase_stdin } => {
+            let manager = open()?;
+            let devices = boxcraft_engine::Passthrough { usb, gpu };
+            let session = if passphrase_stdin {
+                manager.start_encrypted(id, installer.as_deref(), &devices, &passphrases(1)?[0])?
+            } else {
+                manager.start_foreground(id, installer.as_deref(), &devices)?
+            };
             // A Hyper-V guest ends with its session, so stay until VMConnect closes or it powers off.
             if cfg!(target_os = "windows") {
                 session.wait()?;
@@ -639,15 +782,51 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             // QEMU leaves the socket file behind when it stops.
             json!({"id":id,"listening":manager.is_running(id) && socket.exists(),"socket":socket})
         }
+        Command::Autostart => {
+            let (mut started, mut failed) = (Vec::new(), Vec::new());
+            open()?.autostart(boxcraft_engine::AUTOSTART_DELAY, &mut |machine, result| match result {
+                Ok(()) => started.push(json!({"id":machine.id,"name":machine.config.name})),
+                Err(error) => failed.push(json!({"id":machine.id,"name":machine.config.name,"error":error})),
+            })?;
+            json!({"started":started,"failed":failed})
+        }
+        Command::SyncTime { id } => {
+            open()?.sync_time(id)?;
+            json!({"id":id,"time_sync":"set"})
+        }
         Command::Activity { id } => json!({"id":id,"activity":open()?.activity(id)?}),
         Command::Memory { id, mib } => json!({"id":id,"target_mib":mib,"actual_mib":open()?.set_memory(id, mib)?}),
         Command::Status { id } => {
             let manager = open()?;
             json!({"id":id,"state":manager.machine_state(id)?,"install":manager.install_state(id),"disk":manager.get(id)?.disk,"disk_bytes_on_host":manager.disk_usage(id).ok().map(|usage| usage.1)})
         }
+        Command::RemoteDisplay { id, port, address, expose_to_network, password_stdin, off } => {
+            let mut manager = open()?;
+            if off {
+                manager.turn_off_remote_display(id)?;
+            }
+            if let Some(port) = port {
+                manager.set_remote_display(id, Some(boxcraft_engine::RemoteDisplay { port, address }))?;
+            }
+            if password_stdin {
+                if std::io::stdin().is_terminal() {
+                    return Err("Supply the 8-character password as one line through a pipe".into());
+                }
+                let mut password = Zeroizing::new(String::new());
+                std::io::stdin().lock().take(11).read_to_string(&mut password)?;
+                let line = password.strip_suffix("\r\n").or_else(|| password.strip_suffix('\n')).unwrap_or(&password);
+                manager.open_remote_display(id, line, expose_to_network)?;
+            }
+            // The saved setting, and where QEMU listens right now.
+            json!({"id":id,"remote_display":manager.get(id)?.config.remote_display,"listening":manager.remote_display(id).ok().flatten()})
+        }
         Command::Forward { id, rule, clear } => {
             let mut manager = open()?;
             if clear || !rule.is_empty() {
+                // Only QEMU applies them. Clearing stays possible everywhere.
+                if !rule.is_empty() && !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                    return Err("Port forwarding requires a Linux x86-64 host. Rules saved elsewhere are kept and stay inactive here.".into());
+                }
                 manager.set_forwards(id, rule)?;
             }
             json!({"id":id,"forwards":manager.get(id)?.forwards})
@@ -662,6 +841,15 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Share { id, folder, clear } => {
             let mut manager = open()?;
             if clear || !folder.is_empty() {
+                // QEMU on Linux and Apple's framework serve folders. Hyper-V has no backend for them.
+                if !folder.is_empty()
+                    && !cfg!(any(
+                        all(target_os = "linux", target_arch = "x86_64"),
+                        all(target_os = "macos", target_arch = "aarch64")
+                    ))
+                {
+                    return Err("Shared folders require a Linux x86-64 or Apple silicon host. Folders saved elsewhere are kept and stay inactive here.".into());
+                }
                 manager.set_shares(id, folder)?;
             }
             let shares: Vec<_> = manager.get(id)?.shares.iter().map(|share| json!({"tag":share.tag,"path":share.path,"read_only":share.read_only,"guest_mount":share.mount_command()})).collect();
@@ -680,10 +868,20 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             open()?.control(id, control)?;
             json!({"id":id,"requested":format!("{control:?}")})
         }
+        Command::NetworkDelay { id, ms } => {
+            open()?.network_delay(id, ms)?;
+            json!({"id":id,"network_delay_ms":ms})
+        }
         Command::Power { id, action, confirm } => {
             let control = action.control(confirm)?;
-            open()?.control(id, control)?;
-            json!({"id":id,"requested":format!("{control:?}")})
+            let manager = open()?;
+            manager.control(id, control)?;
+            let mut done = json!({"id":id,"requested":format!("{control:?}")});
+            // A paused guest's clock stood still. Say whether it was corrected.
+            if control == Control::Resume {
+                done["time_sync"] = json!(manager.sync_time(id).map_or_else(|reason| reason, |()| "set".into()));
+            }
+            done
         }
         Command::ExportDisk { id, destination } => {
             json!(open()?.export_disk(id, &destination)?)
@@ -712,6 +910,20 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 &frame.pixels,
             )?;
             json!({"file":file,"width":frame.width,"height":frame.height})
+        }
+        Command::CaptureTraffic { id, action, name } => {
+            let manager = open()?;
+            let captures = match (action, name) {
+                (Traffic::Delete, Some(name)) => {
+                    manager.delete_capture(id, &name)?;
+                    manager.captures(id)?
+                }
+                (Traffic::Delete, None) => return Err("Enter the capture's file name".into()),
+                (_, Some(_)) => return Err("Only delete takes a file name".into()),
+                (Traffic::List, None) => manager.captures(id)?,
+                (action, None) => manager.capture_traffic(id, matches!(action, Traffic::Start))?,
+            };
+            json!({"id":id,"folder":manager.captures_dir(id)?,"limit_bytes":boxcraft_engine::CAPTURE_LIMIT,"captures":captures})
         }
         Command::SendFile { id, file, guest_path } => {
             json!({"bytes": open()?.send_file(id, &file, &guest_path)?, "guest_path": guest_path})

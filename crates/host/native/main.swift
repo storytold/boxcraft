@@ -387,6 +387,14 @@ final class Embedded: NSObject, VZVirtualMachineDelegate {
                     self.machine.start(completionHandler: self.report)
                 }
             }
+        case "resize":
+            // The guest's display driver decides whether to follow, as with any monitor change.
+            guard #available(macOS 14.0, *) else { return say("M Resize guest to window needs macOS 14 or later.") }
+            guard number(1) >= 320, number(2) >= 200 else { return }
+            do {
+                try machine.graphicsDevices.first?.displays.first?.reconfigure(
+                    sizeInPixels: CGSize(width: number(1), height: number(2)))
+            } catch { say("M " + error.localizedDescription) }
         case "off":
             if machine.canStop { machine.stop { [weak self] _ in self?.end() } } else { end() }
         default: break
@@ -420,8 +428,10 @@ final class Embedded: NSObject, VZVirtualMachineDelegate {
         // Only a Quartz event carries a button number, and it is placed on the screen. The hidden
         // window sits at the screen origin, so screen and window coordinates are the same.
         let bounds = view.bounds, top = CGDisplayBounds(CGMainDisplayID()).height - bounds.height
-        let spot = CGPoint(x: CGFloat(x) * bounds.width / CGFloat(size.0),
-                           y: top + CGFloat(y) * bounds.height / CGFloat(size.1))
+        // The view fits the guest display inside its own shape and centers it.
+        let scale = min(bounds.width / CGFloat(size.0), bounds.height / CGFloat(size.1))
+        let spot = CGPoint(x: (bounds.width - CGFloat(size.0) * scale) / 2 + CGFloat(x) * scale,
+                           y: top + (bounds.height - CGFloat(size.1) * scale) / 2 + CGFloat(y) * scale)
         let post = { (type: CGEventType, button: CGMouseButton, deliver: (NSEvent) -> Void) in
             if let quartz = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: spot, mouseButton: button),
                let event = NSEvent(cgEvent: quartz) { deliver(event) }
@@ -556,6 +566,22 @@ func run(_ action: String, machineName: String?) throws -> Bool {
         let efi = URL(fileURLWithPath: path)
         config.storageDevices.append(try persistentStorage(efi, loader: loader))
         if env["BOXCRAFT_NAT"] == "1" { config.networkDevices = [try networkDevice(efi)] }
+    }
+    // Rust passes folders for a disk boot only. "tag=/folder" is read-only, "tag:rw=/folder" is writable.
+    for index in 0..<8 where persistent {
+        guard let text = env["BOXCRAFT_SHARE_\(index)"] else { break }
+        guard let cut = text.firstIndex(of: "=") else { fail("Invalid shared folder.") }
+        let name = text[..<cut].split(separator: ":", omittingEmptySubsequences: false)
+        let tag = String(name[0]), path = String(text[text.index(after: cut)...])
+        var folder: ObjCBool = false
+        guard name.count == 1 || (name.count == 2 && name[1] == "rw"),
+              (try? VZVirtioFileSystemDeviceConfiguration.validateTag(tag)) != nil,
+              FileManager.default.fileExists(atPath: path, isDirectory: &folder), folder.boolValue
+        else { fail("Invalid shared folder.") }
+        let device = VZVirtioFileSystemDeviceConfiguration(tag: tag)
+        device.share = VZSingleDirectoryShare(
+            directory: VZSharedDirectory(url: URL(fileURLWithPath: path), readOnly: name.count == 1))
+        config.directorySharingDevices.append(device)
     }
     let gpu = VZVirtioGraphicsDeviceConfiguration()
     gpu.scanouts = [VZVirtioGraphicsScanoutConfiguration(widthInPixels: 1024, heightInPixels: 768)]

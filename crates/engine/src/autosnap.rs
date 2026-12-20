@@ -44,6 +44,7 @@ impl Manager {
             Err("Snapshots do not cover this machine's data disks.".into())
         } else {
             self.without_tpm(id, "Snapshots")
+                .and_then(|()| self.without_encryption(id, "A snapshot"))
                 .and_then(|()| self.lease(id))
                 .and_then(|lease| lease.auto_snapshot(&name, keep.into()).map_err(|e| e.to_string()))
         };

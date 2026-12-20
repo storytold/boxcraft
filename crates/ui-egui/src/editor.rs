@@ -1,7 +1,7 @@
 use super::{action, caption, heading};
 use boxcraft_engine::{
-    Architecture, Clipboard, CpuModel, DataDisk, Definition, DisplayAdapter, Firmware, MachineId, Network, Processor,
-    Serial, SetupPlan, Status, compatibility,
+    Architecture, Clipboard, Clock, CpuModel, DataDisk, Definition, DisplayAdapter, Firmware, MachineId, Network,
+    Processor, Serial, SetupPlan, Status, compatibility,
 };
 use craft_theme::Variant;
 use craft_ui::buttons::Button;
@@ -48,6 +48,8 @@ enum SettingsPage {
 pub struct Editor {
     pub id: Option<MachineId>,
     pub iso: Option<PathBuf>,
+    /// The image in drive A: and whether the guest may write to it. Linux disk guests only.
+    pub floppy: Option<(PathBuf, bool)>,
     iso_boot_modes: Option<(bool, bool)>,
     pub fixed_disk: bool,
     /// Folder and host bytes of the attached disk, read when Settings opens.
@@ -72,6 +74,7 @@ pub struct Editor {
     architecture: Architecture,
     firmware: Firmware,
     display: DisplayAdapter,
+    monitors: u8,
     clipboard: Clipboard,
     auto_snapshots: u8,
     tpm: bool,
@@ -83,13 +86,20 @@ pub struct Editor {
     sound: bool,
     balloon: bool,
     overcommit: bool,
+    network_delay: String,
+    /// Carried through unchanged. It is edited on the Remote display page.
+    remote_display: Option<boxcraft_engine::RemoteDisplay>,
     notes: String,
     group: String,
     favorite: bool,
+    autostart: bool,
+    clock: Clock,
+    keep_running_on_close: bool,
 }
 
 pub enum Event {
     ChooseIso,
+    ChooseFloppy,
     RevealDisk,
     AddDataDisk(u32),
     RemoveDataDisk(MachineId),
@@ -116,6 +126,7 @@ impl Editor {
         Self {
             id,
             iso: None,
+            floppy: None,
             iso_boot_modes: None,
             fixed_disk: false,
             disk_usage: None,
@@ -138,6 +149,7 @@ impl Editor {
             architecture: config.architecture,
             firmware: config.firmware,
             display: config.display,
+            monitors: config.monitors,
             auto_snapshots: config.auto_snapshots,
             clipboard: config.clipboard,
             tpm: config.tpm,
@@ -148,9 +160,14 @@ impl Editor {
             sound: config.sound,
             balloon: config.balloon,
             overcommit: config.overcommit,
+            network_delay: config.network_delay_ms.to_string(),
+            remote_display: config.remote_display,
             notes: config.notes,
             group: config.group,
             favorite: config.favorite,
+            autostart: config.autostart,
+            clock: config.clock,
+            keep_running_on_close: config.keep_running_on_close,
         }
     }
 
@@ -213,6 +230,7 @@ impl Editor {
             architecture: self.architecture,
             firmware: self.firmware,
             display: self.display,
+            monitors: self.monitors,
             clipboard: self.clipboard,
             auto_snapshots: self.auto_snapshots,
             tpm: self.tpm,
@@ -224,9 +242,18 @@ impl Editor {
             sound: self.sound,
             balloon: self.balloon,
             overcommit: self.overcommit,
+            network_delay_ms: self
+                .network_delay
+                .trim()
+                .parse()
+                .map_err(|_| "Enter the packet delay in whole milliseconds")?,
+            remote_display: self.remote_display,
             notes: self.notes.trim().to_owned(),
             group: self.group.trim().to_owned(),
             favorite: self.favorite,
+            autostart: self.autostart,
+            clock: self.clock,
+            keep_running_on_close: self.keep_running_on_close,
         };
         definition.validate().map_err(|err| err.to_string())?;
         Ok(definition)
@@ -442,6 +469,26 @@ impl Editor {
                         ui,
                         "Off by default. The guest must run spice-vdagent, otherwise nothing is shared. Text only, up to 64 KiB, from the console's Devices menu after the next disk boot.",
                     );
+                    // Only a QEMU disk guest on Linux keeps running without its window, and only QEMU reads the clock.
+                    ui.add_space(14.);
+                    super::section(ui, "Power and clock");
+                    Checkbox::new(Bind::bound(&mut self.autostart)).label("Start when BoxCraft opens").show(ui);
+                    caption(
+                        ui,
+                        "Off by default. When the BoxCraft desktop opens, powered-off machines with this setting start from disk in the background, one after another, and the status line names them. Nothing starts before you log in or while BoxCraft is closed: there is no system service. To start them without the desktop, run boxcraft-cli autostart from your own login script.",
+                    );
+                    Checkbox::new(Bind::bound(&mut self.keep_running_on_close))
+                        .label("Keep running when the BoxCraft window closes")
+                        .show(ui);
+                    caption(
+                        ui,
+                        "Off by default: closing the window while this machine's console is open asks whether to keep it running or cut power. With this on, the guest keeps running in the background without the question.",
+                    );
+                    choices(ui, "Hardware clock", &mut self.clock, Clock::ALL, Clock::label);
+                    caption(
+                        ui,
+                        "What the guest's hardware clock reads at the next start from disk. UTC suits Linux guests. Windows guests expect host local time. When a paused guest is resumed, BoxCraft sets its clock from this computer if the guest runs qemu-guest-agent, and says so when it does not. A host sleep is not detected: run boxcraft-cli sync-time afterwards.",
+                    );
                 }
             }
             SettingsPage::Hardware => {
@@ -503,6 +550,12 @@ impl Editor {
                 caption(
                     ui,
                     "Standard VGA is the compatible choice for guests without a VirtIO display driver. Resize guest to window needs VirtIO. Automatic gives 64-bit guests VirtIO and 32-bit guests Standard VGA. The setting applies at the next start.",
+                );
+                ui.add_space(14.);
+                choices(ui, "Monitors", &mut self.monitors, &[1, 2], |count| if count == 2 { "2" } else { "1" });
+                caption(
+                    ui,
+                    "A second monitor needs a 64-bit guest on the VirtIO adapter with a VirtIO display driver, such as a Linux desktop. It applies at the next start from disk. The console shows one monitor at a time: choose View → Monitor 2. The pointer lands correctly while the guest keeps monitor 2 to the right of monitor 1, which is where a Linux desktop puts it. Guided installs, starts from the installer disc and live ISO sessions have one monitor.",
                 );
             }
             SettingsPage::Storage => self.storage(ui, event),
@@ -606,6 +659,36 @@ impl Editor {
                 "Read-only. The disc applies when you save and stays selected until you close BoxCraft."
             },
         );
+        // Only QEMU disk guests on Linux have the drive. Hyper-V and Apple guests are not offered one.
+        if self.fixed_disk && super::PERSISTENT_HOST {
+            self.floppy_rows(ui, event);
+        }
+    }
+
+    fn floppy_rows(&mut self, ui: &mut Ui, event: &mut Option<Event>) {
+        ui.add_space(14.);
+        super::section(ui, "Floppy drive");
+        let name = self
+            .floppy
+            .as_ref()
+            .and_then(|(image, _)| image.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        readout(ui, "Disk", name.as_deref().unwrap_or("Empty"));
+        ui.horizontal_wrapped(|ui| {
+            if action(ui, "Choose floppy image…", "folder_open", Variant::SECONDARY) {
+                *event = Some(Event::ChooseFloppy);
+            }
+            if self.floppy.is_some() && action(ui, "Remove floppy", "x_circle", Variant::GHOST) {
+                self.floppy = None;
+            }
+        });
+        if let Some((_, writable)) = &mut self.floppy {
+            Checkbox::new(Bind::bound(writable)).label("Let the guest write to this image").show(ui);
+        }
+        caption(
+            ui,
+            "Drive A: for installers and boot disks that come on floppies. A raw image of a standard size, from 160 KB to 2.88 MB. Write-protected unless you allow writing. It applies when you save and is remembered on this computer. A floppy in the drive boots before the disk, so remove it when the installer is done. While the guest runs, change or eject the disk from the console's Devices menu.",
+        );
     }
 
     fn general(&mut self, ui: &mut Ui) {
@@ -708,6 +791,14 @@ impl Editor {
         });
         if super::PERSISTENT_HOST {
             caption(ui, network_note(self.network));
+            // Only where QEMU builds the adapter. Hidden while Disconnected or Bridged, which have none.
+            if self.id.is_some() && matches!(self.network, Network::Nat | Network::HostOnly | Network::Internal) {
+                field(ui, "Hold packets (ms)", &mut self.network_delay, "ms");
+                caption(
+                    ui,
+                    "0 is off. Otherwise QEMU holds this adapter's packets in both directions and releases them together every so many milliseconds, up to 1000. A reply from another computer takes between one and two intervals longer, and transfers slow down sharply. This is not a fixed latency, a bandwidth limit or packet loss.",
+                );
+            }
         }
     }
 }
@@ -812,6 +903,18 @@ mod tests {
         }
         assert_eq!(network_offered(Network::Bridged), !managed);
         assert!(network_note(Network::Bridged).contains("cannot start"));
+    }
+
+    #[test]
+    fn the_packet_delay_is_whole_milliseconds_up_to_the_limit() {
+        let mut editor = Editor::new(None, Definition { name: "Lab".into(), ..Definition::default() });
+        assert_eq!(editor.definition().unwrap().network_delay_ms, 0);
+        editor.network_delay = " 250 ".into();
+        assert_eq!(editor.definition().unwrap().network_delay_ms, 250);
+        for bad in ["", "fast", "1.5", "1001", "-1"] {
+            editor.network_delay = bad.into();
+            assert!(editor.definition().is_err(), "accepted {bad}");
+        }
     }
 
     #[test]

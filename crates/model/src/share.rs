@@ -1,4 +1,5 @@
-//! Host folders offered to a disk guest over virtio-9p. The guest mounts them itself.
+//! Host folders offered to a disk guest, over virtio-9p from QEMU and over virtiofs from Apple's
+//! framework. The guest mounts them itself.
 use super::{Invalid, Machine};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fmt, str::FromStr};
@@ -41,10 +42,20 @@ impl Share {
         Ok(())
     }
 
-    /// What to run in a Linux guest with 9p support. BoxCraft never mounts the folder itself.
+    /// What to run in a Linux guest of this host. BoxCraft never mounts the folder itself.
     pub fn mount_command(&self) -> String {
+        self.mount_command_for(cfg!(target_os = "macos"))
+    }
+
+    /// Apple's framework serves folders over virtiofs. QEMU serves them over 9p.
+    fn mount_command_for(&self, virtiofs: bool) -> String {
         let (tag, mode) = (&self.tag, if self.read_only { "ro" } else { "rw" });
-        format!("sudo mkdir -p /mnt/{tag} && sudo mount -t 9p -o trans=virtio,version=9p2000.L,{mode} {tag} /mnt/{tag}")
+        let kind = if virtiofs {
+            format!("virtiofs -o {mode}")
+        } else {
+            format!("9p -o trans=virtio,version=9p2000.L,{mode}")
+        };
+        format!("sudo mkdir -p /mnt/{tag} && sudo mount -t {kind} {tag} /mnt/{tag}")
     }
 }
 
@@ -120,11 +131,17 @@ mod tests {
         assert_eq!(docs.path, "/srv/a,b=c");
         assert_eq!(docs.to_string(), "docs=/srv/a,b=c");
         assert_eq!(
-            docs.mount_command(),
+            docs.mount_command_for(false),
             "sudo mkdir -p /mnt/docs && sudo mount -t 9p -o trans=virtio,version=9p2000.L,ro docs /mnt/docs"
         );
+        assert_eq!(
+            docs.mount_command_for(true),
+            "sudo mkdir -p /mnt/docs && sudo mount -t virtiofs -o ro docs /mnt/docs"
+        );
+        assert_eq!(docs.mount_command(), docs.mount_command_for(cfg!(target_os = "macos")));
         let work: Share = "work_1:rw=/srv/work".parse().unwrap();
-        assert!(!work.read_only && work.mount_command().contains(",rw work_1 /mnt/work_1"));
+        assert!(!work.read_only && work.mount_command_for(false).contains(",rw work_1 /mnt/work_1"));
+        assert!(work.mount_command_for(true).contains("virtiofs -o rw work_1 /mnt/work_1"));
         assert_eq!(work.to_string().parse::<Share>().unwrap(), work);
 
         let machine = |shares| Machine {
