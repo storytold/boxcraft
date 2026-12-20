@@ -60,7 +60,7 @@ modules:
     buildsystem: meson
     config-opts: [--libdir=lib]
     post-install:
-      - install -Dm644 LICENSE /app/share/doc/boxcraft-qemu-libs/libslirp-LICENSE
+      - install -Dm644 "$FLATPAK_BUILDER_BUILDDIR/LICENSE" /app/share/doc/boxcraft-qemu-libs/libslirp-LICENSE
     sources:
       - type: archive
         url: https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v4.9.8/libslirp-v4.9.8.tar.gz
@@ -69,7 +69,7 @@ modules:
     buildsystem: meson
     config-opts: [--libdir=lib, -Dtools=false, -Dpython=disabled, -Dtests=false, -Dvalgrind=disabled, -Dyaml=disabled]
     post-install:
-      - install -Dm644 -t /app/share/doc/boxcraft-qemu-libs README.license BSD-2-Clause GPL
+      - cd "$FLATPAK_BUILDER_BUILDDIR" && for f in README.license BSD-2-Clause GPL; do install -Dm644 "$f" "/app/share/doc/boxcraft-qemu-libs/dtc-$f"; done
     sources:
       # The SHA-256 kernel.org publishes in sha256sums.asc.
       - type: archive
@@ -133,7 +133,7 @@ modules:
         cd $Q/share/qemu && for f in *; do case " bios.bin bios-256k.bin vgabios.bin vgabios-stdvga.bin vgabios-virtio.bin kvmvapic.bin linuxboot.bin linuxboot_dma.bin multiboot.bin multiboot_dma.bin pvh.bin efi-e1000.rom efi-e1000e.rom efi-rtl8139.rom efi-virtio.rom pxe-e1000.rom pxe-rtl8139.rom pxe-virtio.rom edk2-x86_64-code.fd edk2-i386-vars.fd edk2-aarch64-code.fd edk2-arm-vars.fd keymaps firmware " in *" $f "*) ;; *) rm -rf $f ;; esac; done;
         cd firmware && for f in *; do case $f in 60-edk2-x86_64.json|60-edk2-aarch64.json) ;; *) rm -f $f ;; esac; done;
         rm -rf $Q/share/applications $Q/share/icons $Q/include $Q/libexec $Q/var
-      - boxcraft-packaging/notices.sh . /app/lib/boxcraft/qemu "the sources this Flatpak's manifest names, which flatpak-builder --bundle-sources packs"
+      - cd "$FLATPAK_BUILDER_BUILDDIR" && boxcraft-packaging/notices.sh . /app/lib/boxcraft/qemu "the sources this Flatpak's manifest names, which flatpak-builder --bundle-sources packs"
       - >-
         D=/app/lib/boxcraft/qemu/share/doc/boxcraft-qemu;
         printf 'libslirp (/app/lib)\t4.9.8\tBSD-3-Clause\tlibslirp-v4.9.8.tar.gz from gitlab.freedesktop.org\n' >>$D/COMPONENTS;
