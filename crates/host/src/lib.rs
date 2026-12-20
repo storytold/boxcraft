@@ -131,6 +131,34 @@ mod platform {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod managed;
 
+const NO_SWTPM: &str =
+    "The TPM needs swtpm, which was not found on PATH. Install the swtpm package, or turn the TPM off in Settings.";
+
+/// Whether this host can give a disk guest a TPM 2.0 device, with the reason when it cannot.
+pub fn tpm_available() -> Result<(), String> {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Err(
+            "BoxCraft provides a TPM on Linux x86-64 hosts only. Turn the TPM off to start this machine here.".into()
+        );
+    }
+    swtpm_on(std::env::var_os("PATH").as_deref())
+}
+
+fn swtpm_on(path: Option<&std::ffi::OsStr>) -> Result<(), String> {
+    let found = path.is_some_and(|path| std::env::split_paths(path).any(|dir| dir.join("swtpm").is_file()));
+    if found { Ok(()) } else { Err(NO_SWTPM.into()) }
+}
+
+#[test]
+fn a_missing_swtpm_is_reported_with_what_to_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = std::env::join_paths([dir.path()]).unwrap();
+    assert!(swtpm_on(Some(&path)).unwrap_err().contains("Install the swtpm package"));
+    assert!(swtpm_on(None).is_err());
+    std::fs::write(dir.path().join("swtpm"), "").unwrap();
+    assert_eq!(swtpm_on(Some(&path)), Ok(()));
+}
+
 /// Open the system tool that fixes the given unavailable reason. Nothing changes without the user.
 pub fn open_hypervisor_setup(reason: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]

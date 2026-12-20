@@ -333,6 +333,9 @@ struct Options {
     /// true or false. Let the desktop console copy clipboard text from a guest running spice-vdagent.
     #[arg(long)]
     clipboard_to_host: Option<bool>,
+    /// true or false. Give a disk guest on a Linux host a TPM 2.0 device. Needs swtpm on PATH. Snapshots and exports are refused while it is on.
+    #[arg(long)]
+    tpm: Option<bool>,
 }
 
 impl Options {
@@ -352,6 +355,7 @@ impl Options {
                 to_host: self.clipboard_to_host.unwrap_or(current.clipboard.to_host),
             },
             auto_snapshots: current.auto_snapshots,
+            tpm: self.tpm.unwrap_or(current.tpm),
         }
     }
 }

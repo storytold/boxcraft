@@ -7,6 +7,7 @@ impl Manager {
     /// without changing its managed storage, inventory or power state.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn export_disk(&self, id: MachineId, destination: &Path) -> Result<DiskExport, String> {
+        self.without_tpm(id, "A disk export")?;
         let lease = self.lease(id)?;
         if self.machine_state(id)? != "off" {
             return Err("Shut down the machine before exporting its disk".into());
@@ -22,6 +23,7 @@ impl Manager {
         destination: &Path,
         mode: ApplianceExport,
     ) -> Result<PathBuf, String> {
+        self.without_tpm(id, "An appliance export")?;
         let lease = self.lease(id)?;
         if self.machine_state(id)? != "off" {
             return Err("Shut down the machine before exporting its appliance".into());

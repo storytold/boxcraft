@@ -193,6 +193,26 @@ In the desktop, choose **Machine → Shared folders…**, add folders, then copy
 
 A writable folder lets the guest create, change and delete files there with your host account's permissions. Files keep the numeric owner the host assigns, so guest users may see unfamiliar owners. Links the guest creates appear as real links on the host. See [security boundaries](../SECURITY.md).
 
+## Add a TPM
+
+A disk guest on Linux x86-64 can have a TPM 2.0 device. It is off by default. Install the `swtpm` package first. BoxCraft looks for `swtpm` on PATH and tells you when it is missing instead of starting the guest without the device.
+
+```sh
+"$cli" edit "$id" --tpm true
+"$cli" start "$id"
+```
+
+In the desktop, choose **Settings → Hardware → Add a TPM 2.0 device**. The device appears at the next start from disk. A Linux guest shows it as `/dev/tpm0`. Guided setup and live ISO runs have no TPM.
+
+The TPM's keys and counters are kept in the `tpm` folder of the machine folder, unencrypted, and belong with the disk:
+
+- **Trash** moves them with the disk.
+- **A clone** starts with a new, empty TPM. Anything the original guest sealed to its TPM, such as a disk encryption key, cannot be unsealed in the clone.
+- **Snapshots and exports** are refused while the TPM is on, because they cannot include its state. An automatic snapshot before a start is skipped with a line in the troubleshooting log. Turn the TPM off with `--tpm false` to use them. The guest then starts without the device.
+- **Turning the TPM off** keeps the `tpm` folder. Turning it on again brings the same TPM back. A snapshot restored in between is not matched to it. To discard the TPM for good, delete the `tpm` folder yourself while the machine is off.
+
+Back up the `tpm` folder together with the disk. There is no reset command, no endorsement certificate and no migration of the state to another host. The setting is hidden on Windows and macOS, and a machine that has it on does not start there.
+
 ## Where the files live
 
 For an inventory called `lab.json`, storage lives under `lab.json.machines/<machine-uuid>/`. The directory is private to the current user.
@@ -204,6 +224,7 @@ For an inventory called `lab.json`, storage lives under `lab.json.machines/<mach
 | `spec.json` | Machine and disk identity, boot profile, firmware choice and the advisory lock used during setup and offline operations |
 | `clone.pending.json` | Temporary definition for an independent clone awaiting inventory registration |
 | `runtime.json`, `qemu.pid` and local sockets | Session metadata and control channels for reconnecting to QEMU |
+| `tpm/`, `tpm.sock` | State of the machine's [TPM](#add-a-tpm) and the socket swtpm serves it on while the guest runs |
 | `boxcraft.log`, `boxcraft.log.1` | Troubleshooting log of recent launches, at most 64 KiB each |
 
 Existing version 1 inventories remain readable. The next successful write upgrades the inventory to version 2. The disk records resolved architecture, firmware and logical capacity when allocated. Architecture and firmware become fixed while attached, and the capacity can only [grow](#grow-a-disk). Removing a machine from the library preserves its files. Keep backups of the inventory and corresponding powered-off machine directories together. Re-registering an arbitrarily removed disk is outside the current workflow.
@@ -320,7 +341,7 @@ This importer was built from the public `.vmx` key names and checked against han
 
 ## Remove a machine
 
-**Remove definition only** leaves all disk files where they were. On Linux x86-64, a stopped machine with a BoxCraft-managed disk also offers **Remove and trash disk…**. Confirm the next step to move its disk, internal snapshots, EFI variables, and BoxCraft session files together. Attached or downloaded ISOs outside the managed disk directory are never moved.
+**Remove definition only** leaves all disk files where they were. On Linux x86-64, a stopped machine with a BoxCraft-managed disk also offers **Remove and trash disk…**. Confirm the next step to move its disk, internal snapshots, EFI variables, TPM state and BoxCraft session files together. Attached or downloaded ISOs outside the managed disk directory are never moved.
 
 BoxCraft keeps the complete disk directory as a private sibling ending in `.trash`. This is not the operating system's Trash: the files remain recoverable and the move does not immediately free space. Inspect the reported path before manually discarding the folder. If moving the disk fails after the definition is removed, BoxCraft reports where the files were kept.
 

@@ -395,6 +395,9 @@ mod unsupported {
             let lease = self.lease(id)?;
             let lock = lease.hyperv_lock().map_err(|e| e.to_string())?;
             let machine = self.get(id).map_err(|e| e.to_string())?;
+            if machine.config.tpm {
+                boxcraft_host::tpm_available()?;
+            }
             boxcraft_host::boot_hyperv_disk(id, &machine.config, iso, &lease.image, lock, console)
         }
 
@@ -416,6 +419,9 @@ mod unsupported {
             let lease = self.lease(id)?;
             let (efi, lock) = lease.apple_boot_files().map_err(|e| e.to_string())?;
             let machine = self.get(id).map_err(|e| e.to_string())?;
+            if machine.config.tpm {
+                boxcraft_host::tpm_available()?;
+            }
             boxcraft_host::boot_apple_disk(&machine.config, iso, &efi, lock, embedded)
         }
         pub fn install(

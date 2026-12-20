@@ -741,6 +741,9 @@ impl Desktop {
                 // Only QEMU reads the display adapter setting.
                 if super::PERSISTENT_HOST {
                     system.push(("Display", cfg.display.resolved(cfg.architecture).label()));
+                    if cfg.tpm {
+                        system.push(("TPM", "2.0"));
+                    }
                 }
                 group(ui, "System", "settings", &system);
                 if attached {

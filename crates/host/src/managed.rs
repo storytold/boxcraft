@@ -14,7 +14,7 @@ use std::{
     os::{
         fd::AsRawFd,
         unix::{
-            fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+            fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
             net::UnixStream,
             process::ExitStatusExt,
         },
@@ -520,6 +520,9 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
     }
     cfg.validate().map_err(text)?;
     crate::compatibility(cfg)?;
+    if cfg.tpm && !guided {
+        crate::tpm_available()?;
+    }
     match Host::probe().status {
         Status::Available { max_vcpus, .. } if usize::from(cfg.cpus) <= max_vcpus => Ok(()),
         Status::Available { max_vcpus, .. } => Err(format!("KVM allows up to {max_vcpus} virtual CPUs")),
@@ -641,6 +644,9 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     if !run.clipboard.is_off() {
         cmd.args(VDAGENT);
     }
+    if wants_tpm(plan) {
+        cmd.args(TPM);
+    }
     if run.network {
         let netdev = match (plan.setup.is_some(), cfg.network) {
             (true, _) => nat(&[], false)?,
@@ -721,7 +727,15 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
         checked_path(plan.dir, "install.log", false).map_err(text)?;
     }
     let _guard = register(&run)?;
-    let output = cmd.stdin(Stdio::null()).output().map_err(|e| format!("Cannot start QEMU ({e})"))?;
+    if wants_tpm(&plan) {
+        start_tpm(plan.dir)?;
+    }
+    let output = cmd.stdin(Stdio::null()).output().map_err(|e| format!("Cannot start QEMU ({e})"));
+    if !output.as_ref().is_ok_and(|output| output.status.success()) {
+        // swtpm leaves when its only client does. Without QEMU, be that client.
+        drop(socket(plan.dir, TPM_SOCKET));
+    }
+    let output = output?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
         return Err(format!("QEMU startup failed. {}", error.trim().chars().take(550).collect::<String>()));
@@ -741,10 +755,94 @@ const VDAGENT: [&str; 4] = [
     "virtserialport,chardev=vdagent,name=com.redhat.spice.0",
 ];
 
+/// The folder in a machine directory where swtpm keeps the TPM's keys and counters.
+pub const TPM_STATE: &str = "tpm";
+const TPM_SOCKET: &str = "tpm.sock";
+// QEMU hands swtpm the data channel over this control socket, so nothing else listens.
+const TPM: [&str; 6] = [
+    "-chardev",
+    "socket,id=tpm,path=tpm.sock",
+    "-tpmdev",
+    "emulator,id=tpm0,chardev=tpm",
+    "-device",
+    "tpm-tis,tpmdev=tpm0",
+];
+
+/// Guided setup runs without the TPM, like shares and the clipboard. The first disk boot adds it.
+fn wants_tpm(plan: &Boot<'_>) -> bool {
+    plan.config.tpm && plan.setup.is_none()
+}
+
+/// Run swtpm in the machine folder on a private control socket. It creates its state on first
+/// use, locks it, and exits when QEMU closes the socket. The caller holds the startup lease.
+fn start_tpm(dir: &Path) -> Result<(), String> {
+    let state = dir.join(TPM_STATE);
+    match fs::DirBuilder::new().mode(0o700).create(&state) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(text(e)),
+        _ => {}
+    }
+    let md = state.symlink_metadata().map_err(text)?;
+    if !md.is_dir() || md.uid() != dir.metadata().map_err(text)?.uid() || md.mode() & 0o077 != 0 {
+        return Err("Unexpected TPM state entry. Check the machine directory.".into());
+    }
+    // Relative paths: swtpm keeps this working directory, and its options split on commas.
+    let output = Command::new("swtpm")
+        .current_dir(dir)
+        .args(["socket", "--tpm2", "--daemon", "--tpmstate"])
+        .arg(format!("dir={TPM_STATE},mode=0600"))
+        .arg("--ctrl")
+        .arg(format!("type=unixio,path={TPM_SOCKET},mode=0600,terminate"))
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => crate::NO_SWTPM.to_owned(),
+            _ => format!("Cannot start swtpm ({e})"),
+        })?;
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("swtpm startup failed. {}", error.trim().chars().take(400).collect::<String>()));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let (cfg, plain, devices) =
+        (Definition { tpm: true, ..Default::default() }, Definition::default(), Passthrough::default());
+    let boot = |config, setup| Boot {
+        id: MachineId::nil(),
+        config,
+        dir,
+        image: dir,
+        forwards: &[],
+        shares: &[],
+        efi: None,
+        devices: &devices,
+        optical: None,
+        setup,
+    };
+    let setup = Setup { kernel: None, initrd: None, restarts: true, append: "", seed: None, online: false };
+    let args = |plan: &Boot<'_>| preview(plan).unwrap().join(" ");
+    let with = args(&boot(&cfg, None));
+    assert!(with.contains(&TPM.join(" ")), "{with}");
+    assert!(!with.contains("tcp"), "{with}");
+    assert!(!args(&boot(&plain, None)).contains("tpm"));
+    assert!(wants_tpm(&boot(&cfg, None)) && !wants_tpm(&boot(&cfg, Some(setup))));
+    // A link in place of the state folder is refused before swtpm could follow it.
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), dir.join(TPM_STATE)).unwrap();
+    assert!(start_tpm(dir).unwrap_err().starts_with("Unexpected TPM state entry"));
+    assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    fs::write(dir.join(TPM_SOCKET), "not a socket").unwrap();
+    assert!(checked_path(dir, TPM_SOCKET, true).is_err());
+}
+
 /// Take the startup lease, check the session entries QEMU will replace and record the new identity.
 fn register(run: &Instance) -> Result<File, String> {
     let guard = lock(&run.dir, "startup.lock")?;
-    for name in ["display", "commands", "monitor", "agent"] {
+    for name in ["display", "commands", "monitor", "agent", TPM_SOCKET] {
         checked_path(&run.dir, name, true).map_err(text)?;
     }
     checked_path(&run.dir, "qemu.pid", false).map_err(text)?;

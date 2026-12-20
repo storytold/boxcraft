@@ -246,6 +246,7 @@ mod platform {
     const SPEC: &str = "spec.json";
     const PENDING_CLONE: &str = "clone.pending.json";
     const VARS: &str = "vars.fd";
+    const TPM_STATE: &str = "tpm";
     const PAIRS: [(&str, &str); 3] = [
         ("/usr/share/edk2/ovmf/OVMF_CODE.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd"),
         ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
@@ -685,13 +686,15 @@ mod platform {
                 let kind_ok = match entry.file_name().to_str() {
                     Some(
                         IMAGE | SPEC | PENDING_CLONE | "runtime.json" | "install.log" | "startup.lock" | "console.lock"
-                        | "command.lock",
+                        | "command.lock" | "agent.lock" | "boxcraft.log" | "boxcraft.log.1",
                     ) => meta.is_file(),
                     Some(VARS) if self.efi.is_some() => meta.is_file(),
-                    Some("display" | "monitor" | "commands") => meta.file_type().is_socket(),
+                    Some("display" | "monitor" | "commands" | "agent" | "tpm.sock") => meta.file_type().is_socket(),
+                    // swtpm's state folder travels with the disk it belongs to.
+                    Some(TPM_STATE) => meta.is_dir(),
                     _ => false,
                 };
-                if !kind_ok || meta.uid() != owner || meta.nlink() != 1 {
+                if !kind_ok || meta.uid() != owner || (meta.nlink() != 1 && !meta.is_dir()) {
                     return Err(Error::Disk(
                         "Unexpected files or session state. The managed disk was not moved.".into(),
                     ));

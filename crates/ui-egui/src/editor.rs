@@ -68,6 +68,9 @@ pub struct Editor {
     display: DisplayAdapter,
     clipboard: Clipboard,
     auto_snapshots: u8,
+    tpm: bool,
+    /// Why this host cannot run a TPM, read once when the settings open.
+    tpm_missing: Option<String>,
 }
 
 pub enum Event {
@@ -116,6 +119,8 @@ impl Editor {
             display: config.display,
             auto_snapshots: config.auto_snapshots,
             clipboard: config.clipboard,
+            tpm: config.tpm,
+            tpm_missing: boxcraft_engine::tpm_available().err(),
         }
     }
 
@@ -180,6 +185,7 @@ impl Editor {
             display: self.display,
             clipboard: self.clipboard,
             auto_snapshots: self.auto_snapshots,
+            tpm: self.tpm,
         };
         definition.validate().map_err(|err| err.to_string())?;
         Ok(definition)
@@ -378,7 +384,22 @@ impl Editor {
                     );
                 }
             }
-            SettingsPage::Hardware => self.hardware(ui),
+            SettingsPage::Hardware => {
+                self.hardware(ui);
+                // swtpm runs beside QEMU only. Other hosts keep a saved choice and refuse to start it.
+                if super::PERSISTENT_HOST {
+                    ui.add_space(14.);
+                    super::section(ui, "Trusted Platform Module");
+                    Checkbox::new(Bind::bound(&mut self.tpm)).label("Add a TPM 2.0 device").show(ui);
+                    caption(
+                        ui,
+                        "Off by default. Applies at the next start from disk. Its keys stay unencrypted in the machine folder and move to Trash with the disk. While it is on, snapshots and exports are refused, and a clone starts with a new, empty TPM.",
+                    );
+                    if let Some(reason) = self.tpm_missing.as_ref().filter(|_| self.tpm) {
+                        caption(ui, reason);
+                    }
+                }
+            }
             SettingsPage::Display => {
                 choices(ui, "Adapter", &mut self.display, DisplayAdapter::ALL, DisplayAdapter::label);
                 readout(ui, "This machine gets", self.display.resolved(self.architecture).label());

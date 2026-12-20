@@ -37,7 +37,10 @@ impl Manager {
             return;
         }
         let name = format!("Auto {}", log::stamp().trim_end_matches('Z').replace(':', "."));
-        let taken = self.lease(id).and_then(|lease| lease.auto_snapshot(&name, keep.into()).map_err(|e| e.to_string()));
+        let taken = self
+            .without_tpm(id, "Snapshots")
+            .and_then(|()| self.lease(id))
+            .and_then(|lease| lease.auto_snapshot(&name, keep.into()).map_err(|e| e.to_string()));
         let event = match taken {
             Ok(pruned) if pruned.is_empty() => format!("Automatic snapshot {name} taken."),
             Ok(pruned) => format!("Automatic snapshot {name} taken. Pruned {}.", pruned.join(", ")),

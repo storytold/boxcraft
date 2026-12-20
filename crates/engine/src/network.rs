@@ -72,6 +72,35 @@ mod tests {
     }
 
     #[test]
+    fn the_tpm_is_off_until_chosen_and_then_snapshots_and_exports_are_refused() {
+        use crate::SnapshotAction::Create;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lab.json");
+        let mut manager = Manager::open(Some(path.clone())).unwrap();
+        let id = manager.create(Definition { name: "Lab".into(), ..Default::default() }).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("tpm"));
+        // Without the TPM these fail for another reason: the machine has no disk.
+        assert!(!manager.snapshots(id).unwrap_err().contains("TPM"));
+        manager.update(id, Definition { tpm: true, ..manager.get(id).unwrap().config.clone() }).unwrap();
+        manager.reload().unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("\"tpm\": true"));
+        let mut refused = vec![
+            manager.snapshots(id).map(drop),
+            manager.snapshot(id, "Before", Create),
+            manager.rename_snapshot(id, "Before", "After"),
+        ];
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        refused.extend([
+            manager.export_disk(id, &dir.path().join("out.vdi")).map(drop),
+            manager.export_appliance(id, &dir.path().join("out.ova"), crate::ApplianceExport::Ova).map(drop),
+        ]);
+        for result in refused {
+            assert!(result.unwrap_err().contains("cannot include this machine's TPM state"));
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2, "only the library and its lock");
+    }
+
+    #[test]
     fn edited_json_cannot_bind_outside_loopback_or_skip_port_validation() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lab.json");

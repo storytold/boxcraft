@@ -132,6 +132,9 @@ pub struct Definition {
     pub display: DisplayAdapter,
     #[serde(default, skip_serializing_if = "Clipboard::is_off")]
     pub clipboard: Clipboard,
+    /// A TPM 2.0 device for disk guests on a Linux host. Left out while off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tpm: bool,
     /// How many automatic snapshots to keep. One is taken before each start from disk. 0 is off.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub auto_snapshots: u8,
@@ -155,6 +158,7 @@ impl Default for Definition {
             display: DisplayAdapter::default(),
             clipboard: Clipboard::default(),
             auto_snapshots: 0,
+            tpm: false,
         }
     }
 }
@@ -335,6 +339,18 @@ mod tests {
         config.validate().unwrap();
         config.auto_snapshots = Definition::MAX_AUTO_SNAPSHOTS + 1;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn the_tpm_is_off_and_absent_until_chosen() {
+        let mut config = Definition::default();
+        let untouched = serde_json::to_string(&config).unwrap();
+        assert!(!config.tpm && !untouched.contains("tpm"), "{untouched}");
+        config.tpm = true;
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(saved.contains("\"tpm\":true"), "{saved}");
+        assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+        assert!(serde_json::from_str::<Definition>(&saved.replace("true", "\"2.0\"")).is_err());
     }
 
     #[test]

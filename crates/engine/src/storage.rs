@@ -40,7 +40,8 @@ impl Manager {
         Ok((dir, bytes))
     }
 
-    /// Copy the current disk contents. Snapshots and runtime identity stay with the source.
+    /// Copy the current disk contents. Snapshots, runtime identity and TPM state stay with the
+    /// source: a clone that keeps the TPM setting gets a new, empty TPM at its first start.
     pub fn clone_machine(&mut self, id: MachineId, name: String) -> Result<MachineId, String> {
         let source = self.lease(id)?;
         let mut machine = self.get(id).map_err(|e| e.to_string())?.clone();
@@ -273,8 +274,20 @@ impl Manager {
         Ok(Some(lease))
     }
 
+    /// TPM state lives beside the disk and is neither rolled back by a snapshot nor written to
+    /// an export. Refuse those while the TPM is on instead of leaving its state out unnoticed.
+    pub(super) fn without_tpm(&self, id: MachineId, what: &str) -> Result<(), String> {
+        if self.get(id).map_err(|e| e.to_string())?.config.tpm {
+            return Err(format!(
+                "{what} cannot include this machine's TPM state. Turn the TPM off in Settings first. Its state stays in the machine folder."
+            ));
+        }
+        Ok(())
+    }
+
     /// A running Linux BIOS guest answers over QMP. Otherwise the disk must be free.
     pub fn snapshots(&self, id: MachineId) -> Result<Vec<String>, String> {
+        self.without_tpm(id, "Snapshots")?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if self.is_running(id) {
             return Ok(self.live_snapshots(id)?.into_iter().map(|(name, _)| name).collect());
@@ -284,6 +297,7 @@ impl Manager {
 
     /// On a running Linux BIOS guest, create and restore include memory and device state.
     pub fn snapshot(&self, id: MachineId, name: &str, action: SnapshotAction) -> Result<(), String> {
+        self.without_tpm(id, "Snapshots")?;
         if action == SnapshotAction::Create {
             super::autosnap::user_name(name)?;
         }
@@ -295,6 +309,7 @@ impl Manager {
     }
 
     pub fn rename_snapshot(&self, id: MachineId, from: &str, to: &str) -> Result<(), String> {
+        self.without_tpm(id, "Snapshots")?;
         if self.is_running(id) {
             return Err("Power off the guest to rename a snapshot.".into());
         }
