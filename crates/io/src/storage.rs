@@ -112,6 +112,8 @@ pub struct RawAppliance {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use platform::apple_disk_busy;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use platform::grow;
 pub use platform::{
     allocate, copy_disk, directory, import_disk, lease, open_raw_appliance, open_standalone_disk, open_virtualbox,
     pending_clone,
@@ -741,6 +743,12 @@ mod platform {
     }
 
     pub fn lease(path: &Path, machine: &Machine) -> Result<DiskLease, Error> {
+        lease_or_grow(path, machine, None)
+    }
+
+    /// With `grow_from`, the machine carries the target capacity. Accept a disk
+    /// still at the old capacity, or one an interrupted run left partly grown.
+    fn lease_or_grow(path: &Path, machine: &Machine, grow_from: Option<u32>) -> Result<DiskLease, Error> {
         let dir = directory(path, machine.id)?;
         let image = dir.join(IMAGE);
         let lock = private_file(&dir.join(SPEC))?;
@@ -759,13 +767,25 @@ mod platform {
         }
         let spec_stamp = stamp(&lock.0)?;
         let spec: Spec = serde_json::from_reader(&lock.0)?;
-        if spec.version != 1
-            || spec.machine != machine.id
-            || machine.disk.as_ref().is_some_and(|disk| disk != &spec.disk)
-        {
+        let known =
+            |disk: &Disk| *disk == spec.disk || grow_from.is_some_and(|gib| Disk { gib, ..disk.clone() } == spec.disk);
+        if spec.version != 1 || spec.machine != machine.id {
+            return Err(Error::Disk("Disk identity does not match the library".into()));
+        }
+        if let Some(disk) = machine.disk.as_ref().filter(|disk| !known(disk)) {
+            // grow() records its target here before the inventory. Fail closed until it finishes.
+            if spec.disk.gib > grow_from.unwrap_or(disk.gib)
+                && (Disk { gib: spec.disk.gib, ..disk.clone() }) == spec.disk
+            {
+                return Err(Error::Disk(format!(
+                    "A resize of this disk to {0} GiB was interrupted. Resize it to {0} GiB again to finish.",
+                    spec.disk.gib
+                )));
+            }
             return Err(Error::Disk("Disk identity does not match the library".into()));
         }
         let mut expected = machine.clone();
+        expected.config.disk_gib = if grow_from.is_some() { spec.disk.gib } else { expected.config.disk_gib };
         expected.disk = Some(spec.disk.clone());
         expected.validate_disk()?;
         let efi = match (spec.disk.firmware, spec.code) {
@@ -785,11 +805,80 @@ mod platform {
             _ => return Err(Error::Disk("Disk and firmware mismatch".into())),
         };
         let stamp = stamp(&private_file(&image)?)?;
-        let snapshots = inspect(&image, &spec.disk)?;
+        let mut disk = spec.disk;
+        let snapshots = match (inspect(&image, &disk), grow_from) {
+            // An interrupted grow recorded its target before replacing the image.
+            (Err(_), Some(gib)) if gib != disk.gib => {
+                disk.gib = gib;
+                inspect(&image, &disk)?
+            }
+            (result, _) => result?,
+        };
         if machine.disk.is_none() {
             command(&["check", "-q", "-f", "qcow2"], &image)?;
         }
-        Ok(DiskLease { dir, image, disk: spec.disk, efi, _lock: lock, snapshots, stamp, spec_stamp })
+        Ok(DiskLease { dir, image, disk, efi, _lock: lock, snapshots, stamp, spec_stamp })
+    }
+
+    /// Grow a powered-off disk to the capacity `next` records. spec.json takes
+    /// the target first and is the journal: until the inventory agrees, every
+    /// other lease fails closed and repeating this request finishes the work.
+    pub fn grow(path: &Path, previous: &Library, next: &Library, id: MachineId) -> Result<(), Error> {
+        let (Some(from), Some(machine)) = (
+            previous.machines.iter().find(|m| m.id == id).and_then(|m| m.disk.as_ref()),
+            next.machines.iter().find(|m| m.id == id),
+        ) else {
+            return Err(Error::Disk("Missing disk".into()));
+        };
+        let target = machine.disk.clone().ok_or_else(|| Error::Disk("Missing disk".into()))?;
+        let mut published = false;
+        let result = commit_volume(path, previous, next, || {
+            let lease = lease_or_grow(path, machine, Some(from.gib))?;
+            if lease.disk == target {
+                published = true; // an earlier run stopped just before the inventory commit
+                return Ok(());
+            }
+            if !lease.snapshots.is_empty() {
+                // Restoring an older snapshot would bring back the smaller capacity.
+                return Err(Error::Disk("Delete this disk's snapshots before resizing it".into()));
+            }
+            // As with snapshots, edit and check a private copy, then replace the image.
+            let stage = stage_snapshot(&lease)?;
+            inspect(stage.path(), &lease.disk)?;
+            run(Command::new("qemu-img")
+                .args(["resize", "-q", "-f", "qcow2"])
+                .arg(stage.path())
+                .arg(format!("{}G", target.gib)))?;
+            stage.as_file().sync_all()?;
+            if !inspect(stage.path(), &target)?.is_empty() {
+                return Err(Error::Disk("Unexpected snapshot result. Original disk preserved.".into()));
+            }
+            command(&["check", "-q", "-f", "qcow2"], stage.path())?;
+            recheck(&lease)?;
+            let spec = Spec {
+                version: 1,
+                machine: id,
+                disk: target.clone(),
+                code: lease.efi.as_ref().map(|(code, _)| code.to_string_lossy().into_owned()),
+            };
+            let mut journal = tempfile::Builder::new().prefix("spec-").tempfile_in(&lease.dir)?;
+            journal.write_all(&serde_json::to_vec_pretty(&spec)?)?;
+            journal.as_file().sync_all()?;
+            // The lease locks the old spec.json inode. Lock its replacement before it takes the name.
+            let _relock = crate::Locked::try_new(journal.as_file().try_clone()?)?;
+            journal.persist(lease.dir.join(SPEC)).map_err(|e| e.error)?;
+            published = true;
+            stage.persist(&lease.image).map_err(|e| e.error)?;
+            File::open(&lease.dir)?.sync_all()?;
+            Ok(())
+        });
+        match result {
+            Err(error) if published => Err(Error::Disk(format!(
+                "{error} The resize is unfinished and the disk stays locked. Reload, then resize it to {} GiB again.",
+                target.gib
+            ))),
+            result => result,
+        }
     }
 
     /// Visit allocated data ranges without retaining an unbounded extent list.

@@ -65,6 +65,20 @@ The source must be powered off. BoxCraft measures the required space, converts t
 
 The installed OS still contains the original accounts, host keys and hostname. Review those identities before connecting a clone to a network.
 
+## Grow a disk
+
+On Linux x86-64, a powered-off disk can get a larger capacity. It never shrinks.
+
+```sh
+"$cli" resize "$id" 60
+```
+
+In the desktop, open **Settings**, choose **Storage**, enter a larger **Disk capacity** and save. The guest sees a larger disk at its next boot. Its partitions and filesystems keep their size until you extend them inside the guest.
+
+Delete the disk's snapshots first, or clone the machine and grow the clone. BoxCraft refuses to resize a disk that has snapshots, because restoring an older one would bring back the smaller capacity. Like a snapshot edit, the resize changes and checks a private copy of the image and then replaces the original, so it needs the same free space.
+
+BoxCraft records the new capacity in `spec.json`, replaces the image and then updates the inventory. If it stops in between, the machine refuses to start or change and names the interrupted capacity. Run the same resize again to finish. No guest data is lost in either state.
+
 ## Reach a guest service over NAT
 
 Power off the machine before changing its network mode or rules. This example forwards TCP port 2222 on the host to port 22 in the guest, then displays the saved rules.
@@ -110,7 +124,7 @@ For an inventory called `lab.json`, storage lives under `lab.json.machines/<mach
 | `clone.pending.json` | Temporary definition for an independent clone awaiting inventory registration |
 | `runtime.json`, `qemu.pid` and local sockets | Session metadata and control channels for reconnecting to QEMU |
 
-Existing version 1 inventories remain readable. The next successful write upgrades the inventory to version 2. The disk records resolved architecture, firmware and logical capacity when allocated. These settings become fixed while attached. Removing a machine from the library preserves its files. Keep backups of the inventory and corresponding powered-off machine directories together. Re-registering an arbitrarily removed disk is outside the current workflow.
+Existing version 1 inventories remain readable. The next successful write upgrades the inventory to version 2. The disk records resolved architecture, firmware and logical capacity when allocated. Architecture and firmware become fixed while attached, and the capacity can only [grow](#grow-a-disk). Removing a machine from the library preserves its files. Keep backups of the inventory and corresponding powered-off machine directories together. Re-registering an arbitrarily removed disk is outside the current workflow.
 
 A sparse image grows as the guest writes. BoxCraft checks for 1 GiB of free space before allocation or a snapshot edit. Cloning requires the estimated image size plus that reserve. The logical capacity remains unreserved.
 

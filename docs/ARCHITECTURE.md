@@ -75,7 +75,7 @@ The default file is `library.boxcraft.json` in the user's local data directory f
 }
 ```
 
-This example describes an already allocated guest. A new definition omits `disk`, empty `forwards` and empty `shares`. A share holds a mount tag, a resolved host folder and `read_only`, which defaults to true when absent. Version 1 libraries without disks upgrade on the next successful save. Media paths, passwords and running state stay outside the inventory. Allocation resolves firmware and architecture and fixes both values and capacity on the machine and disk. Machine IDs and disk IDs must each be unique and non-nil. Names are unique after lowercasing. Limit labels to 80 characters and the document to 2 MiB and 1,024 machines.
+This example describes an already allocated guest. A new definition omits `disk`, empty `forwards` and empty `shares`. A share holds a mount tag, a resolved host folder and `read_only`, which defaults to true when absent. Version 1 libraries without disks upgrade on the next successful save. Media paths, passwords and running state stay outside the inventory. Allocation resolves firmware and architecture and fixes both values on the machine and disk. The two capacities must match and change only together when a disk grows. Machine IDs and disk IDs must each be unique and non-nil. Names are unique after lowercasing. Limit labels to 80 characters and the document to 2 MiB and 1,024 machines.
 
 Apply a change to a copy, validate, lock a stable sibling `.lock` file, reread and compare with the original inventory, then replace via craft-atomic. Keep the lock file in place. Reload after conflicts or I/O failures, including an uncertain final flush. This scheme coordinates BoxCraft writers on a local filesystem. It cannot serialize arbitrary external editors.
 
@@ -85,6 +85,7 @@ Apply a change to a copy, validate, lock a stable sibling `.lock` file, reread a
 2. An interrupted allocation may leave a complete directory beside a diskless definition. Explicit recovery validates the matching machine, disk profile, firmware and image. Removing a definition keeps the files. See [storage and recovery](STORAGE.md).
 3. Before boot, edits or offline operations, exclusively lock `spec.json`, inspect the image without bypassing QEMU locks and recheck the inventory. QEMU holds its own image lock after startup. Reject backing files, external data, conflicting owners and unexpected snapshots.
 4. Powered-off BIOS snapshots use internal disk checkpoints. Full clones convert the current sectors into a new standalone image and compare the result before registration. They get separate firmware variables where applicable, new identities, empty forwarding rules and no shared folders. Guest accounts and keys still exist in the copied sectors.
+5. Growing a powered-off disk without snapshots resizes and checks a private copy. It then replaces `spec.json` with the new capacity, replaces the image and commits the inventory, in that order. Between those steps the inventory disagrees with `spec.json`, so every other lease fails closed until the same request is repeated. A disk never shrinks.
 
 ### Network boundaries
 

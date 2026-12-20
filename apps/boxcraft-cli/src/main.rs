@@ -122,6 +122,8 @@ enum Command {
         #[arg(long)]
         recover: bool,
     },
+    /// Grow a powered-off managed disk to a larger capacity (Linux x86-64). Never shrinks. Delete its snapshots first.
+    Resize { id: MachineId, gib: u32 },
     /// Start in the background. Optionally boot a manual installer once with the writable disk attached.
     Start {
         id: MachineId,
@@ -347,6 +349,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let disk = if recover { manager.recover_disk(id)? } else { manager.allocate_disk(id)? };
             json!({"disk":disk,"directory":manager.disk_dir(id)?})
         }
+        Command::Resize { id, gib } => json!({"id":id,"disk":open()?.resize_disk(id, gib)?}),
         Command::Start { id, installer, usb, gpu } => {
             let manager = open()?;
             let _session = manager.start(id, installer.as_deref(), &boxcraft_engine::Passthrough { usb, gpu })?;

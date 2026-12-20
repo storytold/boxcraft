@@ -28,12 +28,14 @@ pub(super) enum Request {
     Snapshot(SnapshotAction, String),
     Rename(String, String),
     Power(Control),
+    Resize(u32),
 }
 
 enum Outcome {
     Power(Control),
     Allocated,
     Recovered,
+    Resized(u32),
     Cloned(MachineId),
     Console(LiveSession),
     Snapshots(Vec<String>),
@@ -60,6 +62,7 @@ impl Job {
             Request::List => "Reading disk snapshots…",
             Request::Snapshot(..) | Request::Rename(..) => "Updating disk snapshots…",
             Request::Power(_) => "Sending the power request…",
+            Request::Resize(_) => "Resizing the virtual disk. Large disks may take a few minutes.",
         };
         let phase = Arc::new(Mutex::new(text.to_owned()));
         let cancel = matches!(request, Request::Install { .. }).then(|| Arc::new(AtomicBool::new(false)));
@@ -137,6 +140,7 @@ fn run(
         }
         Request::Connect => manager.reconnect(id).map(Outcome::Console),
         Request::Power(action) => manager.control(id, action).map(|()| Outcome::Power(action)),
+        Request::Resize(gib) => manager.resize_disk(id, gib).map(|disk| Outcome::Resized(disk.gib)),
         Request::List => manager.snapshots(id).map(Outcome::Snapshots),
         Request::Snapshot(operation, name) => {
             manager.snapshot(id, &name, operation)?;
@@ -257,6 +261,9 @@ impl Desktop {
                 }
                 Ok(Outcome::Allocated) => "Disk created. Choose an ISO to install an operating system.".into(),
                 Ok(Outcome::Recovered) => "Existing disk recovered. The machine is powered off.".into(),
+                Ok(Outcome::Resized(gib)) => {
+                    format!("Disk resized to {gib} GiB. Extend the partitions and filesystems inside the guest.")
+                }
                 Ok(Outcome::Cloned(copy)) => {
                     if self.manager.get(copy).is_ok() {
                         self.filter.clear();

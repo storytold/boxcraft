@@ -365,8 +365,14 @@ impl Desktop {
 
     fn save(&mut self) -> Result<(), String> {
         let Some(editor) = &self.editor else { return Ok(()) };
-        let config = editor.definition()?;
+        let mut config = editor.definition()?;
+        let mut grow = None;
         let id = if let Some(id) = editor.id {
+            // An attached disk fixes the saved capacity. Save the rest, then grow it off the frame loop.
+            let current = self.manager.get(id).map_err(|err| err.to_string())?.config.disk_gib;
+            if editor.fixed_disk && config.disk_gib != current {
+                grow = Some(std::mem::replace(&mut config.disk_gib, current));
+            }
             self.manager.update(id, config).map_err(|err| err.to_string())?;
             id
         } else {
@@ -383,6 +389,9 @@ impl Desktop {
         self.filter.clear();
         self.select(Some(id));
         self.message = "Machine definition saved".into();
+        if let Some(gib) = grow {
+            self.begin(id, drives::Request::Resize(gib));
+        }
         Ok(())
     }
 

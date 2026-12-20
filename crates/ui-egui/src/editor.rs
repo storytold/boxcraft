@@ -371,7 +371,9 @@ impl Editor {
         }
         caption(
             ui,
-            if self.fixed_disk {
+            if self.fixed_disk && super::PERSISTENT_HOST {
+                "The disk file grows as the guest writes to it. To enlarge the disk, enter a larger capacity and save while the machine is powered off and has no snapshots. It cannot shrink, and the guest must then extend its own partitions. Architecture and firmware are fixed. Snapshots, Clone and Remove are on the machine overview."
+            } else if self.fixed_disk {
                 "The disk grows as the guest writes to it. Its capacity, architecture and firmware are fixed. Snapshots, Clone and Remove are on the machine overview."
             } else if super::MANAGED_DISK_HOST {
                 "Not created yet. Saving this capacity does not create a disk. Create one from the machine overview."
@@ -427,10 +429,12 @@ impl Editor {
     }
 
     fn disk_capacity(&mut self, ui: &mut Ui) {
-        if self.fixed_disk {
-            readout(ui, "Disk capacity", &format!("{} GiB", self.disk));
-        } else {
+        if !self.fixed_disk {
             field(ui, "Planned disk (GiB)", &mut self.disk, "GiB");
+        } else if super::PERSISTENT_HOST {
+            field(ui, "Disk capacity (GiB)", &mut self.disk, "GiB");
+        } else {
+            readout(ui, "Disk capacity", &format!("{} GiB", self.disk));
         }
     }
 

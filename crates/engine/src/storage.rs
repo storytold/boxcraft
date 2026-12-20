@@ -162,6 +162,31 @@ impl Manager {
         Err("Moving managed disks to BoxCraft Trash requires Linux x86-64".into())
     }
 
+    /// Grow a powered-off managed disk; it never shrinks. Snapshots must be
+    /// deleted first. The guest extends its own partitions and filesystems.
+    pub fn resize_disk(&mut self, id: MachineId, gib: u32) -> Result<Disk, String> {
+        let mut next = self.library.clone();
+        let machine = next.machines.iter_mut().find(|m| m.id == id).ok_or_else(|| Error::Missing(id).to_string())?;
+        let Some(disk) = &mut machine.disk else { return Err("No disk is attached".into()) };
+        if gib <= disk.gib {
+            return Err(format!("This disk already has {} GiB. A disk can grow but never shrink.", disk.gib));
+        }
+        disk.gib = gib;
+        machine.config.disk_gib = gib;
+        let disk = disk.clone();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            if self.machine_state(id)? != "off" {
+                return Err("Shut down the machine before resizing its disk".into());
+            }
+            storage::grow(&self.path, &self.library, &next, id).map_err(|e| e.to_string())?;
+            self.library = next;
+            Ok(disk)
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        Err(format!("Resizing a managed disk to {} GiB requires Linux x86-64", disk.gib))
+    }
+
     pub fn allocate_disk(&mut self, id: MachineId) -> Result<Disk, String> {
         self.attach_disk(id, false)
     }

@@ -538,3 +538,76 @@ fn snapshot_does_not_overwrite_a_replaced_image_or_use_an_abandoned_stage() {
     assert_eq!(owner.snapshots(id).unwrap(), ["Verified"]);
     assert_eq!(fs::read(stale).unwrap(), b"partial");
 }
+
+#[test]
+fn resize_never_shrinks_and_a_failed_grow_leaves_the_inventory_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("library.json");
+    let entry = r#"{"version":2,"library":{"machines":[{"id":"65bc9389-4bac-427e-a76d-d568e72a105e","config":{"name":"Lab","guest":"Linux","cpus":1,"memory_mib":2048,"disk_gib":30,"network":"disconnected","architecture":"x86_64","firmware":"bios"},"disk":{"id":"e891432b-7319-4e9e-855c-3e1807b18d74","gib":30,"architecture":"x86_64","firmware":"bios"}}]}}"#;
+    fs::write(&path, entry).unwrap();
+    let mut manager = Manager::open(Some(path.clone())).unwrap();
+    let id = manager.machines()[0].id;
+    for gib in [0, 29, 30] {
+        assert!(manager.resize_disk(id, gib).unwrap_err().contains("never shrink"), "{gib}");
+    }
+    // No disk files exist, so the grow fails before anything is written.
+    assert!(manager.resize_disk(id, 31).is_err());
+    assert_eq!(manager.get(id).unwrap().config.disk_gib, 30);
+    assert_eq!(fs::read_to_string(&path).unwrap(), entry);
+    let blank = manager.create(Definition { name: "Blank".into(), ..Default::default() }).unwrap();
+    assert!(manager.resize_disk(blank, 40).unwrap_err().contains("No disk"));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires qemu-img and qemu-io"]
+fn resize_grows_a_disk_refuses_snapshots_and_finishes_after_an_interruption() {
+    use boxcraft_engine::SnapshotAction::{Create, Delete};
+    use std::process::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("library.json");
+    let mut owner = Manager::open(Some(path.clone())).unwrap();
+    let id = owner.create(Definition { name: "Grow".into(), disk_gib: 1, ..Default::default() }).unwrap();
+    owner.allocate_disk(id).unwrap();
+    let dir = owner.disk_dir(id).unwrap();
+    let (image, spec) = (dir.join("disk.qcow2"), dir.join("spec.json"));
+    let io = |operation: &str| {
+        let result = Command::new("qemu-io").args(["-f", "qcow2", "-c", operation]).arg(&image).output().unwrap();
+        assert!(result.status.success() && result.stderr.is_empty(), "{result:?}");
+    };
+    io("write -P 0x5a 1073741312 512"); // the last sector of the original disk
+
+    owner.snapshot(id, "Before", Create).unwrap();
+    assert!(owner.resize_disk(id, 2).unwrap_err().contains("snapshots"));
+    owner.snapshot(id, "Before", Delete).unwrap();
+    assert_eq!(owner.get(id).unwrap().config.disk_gib, 1);
+
+    assert_eq!(owner.resize_disk(id, 2).unwrap().gib, 2);
+    let grown = owner.get(id).unwrap();
+    assert_eq!((grown.config.disk_gib, grown.disk.as_ref().unwrap().gib), (2, 2));
+    io("read -P 0x5a 1073741312 512");
+    io("read -P 0 1073741824 512");
+    io("write -P 0x33 2147483136 512");
+    assert!(owner.resize_disk(id, 1).is_err());
+    owner.lease(id).unwrap();
+
+    // Stopped after recording the target: spec.json is ahead of the image and the inventory.
+    fs::write(&spec, fs::read_to_string(&spec).unwrap().replace("\"gib\": 2", "\"gib\": 3")).unwrap();
+    assert!(owner.lease(id).unwrap_err().contains("interrupted"));
+    assert!(owner.resize_disk(id, 4).unwrap_err().contains("interrupted"));
+    assert_eq!(owner.resize_disk(id, 3).unwrap().gib, 3);
+    io("read -P 0x33 2147483136 512");
+
+    // Stopped just before the inventory commit: the disk is grown, the library is not.
+    let before = fs::read(&path).unwrap();
+    owner.resize_disk(id, 4).unwrap();
+    fs::write(&path, before).unwrap();
+    owner.reload().unwrap();
+    assert_eq!(owner.get(id).unwrap().config.disk_gib, 3);
+    assert!(owner.lease(id).unwrap_err().contains("interrupted"));
+    let bytes = fs::read(&image).unwrap();
+    assert_eq!(owner.resize_disk(id, 4).unwrap().gib, 4);
+    assert_eq!(fs::read(&image).unwrap(), bytes);
+    owner.snapshot(id, "After", Create).unwrap();
+    io("read -P 0x33 2147483136 512");
+}
