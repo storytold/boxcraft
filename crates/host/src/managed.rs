@@ -30,6 +30,8 @@ pub struct Setup<'a> {
     pub initrd: Option<&'a Path>,
     pub append: &'a str,
     pub seed: Option<&'a Path>,
+    /// The recipe downloads packages. Attach NAT with no port forwards for this install only.
+    pub online: bool,
 }
 pub struct Boot<'a> {
     pub id: MachineId,
@@ -554,7 +556,11 @@ pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
         cfg.firmware,
         cfg.network,
         if plan.optical.is_some() { "installer ISO attached" } else { "no ISO" },
-        if plan.setup.is_some() { ", guided setup" } else { "" }
+        match &plan.setup {
+            Some(setup) if setup.online => ", guided setup with NAT and no port forwards",
+            Some(_) => ", guided setup",
+            None => "",
+        }
     );
     log::record(dir, &known, &summary);
     let result = launch(plan, &known);
@@ -633,7 +639,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     }
     if run.network {
         let b = run.id.as_bytes();
-        cmd.args(["-netdev", &nat(plan.forwards)?, "-device"])
+        cmd.args(["-netdev", &nat(if plan.setup.is_some() { &[] } else { plan.forwards })?, "-device"])
             .arg(format!("e1000,id=nic0,netdev=nat0,mac=52:54:00:{:02x}:{:02x}:{:02x}", b[13], b[14], b[15]));
     } else {
         cmd.args(["-nic", "none"]);
@@ -692,7 +698,7 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
         id: plan.id,
         guided: plan.setup.is_some(),
         optical: plan.optical.is_some(),
-        network: plan.setup.is_none() && cfg.network == Network::Nat,
+        network: wants_network(cfg, plan.setup.as_ref()),
         clipboard: if plan.setup.is_some() { Clipboard::default() } else { cfg.clipboard },
         live: false,
         emulated: false,
@@ -811,6 +817,11 @@ fn a_headless_session_is_named_and_reachable_only_through_private_sockets() {
         ]
     );
     assert_eq!(cmd.get_current_dir(), Some(Path::new("/x")));
+}
+
+/// Guided setup ignores the saved network: offline unless its recipe downloads packages.
+fn wants_network(cfg: &Definition, setup: Option<&Setup<'_>>) -> bool {
+    setup.map_or(cfg.network == Network::Nat, |setup| setup.online)
 }
 
 fn nat(forwards: &[Forward]) -> Result<String, String> {
@@ -994,7 +1005,7 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
         serde_json::from_value(json!({"id":MachineId::nil(),"token":MachineId::nil(),"guided":true,"optical":true}))
             .unwrap();
     let args = |kernel: Option<&Path>| {
-        let setup = Setup { kernel, initrd: kernel, append: "quiet ---", seed: Some(&seed) };
+        let setup = Setup { kernel, initrd: kernel, append: "quiet ---", seed: Some(&seed), online: false };
         let plan = Boot {
             id: run.id,
             config: &config,
@@ -1019,4 +1030,48 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
     }
     let direct = args(Some(&kernel));
     assert!(has(&direct, "-kernel") && has(&direct, "-no-reboot") && has(&direct, "file:install.log"));
+}
+
+#[test]
+fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards_ports() {
+    let (cfg, devices) = (Definition { network: Network::Nat, ..Default::default() }, Passthrough::default());
+    let forwards = [Forward { protocol: boxcraft_model::Transport::Tcp, host_port: 2222, guest_port: 22 }];
+    let argv = |setup: Option<bool>| {
+        let path = Path::new("/nonexistent");
+        let setup =
+            setup.map(|online| Setup { kernel: Some(path), initrd: Some(path), append: "---", seed: None, online });
+        let network = wants_network(&cfg, setup.as_ref());
+        let run = Instance {
+            dir: path.into(),
+            token: MachineId::nil(),
+            id: MachineId::nil(),
+            guided: true,
+            optical: false,
+            network,
+            clipboard: Default::default(),
+            live: false,
+            emulated: false,
+        };
+        let plan = Boot {
+            id: run.id,
+            config: &cfg,
+            dir: path,
+            image: path,
+            forwards: &forwards,
+            shares: &[],
+            efi: None,
+            devices: &devices,
+            optical: None,
+            setup,
+        };
+        let cmd = command(&plan, &run).unwrap();
+        cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
+    };
+    let has = |args: &[String], a: &str, b: &str| args.windows(2).any(|pair| pair[0] == a && pair[1] == b);
+    // The saved NAT setting and its forwards apply to a disk boot only.
+    assert!(has(&argv(None), "-netdev", "user,id=nat0,hostfwd=tcp:127.0.0.1:2222-:22"));
+    let offline = argv(Some(false));
+    assert!(has(&offline, "-nic", "none") && !offline.iter().any(|arg| arg == "-netdev"));
+    let online = argv(Some(true));
+    assert!(has(&online, "-netdev", "user,id=nat0") && !online.iter().any(|arg| arg.contains("hostfwd")));
 }

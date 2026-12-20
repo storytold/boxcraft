@@ -13,6 +13,7 @@ pub static RECIPE: Recipe = Recipe {
     kernel: "/boot/x86_64/loader/linux",
     initrd: "/boot/x86_64/loader/initrd",
     append: "inst.finish=poweroff console=tty0 ---",
+    online: None,
     stage,
 };
 

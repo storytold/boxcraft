@@ -170,6 +170,7 @@ mod linux {
             }
             Some(
                 match (run.running(), run.installed()) {
+                    (true, false) if run.network => "Installing with packages downloaded from the network",
                     (true, false) => "Installing offline",
                     (true, true) => "Finishing setup and shutting down",
                     (false, true) => "Setup finished. Start from disk to check your login.",
@@ -214,9 +215,8 @@ mod linux {
             &mut self,
             id: MachineId,
             iso: &Path,
-            user: &str,
-            hostname: &str,
-            password: &str,
+            account: &guided::Account<'_>,
+            online: bool,
             progress: &mut dyn FnMut(&str) -> bool,
         ) -> Result<LiveSession, String> {
             let machine = self.get(id).map_err(|e| e.to_string())?;
@@ -224,6 +224,10 @@ mod linux {
                 return Err("Guided installation requires a new disk. Existing disks cannot be selected.".into());
             }
             let recipe = guided::recipe_for(iso).ok_or_else(guided::media_error)?;
+            // `online` is the user's consent, never a request. An offline recipe stays offline.
+            if let Some(notice) = recipe.online_notice().filter(|_| !online) {
+                return Err(format!("{notice} Confirm the network install to continue, or choose manual install."));
+            }
             let cfg = &machine.config;
             if cfg.architecture.resolved() != Architecture::X86_64
                 || crate::compatibility(cfg)? != Firmware::Bios
@@ -234,8 +238,7 @@ mod linux {
                 return Err(recipe.requirements());
             }
             managed::preflight(cfg, true)?;
-            let account = guided::Account { user, hostname, password };
-            let prepared = guided::prepare(recipe, iso, &account, progress)?;
+            let prepared = guided::prepare(recipe, iso, account, progress)?;
             if !progress("Creating a new private disk…") {
                 return Err("Cancelled before disk allocation".into());
             }
@@ -248,6 +251,7 @@ mod linux {
                 initrd: Some(&prepared.initrd),
                 append: prepared.append,
                 seed: prepared.seed.as_deref(),
+                online: recipe.online.is_some(),
             };
             self.launch(id, Some(&prepared.iso), &Passthrough::default(), Some(setup))
         }
@@ -278,7 +282,7 @@ mod linux {
             managed::preflight(cfg, true)?;
             let prepared = guided::windows::prepare(iso, answers)?;
             self.allocate_disk(id)?;
-            let setup = Setup { kernel: None, initrd: None, append: "", seed: Some(&prepared.seed) };
+            let setup = Setup { kernel: None, initrd: None, append: "", seed: Some(&prepared.seed), online: false };
             self.launch(id, Some(iso), &Passthrough::default(), Some(setup))
         }
     }
@@ -407,9 +411,8 @@ mod unsupported {
             &mut self,
             _: MachineId,
             _: &Path,
-            _: &str,
-            _: &str,
-            _: &str,
+            _: &crate::guided::Account<'_>,
+            _: bool,
             _: &mut dyn FnMut(&str) -> bool,
         ) -> Result<LiveSession, String> {
             unavailable()

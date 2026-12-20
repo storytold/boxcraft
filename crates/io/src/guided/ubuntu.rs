@@ -13,6 +13,7 @@ pub static RECIPE: Recipe = Recipe {
     kernel: "/casper/vmlinuz",
     initrd: "/casper/initrd",
     append: "autoinstall console=tty0 ---",
+    online: None,
     stage,
 };
 

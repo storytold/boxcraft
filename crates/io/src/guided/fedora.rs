@@ -12,6 +12,7 @@ pub static RECIPE: Recipe = Recipe {
     kernel: kickstart::KERNEL,
     initrd: kickstart::INITRD,
     append: kickstart::APPEND,
+    online: None,
     stage,
 };
 

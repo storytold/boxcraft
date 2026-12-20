@@ -13,6 +13,7 @@ pub static RECIPE: Recipe = Recipe {
     kernel: "/install.amd/vmlinuz",
     initrd: "/install.amd/initrd.gz",
     append: "priority=critical console=tty0 ---",
+    online: None,
     stage,
 };
 

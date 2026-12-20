@@ -2,6 +2,7 @@
 use super::*;
 use crate::drives::{Request, Response};
 use boxcraft_engine::{Architecture, Firmware, Machine, Network, compatibility, guided};
+use craft_ui::choice::Checkbox;
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -25,6 +26,8 @@ pub(super) struct Review {
     mode: Mode,
     account: Account,
     repeat: Zeroizing<String>,
+    /// The user agreed to an online recipe downloading packages. Unused by offline recipes.
+    online: bool,
     error: String,
 }
 
@@ -59,6 +62,7 @@ impl Review {
             mode,
             account: Account { host: "boxcraft".into(), ..Default::default() },
             repeat: Default::default(),
+            online: false,
             error: String::new(),
         }
     }
@@ -67,6 +71,7 @@ impl Review {
         if self.mode != mode {
             self.account.password.zeroize();
             self.repeat.zeroize();
+            self.online = false;
             self.error.clear();
             self.mode = mode;
         }
@@ -93,8 +98,11 @@ impl Review {
             if account.password != self.repeat {
                 return Err("Passwords do not match. Enter the same password twice.".into());
             }
+            if self.recipe.is_some_and(|recipe| recipe.online.is_some()) && !self.online {
+                return Err("Agree to the network download above, or choose Manual install.".into());
+            }
             self.repeat.zeroize();
-            return Ok(Request::Install { iso, account: std::mem::take(&mut self.account) });
+            return Ok(Request::Install { iso, account: std::mem::take(&mut self.account), online: self.online });
         }
         if super::DISK_NETWORK_HOST && !matches!(machine.config.network, Network::Disconnected | Network::Nat) {
             return Err("For a disk boot, select Disconnected or NAT in Settings.".into());
@@ -149,6 +157,13 @@ impl Review {
             field(ui, "Hostname", &mut self.account.host, "Computer name", false);
             field(ui, "Password", &mut self.account.password, "8–128 printable ASCII characters", true);
             field(ui, "Confirm", &mut self.repeat, "Repeat password", true);
+            if let (Some(notice), Some(server)) = (recipe.online_notice(), recipe.online) {
+                section(ui, "Network install");
+                Text::new(notice).show(ui);
+                Checkbox::new(Bind::bound(&mut self.online))
+                    .label(format!("Download packages from {server} during setup"))
+                    .show(ui);
+            }
         } else if existing {
             Text::new("The installer can overwrite this machine’s existing disk. Back up important files first.")
                 .show(ui);
@@ -167,12 +182,11 @@ impl Review {
         ui.separator();
         section(ui, if existing { "Existing disk" } else { "New virtual disk" });
         let firmware = compatibility(cfg).unwrap_or(cfg.firmware);
-        let network = if self.mode == Mode::Guided {
-            "Offline install"
-        } else if super::HYPERV_MANAGED_HOST {
-            "Offline on this host"
-        } else {
-            cfg.network.label()
+        let network = match recipe {
+            Some(recipe) if recipe.online.is_some() => "NAT during install",
+            _ if self.mode == Mode::Guided => "Offline install",
+            _ if super::HYPERV_MANAGED_HOST => "Offline on this host",
+            _ => cfg.network.label(),
         };
         let format = if super::HYPERV_MANAGED_HOST { "VHDX" } else { "QCOW2" };
         Text::new(format!(
@@ -205,6 +219,9 @@ impl Review {
             caption(
                 ui,
                 match cfg.network {
+                    Network::Disconnected if recipe.is_some_and(|recipe| recipe.online.is_some()) => {
+                        "The installer powers off when finished. The next boot will be offline."
+                    }
                     Network::Disconnected => {
                         "The installer powers off when finished. The next boot will also be offline."
                     }
@@ -315,12 +332,36 @@ mod tests {
         review.account.user = "student".into();
         review.account.password.push_str("only-a-fixture");
         review.repeat.push_str("only-a-fixture");
-        let Ok(Request::Install { account, .. }) = review.submit(&machine) else {
+        let Ok(Request::Install { account, online, .. }) = review.submit(&machine) else {
             panic!("expected a guided install");
         };
+        assert!(!online, "an offline recipe never asks for the network");
         assert_eq!(account.user, "student");
         assert!(!account.password.is_empty());
         assert!(review.account.password.is_empty() && review.repeat.is_empty());
+    }
+
+    #[test]
+    fn an_online_recipe_is_not_requested_until_the_download_is_accepted() {
+        let machine = ubuntu();
+        for recipe in guided::RECIPES.iter().filter(|recipe| recipe.online.is_some()) {
+            let mut review = Review::with_recipe(&machine, Some("any.iso".into()), Some(recipe));
+            let fill = |review: &mut Review| {
+                review.account.user = "student".into();
+                review.account.password.push_str("only-a-fixture");
+                review.repeat.push_str("only-a-fixture");
+            };
+            fill(&mut review);
+            assert!(review.submit(&machine).err().unwrap().contains("network download"));
+            review.online = true;
+            // Leaving guided setup withdraws the agreement along with the passwords.
+            review.choose(Mode::Manual);
+            review.choose(Mode::Guided);
+            fill(&mut review);
+            assert!(review.submit(&machine).is_err());
+            review.online = true;
+            assert!(matches!(review.submit(&machine), Ok(Request::Install { online: true, .. })));
+        }
     }
 
     #[test]

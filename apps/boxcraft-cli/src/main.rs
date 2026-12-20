@@ -146,6 +146,9 @@ enum Command {
         hostname: String,
         #[arg(long, required = true)]
         password_stdin: bool,
+        /// Agree that this recipe downloads packages from its distribution's servers during setup. Needed only by online recipes.
+        #[arg(long)]
+        online: bool,
     },
     /// Query the persistent session and last installer state.
     Status { id: MachineId },
@@ -393,7 +396,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             }
             json!({"id":id,"state":manager.machine_state(id)?,"boot":if installer.is_some(){"installer"}else{"disk"}})
         }
-        Command::Install { id, iso, user, hostname, password_stdin } => {
+        Command::Install { id, iso, user, hostname, password_stdin, online } => {
             let mut manager = open()?;
             if !password_stdin || std::io::stdin().is_terminal() {
                 return Err("Supply one password line through a pipe with --password-stdin".into());
@@ -404,15 +407,20 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             if line.contains(['\r', '\n']) || line.len() > 128 {
                 return Err("Supply exactly one password line of at most 128 characters".into());
             }
+            let recipe = boxcraft_engine::guided::recipe_for(&iso);
+            if let Some(notice) = recipe.and_then(|recipe| recipe.online_notice()).filter(|_| !online) {
+                return Err(format!("{notice} Pass --online to agree.").into());
+            }
             let mut last = String::new();
-            let _session = manager.install(id, &iso, &user, &hostname, line, &mut |phase| {
+            let account = boxcraft_engine::guided::Account { user: &user, hostname: &hostname, password: line };
+            let _session = manager.install(id, &iso, &account, online, &mut |phase| {
                 if phase != last {
                     eprintln!("{phase}");
                     last = phase.to_owned()
                 }
                 true
             })?;
-            let recipe = boxcraft_engine::guided::recipe_for(&iso).map(|recipe| recipe.name());
+            let recipe = recipe.map(|recipe| recipe.name());
             json!({"id":id,"state":manager.machine_state(id)?,"install":manager.install_state(id),"recipe":recipe})
         }
         Command::Log { id } => {

@@ -24,7 +24,7 @@ pub(super) enum Request {
     Recover,
     Clone(String),
     Start { installer: Option<PathBuf>, devices: Passthrough },
-    Install { iso: PathBuf, account: Account },
+    Install { iso: PathBuf, account: Account, online: bool },
     Connect,
     List,
     Snapshot(SnapshotAction, String),
@@ -137,8 +137,13 @@ fn run(
             }
             manager.start_desktop(id, installer.as_deref(), &devices).map(Outcome::Console)
         }
-        Request::Install { iso, account } => {
-            manager.install(id, &iso, &account.user, &account.host, &account.password, progress).map(Outcome::Console)
+        Request::Install { iso, account, online } => {
+            let account = boxcraft_engine::guided::Account {
+                user: &account.user,
+                hostname: &account.host,
+                password: &account.password,
+            };
+            manager.install(id, &iso, &account, online, progress).map(Outcome::Console)
         }
         Request::Connect => manager.reconnect(id).map(Outcome::Console),
         Request::Power(action) => manager.control(id, action).map(|()| Outcome::Power(action)),

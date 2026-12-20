@@ -75,7 +75,7 @@ impl Rules {
         heading(ui, &format!("Port forwarding   ·   {}", machine.config.name));
         caption(
             ui,
-            "Only this computer can reach the guest through these ports. Live ISO and guided setup always run offline.",
+            "Only this computer can reach the guest through these ports. Live ISO and guided setup never use them.",
         );
         if machine.config.network != Network::Nat {
             Text::new("Rules are inactive. Choose NAT in Settings to enable them on the next disk boot.").show(ui);

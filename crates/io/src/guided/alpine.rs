@@ -14,6 +14,7 @@ pub static RECIPE: Recipe = Recipe {
     kernel: "/boot/vmlinuz-lts",
     initrd: "/boot/initramfs-lts",
     append: "modules=loop,squashfs,sd-mod,usb-storage quiet ---",
+    online: None,
     stage,
 };
 

@@ -1,4 +1,4 @@
-//! Offline unattended install recipes, one file each. Labels and filenames are never proof of eligibility.
+//! Unattended install recipes, one file each, offline unless a recipe is marked online. Labels and filenames are never proof of eligibility.
 mod boot;
 mod kickstart;
 pub use boot::{BootModes, boot_modes};
@@ -21,7 +21,7 @@ macro_rules! recipes {
     };
 }
 // Register a recipe by adding its file name here. See docs/GUIDED-SETUP.md.
-recipes!(ubuntu, debian, alpine, leap, leap160, rocky, alma, fedora);
+recipes!(ubuntu, debian, alpine, leap, leap160, rocky, alma, fedora, arch);
 // Unverified, so not a recipe and not offered. See docs/GUIDED-SETUP.md.
 pub mod windows;
 
@@ -45,6 +45,10 @@ pub struct Recipe {
     pub kernel: &'static str,
     pub initrd: &'static str,
     pub append: &'static str,
+    /// `None` installs from the disc alone with no network adapter. `Some(server)` gives the
+    /// installer outbound NAT and downloads packages from that server, so the installed
+    /// system is not pinned by any checksum here. The user must agree before it starts.
+    pub online: Option<&'static str>,
     /// Writes the answer file into private memory-backed storage.
     stage: fn(&Stage) -> Result<Staged, String>,
 }
@@ -76,6 +80,15 @@ impl Recipe {
     }
     fn media(&self) -> Option<&'static catalog::Image> {
         catalog::IMAGES.iter().find(|i| i.id == self.image && i.iso_sha256 == self.sha256)
+    }
+    /// What the user must read and accept before an online recipe starts.
+    pub fn online_notice(&self) -> Option<String> {
+        self.online.map(|server| {
+            format!(
+                "{} setup downloads packages from {server} during installation. The installer image is verified, but the downloaded packages are whatever that server offers today and are not pinned by a BoxCraft checksum. The guest gets outbound NAT with no port forwards until setup powers off.",
+                self.os
+            )
+        })
     }
     pub fn requirements(&self) -> String {
         format!(
@@ -366,6 +379,12 @@ mod tests {
             assert!(sizes.insert(image.iso_size));
             assert!(recipe.append.ends_with("---") && recipe.cpus > 0 && recipe.disk_gib > 0);
             assert!(media_error().contains(&recipe.name()));
+            // Only a recipe that names its server may reach the network, and it must say so.
+            assert_eq!(recipe.online_notice().is_some(), recipe.online.is_some());
+            if let Some(server) = recipe.online {
+                let notice = recipe.online_notice().unwrap();
+                assert!(notice.contains(server) && notice.contains("not pinned") && notice.contains("NAT"));
+            }
         }
     }
 

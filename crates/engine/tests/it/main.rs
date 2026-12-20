@@ -145,3 +145,23 @@ fn blank_and_unknown_installers_use_boxes_defaults_with_editable_storage() {
         Definition { name: "Tiny".into(), disk_gib: 8, ..config }.validate().unwrap();
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn an_online_recipe_needs_explicit_consent_before_anything_is_read_or_created() {
+    use boxcraft_engine::guided;
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+    let id = manager.create(sample("Lab")).unwrap();
+    let account = guided::Account { user: "tester", hostname: "lab", password: "memory-only test!" };
+    for recipe in guided::RECIPES.iter().filter(|recipe| recipe.online.is_some()) {
+        let image = boxcraft_engine::catalog::IMAGES.iter().find(|image| image.id == recipe.image).unwrap();
+        // A sparse file of the right size is only a candidate. Nothing may read it before consent.
+        let iso = dir.path().join("candidate.iso");
+        fs::File::create(&iso).unwrap().set_len(image.iso_size).unwrap();
+        let error = manager.install(id, &iso, &account, false, &mut |_| panic!("must not start")).err().unwrap();
+        assert!(error.contains(&recipe.online_notice().unwrap()) && error.contains("Confirm"), "{error}");
+        assert!(manager.get(id).unwrap().disk.is_none());
+        fs::remove_file(iso).unwrap();
+    }
+}

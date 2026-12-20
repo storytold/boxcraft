@@ -93,6 +93,21 @@ The Fedora Workstation Live, Fedora Silverblue and Rocky Linux and AlmaLinux Boo
 printf '%s\n' "$guest_password" | "$cli" install "$id" /path/to/Rocky-10.3-20261113.0-x86_64-minimal.iso --user labuser --hostname lab --password-stdin
 ```
 
+### Install Arch Linux from the network
+
+Arch Linux has no offline installer: its ISO is a live system that downloads every package. This recipe is therefore marked **online**, and it is the only kind of guided setup that touches the network.
+
+- The **Arch Linux 2026.12.01** ISO from **Download ISO** is verified against its pinned digest like the other recipes. The installed system is **not** pinned: packages come from `geo.mirror.pkgbuild.com` and are whatever that server offers on the day. pacman checks each package signature against the keyring on the verified ISO.
+- For this install only, the guest gets one adapter on QEMU user-mode NAT with no port forwards, whatever the machine's saved network is. NAT is not a firewall: the installer can reach anything your account can, including host and LAN services. Saved forwards and the saved network setting apply again from the first disk boot.
+- You must agree first. The review shows the notice and a **Download packages from geo.mirror.pkgbuild.com during setup** checkbox, and **Install Arch Linux** refuses until it is ticked. The CLI needs `--online`; without it `install` prints the notice and creates nothing.
+
+It needs x86-64, BIOS, one CPU, 2048 MiB RAM, a new disk of at least 8 GiB and a working internet connection on the host. The live ISO's cloud-init runs a script from a NoCloud seed disc that follows the [installation guide](https://wiki.archlinux.org/title/Installation_guide): one ext4 partition on the whole disk, `pacstrap` of `base`, `linux`, `grub` and `sudo`, GRUB on the disk, your account in the wheel group with sudo, a locked root account, an English locale, UTC and DHCP on the first Ethernet adapter. No desktop, SSH server or firmware package is installed. If a step fails, the console says so and the guest stays on for inspection; power it off and the disk is kept.
+
+```bash
+"$cli" create "Arch lab" --iso /path/to/archlinux-2026.12.01-x86_64.iso --firmware bios --memory-mib 2048
+printf '%s\n' "$guest_password" | "$cli" install "$id" /path/to/archlinux-2026.12.01-x86_64.iso --user labuser --hostname lab --password-stdin --online
+```
+
 ### Boot and networking checks
 
 On Linux KVM, we verified a disk-only boot, non-root login, a saved marker after a cold restart and no installer or seed in the disk boot. The CLI reports a successful install only after the guest writes its completion marker and QEMU exits. Sign in to verify the account.
@@ -106,6 +121,8 @@ For the Alpine recipe on Linux KVM, at its minimum hardware, we verified the una
 For both openSUSE Leap recipes on Linux KVM, at their minimum hardware, we verified the unattended install to the completion marker and power-off in about 13 minutes, no staging directory left in `/var/tmp` or `/dev/shm`, a disk-only boot to a login prompt, sign-in as the new account in the wheel group, `sudo` with its own password, a file kept across a cold restart, and after switching to NAT a DHCP lease and an HTTPS request to download.opensuse.org. On 16.0 we also saw the locked root account and a successful `zypper refresh`. Interrupted installs, the desktop review and UEFI were not exercised.
 
 For the three kickstart recipes on Linux KVM on 2026-12-20, each at its minimum hardware, we verified the unattended install to the completion marker and power-off, no staging directory left in `/var/tmp` or `/dev/shm`, a disk-only boot to a login prompt with the chosen hostname, sign-in as the new account with UID 1000 in wheel, `sudo`, a locked root password, a file kept across a cold restart, and after switching to NAT a DHCP lease and `sudo dnf makecache` against the distribution's repositories. Each install took about 20 minutes on a busy host. Interrupted installs, a host without x86-64-v3, the AlmaLinux x86-64-v2 image and the full DVD images of Rocky Linux and AlmaLinux were not exercised.
+
+For the Arch Linux recipe on Linux KVM, at its minimum hardware and with the machine saved as Disconnected, we verified that `install` without `--online` prints the notice and creates no disk; that with `--online` QEMU ran with one NAT adapter and no `hostfwd`; the unattended install to the completion marker and power-off in about four minutes; no staging directory left in `/var/tmp` or `/dev/shm`; no password or hash in the library or its logs; a disk boot with no adapter to a login prompt, sign-in as the new account, `sudo`, a locked root account and about 0.9 GiB used; and after switching to NAT a file kept across the cold restart, a DHCP lease and `pacman -Sy` against the mirror. The packages were those of 2026-12-20; a later install gets later ones, which nobody has tested. The desktop review was checked by eye, but the install was started from the CLI. A failed download and an interrupted install were not exercised.
 
 ### Repeat the full test
 
@@ -134,12 +151,13 @@ A recipe is one file in `crates/io/src/guided/` plus its name in one list. The s
    | `image`, `sha256` | Catalog ID and the digest again. The second pin means a catalog refresh cannot move a recipe onto media nobody tested. |
    | `cpus`, `memory_mib`, `disk_gib` | Smallest hardware you actually installed on. The engine and the review refuse less. |
    | `kernel`, `initrd`, `append` | Paths inside the ISO and the kernel command line. End `append` with `---`. |
+| `online` | `None` for every installer that can finish from its disc. `Some("server.name")` only when the distribution cannot install offline; see the rule below. |
    | `stage` | Your function. It renders the answer file and returns what to attach. |
 
 3. **Write `stage`.** It receives `Stage { dir, initrd, account, hash }`. `dir` is a private directory on `/dev/shm`; write nowhere else. `hash` is a salted SHA-512 crypt of the password. Return `Staged { seed, initrd }`:
    - `seed_iso(dir, label, files)` builds a second disc, attached read-only as the second optical drive. Use it for NoCloud, Kickstart `OEMDRV` or AutoYaST media.
    - `initrd_with(stage, files)` returns a copy of the initrd with your files added at its root. Use it for preseed and similar.
-4. **Keep the answer file inside the contract.** Install offline from the disc alone, with no mirror or update step. Partition only `/dev/sda`. Create the account from `account.user` and `hash`; never write the plain password when the installer accepts a hash. Finish by writing the line `BOXCRAFT_INSTALLED` to `/dev/ttyS0` (`guided::MARKER`) and powering off. That line plus the QEMU exit is how completion is detected; a reboot would also stop the guest, without the line.
+4. **Keep the answer file inside the contract.** Install offline from the disc alone, with no mirror or update step. If the distribution has no installer that can do that, set `online` to the one server the answer file downloads from and name no other. The shared code then shows the notice, requires the user's agreement, and attaches NAT without port forwards for the install; the recipe gets nothing else. Say in this file that the result is not pinned. Partition only `/dev/sda`. Create the account from `account.user` and `hash`; never write the plain password when the installer accepts a hash. Finish by writing the line `BOXCRAFT_INSTALLED` to `/dev/ttyS0` (`guided::MARKER`) and powering off. That line plus the QEMU exit is how completion is detected; a reboot would also stop the guest, without the line.
 5. **Register it.** Add the file name to `recipes!(ubuntu, debian, yourdistro);` in `crates/io/src/guided.rs`.
 6. **Test.** Add a unit test for the rendered answer text beside the recipe. The registry tests already check the pin, the architecture and that no two recipes share an image size. Then install on a real KVM guest with a scratch `--library` and synthetic credentials, boot from disk, sign in, and check that no `boxcraft-setup-*` directory remains in `/var/tmp` or `/dev/shm`. Record what you saw in this file and in [the feature matrix](FEATURES.md).
 

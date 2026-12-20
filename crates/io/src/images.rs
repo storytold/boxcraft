@@ -367,6 +367,17 @@ pub static IMAGES: &[Image] = &[
         iso_sha256: "3bf0f44bd2c9c75eb02a1795c7253c29926d189e13bc53d0f78673ab4929b1fd",
     },
     Image {
+        id: "arch",
+        name: "Arch Linux 2026.12.01",
+        arch: Architecture::X86_64,
+        url: "https://archive.archlinux.org/iso/2026.12.01/archlinux-2026.12.01-x86_64.iso",
+        download_size: 1333084160,
+        sha256: "f8afaefe7db7f33017f6b510526f565867b4482977c68e8b2d3b6471f274f468",
+        filename: "archlinux-2026.12.01-x86_64.iso",
+        iso_size: 1333084160,
+        iso_sha256: "f8afaefe7db7f33017f6b510526f565867b4482977c68e8b2d3b6471f274f468",
+    },
+    Image {
         id: "leap",
         name: "openSUSE Leap 16.0 Installer",
         arch: Architecture::X86_64,
