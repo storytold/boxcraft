@@ -123,27 +123,38 @@ try {
                 Say ('E ' + ($message -replace '\s+', ' '))
             }
         }
-        if (($tick++ % 10) -eq 0) {
-            if ((Get-VM -Id $machine.Id).State -eq 'Off') { break }
-            # Enabled (2) once a guest driver opens the synthetic mouse. Firmware and DOS never do.
-            $ready = (Get-CimInstance -InputObject $mouse).EnabledState -eq 2
-            if ($ready -and $warned) { $warned = $false; if (-not $paused) { Say 'N running' } }
-            $head = Get-CimInstance -Namespace $ns -ClassName Msvm_VideoHead |
-                Where-Object { $_.SystemName -eq $guid -and $_.CurrentHorizontalResolution -gt 0 } | Select-Object -First 1
-            if ($head) { $width = $head.CurrentHorizontalResolution; $height = $head.CurrentVerticalResolution }
-        }
-        if ($width -gt 0 -and -not $paused) {
-            $image = (Invoke-CimMethod -InputObject $service -MethodName GetVirtualSystemThumbnailImage -Arguments @{
-                TargetSystem = $settings; WidthPixels = [uint16]$width; HeightPixels = [uint16]$height }).ImageData
-            if ($image) { Say "F $width $height $($image.Length)"; $out.Write($image, 0, $image.Length); $out.Flush() }
+        try {
+            if (($tick++ % 10) -eq 0) {
+                if ((Get-VM -Id $machine.Id).State -eq 'Off') { break }
+                # Enabled (2) once a guest driver opens the synthetic mouse. Firmware and DOS never do.
+                $ready = (Get-CimInstance -InputObject $mouse).EnabledState -eq 2
+                if ($ready -and $warned) { $warned = $false; if (-not $paused) { Say 'N running' } }
+                $head = Get-CimInstance -Namespace $ns -ClassName Msvm_VideoHead |
+                    Where-Object { $_.SystemName -eq $guid -and $_.CurrentHorizontalResolution -gt 0 } | Select-Object -First 1
+                if ($head) { $width = $head.CurrentHorizontalResolution; $height = $head.CurrentVerticalResolution }
+            }
+            if ($width -gt 0 -and -not $paused) {
+                $image = (Invoke-CimMethod -InputObject $service -MethodName GetVirtualSystemThumbnailImage -Arguments @{
+                    TargetSystem = $settings; WidthPixels = [uint16]$width; HeightPixels = [uint16]$height }).ImageData
+                if ($image) { Say "F $width $height $($image.Length)"; $out.Write($image, 0, $image.Length); $out.Flush() }
+            }
+        } catch {
+            # Requests fail some seconds before Hyper-V reports that a guest powered itself off. That is a normal end.
+            $wait = 0
+            while ((Get-VM -Id $machine.Id).State -eq 'Running' -and $wait++ -lt 20) { Start-Sleep -Milliseconds 500 }
+            if ($wait -gt 20) { throw }
+            break
         }
         Start-Sleep -Milliseconds 50
     }
+    $ended = $true
 } finally {
     # Only the VM returned from this invocation of New-VM can be removed.
     if ($null -ne $machine) {
         $owned = Get-VM -Id $machine.Id
-        if ($owned.State -ne 'Off') { Stop-VM -VM $owned -TurnOff -Force -Confirm:$false }
+        if ($owned.State -ne 'Off') { Stop-VM -VM $owned -TurnOff -Force -Confirm:$false -WarningAction SilentlyContinue }
         Remove-VM -VM $owned -Force -Confirm:$false
     }
+    # The stdin reader keeps PowerShell alive after the guest is gone. Exit so the app sees the session end.
+    if ($reader) { [Environment]::Exit([int](-not $ended)) }
 }
