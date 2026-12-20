@@ -124,6 +124,6 @@ fn a_hyperv_copy_goes_to_the_folder_of_a_guest_path_that_keeps_the_file_name() {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(qemu_host)]
 #[path = "qemu.rs"]
 pub(crate) mod qemu;

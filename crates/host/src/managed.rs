@@ -12,13 +12,10 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{
-            fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
-            net::UnixStream,
-            process::ExitStatusExt,
-        },
+    os::unix::{
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
+        net::UnixStream,
+        process::ExitStatusExt,
     },
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
@@ -138,10 +135,30 @@ fn lock(dir: &Path, name: &str) -> Result<File, String> {
 }
 
 // Open relative to a directory fd so long library paths don't exceed sockaddr_un.
+#[cfg(target_os = "linux")]
+fn connect(dir: &Path, name: &str) -> io::Result<UnixStream> {
+    use std::os::fd::AsRawFd;
+    let base = File::open(dir)?;
+    UnixStream::connect(format!("/proc/self/fd/{}/{name}", base.as_raw_fd()))
+}
+
+// macOS has no /proc and its sockaddr_un holds 104 bytes, less than a library under
+// ~/Library/Application Support needs. A link in a new private folder in the user's
+// temporary directory gives connect a short path to the same socket.
+#[cfg(target_os = "macos")]
+fn connect(dir: &Path, name: &str) -> io::Result<UnixStream> {
+    let path = dir.join(name);
+    if path.as_os_str().len() < 104 {
+        return UnixStream::connect(path);
+    }
+    let short = tempfile::Builder::new().prefix("bc").tempdir()?;
+    std::os::unix::fs::symlink(&path, short.path().join("s"))?;
+    UnixStream::connect(short.path().join("s"))
+}
+
 fn socket(dir: &Path, name: &str) -> io::Result<UnixStream> {
     checked_path(dir, name, true)?;
-    let base = File::open(dir)?;
-    let stream = UnixStream::connect(format!("/proc/self/fd/{}/{name}", base.as_raw_fd()))?;
+    let stream = connect(dir, name)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     Ok(stream)
@@ -199,6 +216,19 @@ fn execute_limited(reader: &mut Monitor, body: Value, limit: u64) -> io::Result<
     }
 }
 
+#[cfg(target_os = "linux")]
+fn arguments(pid: u32) -> Option<Vec<Vec<u8>>> {
+    let args = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(args.split(|b| *b == 0).map(<[u8]>::to_vec).collect())
+}
+
+// The session name has no spaces, so the words ps prints are enough to find it.
+#[cfg(target_os = "macos")]
+fn arguments(pid: u32) -> Option<Vec<Vec<u8>>> {
+    let out = Command::new("/bin/ps").args(["-ww", "-o", "args=", "-p", &pid.to_string()]).output().ok()?;
+    out.status.success().then(|| out.stdout.split(u8::is_ascii_whitespace).map(<[u8]>::to_vec).collect())
+}
+
 impl Instance {
     pub fn load(dir: &Path, id: MachineId) -> Result<Self, String> {
         let path = dir.join("runtime.json");
@@ -229,9 +259,8 @@ impl Instance {
             return false;
         }
         let Some(pid) = fs::read_to_string(pid).ok().and_then(|s| s.trim().parse::<u32>().ok()) else { return false };
-        let Ok(args) = fs::read(format!("/proc/{pid}/cmdline")) else { return false };
         let name = self.name();
-        args.split(|b| *b == 0).any(|s| s == name.as_bytes())
+        arguments(pid).is_some_and(|args| args.iter().any(|arg| arg == name.as_bytes()))
     }
     pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
         if self.running() {
@@ -1626,6 +1655,54 @@ fn session_files_reject_links_and_unexpected_socket_targets() {
     fs::write(dir.join("display"), "unrelated file").unwrap();
     assert!(checked_path(dir, "display", true).is_err());
     assert_eq!(fs::read_to_string(original).unwrap(), "preserve me");
+}
+
+#[test]
+fn a_socket_path_longer_than_sockaddr_un_allows_is_still_reached() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("a".repeat(60)).join("b".repeat(60));
+    fs::create_dir_all(&dir).unwrap();
+    // Bind at a short path, then move the socket where no client could name it directly.
+    let listener = std::os::unix::net::UnixListener::bind(root.path().join("s")).unwrap();
+    fs::rename(root.path().join("s"), dir.join("display")).unwrap();
+    let _client = socket(&dir, "display").unwrap();
+    listener.accept().unwrap();
+}
+
+#[test]
+#[ignore = "started by a_running_process_is_found_by_its_session_name"]
+fn a_process_that_waits() {
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+#[test]
+fn a_running_process_is_found_by_its_session_name() {
+    let root = tempfile::tempdir().unwrap();
+    let id = MachineId::new_v4();
+    let run = Instance {
+        dir: root.path().into(),
+        ..serde_json::from_value(json!({"id":id,"token":id,"guided":false,"optical":false})).unwrap()
+    };
+    // This test binary, waiting in the test below, with the session name as one more argument.
+    // A shell or a multicall sleep could drop or reject it.
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "managed::a_process_that_waits", &run.name()])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    fs::write(root.path().join("qemu.pid"), child.id().to_string()).unwrap();
+    // The kernel lets a spawner go before the new program's arguments are readable, as `headless` allows for.
+    let seen = (0..100).any(|_| {
+        let up = run.running();
+        if !up {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        up
+    });
+    assert!(seen);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(!run.running());
 }
 
 #[test]

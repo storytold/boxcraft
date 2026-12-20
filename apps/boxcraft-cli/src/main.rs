@@ -984,7 +984,13 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let manager = open()?;
             let session =
                 manager.live(id, &iso, &boxcraft_engine::Passthrough { usb, gpu }, emulate_with.as_deref())?;
-            if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) && emulate_with.is_some() {
+                eprintln!(
+                    "Live guest running under software emulation with no window of its own. To see and use it, run \
+                     `boxcraft-cli capture {id} FILE.png` and `boxcraft-cli send-key {id} KEY`. Stop it with \
+                     `boxcraft-cli power {id} off --confirm` or Ctrl+C."
+                );
+            } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
                 eprintln!(
                     "Live guest running with no window of its own. To see and use it, open BoxCraft on this library, \
                      select the machine and choose Reconnect, or run `boxcraft-cli capture {id} FILE.png` and \

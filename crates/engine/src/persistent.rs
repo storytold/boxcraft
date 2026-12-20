@@ -20,19 +20,18 @@ impl Manager {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod linux {
-    use super::{Control, LiveSession, MachineId, Manager, Passthrough, Path};
-    use crate::{Architecture, Firmware, SnapshotAction, guided};
-    use boxcraft_host::managed::{self, Boot, Instance, Setup};
-    use boxcraft_io::storage;
+/// Live ISO sessions that QEMU runs headless, for the CLI and for Reconnect in the desktop.
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
+mod headless {
+    use super::{LiveSession, MachineId, Manager, Passthrough, Path};
+    use boxcraft_host::managed::Instance;
 
     impl Manager {
         // A CLI live boot keeps its session beside the machine folder, which only a disk creates.
-        fn live_dir(&self, id: MachineId) -> Result<std::path::PathBuf, String> {
+        pub(super) fn live_dir(&self, id: MachineId) -> Result<std::path::PathBuf, String> {
             Ok(self.disk_dir(id)?.with_file_name(format!("{id}.live")))
         }
-        fn live_instance(&self, id: MachineId) -> Option<Instance> {
+        pub(super) fn live_instance(&self, id: MachineId) -> Option<Instance> {
             Instance::load(&self.live_dir(id).ok()?, id).ok().filter(Instance::running)
         }
         /// Boot a disposable ISO with no window, for the CLI. Capture, named keys, power requests and the
@@ -48,11 +47,16 @@ mod linux {
             if self.is_running(id) {
                 return Err("This machine is running. Reconnect to it instead.".into());
             }
+            let config = &self.get(id).map_err(|e| e.to_string())?.config;
+            // Apple guests run in their own helper. Only software emulation runs headless on a Mac.
+            #[cfg(target_os = "macos")]
+            if emulator.is_none() {
+                return boxcraft_host::boot_with_devices(config, iso, devices);
+            }
             let dir = self.live_dir(id)?;
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|e| e.to_string())?;
             // The parent may be new. Check again that it is private before QEMU listens there.
             self.live_dir(id)?;
-            let config = &self.get(id).map_err(|e| e.to_string())?.config;
             let session = boxcraft_host::boot_headless(config, iso, devices, emulator, id, &dir);
             if session.is_err() {
                 self.end_live(id);
@@ -67,6 +71,48 @@ mod linux {
                 let _ = std::fs::remove_dir_all(dir);
             }
         }
+    }
+}
+
+/// On a Mac only an emulated live session runs in QEMU, so these reach that session alone.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod mac_live {
+    use super::{Control, LiveSession, MachineId, Manager};
+    use boxcraft_host::managed::Instance;
+
+    impl Manager {
+        fn live_session(&self, id: MachineId) -> Result<Instance, String> {
+            self.live_instance(id).ok_or_else(|| "No live session under software emulation is running for this machine. Use the console of an Apple guest in the desktop.".into())
+        }
+        pub fn activity(&self, id: MachineId) -> Result<crate::Activity, String> {
+            self.live_session(id)?.activity()
+        }
+        pub fn capture(&self, id: MachineId) -> Result<super::Frame, String> {
+            self.live_session(id)?.capture()
+        }
+        pub fn reconnect(&self, id: MachineId) -> Result<LiveSession, String> {
+            self.live_session(id)?.attach()
+        }
+        pub fn send_key(&self, id: MachineId, key: crate::GuestKey, confirm: bool) -> Result<(), String> {
+            if key.needs_confirmation() && !confirm {
+                return Err("Ctrl+Alt+Del can restart a guest. Get approval and confirm before sending.".into());
+            }
+            self.live_session(id)?.send_key(key)
+        }
+        pub fn control(&self, id: MachineId, action: Control) -> Result<(), String> {
+            self.live_session(id)?.control(action)
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod linux {
+    use super::{Control, LiveSession, MachineId, Manager, Passthrough, Path};
+    use crate::{Architecture, Firmware, SnapshotAction, guided};
+    use boxcraft_host::managed::{self, Boot, Instance, Setup};
+    use boxcraft_io::storage;
+
+    impl Manager {
         pub(crate) fn instance(&self, id: MachineId) -> Result<Instance, String> {
             if let Some(live) = self.live_instance(id) {
                 return Ok(live);
@@ -445,18 +491,20 @@ mod linux {
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 mod unsupported {
-    use super::{Control, LiveSession, MachineId, Manager, Passthrough, Path};
+    use super::{LiveSession, MachineId, Manager, Passthrough, Path};
     const NO_CAPTURE: &str = "Capturing guest traffic requires a Linux x86-64 host.";
     fn unavailable<T>() -> Result<T, String> {
         Err("BoxCraft offers this on Linux x86-64 hosts only. On Windows and macOS, use the console of a running guest in the desktop.".into())
     }
     impl Manager {
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         pub fn activity(&self, _: MachineId) -> Result<crate::Activity, String> {
             unavailable()
         }
         pub fn set_memory(&self, _: MachineId, _: u32) -> Result<u64, String> {
             Err("The memory balloon requires a Linux x86-64 host.".into())
         }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         pub fn capture(&self, _: MachineId) -> Result<super::Frame, String> {
             unavailable()
         }
@@ -499,6 +547,10 @@ mod unsupported {
             use boxcraft_io::storage::apple_disk_busy as disk_busy;
             #[cfg(target_os = "windows")]
             use boxcraft_io::storage::disk_busy;
+            #[cfg(target_os = "macos")]
+            if let Some(live) = self.live_instance(id) {
+                return live.state();
+            }
             let machine = self.get(id).map_err(|e| e.to_string())?;
             let running = machine.disk.is_some() && disk_busy(&self.path, id).map_err(|e| e.to_string())?;
             Ok(if running { "running" } else { "off" }.into())
@@ -509,10 +561,12 @@ mod unsupported {
         pub fn install_state(&self, _: MachineId) -> Option<String> {
             None
         }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         pub fn send_key(&self, _: MachineId, _: crate::GuestKey, _: bool) -> Result<(), String> {
             unavailable()
         }
-        pub fn control(&self, _: MachineId, _: Control) -> Result<(), String> {
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        pub fn control(&self, _: MachineId, _: super::Control) -> Result<(), String> {
             unavailable()
         }
         pub fn network_delay(&self, _: MachineId, _: u16) -> Result<(), String> {
@@ -539,10 +593,12 @@ mod unsupported {
         pub fn sync_time(&self, _: MachineId) -> Result<(), String> {
             Err("Setting a guest's clock requires a Linux x86-64 host.".into())
         }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         pub fn reconnect(&self, _: MachineId) -> Result<LiveSession, String> {
             unavailable()
         }
         /// Boot a disposable ISO for the CLI. These hosts still open the provider's own console.
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         pub fn live(
             &self,
             id: MachineId,
@@ -556,6 +612,7 @@ mod unsupported {
                 None => boxcraft_host::boot_with_devices(config, iso, devices),
             }
         }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         pub fn end_live(&self, _: MachineId) {}
         pub fn start_encrypted(
             &self,

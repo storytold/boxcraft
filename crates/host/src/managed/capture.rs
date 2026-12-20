@@ -210,6 +210,8 @@ fn names_carry_the_utc_time_and_only_finished_listed_captures_can_be_deleted() {
 }
 
 #[test]
+// Opening a FIFO for reading and writing at once is Linux behavior. Capture is a Linux disk-guest feature.
+#[cfg(target_os = "linux")]
 fn the_helper_stops_at_the_limit_keeps_the_file_private_and_removes_its_pipe() {
     use std::io::Write;
     let home = tempfile::tempdir().unwrap();

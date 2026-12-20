@@ -17,6 +17,8 @@ use std::{
     time::Duration,
 };
 
+// shortcut: the Mac desktop does not start emulated guests itself yet, only reconnects to them.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn launch(mut cmd: Command) -> io::Result<LiveSession> {
     let dir = tempfile::Builder::new()
         .prefix("boxcraft-")

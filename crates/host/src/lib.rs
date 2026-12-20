@@ -14,7 +14,7 @@ pub use keys::{GuestKey, TYPE_LIMIT, typed_keys};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use live::boot_apple_disk;
 pub use live::boot_desktop;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(qemu_host)]
 pub use live::boot_headless;
 #[cfg(target_os = "windows")]
 pub use live::boot_hyperv_disk;
@@ -251,11 +251,11 @@ mod platform {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(qemu_host)]
 pub mod managed;
 
 /// A flash drive argument for a firmware file the host owner installed, in that file's own format.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(qemu_host)]
 fn pflash(unit: u8, file: &std::path::Path, mode: &str) -> Result<String, String> {
     let (format, _) = boxcraft_model::firmware::image(file)
         .map_err(|e| format!("Cannot read UEFI firmware {} ({e})", file.display()))?;

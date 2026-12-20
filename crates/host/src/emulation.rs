@@ -5,9 +5,9 @@ use boxcraft_model::{Architecture, Definition, Firmware};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// Boot a trusted local x86 BIOS ISO using QEMU TCG and, on macOS and Windows, its own console window.
+/// Boot a trusted local x86 BIOS ISO using QEMU TCG and, on Windows, its own console window.
 /// This never enables networking, passthrough, writable guest storage or an exposed monitor.
-/// Linux has no QEMU window: `boot_headless` runs the same guest for BoxCraft's own console.
+/// Linux and macOS have no QEMU window: `boot_headless` runs the same guest for BoxCraft's own console.
 pub fn boot_emulated(config: &Definition, iso: &Path, qemu: &Path) -> Result<LiveSession, String> {
     prepare(config, iso, qemu, false)?
         .spawn()
@@ -29,10 +29,17 @@ pub(crate) fn prepare(config: &Definition, iso: &Path, qemu: &Path, headless: bo
     // Never accept QEMU's default display here: a headless build may fall back to a VNC listener.
     let display = match std::env::consts::OS {
         _ if headless => "none",
-        "macos" => "cocoa",
         "windows" => "sdl",
-        "linux" => return Err("On Linux an emulated preview runs in BoxCraft's console on x86-64 hosts only".into()),
-        _ => return Err("QEMU live previews currently support macOS, Linux x86-64 and Windows hosts".into()),
+        "linux" | "macos" => {
+            return Err(
+                "An emulated preview runs in BoxCraft's console, on Linux x86-64 and Apple silicon Macs only".into()
+            );
+        }
+        _ => {
+            return Err(
+                "QEMU live previews currently support Linux x86-64, Apple silicon Macs and Windows hosts".into()
+            );
+        }
     };
 
     let iso = iso.canonicalize().map_err(|error| format!("Cannot locate ISO ({error})"))?;
@@ -106,14 +113,14 @@ mod tests {
     #[test]
     fn foreign_x86_preview_is_raw_read_only_and_has_no_nic_or_monitor() {
         let qemu = Path::new("/trusted/path with spaces/qemu-system-x86_64");
-        let cmd = command(qemu, &Definition::default(), "pc", "qemu32", "cocoa", "/media/image,readonly=off.iso");
+        let cmd = command(qemu, &Definition::default(), "pc", "qemu32", "sdl", "/media/image,readonly=off.iso");
         assert_eq!(cmd.get_program(), qemu);
         let args: Vec<_> = cmd.get_args().collect();
         let value = |flag: &str| args.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1]);
         assert_eq!(value("-accel").unwrap(), "tcg");
         assert_eq!(value("-machine").unwrap(), "pc");
         assert_eq!(value("-cpu").unwrap(), "qemu32");
-        assert_eq!(value("-display").unwrap(), "cocoa");
+        assert_eq!(value("-display").unwrap(), "sdl");
         assert_eq!(value("-nic").unwrap(), "none");
         assert_eq!(value("-monitor").unwrap(), "none");
         assert_eq!(args.iter().filter(|arg| **arg == "-drive").count(), 1);
@@ -121,7 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn a_headless_preview_asks_qemu_for_no_window_and_linux_has_no_other_kind() {
+    fn a_headless_preview_asks_qemu_for_no_window_and_linux_and_macos_have_no_other_kind() {
         let home = tempfile::tempdir().unwrap();
         let (iso, qemu) = (home.path().join("a.iso"), home.path().join("qemu"));
         std::fs::write(&iso, "").unwrap();
@@ -132,7 +139,7 @@ mod tests {
         let displays: Vec<_> = args.windows(2).filter(|pair| pair[0] == "-display").map(|pair| pair[1]).collect();
         assert_eq!(displays, ["none"]);
         assert!(args.windows(2).any(|pair| pair[0] == "-accel" && pair[1] == "tcg"));
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
             assert!(boot_emulated(&config, &iso, &qemu).is_err_and(|e| e.contains("BoxCraft's console")));
         }
     }
