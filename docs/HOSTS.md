@@ -17,7 +17,21 @@ We installed 32-bit Alpine Linux 3.25.1 with BIOS on an 8 GiB managed disk. The 
 
 The FreeDOS 1.4 LiveCD uses a fallback RAM-disk driver on QEMU. Its startup script warns that some packages are unavailable even with 1 GiB RAM. The default 512 MiB preset reaches a working shell with the CD mounted. Use the live environment option. BoxCraft has no installation disk in this mode.
 
-Run `boxcraft-cli devices` or choose **USB & GPU** in the selected machine. Physical devices are opt-in for a single boot. The desktop rechecks the selected identifiers at launch. The CLI accepts one `--usb` and one `--gpu` argument with identifiers from that command. USB uses the Linux bus, address, vendor and product. Host input, hub and storage interfaces are excluded. A display adapter must be a spare, non-boot VGA device previously assigned to vfio-pci in its own IOMMU group. No host driver, permissions, binding, group or boot settings are changed. The guest retains its emulated VGA. A passed-through GPU may output on a physical monitor. Hardware assignment and release remain unverified. See [QEMU USB](https://www.qemu.org/docs/master/system/devices/usb.html) and the [Linux VFIO group model](https://www.kernel.org/doc/html/latest/driver-api/vfio.html).
+Run `boxcraft-cli devices` or choose **USB & GPU** in the selected machine. Physical devices are opt-in for a single boot. The desktop rechecks the selected identifiers at launch. The CLI accepts one `--usb` and one `--gpu` argument with identifiers from that command. USB uses the Linux bus, address, vendor and product. Host input, hub and storage interfaces are excluded. A display adapter must be a spare, non-boot device previously assigned to vfio-pci, see [GPU passthrough preparation](#gpu-passthrough-preparation). No host driver, permissions, binding, group or boot settings are changed. The guest retains its emulated VGA. A passed-through GPU may output on a physical monitor. Hardware assignment and release remain unverified. See [QEMU USB](https://www.qemu.org/docs/master/system/devices/usb.html) and the [Linux VFIO group model](https://www.kernel.org/doc/html/latest/driver-api/vfio.html).
+
+### GPU passthrough preparation
+
+GPU passthrough is experimental and has not been run on physical hardware. BoxCraft only reads the host and passes an already prepared card to QEMU for one boot. You prepare the host yourself. BoxCraft never binds or unbinds a driver, loads a module, edits kernel parameters or changes permissions.
+
+Run `boxcraft-cli gpu-readiness` for a read-only JSON report. It says whether IOMMU groups exist, which IOMMU switches are on the kernel command line and whether vfio-pci is loaded, available or missing. Each display adapter lists its PCI address, IDs, name from the system pci.ids when installed, driver, boot display state and every device in its IOMMU group. `blocked` gives the reason it cannot be used and `steps` gives the commands still to run by hand, in order. The **USB & GPU** panel shows the same reason and steps under each adapter.
+
+1. Use a second GPU. The adapter the host booted on is always refused, as is a VGA adapter whose boot state cannot be read.
+2. Enable VT-d or the AMD IOMMU in firmware setup. If `/sys/kernel/iommu_groups` stays empty, add `intel_iommu=on` on Intel and reboot.
+3. Check the group. BoxCraft accepts a group that holds only functions of the GPU's own PCI slot, usually the GPU and its HDMI audio function. A group with any other device is refused. BoxCraft does not split groups, so the ACS override patch is not supported.
+4. Stop every program and guest that uses the card, then bind every function in the group to vfio-pci with the `driverctl set-override` or sysfs commands from the report. Unbinding a driver that is still in use can hang the host session. `sudo driverctl unset-override ADDRESS` returns a function to its host driver.
+5. Make `/dev/vfio/GROUP` readable and writable for your user, for example with a udev rule. The report only checks that the node exists. QEMU reports a permission error at start otherwise.
+
+When every function is on vfio-pci, selecting the GPU passes all functions of the group to the guest together, each as its own QEMU vfio-pci device. The group is read again at launch and the start is refused if anything changed. Reset behavior, vendor driver quirks, ROM handling, handback to the host and guest slot layout for multifunction cards are unverified.
 
 ## Cross-architecture software emulation
 

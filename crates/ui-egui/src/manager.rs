@@ -942,6 +942,15 @@ impl Desktop {
                 if let Some(msg) = &d.blocked {
                     caption(ui, msg);
                 }
+                for (n, step) in d.steps.iter().enumerate() {
+                    caption(ui, &format!("{}. {step}", n + 1));
+                }
+                if !d.steps.is_empty() {
+                    caption(
+                        ui,
+                        "Run these yourself, then choose USB & GPU again. BoxCraft does not change host drivers.",
+                    );
+                }
             }
         }
     }

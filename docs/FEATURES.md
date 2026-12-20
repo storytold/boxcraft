@@ -77,7 +77,7 @@ The [desktop reference audit](REFERENCE-AUDIT.md) separates hands-on observation
 | DEV06 | V W4 W7 W12 | Smart cards, Bluetooth workflows, webcams, tablet sensors and host device permissions. Revoke a shared device without stopping the VM. | M3 | Planned |
 | DEV07 | V W6 W7 W12 | Serial and parallel ports to devices, files, pipes or sockets, speed and debug settings, generic SCSI and hardware passthrough. Prevent dual ownership. | M3 | Planned |
 | DEV08 | V W6 W12 | Sound card models, ALSA and native output, input permission, hotplug and mute. Guest capture respects microphone denial. | M2 | Planned |
-| DEV10 | Craft | Experimental VFIO attachment for an already isolated, pre-bound spare GPU. Validate DMA isolation, reset, permission failures and handback on physical hardware. | M3 | Partial |
+| DEV10 | Craft | Experimental VFIO attachment for a pre-bound spare GPU. `gpu-readiness` and the USB & GPU panel report the IOMMU, vfio-pci, each adapter's group, the blocking reason and the manual steps, and never bind a device. A group holding only functions of the GPU's slot is passed whole when all are on vfio-pci. A boot display, a foreign device in the group or an unbound function is refused. Checked with synthetic sysfs trees only. Validate DMA isolation, reset, permission failures and handback on physical hardware. | M3 | Partial |
 | DEV09 | V W7 W12 | Toggle the NAT cable and request ejection of a manual installer at runtime. Add guest-safe hotplug, removal, reconnection and pending cold edits. Roll back a rejected change. | M2 | Partial |
 
 ## Console and guest integration

@@ -198,6 +198,8 @@ enum Command {
     },
     /// List Linux USB and display devices and reasons for blocked assignments.
     Devices,
+    /// Report what GPU passthrough still needs on this Linux host. Reads only, changes nothing.
+    GpuReadiness,
     /// List pinned images without contacting the network.
     Catalog {
         /// List HTTPS installer references from the bundled osinfo-db.
@@ -441,6 +443,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!({"snapshots":manager.snapshots(id)?})
         }
         Command::Devices => json!(boxcraft_engine::devices()),
+        Command::GpuReadiness => json!(boxcraft_engine::gpu_readiness()),
         Command::Live { id, iso, usb, gpu, emulate_with } => {
             let manager = open()?;
             let cfg = &manager.get(id)?.config;

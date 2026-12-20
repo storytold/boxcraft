@@ -75,6 +75,7 @@ cli=target/debug/boxcraft-cli
 "$cli" catalog
 "$cli" download alpine-32 ./Media
 "$cli" devices
+"$cli" gpu-readiness
 "$cli" plan /path/to/installer.iso
 "$cli" create "Linux lab" --iso /path/to/installer.iso --cpus 4
 "$cli" list

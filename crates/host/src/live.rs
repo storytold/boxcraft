@@ -344,6 +344,15 @@ fn firmware_and_architecture_match_the_linux_guest() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn add_devices(cmd: &mut std::process::Command, devices: &Passthrough) -> Result<(), String> {
+    add_devices_at(Path::new("/"), cmd, devices)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn add_devices_at(
+    root: &Path,
+    cmd: &mut std::process::Command,
+    devices: &Passthrough,
+) -> Result<(), String> {
     if let Some(usb) = &devices.usb {
         let parts: Vec<_> = usb.split(':').collect();
         let [bus, addr, vendor, product] = parts[..] else { return Err("Invalid USB selection".into()) };
@@ -351,7 +360,10 @@ pub(crate) fn add_devices(cmd: &mut std::process::Command, devices: &Passthrough
             .arg(format!("usb-host,bus=usb.0,hostbus={bus},hostaddr={addr},vendorid=0x{vendor},productid=0x{product}"));
     }
     if let Some(pci) = &devices.gpu {
-        cmd.arg("-device").arg(format!("vfio-pci,host={pci}"));
+        // The kernel only opens a group to one owner, so every function goes to the guest. Rechecked here, at launch.
+        for function in super::devices::gpu_functions(root, pci)? {
+            cmd.arg("-device").arg(format!("vfio-pci,host={function}"));
+        }
     }
     Ok(())
 }
