@@ -489,7 +489,7 @@ impl Editor {
                 if Button::new(mode.label())
                     .variant(if self.network == mode { Variant::PRIMARY } else { Variant::SECONDARY })
                     .selected(self.network == mode)
-                    .enabled(!super::DISK_NETWORK_HOST || matches!(mode, Network::Disconnected | Network::Nat))
+                    .enabled(network_offered(mode))
                     .show(ui)
                     .clicked()
                 {
@@ -497,6 +497,37 @@ impl Editor {
                 }
             }
         });
+        if super::PERSISTENT_HOST {
+            caption(ui, network_note(self.network));
+        }
+    }
+}
+
+/// Whether a disk guest on this host can start with the mode. Only QEMU on Linux goes beyond NAT.
+pub(super) fn network_offered(mode: Network) -> bool {
+    match mode {
+        Network::Disconnected | Network::Nat => true,
+        Network::HostOnly | Network::Internal => super::PERSISTENT_HOST || !super::DISK_NETWORK_HOST,
+        Network::Bridged => !super::DISK_NETWORK_HOST,
+    }
+}
+
+/// What the selected mode gives a QEMU disk guest on Linux. Bridged stays disabled there.
+fn network_note(mode: Network) -> &'static str {
+    match mode {
+        Network::Disconnected => "Disconnected: the guest has no network adapter.",
+        Network::Nat => {
+            "NAT: the guest reaches the internet, the LAN and this computer. This computer reaches the guest through port forwarding."
+        }
+        Network::HostOnly => {
+            "Host-only: no internet or LAN. This computer reaches the guest through port forwarding, and the guest cannot open connections to this computer."
+        }
+        Network::Internal => {
+            "Internal: a private segment shared with the other running Internal guests of this library, with no route to this computer, the LAN or the internet. There is no DHCP, so set addresses in the guests."
+        }
+        Network::Bridged => {
+            "Bridged cannot start: it needs a host bridge and a privileged helper, and BoxCraft runs without administrator rights."
+        }
     }
 }
 
@@ -559,6 +590,19 @@ mod tests {
             architecture: None,
             guidance: "",
         }
+    }
+
+    #[test]
+    fn only_network_modes_that_can_start_are_offered() {
+        use super::{network_note, network_offered};
+        assert!(network_offered(Network::Disconnected) && network_offered(Network::Nat));
+        let (linux, managed) = (crate::PERSISTENT_HOST, crate::DISK_NETWORK_HOST);
+        for mode in [Network::HostOnly, Network::Internal] {
+            // Hyper-V and Apple disks refuse these modes, so their hosts keep the buttons disabled.
+            assert_eq!(network_offered(mode), linux || !managed);
+        }
+        assert_eq!(network_offered(Network::Bridged), !managed);
+        assert!(network_note(Network::Bridged).contains("cannot start"));
     }
 
     #[test]

@@ -77,8 +77,9 @@ impl Rules {
             ui,
             "Only this computer can reach the guest through these ports. Live ISO and guided setup never use them.",
         );
-        if machine.config.network != Network::Nat {
-            Text::new("Rules are inactive. Choose NAT in Settings to enable them on the next disk boot.").show(ui);
+        if !matches!(machine.config.network, Network::Nat | Network::HostOnly) {
+            Text::new("Rules are inactive. Choose NAT or Host-only in Settings to enable them on the next disk boot.")
+                .show(ui);
         }
         ui.add_space(12.);
         section(ui, "Host port to guest port");

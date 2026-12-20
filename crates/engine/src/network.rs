@@ -29,7 +29,7 @@ mod tests {
         let udp = Forward { protocol: Transport::Udp, ..tcp };
         manager.set_forwards(id, vec![tcp, udp]).unwrap();
         assert!(stale.set_forwards(id, vec![]).is_err());
-        for network in [Network::Nat, Network::Disconnected] {
+        for network in [Network::Nat, Network::HostOnly, Network::Internal, Network::Disconnected] {
             let mut config = manager.get(id).unwrap().config.clone();
             config.network = network;
             manager.update(id, config).unwrap();

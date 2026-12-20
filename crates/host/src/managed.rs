@@ -512,12 +512,14 @@ fn a_file_reaches_the_guest_agent_and_a_silent_guest_is_reported() {
     assert_eq!(transfer(&mut host, b"abc", "/tmp/a").unwrap_err(), NO_AGENT);
 }
 
+const BRIDGED: &str = "Bridged networking needs a host bridge and a privileged helper, which BoxCraft does not set up. Choose another network mode before starting a disk guest";
+
 pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
+    if !guided && cfg.network == Network::Bridged {
+        return Err(BRIDGED.into());
+    }
     cfg.validate().map_err(text)?;
     crate::compatibility(cfg)?;
-    if !guided && !matches!(cfg.network, Network::Disconnected | Network::Nat) {
-        return Err("Choose Disconnected or NAT before starting a disk guest".into());
-    }
     match Host::probe().status {
         Status::Available { max_vcpus, .. } if usize::from(cfg.cpus) <= max_vcpus => Ok(()),
         Status::Available { max_vcpus, .. } => Err(format!("KVM allows up to {max_vcpus} virtual CPUs")),
@@ -640,7 +642,14 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         cmd.args(VDAGENT);
     }
     if run.network {
-        cmd.args(["-netdev", &nat(if plan.setup.is_some() { &[] } else { plan.forwards })?, "-device"])
+        let netdev = match (plan.setup.is_some(), cfg.network) {
+            (true, _) => nat(&[], false)?,
+            (false, Network::Internal) => internal(plan.dir.parent().unwrap_or(plan.dir)),
+            (false, Network::Nat) => nat(plan.forwards, false)?,
+            (false, Network::HostOnly) => nat(plan.forwards, true)?,
+            (false, _) => return Err(BRIDGED.into()),
+        };
+        cmd.args(["-netdev", &netdev, "-device"])
             .arg(format!("e1000,id=nic0,netdev=nat0,mac={}", super::live::mac(run.id)));
     } else {
         cmd.args(["-nic", "none"]);
@@ -677,7 +686,7 @@ pub fn preview(plan: &Boot<'_>) -> Result<Vec<String>, String> {
         id: plan.id,
         guided: false,
         optical: false,
-        network: plan.config.network == Network::Nat,
+        network: wants_network(plan.config, None),
         clipboard: plan.config.clipboard,
         live: false,
         emulated: false,
@@ -825,16 +834,36 @@ fn a_headless_session_is_named_and_reachable_only_through_private_sockets() {
 
 /// Guided setup ignores the saved network: offline unless its recipe downloads packages.
 fn wants_network(cfg: &Definition, setup: Option<&Setup<'_>>) -> bool {
-    setup.map_or(cfg.network == Network::Nat, |setup| setup.online)
+    setup.map_or(cfg.network != Network::Disconnected, |setup| setup.online)
 }
 
-fn nat(forwards: &[Forward]) -> Result<String, String> {
-    let mut options = String::from("user,id=nat0");
+/// Host-only is the same user-mode stack with `restrict=on`: QEMU drops everything the guest sends
+/// beyond the virtual subnet, so only DHCP and the loopback port forwards below still work.
+fn nat(forwards: &[Forward], host_only: bool) -> Result<String, String> {
+    let mut options = String::from(if host_only { "user,id=nat0,restrict=on" } else { "user,id=nat0" });
     for rule in forwards {
         rule.validate().map_err(text)?;
         options.push_str(&format!(",hostfwd={}:127.0.0.1:{}-:{}", rule.protocol, rule.host_port, rule.guest_port));
     }
     Ok(options)
+}
+
+/// Internal guests of one library exchange Ethernet frames over a multicast group joined on the
+/// loopback interface only, so nothing leaves this computer and no host interface gets an address.
+/// The group and port come from the library's machine folder, so separate libraries do not meet.
+// shortcut: other local programs can join the group, move to a private Unix socket switch if that matters.
+fn internal(library: &Path) -> String {
+    let hash = library
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(*b)).wrapping_mul(0x0100_0193));
+    format!(
+        "socket,id=nat0,mcast=239.255.{}.{}:{},localaddr=127.0.0.1",
+        hash >> 8 & 255,
+        hash & 255,
+        49152 + (hash >> 16) % 16384
+    )
 }
 
 // QEMU serves 9p requests inside the exported folder. The guest decides whether to mount it.
@@ -878,9 +907,23 @@ fn shared_folders_are_read_only_unless_asked_and_must_still_be_the_saved_folder(
 
 #[test]
 fn forwarding_only_listens_on_loopback() {
-    assert_eq!(nat(&[]).unwrap(), "user,id=nat0");
+    assert_eq!(nat(&[], false).unwrap(), "user,id=nat0");
     let rules = ["tcp:2222:22".parse().unwrap(), "udp:4000:9000".parse().unwrap()];
-    assert_eq!(nat(&rules).unwrap(), "user,id=nat0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=udp:127.0.0.1:4000-:9000");
+    assert_eq!(
+        nat(&rules, false).unwrap(),
+        "user,id=nat0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=udp:127.0.0.1:4000-:9000"
+    );
+    assert_eq!(nat(&rules[..1], true).unwrap(), "user,id=nat0,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22");
+    // An internal segment stays on loopback, is stable for a library and differs between libraries.
+    let segment = internal(Path::new("/a/lab.json.machines"));
+    assert!(segment.starts_with("socket,id=nat0,mcast=239.255.") && segment.ends_with(",localaddr=127.0.0.1"));
+    assert_eq!(segment, internal(Path::new("/a/lab.json.machines")));
+    assert_ne!(segment, internal(Path::new("/b/lab.json.machines")));
+    let port: u32 = segment.split([':', ',']).nth(3).unwrap().parse().unwrap();
+    assert!((49152..65536).contains(&port));
+    // Bridged stays saved intent: nothing here may reach a privileged helper.
+    let bridged = Definition { network: Network::Bridged, ..Default::default() };
+    assert!(preflight(&bridged, false).unwrap_err().contains("Bridged"));
 }
 
 #[test]
@@ -1041,9 +1084,10 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
 
 #[test]
 fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards_ports() {
-    let (cfg, devices) = (Definition { network: Network::Nat, ..Default::default() }, Passthrough::default());
+    let devices = Passthrough::default();
     let forwards = [Forward { protocol: boxcraft_model::Transport::Tcp, host_port: 2222, guest_port: 22 }];
-    let argv = |setup: Option<bool>| {
+    let argv = |network: Network, setup: Option<bool>| {
+        let cfg = Definition { network, ..Default::default() };
         let path = Path::new("/nonexistent");
         let setup = setup.map(|online| Setup {
             kernel: Some(path),
@@ -1082,9 +1126,19 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     };
     let has = |args: &[String], a: &str, b: &str| args.windows(2).any(|pair| pair[0] == a && pair[1] == b);
     // The saved NAT setting and its forwards apply to a disk boot only.
-    assert!(has(&argv(None), "-netdev", "user,id=nat0,hostfwd=tcp:127.0.0.1:2222-:22"));
-    let offline = argv(Some(false));
+    assert!(has(&argv(Network::Nat, None), "-netdev", "user,id=nat0,hostfwd=tcp:127.0.0.1:2222-:22"));
+    let offline = argv(Network::Nat, Some(false));
     assert!(has(&offline, "-nic", "none") && !offline.iter().any(|arg| arg == "-netdev"));
-    let online = argv(Some(true));
+    let online = argv(Network::Nat, Some(true));
     assert!(has(&online, "-netdev", "user,id=nat0") && !online.iter().any(|arg| arg.contains("hostfwd")));
+    // Setup never inherits Host-only or Internal either, and a disk boot applies each saved mode.
+    for (mode, disk) in [
+        (Network::HostOnly, "user,id=nat0,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22".to_owned()),
+        (Network::Internal, internal(Path::new("/"))),
+    ] {
+        assert!(has(&argv(mode, None), "-netdev", &disk));
+        assert!(
+            has(&argv(mode, Some(false)), "-nic", "none") && has(&argv(mode, Some(true)), "-netdev", "user,id=nat0")
+        );
+    }
 }

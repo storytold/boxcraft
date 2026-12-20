@@ -27,7 +27,7 @@ The parent process chooses the library and grants when it starts the server. By 
 | `list_machines` | None | UUIDs, names, guest labels and disk presence |
 | `get_machine` | `id` | Saved definition and disk metadata |
 | `machine_status` | `id` | Persistent guest power and guided installation state |
-| `machine_activity` | `id` | Live or paused VM state, vCPUs, configured RAM in bytes, NAT adapter, optical media and cumulative system disk bytes read and written since launch |
+| `machine_activity` | `id` | Live or paused VM state, vCPUs, configured RAM in bytes, network adapter (`nat` is true in any connected mode), optical media and cumulative system disk bytes read and written since launch |
 | `list_snapshots` | `id` | Snapshot names for a BIOS disk, running or off, or an empty list for a definition without a disk |
 | `installer_catalog` | None | Bundled ISO catalog with URLs, sizes and digests. No downloads |
 

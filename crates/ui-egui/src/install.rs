@@ -104,8 +104,8 @@ impl Review {
             self.repeat.zeroize();
             return Ok(Request::Install { iso, account: std::mem::take(&mut self.account), online: self.online });
         }
-        if super::DISK_NETWORK_HOST && !matches!(machine.config.network, Network::Disconnected | Network::Nat) {
-            return Err("For a disk boot, select Disconnected or NAT in Settings.".into());
+        if !super::editor::network_offered(machine.config.network) {
+            return Err("For a disk boot, select another network mode in Settings.".into());
         }
         Ok(Request::Start { installer: Some(iso), devices: Passthrough::default() })
     }
@@ -225,7 +225,10 @@ impl Review {
                         "The installer powers off when finished. The next boot will also be offline."
                     }
                     Network::Nat => "The installer powers off when finished. The next boot will use NAT networking.",
-                    _ => "Before the next boot, change the network to NAT or Disconnected in Settings.",
+                    mode if !super::editor::network_offered(mode) => {
+                        "Before the next boot, choose another network mode in Settings."
+                    }
+                    _ => "The installer powers off when finished. The next boot will use the saved network mode.",
                 },
             );
         }

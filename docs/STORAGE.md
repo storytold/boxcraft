@@ -140,7 +140,22 @@ Power off the machine before changing its network mode or rules. This example fo
 
 Start the guest and connect to `127.0.0.1:2222` on the host once the guest SSH service is listening. Each rule binds only to IPv4 loopback. Choose TCP or UDP, a host port from 1024 to 65535 and a guest port from 1 to 65535. Each protocol and host port pair must be unique within the machine. A port in use by another process can prevent startup.
 
-Each edit replaces the entire list. Repeat `--rule` in one command to save up to 32 rules, or use `"$cli" forward "$id" --clear` to remove all of them. Disconnected mode keeps the rules inactive. Disposable ISO sessions and guided installation leave networking disabled.
+Each edit replaces the entire list. Repeat `--rule` in one command to save up to 32 rules, or use `"$cli" forward "$id" --clear` to remove all of them. Disconnected and Internal modes keep the rules inactive. Disposable ISO sessions and guided installation leave networking disabled.
+
+## Isolate a guest with Host-only or Internal
+
+Both modes are for Linux x86-64 disk guests and take effect at the next start.
+
+```sh
+"$cli" edit "$id" --network host-only
+"$cli" edit "$id" --network internal
+```
+
+**Host-only** keeps the guest off every network. The guest still gets the address `10.0.2.15` by DHCP, and this computer reaches it through the machine's port forwarding rules exactly as under NAT. The guest cannot open connections of its own: not to this computer, the LAN or the internet, and it has no DNS. Use it for a service you want to test from the host without letting the guest call out.
+
+**Internal** connects the guest to the other running Internal guests of the same library and to nothing else. There is no DHCP server, so give each guest an address yourself, for example `ip addr add 10.9.0.1/24 dev eth0`, or use the IPv6 link-local addresses the guests assign themselves. A guest that waits for DHCP at boot starts a little slower. This computer has no address on that network and port forwarding rules are not applied. The traffic stays on this computer's loopback interface, but other programs on this computer can join it. See [security](../SECURITY.md).
+
+**Bridged** can be saved but does not start. Putting a guest directly on the LAN needs a bridge interface on the host and a privileged helper, such as `qemu-bridge-helper` with the bridge allowed in `/etc/qemu/bridge.conf`. BoxCraft runs as an ordinary user and does not set those up or use them.
 
 ## Share a host folder with a Linux guest
 

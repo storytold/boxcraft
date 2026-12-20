@@ -303,7 +303,8 @@ struct Options {
     /// Display adapter for QEMU guests on Linux: auto, vga or virtio. Resize-to-window needs virtio.
     #[arg(long)]
     display: Option<DisplayAdapter>,
-    /// disconnected, nat, host-only or bridged
+    /// disconnected, nat, host-only (forwarded ports only, no outside access), internal (a segment shared with other
+    /// internal guests of this library, no host or outside access) or bridged (saved, cannot start). Linux disk guests.
     #[arg(long)]
     network: Option<Network>,
     /// true or false. Let the desktop console send host clipboard text to a guest running spice-vdagent.

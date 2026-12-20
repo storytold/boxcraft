@@ -16,17 +16,19 @@ pub enum Network {
     Disconnected,
     Nat,
     HostOnly,
+    Internal,
     Bridged,
 }
 
 impl Network {
-    pub const ALL: [Self; 4] = [Self::Disconnected, Self::Nat, Self::HostOnly, Self::Bridged];
+    pub const ALL: [Self; 5] = [Self::Disconnected, Self::Nat, Self::HostOnly, Self::Internal, Self::Bridged];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Disconnected => "Disconnected",
             Self::Nat => "NAT",
             Self::HostOnly => "Host-only",
+            Self::Internal => "Internal",
             Self::Bridged => "Bridged",
         }
     }
@@ -39,7 +41,7 @@ impl std::str::FromStr for Network {
         Self::ALL
             .into_iter()
             .find(|mode| mode.label().eq_ignore_ascii_case(value))
-            .ok_or("choose disconnected, nat, host-only or bridged")
+            .ok_or("choose disconnected, nat, host-only, internal or bridged")
     }
 }
 
