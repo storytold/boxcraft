@@ -8,7 +8,7 @@ On Linux, install QEMU with KVM support and `qemu-img`. UEFI guests also need a 
 
 In **New machine**, select an Arm64 UEFI installer ISO, set the disk size, then choose **Create and Install…**. Choose NAT in the machine's Network settings when the installer needs internet access. The installer opens in the embedded console and can write to the virtual disk. After it shuts down, choose **Start from disk** or clear the ISO and choose **Start VM**.
 
-**Live preview** is separate and does not attach a writable disk or network. Linux-only features such as guided setup, snapshots, cloning, host port forwarding and shared folders are not available on Apple silicon.
+**Live preview** is separate and does not attach a writable disk or network. Guided setup, snapshots, cloning, host port forwarding and shared folders are not available on Apple silicon.
 
 ## Install on Windows
 
@@ -32,7 +32,18 @@ Each boot uses a temporary Hyper-V VM that attaches the disk and is removed afte
 - A second start is refused while the disk is in use, by BoxCraft's lock on `hyperv-disk.json` and again by Hyper-V before the VM is created. Before each boot Hyper-V must report a dynamic VHDX of the recorded capacity with no parent disk.
 - The machine folders inherit the permissions of the library's folder. Keep the library in a folder only you can use, on a local drive.
 
-Snapshots, cloning, import, export, moving a disk to Trash, guided setup, port forwarding and device passthrough are not available on Windows. Removing a machine keeps its folder.
+Import, export, moving a disk to Trash, guided setup, port forwarding and device passthrough are not available on Windows. Removing a machine keeps its folder.
+
+### Snapshots and clones on Windows
+
+The `snapshot` and `clone` commands and the desktop's **Snapshots** and **Clone…** actions work on a powered-off Hyper-V disk, with BIOS or UEFI. Hyper-V checkpoints belong to a registered VM, and BoxCraft uses a temporary VM for each boot, so it does not use them.
+
+- **A snapshot is a full copy of `disk.vhdx`**, saved beside it as `snapshot-NAME.vhdx`. Each snapshot takes as much host space as the disk file has at that moment, and creating or restoring one takes as long as copying and then rereading that file. On the test machine's SSD a 228 MiB disk file took about one second, so expect minutes for tens of gigabytes. BoxCraft does not check free space first. A full drive fails the copy and leaves the disk as it was.
+- Create, restore and clone copy to `staging.tmp` in the machine folder, flush it, compare it byte for byte with its source and only then rename it into place. An interrupted operation leaves the current disk and the saved snapshots unchanged. The next snapshot edit removes a leftover `staging.tmp`.
+- **Restoring discards every disk change made since the snapshot.** Deleting removes that one file. Renaming renames it. Snapshots are listed alphabetically, and two names may not differ only by letter case.
+- Every operation holds the lock on `hyperv-disk.json` and rechecks the library first. While the guest runs, all of them are refused with "This disk is already in use", including `list`. There are no snapshots with memory.
+- **A clone is an independent copy** in a new machine folder with a new machine ID and disk ID, no snapshots, no forwarding rules and no shared folders. It is built in a folder beginning with `allocating-`, compared with the source, and published only if the library has not changed meanwhile. If registration fails, BoxCraft removes the copy. A power cut at that moment can leave a machine folder that is not in the library; delete it and clone again, because `disk --recover` does not register clones on Windows. The copy is byte-identical, so it keeps the identifier Hyper-V stores inside the VHDX and the guest's partition signature, accounts and keys. The original and the clone ran at the same time in a test.
+- Deleting `disk.vhdx` by hand does not delete its snapshots, and removing a machine keeps them in its folder.
 
 ## Install manually and boot from disk
 

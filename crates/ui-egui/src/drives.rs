@@ -360,7 +360,11 @@ impl Snapshots {
         heading(ui, &format!("{machine}   ·   Snapshots"));
         caption(
             ui,
-            "A snapshot of a powered-off guest records its disk. One taken while the guest runs in the background also records memory and devices, and restoring it there resumes from that moment.",
+            if HYPERV_MANAGED_HOST {
+                "A snapshot is a full copy of the powered-off disk, kept in the machine's folder. Each one takes as much space as the disk file, and large disks take a few minutes to copy."
+            } else {
+                "A snapshot of a powered-off guest records its disk. One taken while the guest runs in the background also records memory and devices, and restoring it there resumes from that moment."
+            },
         );
         ui.add_space(12.);
         if let Some((operation, name)) = &self.confirm {
@@ -464,7 +468,8 @@ impl Snapshots {
 }
 
 pub(super) fn snapshots_supported(machine: &Machine) -> bool {
-    machine.disk.as_ref().is_some_and(|d| d.firmware == Firmware::Bios)
+    // A Hyper-V guest keeps no firmware variables between boots, so its disk is its whole state.
+    machine.disk.as_ref().is_some_and(|d| HYPERV_MANAGED_HOST || d.firmware == Firmware::Bios)
 }
 
 fn log_view(ui: &mut Ui, log: &Result<String, String>, machine: &str) -> Response {
@@ -512,8 +517,11 @@ fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manage
     ui.add_space(12.);
     section(ui, "Full clone");
     Text::new(format!(
-        "{} GiB QCOW2   ·   {} MiB memory   ·   {} virtual CPUs",
-        source.config.disk_gib, source.config.memory_mib, source.config.cpus
+        "{} GiB {}   ·   {} MiB memory   ·   {} virtual CPUs",
+        source.config.disk_gib,
+        if HYPERV_MANAGED_HOST { "VHDX" } else { "QCOW2" },
+        source.config.memory_mib,
+        source.config.cpus
     ))
     .show(ui);
     caption(

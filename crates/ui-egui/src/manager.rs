@@ -129,7 +129,7 @@ impl ToolbarState {
             ("boxcraft.shares", "Shared folders…", Shares, idle && PERSISTENT_HOST),
             ("boxcraft.raw-config", "Edit configuration…", RawConfig, idle),
             ("boxcraft.snapshots", "Snapshots…", Snapshots, (manage || connect) && snapshots),
-            ("boxcraft.clone", "Clone…", Clone, manage && disk && PERSISTENT_HOST),
+            ("boxcraft.clone", "Clone…", Clone, manage && disk && DISK_COPY_HOST),
             ("boxcraft.reveal", "Show disk folder", Reveal, available && disk),
             ("boxcraft.log", "Troubleshooting log…", Log, available && disk && PERSISTENT_HOST),
             ("boxcraft.remove", "Remove…", Remove, idle),
@@ -322,7 +322,7 @@ impl Desktop {
             manage,
             connect,
             paused: connect && selection == self.selection && self.meter.paused(),
-            snapshots: PERSISTENT_HOST && machine.is_some_and(snapshots_supported),
+            snapshots: DISK_COPY_HOST && machine.is_some_and(snapshots_supported),
         }
     }
 
@@ -923,7 +923,7 @@ impl Desktop {
                 if snapshots && action(ui, "Snapshots", "camera", Variant::SECONDARY) {
                     self.execute(Command::Snapshots);
                 }
-                if PERSISTENT_HOST && attached && action(ui, "Clone…", "cube", Variant::SECONDARY) {
+                if DISK_COPY_HOST && attached && action(ui, "Clone…", "cube", Variant::SECONDARY) {
                     self.execute(Command::Clone);
                 }
             });

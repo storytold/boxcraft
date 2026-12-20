@@ -43,6 +43,8 @@ const APPLE_MANAGED_HOST: bool = cfg!(all(target_os = "macos", target_arch = "aa
 // Hyper-V runs a managed disk in BoxCraft's own console, without a network adapter yet.
 const HYPERV_MANAGED_HOST: bool = cfg!(all(target_os = "windows", target_arch = "x86_64"));
 const MANAGED_DISK_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST || HYPERV_MANAGED_HOST;
+// Offline snapshots and full clones: QCOW2 on Linux, whole VHDX copies on Windows.
+const DISK_COPY_HOST: bool = PERSISTENT_HOST || HYPERV_MANAGED_HOST;
 const DISK_NETWORK_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST;
 
 enum Pick {

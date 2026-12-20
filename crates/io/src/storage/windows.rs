@@ -3,10 +3,11 @@ use super::{Disk, DiskLease, Error, Library, Machine, MachineId, Path, PathBuf, 
 use boxcraft_model::{Architecture, Firmware};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 
 const IMAGE: &str = "disk.vhdx";
 const SPEC: &str = "hyperv-disk.json";
+const STAGE: &str = "staging.tmp";
 const SIGNATURE: &[u8; 8] = b"vhdxfile";
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -174,7 +175,8 @@ pub fn lease(path: &Path, machine: &Machine) -> Result<DiskLease, Error> {
     expected.validate_disk()?;
     // The capacity inside the image is checked by Hyper-V before every boot.
     image_file(&image)?;
-    Ok(DiskLease { dir, image, efi: None, disk: spec.disk, hyperv_lock, snapshots: Vec::new() })
+    let snapshots = saved(&dir)?;
+    Ok(DiskLease { dir, image, efi: None, disk: spec.disk, hyperv_lock, snapshots })
 }
 
 impl DiskLease {
@@ -190,11 +192,113 @@ impl DiskLease {
 }
 
 fn unsupported<T>() -> Result<T, Error> {
-    Err(disk_error("Cloning, importing and snapshots are not available for Hyper-V disks"))
+    Err(disk_error("Importing is not available for Hyper-V disks"))
 }
 
-pub fn copy_disk(_: &Path, _: &Library, _: &Library, _: MachineId, _: &DiskLease) -> Result<(), Error> {
-    unsupported()
+// A snapshot is a whole copy of the powered-off image kept beside it. Hyper-V checkpoints
+// belong to a registered VM, and a differencing chain would make every boot depend on its parents.
+fn snapshot_file(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("snapshot-{name}.vhdx"))
+}
+
+fn saved(dir: &Path) -> Result<Vec<String>, Error> {
+    let mut names: Vec<String> = fs::read_dir(dir)?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter_map(|file| file.strip_prefix("snapshot-")?.strip_suffix(".vhdx").map(str::to_owned))
+        .filter(|name| super::validate_name(name).is_ok())
+        .collect();
+    names.sort_by_key(|name| name.to_ascii_lowercase());
+    Ok(names)
+}
+
+fn same(a: File, b: File) -> Result<bool, Error> {
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut a, mut b) = (BufReader::with_capacity(1 << 20, a), BufReader::with_capacity(1 << 20, b));
+    loop {
+        let (x, y) = (a.fill_buf()?, b.fill_buf()?);
+        let n = x.len().min(y.len());
+        if n == 0 {
+            return Ok(x.is_empty() && y.is_empty());
+        }
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+        a.consume(n);
+        b.consume(n);
+    }
+}
+
+/// Copy a whole image to a private staging path, flush it and read it back against the source.
+// shortcut: no free-space check, a full volume fails the copy and the stage is removed.
+// Add a check when the io crate gains a Windows volume query.
+fn copy_verified(source: &Path, stage: &Path) -> Result<(), Error> {
+    image_file(source)?;
+    let result = (|| {
+        fs::copy(source, stage)?;
+        File::options().write(true).open(stage)?.sync_all()?;
+        if !same(owned_file(source)?, owned_file(stage)?)? {
+            return Err(disk_error("The copy does not match its source. The original disk is unchanged."));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(stage);
+    }
+    result
+}
+
+/// The rename is the only step that changes a published file, so an interruption keeps the old one.
+fn publish(stage: &Path, target: &Path) -> Result<(), Error> {
+    fs::rename(stage, target).inspect_err(|_| drop(fs::remove_file(stage)))?;
+    Ok(())
+}
+
+/// An independent copy in a new directory with its own identity file and no snapshots.
+pub fn copy_disk(
+    path: &Path,
+    previous: &Library,
+    next: &Library,
+    id: MachineId,
+    source: &DiskLease,
+) -> Result<(), Error> {
+    let disk = next
+        .machines
+        .iter()
+        .find(|m| m.id == id)
+        .and_then(|m| m.disk.clone())
+        .ok_or_else(|| disk_error("Missing clone definition"))?;
+    let dir = directory(path, id)?;
+    let stage = dir.with_file_name(format!("allocating-{id}"));
+    let mut made = None;
+    let result = crate::save_prepared(path, previous, next, || {
+        if dir.try_exists()? {
+            return Err(disk_error("A folder for the new machine already exists"));
+        }
+        // Exclusive directory creation: only files this call wrote are ever removed.
+        fs::create_dir(&stage)?;
+        made = Some(stage.clone());
+        copy_verified(&source.image, &stage.join(IMAGE))?;
+        let mut spec = OpenOptions::new().create_new(true).write(true).open(stage.join(SPEC))?;
+        spec.write_all(&serde_json::to_vec(&Spec { version: 1, machine: id, disk })?)?;
+        spec.sync_all()?;
+        // Windows refuses to rename a directory that holds an open file.
+        drop(spec);
+        // The copy can take minutes. Publish only if the inventory is still the one that was read.
+        if crate::load(path)? != *previous {
+            return Err(Error::Conflict);
+        }
+        fs::rename(&stage, &dir)?;
+        made = Some(dir.clone());
+        Ok(())
+    });
+    if let (Err(_), Some(made)) = (&result, made) {
+        let _ = fs::remove_file(made.join(SPEC));
+        let _ = fs::remove_file(made.join(IMAGE));
+        let _ = fs::remove_dir(made);
+    }
+    result
 }
 
 pub fn open_virtualbox(_: &Path) -> Result<(RawAppliance, super::VirtualBoxMetadata), Error> {
@@ -214,17 +318,45 @@ pub fn import_disk(_: &Path, _: &Library, _: &Library, _: MachineId, _: RawAppli
 }
 
 pub fn pending_clone(_: &Path, _: MachineId) -> Result<(Machine, DiskLease), Error> {
-    unsupported()
+    Err(disk_error("A clone is registered or removed as a whole on Windows, so there is nothing to recover"))
 }
 
-pub(super) fn snapshot(_: &DiskLease, name: &str, _: SnapshotAction) -> Result<(), Error> {
+pub(super) fn snapshot(lease: &DiskLease, name: &str, action: SnapshotAction) -> Result<(), Error> {
     super::validate_name(name)?;
-    unsupported()
+    let file = snapshot_file(&lease.dir, name);
+    let stage = lease.dir.join(STAGE);
+    // Left by an interrupted edit. The lease makes it ours to discard.
+    let _ = fs::remove_file(&stage);
+    match action {
+        // Windows file names ignore case.
+        SnapshotAction::Create if lease.snapshots.iter().any(|n| n.eq_ignore_ascii_case(name)) => {
+            Err(disk_error("A snapshot with this name already exists"))
+        }
+        SnapshotAction::Create if lease.snapshots.len() >= super::MAX_SNAPSHOTS => {
+            Err(disk_error("Snapshot limit reached"))
+        }
+        SnapshotAction::Create => {
+            copy_verified(&lease.image, &stage)?;
+            publish(&stage, &file)
+        }
+        _ if !lease.snapshots.iter().any(|n| n == name) => Err(disk_error("Snapshot not found")),
+        SnapshotAction::Restore => {
+            copy_verified(&file, &stage)?;
+            publish(&stage, &lease.image)
+        }
+        SnapshotAction::Delete => Ok(fs::remove_file(file)?),
+    }
 }
 
-pub(super) fn rename_snapshot(_: &DiskLease, _: &str, to: &str) -> Result<(), Error> {
+pub(super) fn rename_snapshot(lease: &DiskLease, from: &str, to: &str) -> Result<(), Error> {
     super::validate_name(to)?;
-    unsupported()
+    if lease.snapshots.iter().any(|n| n.eq_ignore_ascii_case(to)) {
+        return Err(disk_error("A snapshot with this name already exists"));
+    }
+    if !lease.snapshots.iter().any(|n| n == from) {
+        return Err(disk_error("Snapshot not found"));
+    }
+    Ok(fs::rename(snapshot_file(&lease.dir, from), snapshot_file(&lease.dir, to))?)
 }
 
 #[cfg(test)]
@@ -296,6 +428,111 @@ mod tests {
         assert!(lease(&path, &different).is_err());
         fs::write(dir.join(IMAGE), b"not a disk").unwrap();
         assert!(lease(&path, &machine).unwrap_err().to_string().contains("VHDX"));
+    }
+
+    fn fixture(path: &Path, content: &'static [u8]) -> (Library, Machine) {
+        let disk =
+            Disk { id: MachineId::new_v4(), gib: 4, architecture: Architecture::X86_64, firmware: Firmware::Uefi };
+        let cfg = Definition {
+            name: "isolated fixture".into(),
+            disk_gib: disk.gib,
+            architecture: disk.architecture,
+            firmware: disk.firmware,
+            ..Definition::default()
+        };
+        let machine =
+            Machine { id: MachineId::new_v4(), config: cfg, disk: Some(disk), forwards: vec![], shares: vec![] };
+        let library = Library { machines: vec![machine.clone()] };
+        allocate_with(path, &Library::default(), &library, machine.id, |image, _| {
+            Ok(fs::write(image, [SIGNATURE.as_slice(), content].concat())?)
+        })
+        .unwrap();
+        (library, machine)
+    }
+
+    #[test]
+    fn snapshots_are_whole_copies_that_restore_rename_and_delete_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("library.json");
+        let (_, machine) = fixture(&path, b"one");
+        let dir = directory(&path, machine.id).unwrap();
+        let image = dir.join(IMAGE);
+        let open = || lease(&path, &machine).unwrap();
+        let edit = |name: &str, action| snapshot(&open(), name, action);
+        let one = fs::read(&image).unwrap();
+
+        edit("Base", SnapshotAction::Create).unwrap();
+        assert!(edit("base", SnapshotAction::Create).unwrap_err().to_string().contains("already exists"));
+        assert!(edit("../x", SnapshotAction::Create).is_err());
+        fs::write(&image, [SIGNATURE.as_slice(), b"two"].concat()).unwrap();
+        edit("Later", SnapshotAction::Create).unwrap();
+        assert_eq!(open().snapshots, ["Base", "Later"]);
+
+        // A running guest holds the lock, so no edit can start.
+        let running = open();
+        assert!(lease(&path, &machine).is_err());
+        drop(running);
+
+        edit("Base", SnapshotAction::Restore).unwrap();
+        assert_eq!(fs::read(&image).unwrap(), one);
+        assert!(edit("Missing", SnapshotAction::Restore).unwrap_err().to_string().contains("not found"));
+
+        assert!(rename_snapshot(&open(), "Base", "later").is_err());
+        rename_snapshot(&open(), "Base", "Clean").unwrap();
+        assert_eq!(open().snapshots, ["Clean", "Later"]);
+        edit("Later", SnapshotAction::Restore).unwrap();
+        assert_ne!(fs::read(&image).unwrap(), one);
+        edit("Clean", SnapshotAction::Restore).unwrap();
+        assert_eq!(fs::read(&image).unwrap(), one);
+
+        // A damaged snapshot is refused and the current disk stays.
+        fs::write(snapshot_file(&dir, "Later"), b"not a disk").unwrap();
+        assert!(edit("Later", SnapshotAction::Restore).unwrap_err().to_string().contains("VHDX"));
+        assert_eq!(fs::read(&image).unwrap(), one);
+
+        // A stage left by an interrupted edit is never listed and is cleared by the next edit.
+        fs::write(dir.join(STAGE), b"partial").unwrap();
+        assert_eq!(open().snapshots, ["Clean", "Later"]);
+        edit("Later", SnapshotAction::Delete).unwrap();
+        edit("Clean", SnapshotAction::Delete).unwrap();
+        assert!(open().snapshots.is_empty());
+        assert!(!dir.join(STAGE).exists());
+        assert_eq!(fs::read(&image).unwrap(), one);
+    }
+
+    #[test]
+    fn a_clone_is_a_verified_independent_copy_without_snapshots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("library.json");
+        let (library, machine) = fixture(&path, b"source");
+        snapshot(&lease(&path, &machine).unwrap(), "Base", SnapshotAction::Create).unwrap();
+        let mut copy = machine.clone();
+        copy.id = MachineId::new_v4();
+        copy.config.name = "copy".into();
+        copy.disk.as_mut().unwrap().id = MachineId::new_v4();
+        let mut next = library.clone();
+        next.machines.push(copy.clone());
+        let dir = directory(&path, copy.id).unwrap();
+        let source = lease(&path, &machine).unwrap();
+
+        // A stale inventory publishes nothing.
+        assert!(copy_disk(&path, &Library::default(), &next, copy.id, &source).is_err());
+        assert!(!dir.exists());
+        assert_eq!(fs::read_dir(dir.parent().unwrap()).unwrap().count(), 1);
+
+        copy_disk(&path, &library, &next, copy.id, &source).unwrap();
+        assert_eq!(crate::load(&path).unwrap(), next);
+        assert_eq!(fs::read(dir.join(IMAGE)).unwrap(), fs::read(&source.image).unwrap());
+        let cloned = lease(&path, &copy).unwrap();
+        assert_eq!(cloned.disk, copy.disk.clone().unwrap());
+        assert!(cloned.snapshots.is_empty());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+
+        // An existing folder is never replaced, and a change to the clone stays in the clone.
+        fs::write(dir.join(IMAGE), [SIGNATURE.as_slice(), b"changed"].concat()).unwrap();
+        assert!(copy_disk(&path, &next, &next, copy.id, &source).is_err());
+        assert!(fs::read(dir.join(IMAGE)).unwrap().ends_with(b"changed"));
+        assert!(fs::read(&source.image).unwrap().ends_with(b"source"));
     }
 
     #[test]

@@ -203,7 +203,7 @@ enum Command {
     /// Copy one host file of up to 64 MiB to a new path in a running disk guest.
     /// The guest must run qemu-guest-agent.
     SendFile { id: MachineId, file: PathBuf, guest_path: String },
-    /// Work with BIOS disk snapshots. On a running guest they include memory. Restore and delete require --confirm. Rename takes --to and a powered-off guest.
+    /// Work with BIOS disk snapshots, or on Windows full copies of a powered-off disk with either firmware. On a running Linux guest they include memory. Restore and delete require --confirm. Rename takes --to and a powered-off guest.
     Snapshot {
         id: MachineId,
         action: Snapshot,
