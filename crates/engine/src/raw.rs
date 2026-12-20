@@ -66,6 +66,7 @@ impl Manager {
             devices: &Default::default(),
             optical: None,
             installer: false,
+            floppy: None,
             setup: None,
         })
     }

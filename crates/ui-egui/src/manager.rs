@@ -192,6 +192,8 @@ impl Desktop {
                     editor.fixed_disk = m.disk.is_some();
                     editor.disk_usage = self.manager.disk_usage(id).ok();
                     editor.iso = self.media.get(&id).cloned();
+                    editor.floppy =
+                        self.manager.floppy(id).ok().flatten().map(|floppy| (floppy.image, floppy.writable));
                     editor.data_disks = m.data_disks.clone();
                     editor.data_disk_limit = m.data_disk_limit();
                     self.editor = Some(editor);

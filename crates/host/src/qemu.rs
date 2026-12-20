@@ -160,6 +160,14 @@ pub(crate) fn attach(
 pub(crate) fn eject() -> Value {
     json!({"execute":"eject","arguments":{"device":"optical2"},"id":"eject"})
 }
+pub(crate) fn eject_floppy() -> Value {
+    json!({"execute":"eject","arguments":{"device":"floppy0","force":true},"id":"floppy"})
+}
+pub(crate) fn insert_floppy(file: &str, writable: bool) -> Value {
+    let mode = if writable { "read-write" } else { "read-only" };
+    json!({"execute":"blockdev-change-medium","id":"floppy",
+        "arguments":{"device":"floppy0","filename":file,"format":"raw","read-only-mode":mode}})
+}
 pub(crate) fn link(up: bool) -> Value {
     json!({"execute":"set_link","arguments":{"name":"nic0","up":up},"id":if up{"link-up"}else{"link-down"}})
 }

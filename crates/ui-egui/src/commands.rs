@@ -12,6 +12,8 @@ pub(super) struct Options {
     pub fullscreen: bool,
     pub blocked: bool,
     pub optical: bool,
+    /// The guest has a floppy drive whose disk can be changed.
+    pub floppy: bool,
     pub network: bool,
     /// This session has a memory balloon.
     pub balloon: bool,

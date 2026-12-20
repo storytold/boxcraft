@@ -48,6 +48,8 @@ enum SettingsPage {
 pub struct Editor {
     pub id: Option<MachineId>,
     pub iso: Option<PathBuf>,
+    /// The image in drive A: and whether the guest may write to it. Linux disk guests only.
+    pub floppy: Option<(PathBuf, bool)>,
     iso_boot_modes: Option<(bool, bool)>,
     pub fixed_disk: bool,
     /// Folder and host bytes of the attached disk, read when Settings opens.
@@ -94,6 +96,7 @@ pub struct Editor {
 
 pub enum Event {
     ChooseIso,
+    ChooseFloppy,
     RevealDisk,
     AddDataDisk(u32),
     RemoveDataDisk(MachineId),
@@ -120,6 +123,7 @@ impl Editor {
         Self {
             id,
             iso: None,
+            floppy: None,
             iso_boot_modes: None,
             fixed_disk: false,
             disk_usage: None,
@@ -641,6 +645,36 @@ impl Editor {
             } else {
                 "Read-only. The disc applies when you save and stays selected until you close BoxCraft."
             },
+        );
+        // Only QEMU disk guests on Linux have the drive. Hyper-V and Apple guests are not offered one.
+        if self.fixed_disk && super::PERSISTENT_HOST {
+            self.floppy_rows(ui, event);
+        }
+    }
+
+    fn floppy_rows(&mut self, ui: &mut Ui, event: &mut Option<Event>) {
+        ui.add_space(14.);
+        super::section(ui, "Floppy drive");
+        let name = self
+            .floppy
+            .as_ref()
+            .and_then(|(image, _)| image.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        readout(ui, "Disk", name.as_deref().unwrap_or("Empty"));
+        ui.horizontal_wrapped(|ui| {
+            if action(ui, "Choose floppy image…", "folder_open", Variant::SECONDARY) {
+                *event = Some(Event::ChooseFloppy);
+            }
+            if self.floppy.is_some() && action(ui, "Remove floppy", "x_circle", Variant::GHOST) {
+                self.floppy = None;
+            }
+        });
+        if let Some((_, writable)) = &mut self.floppy {
+            Checkbox::new(Bind::bound(writable)).label("Let the guest write to this image").show(ui);
+        }
+        caption(
+            ui,
+            "Drive A: for installers and boot disks that come on floppies. A raw image of a standard size, from 160 KB to 2.88 MB. Write-protected unless you allow writing. It applies when you save and is remembered on this computer. A floppy in the drive boots before the disk, so remove it when the installer is done. While the guest runs, change or eject the disk from the console's Devices menu.",
         );
     }
 

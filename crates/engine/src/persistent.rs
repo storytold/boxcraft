@@ -149,6 +149,17 @@ mod linux {
             }
             self.instance(id)?.network_delay(ms)
         }
+        /// Whether the running guest has a floppy drive whose disk can be changed.
+        pub fn has_floppy_drive(&self, id: MachineId) -> bool {
+            self.instance(id).is_ok_and(|run| run.floppy && run.running())
+        }
+        /// Put the saved change into the drive of a guest that is running with one. False when nothing runs with a drive.
+        pub(crate) fn swap_floppy(&self, id: MachineId, floppy: Option<(&Path, bool)>) -> Result<bool, String> {
+            match self.instance(id) {
+                Ok(run) if run.floppy && run.running() => run.change_floppy(floppy).map(|()| true),
+                _ => Ok(false),
+            }
+        }
         pub(crate) fn live_snapshots(&self, id: MachineId) -> Result<Vec<(String, bool)>, String> {
             let run = self.instance(id)?;
             // Only the system disk is captured. EFI variables and an unfinished install are not.
@@ -273,6 +284,15 @@ mod linux {
             // An installer boots its disc once. Otherwise the saved disc is inserted and the disk boots.
             let installer = optical.is_some();
             let saved = if installer { None } else { self.optical(id)? };
+            let floppy = if setup.is_some() { None } else { self.floppy(id)? };
+            if let Some(floppy) =
+                floppy.as_ref().filter(|floppy| boxcraft_io::media::check_floppy(&floppy.image).is_err())
+            {
+                return Err(format!(
+                    "The saved floppy image {} is missing or is not a raw floppy image of a standard size. Choose another or remove it in Settings, Storage.",
+                    floppy.image.display()
+                ));
+            }
             if let Some(disc) = saved.as_ref().filter(|disc| boxcraft_io::media::check_iso(disc).is_err()) {
                 return Err(format!(
                     "The saved disc {} is missing or is not a regular .iso file. Choose another disc or remove it in Settings, Storage.",
@@ -292,6 +312,7 @@ mod linux {
                 devices,
                 optical: optical.or(saved.as_deref()),
                 installer,
+                floppy: floppy.as_ref().map(|floppy| (floppy.image.as_path(), floppy.writable)),
                 setup,
             });
             // QEMU has opened all files and acquired its own exclusive image locks.
@@ -447,6 +468,12 @@ mod unsupported {
         }
         pub fn network_delay(&self, _: MachineId, _: u16) -> Result<(), String> {
             unavailable()
+        }
+        pub fn has_floppy_drive(&self, _: MachineId) -> bool {
+            false
+        }
+        pub(crate) fn swap_floppy(&self, _: MachineId, _: Option<(&Path, bool)>) -> Result<bool, String> {
+            Ok(false)
         }
         pub fn send_file(&self, _: MachineId, _: &Path, _: &str) -> Result<u64, String> {
             Err("Sending a file to a guest requires a Linux x86-64 host.".into())

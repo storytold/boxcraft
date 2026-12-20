@@ -50,6 +50,27 @@ impl Manager {
         media::optical(&self.path, id).map_err(|e| e.to_string())
     }
 
+    /// The floppy image kept in this machine's drive A: on this computer. Host-local state like the saved disc.
+    pub fn floppy(&self, id: MachineId) -> Result<Option<media::Floppy>, String> {
+        self.get(id).map_err(|e| e.to_string())?;
+        media::floppy(&self.path, id).map_err(|e| e.to_string())
+    }
+
+    /// Save a raw floppy image for drive A:, or clear it with `None`. The guest may write to the file
+    /// only when `writable`. A guest that is running with a floppy drive gets the change at once:
+    /// the result says whether it did. Only the size of the image is read.
+    pub fn set_floppy(&self, id: MachineId, floppy: Option<(&Path, bool)>) -> Result<bool, String> {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err("A floppy drive requires a Linux x86-64 host".into());
+        }
+        self.get(id).map_err(|e| e.to_string())?;
+        // Another client may have added machines since this one loaded the library.
+        let current = boxcraft_io::load(&self.path).map_err(|e| e.to_string())?;
+        media::set_floppy(&self.path, id, floppy, |known| current.machines.iter().any(|m| m.id == known))
+            .map_err(|e| e.to_string())?;
+        self.swap_floppy(id, floppy)
+    }
+
     /// Save a regular .iso file for the next starts from disk, or clear it with `None`.
     /// A start from disk inserts the disc and still boots the disk.
     pub fn set_optical(&self, id: MachineId, iso: Option<&Path>) -> Result<(), String> {

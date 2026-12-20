@@ -66,6 +66,11 @@ macro_rules! choices {
     }
 }
 
+/// Sizes of a raw floppy image, in bytes: 160K to 2.88M, with the 1.68M DMF and the 1.72M and 1.84M
+/// extended formats that Windows and OS/2 installers ship on.
+pub const FLOPPY_BYTES: [u64; 11] =
+    [163_840, 184_320, 327_680, 368_640, 737_280, 1_228_800, 1_474_560, 1_720_320, 1_763_328, 1_884_160, 2_949_120];
+
 choices!(Firmware, Auto, Auto => "Auto", Bios => "BIOS", Uefi => "UEFI");
 choices!(DisplayAdapter, Auto, Auto => "Automatic", Vga => "Standard VGA", Virtio => "VirtIO");
 choices!(CpuModel, Host, Host => "Host passthrough", Baseline => "Baseline (Nehalem)");

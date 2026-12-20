@@ -100,6 +100,14 @@ impl LiveSession {
             Process::Managed(runtime) => runtime.guided,
         }
     }
+    /// The guest has a floppy drive whose disk can be changed while it runs.
+    pub fn has_floppy(&self) -> bool {
+        match &self.process {
+            Process::Local(_) => false,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Process::Managed(r) => r.floppy && !r.guided,
+        }
+    }
     pub fn has_network(&self) -> bool {
         match &self.process {
             // The Hyper-V console can pull the cable of its NAT adapter. The Apple helper cannot.

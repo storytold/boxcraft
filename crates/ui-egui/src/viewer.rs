@@ -20,6 +20,8 @@ pub(super) enum Choice {
     Follow,
     Center,
     Eject,
+    /// Change the floppy disk (true) or eject it.
+    Floppy(bool),
     Network(bool),
     /// Set the guest's memory target to this percentage of its configured memory.
     Memory(u32),
@@ -61,12 +63,19 @@ impl View {
                 }
             }),
         ];
-        if options.optical || options.network || options.balloon || options.paste || options.copy {
+        if options.optical || options.floppy || options.network || options.balloon || options.paste || options.copy {
             titles.push(MenuTitle::new("Devices", |ui| {
                 if options.optical
                     && MenuItem::new("Eject installer ISO").enabled(options.active && !options.blocked).show(ui).ran
                 {
                     pick.set(Some(Choice::Eject));
+                }
+                if options.floppy {
+                    for (label, change) in [("Change floppy disk…", true), ("Eject floppy disk", false)] {
+                        if MenuItem::new(label).enabled(options.active && !options.blocked).show(ui).ran {
+                            pick.set(Some(Choice::Floppy(change)));
+                        }
+                    }
                 }
                 if options.network {
                     for (label, on) in [("Connect network", true), ("Disconnect network", false)] {

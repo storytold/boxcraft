@@ -30,6 +30,8 @@ pub(super) struct Running {
     pub stopping: Option<Instant>,
     exit_after_stop: bool,
     info: String,
+    /// A floppy change (true) or eject chosen in the Devices menu, for the desktop to carry out.
+    pub floppy_request: Option<bool>,
     /// The last text the guest copied, kept until the user copies it to the host.
     guest_text: Option<String>,
     // Requested guest size, when it last changed, and once sent whether a mismatch was reported.
@@ -92,6 +94,7 @@ impl Running {
             stopping: None,
             exit_after_stop: false,
             info: String::new(),
+            floppy_request: None,
             resize: None,
             transfer: None,
             sending: None,
@@ -230,6 +233,10 @@ impl Running {
             Err(e) => e.to_string(),
         };
     }
+    /// Show a line under the display.
+    pub fn note(&mut self, text: String) {
+        self.info = text;
+    }
     fn run_command(&mut self, cmd: Command, ctx: &Context, dir: PathBuf) {
         self.release();
         match cmd {
@@ -310,6 +317,7 @@ impl Running {
             Choice::Actual | Choice::Center => view.set_size(true),
             Choice::Follow => view.set_follow(),
             Choice::Eject => self.send(Control::Eject),
+            Choice::Floppy(change) => self.floppy_request = Some(change),
             Choice::Network(on) => self.send(Control::Link(on)),
             Choice::Keys(keys) if self.pressed.is_empty() => {
                 for (sym, down) in viewer::sequence(keys) {
@@ -400,6 +408,7 @@ impl Running {
             fullscreen: self.fullscreen,
             blocked: self.confirm.is_some() || self.closing || self.stopping.is_some() || self.transfer.is_some(),
             optical: self.session.can_eject(),
+            floppy: self.session.has_floppy(),
             network: self.session.has_network(),
             balloon: self.session.has_balloon() && self.sending.is_none(),
             paste: self.session.clipboard().to_guest,

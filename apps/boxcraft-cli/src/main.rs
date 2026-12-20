@@ -264,6 +264,20 @@ enum Command {
         #[arg(long, conflicts_with = "folder")]
         clear: bool,
     },
+    /// Show the floppy image kept in a machine's drive A: on this computer, save one or clear it (Linux x86-64 disk guests).
+    /// A start from disk boots the floppy first. A guest running with a floppy drive gets the new disk, or an empty
+    /// drive, at once: use this to swap disks during an installation. Write-protected unless --writable.
+    Floppy {
+        id: MachineId,
+        /// A raw image of a standard floppy size. Only its size is read.
+        #[arg(long)]
+        image: Option<PathBuf>,
+        /// Let the guest write to the image file.
+        #[arg(long, requires = "image")]
+        writable: bool,
+        #[arg(long, conflicts_with = "image")]
+        clear: bool,
+    },
     /// Connect or disconnect the virtual cable, or request optical ejection.
     Device { id: MachineId, action: DeviceAction },
     /// Change the packet delay of a running Linux disk guest now, for this session only: packets are held and
@@ -644,6 +658,14 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 manager.set_optical(id, iso.as_deref())?;
             }
             json!({"id":id,"optical":manager.optical(id)?})
+        }
+        Command::Floppy { id, image, writable, clear } => {
+            let manager = open()?;
+            let changed = match (&image, clear) {
+                (None, false) => None,
+                _ => Some(manager.set_floppy(id, image.as_deref().map(|image| (image, writable)))?),
+            };
+            json!({"id":id,"floppy":manager.floppy(id)?,"changed_in_running_guest":changed})
         }
         Command::Start { id, installer, usb, gpu, passphrase_stdin } => {
             let manager = open()?;

@@ -129,6 +129,7 @@ fn log_hides_outside_paths_rotates_and_notes_an_observed_stop() {
         id,
         guided: false,
         optical: false,
+        floppy: false,
         network: false,
         clipboard: Default::default(),
         live: false,

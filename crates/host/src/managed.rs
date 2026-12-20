@@ -51,6 +51,8 @@ pub struct Boot<'a> {
     pub optical: Option<&'a Path>,
     /// Boot the disc once before the disk. Otherwise the disc is only inserted.
     pub installer: bool,
+    /// The image in drive A: and whether the guest may write to it. A floppy boots before the disk and the disc.
+    pub floppy: Option<(&'a Path, bool)>,
     pub setup: Option<Setup<'a>>,
 }
 
@@ -62,6 +64,9 @@ pub struct Instance {
     id: MachineId,
     pub guided: bool,
     pub optical: bool,
+    /// This QEMU process has a floppy drive, so its disk can be changed while it runs.
+    #[serde(default)]
+    pub floppy: bool,
     #[serde(default)]
     pub network: bool,
     /// The sharing this QEMU process was started with, not the saved setting.
@@ -316,6 +321,23 @@ impl Instance {
         if ms > 0 {
             execute(&mut stream, json!({"execute":"object-add","arguments":delay(ms)})).map_err(text)?;
         }
+        Ok(())
+    }
+    /// Change the disk in drive A: of the running guest, or eject it with `None`. The saved setting is left alone.
+    pub fn change_floppy(&self, floppy: Option<(&Path, bool)>) -> Result<(), String> {
+        if !self.floppy {
+            return Err(
+                "This session was started without a floppy drive. Save a floppy image, then start the machine again."
+                    .into(),
+            );
+        }
+        let value = match floppy {
+            Some((path, writable)) => qemu::insert_floppy(&floppy_image(path)?, writable),
+            None => qemu::eject_floppy(),
+        };
+        let _lock = lock(&self.dir, "command.lock")?;
+        let mut stream = self.monitor("commands").map_err(text)?;
+        execute(&mut stream, value).map_err(text)?;
         Ok(())
     }
     pub fn activity(&self) -> Result<crate::Activity, String> {
@@ -928,6 +950,15 @@ fn sound_preflight_names_the_missing_backend() {
     );
 }
 
+/// The resolved path of a floppy image. Only its size is read.
+fn floppy_image(path: &Path) -> Result<String, String> {
+    let file = path.canonicalize().map_err(text)?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file() && boxcraft_model::FLOPPY_BYTES.contains(&meta.len())) {
+        return Err("Choose a raw floppy image of a standard size, from 160 KB to 2.88 MB".into());
+    }
+    Ok(file.to_str().ok_or("Use UTF-8 paths")?.to_owned())
+}
+
 fn optical(cmd: &mut Command, path: &Path, index: u8) -> Result<(), String> {
     let file = path.canonicalize().map_err(text)?;
     regular(&file).map_err(text)?;
@@ -1022,7 +1053,12 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             "-device",
             "virtserialport,chardev=agent,name=org.qemu.guest_agent.0",
             "-boot",
-            if plan.optical.is_some() && plan.installer { "order=c,once=d,menu=on" } else { "order=c,menu=on" },
+            match (run.floppy, plan.optical.is_some() && plan.installer) {
+                // As on a real PC, a floppy in the drive boots first. The guest falls through to the disk when it is ejected.
+                (true, _) => "order=ac,menu=on",
+                (false, true) => "order=c,once=d,menu=on",
+                (false, false) => "order=c,menu=on",
+            },
         ]);
     let mut system = json!({"driver":"qcow2","node-name":"system","backing":null,
             "file":{"driver":"file","filename":plan.image.to_str().ok_or("Use UTF-8 disk paths")?,"locking":"on"}});
@@ -1065,6 +1101,13 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     // QEMU's own default is base=utc, so an untouched machine keeps the arguments it always had.
     if cfg.clock == Clock::Local {
         cmd.args(["-rtc", "base=localtime"]);
+    }
+    if let Some((path, writable)) = plan.floppy.filter(|_| run.floppy) {
+        cmd.arg("-drive").arg(format!(
+            "if=floppy,index=0,id=floppy0,format=raw,readonly={},file={}",
+            if writable { "off" } else { "on" },
+            floppy_image(path)?.replace(',', ",,")
+        ));
     }
     if !run.clipboard.is_off() {
         cmd.args(VDAGENT);
@@ -1127,6 +1170,7 @@ pub fn preview(plan: &Boot<'_>) -> Result<Vec<String>, String> {
         id: plan.id,
         guided: false,
         optical: false,
+        floppy: plan.floppy.is_some(),
         network: wants_network(plan.config, None),
         clipboard: plan.config.clipboard,
         live: false,
@@ -1153,6 +1197,7 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
         id: plan.id,
         guided: plan.setup.is_some(),
         optical: plan.optical.is_some(),
+        floppy: plan.floppy.is_some() && plan.setup.is_none(),
         network: wants_network(cfg, plan.setup.as_ref()),
         clipboard: if plan.setup.is_some() { Clipboard::default() } else { cfg.clipboard },
         live: false,
@@ -1282,6 +1327,7 @@ fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
         devices: &devices,
         optical: None,
         installer: false,
+        floppy: None,
         setup,
     };
     let setup = Setup { kernel: None, initrd: None, restarts: true, append: "", seed: None, online: false };
@@ -1347,6 +1393,7 @@ pub(crate) fn headless(mut cmd: Command, dir: &Path, id: MachineId, emulated: bo
         id,
         guided: false,
         optical: false,
+        floppy: false,
         network: false,
         clipboard: Default::default(),
         live: true,
@@ -1673,6 +1720,7 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
             devices: &Passthrough::default(),
             optical: Some(&iso),
             installer: true,
+            floppy: None,
             setup: Some(setup),
         };
         let cmd = command(&plan, &run).unwrap();
@@ -1722,6 +1770,7 @@ fn data_disks_fill_the_free_drive_slots_and_a_saved_disc_is_inserted_without_boo
             devices: &Passthrough::default(),
             optical: Some(&iso),
             installer,
+            floppy: None,
             setup: None,
         };
         command(&plan, &run).map(|cmd| cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>())
@@ -1777,6 +1826,7 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
             id: MachineId::nil(),
             guided: true,
             optical: false,
+            floppy: false,
             network,
             clipboard: Default::default(),
             live: false,
@@ -1796,6 +1846,7 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
             devices: &devices,
             optical: None,
             installer: false,
+            floppy: None,
             setup,
         };
         let cmd = command(&plan, &run).unwrap();
@@ -1835,4 +1886,65 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
             has(&argv(mode, Some(false)), "-nic", "none") && has(&argv(mode, Some(true)), "-netdev", "user,id=nat0")
         );
     }
+}
+
+#[test]
+fn a_floppy_is_drive_a_boots_first_and_is_write_protected_unless_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let sized = |name: &str, bytes: u64| {
+        let path = dir.path().join(name);
+        fs::File::create(&path).unwrap().set_len(bytes).unwrap();
+        path
+    };
+    let (image, iso, disk, odd) =
+        (sized("disk.qcow2", 0), sized("setup.iso", 0), sized("boot,1.img", 1_474_560), sized("odd.img", 1_000_000));
+    let config = Definition::default();
+    let args = |floppy: Option<(&Path, bool)>, optical: Option<&Path>, guided: bool| {
+        let run: Instance = serde_json::from_value(
+            json!({"id":MachineId::nil(),"token":MachineId::nil(),"guided":guided,"optical":optical.is_some(),"floppy":floppy.is_some() && !guided}),
+        )
+        .unwrap();
+        let plan = Boot {
+            id: run.id,
+            config: &config,
+            dir: dir.path(),
+            image: &image,
+            data: &[],
+            forwards: &[],
+            shares: &[],
+            efi: None,
+            devices: &Passthrough::default(),
+            optical,
+            installer: optical.is_some(),
+            floppy,
+            setup: None,
+            key: None,
+        };
+        command(&plan, &run).map(|cmd| cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>())
+    };
+    let has = |args: &[String], part: &str| args.iter().any(|arg| arg.contains(part));
+    // No floppy: the arguments are those of a machine saved before the setting existed.
+    let none = args(None, Some(&iso), false).unwrap();
+    assert!(!has(&none, "floppy") && has(&none, "order=c,once=d,menu=on"));
+    let protected = args(Some((&disk, false)), Some(&iso), false).unwrap();
+    assert!(
+        has(&protected, "if=floppy,index=0,id=floppy0,format=raw,readonly=on,file=") && has(&protected, "boot,,1.img")
+    );
+    assert!(
+        has(&protected, "order=ac,menu=on") && !has(&protected, "once=d"),
+        "the floppy boots before the installer disc"
+    );
+    assert!(has(&args(Some((&disk, true)), None, false).unwrap(), "id=floppy0,format=raw,readonly=off"));
+    // A session recorded without a drive, such as guided setup, gets none.
+    assert!(!has(&args(Some((&disk, false)), None, true).unwrap(), "floppy"));
+    for bad in [odd.as_path(), dir.path(), &dir.path().join("missing.img")] {
+        assert!(args(Some((bad, false)), None, false).is_err(), "{}", bad.display());
+    }
+    assert_eq!(qemu::eject_floppy()["arguments"], json!({"device":"floppy0","force":true}));
+    let insert = qemu::insert_floppy("/a.img", false);
+    assert_eq!(
+        (insert["execute"].as_str(), insert["arguments"]["read-only-mode"].as_str()),
+        (Some("blockdev-change-medium"), Some("read-only"))
+    );
+    assert_eq!(qemu::insert_floppy("/a.img", true)["arguments"]["read-only-mode"], "read-write");
 }

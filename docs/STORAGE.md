@@ -212,6 +212,27 @@ On Linux x86-64, the ISO you choose for a machine is remembered on this computer
 
 The path is kept in `lab.json.media.json` beside the inventory, not inside it, so a library copied to another computer carries no host paths. Before each start BoxCraft checks that the saved file still exists and is a regular `.iso` file. If it is not, the start is refused with the path, until you choose another disc or remove it. A running guest can still eject the disc for its session with `device ID eject`.
 
+## Use floppy images
+
+On Linux x86-64, a machine with a system disk can have one floppy drive, A:, for installers and boot disks that come on floppies. It is absent until you save an image, so a machine without one starts exactly as before. In the desktop, **Settings → Storage → Floppy drive → Choose floppy image…** saves it and **Remove floppy** forgets it. From the CLI:
+
+```sh
+"$cli" floppy "$id" --image /path/to/disk1.img
+"$cli" floppy "$id"
+"$cli" floppy "$id" --image /path/to/work-copy.img --writable
+"$cli" floppy "$id" --clear
+```
+
+The image must be a raw floppy image of a standard size: 160, 180, 320 or 360 KB, 720 KB, 1.2, 1.44 or 2.88 MB, or the 1.68 MB DMF and 1.72 and 1.84 MB extended formats some installers ship on. BoxCraft reads only the size of the file. It never mounts, parses or runs an image. The guest sees a write-protected disk unless you tick **Let the guest write to this image** or pass `--writable`, and then it writes straight into your file, so give it a copy you can lose.
+
+A floppy in the drive boots before the disk and before an installer disc, as on a real PC. A start with an empty drive goes on to the disk. Remove the floppy when the installer is done, or the guest boots the floppy again at its next restart. A disk that is not bootable stops at the guest's own "Non-System disk" message until you eject it and press a key.
+
+**Change disks while the guest runs.** A guest started with a floppy keeps the drive for that session. When an installer asks for the next disk, run `floppy ID --image disk2.img` again or choose **Devices → Change floppy disk…** in the console, then answer the installer. `floppy ID --clear` and **Devices → Eject floppy disk** empty the drive. The output field `changed_in_running_guest` says whether a running guest got the change. Each change is also what the next start uses. A guest started without a floppy has no drive: save an image and start it again.
+
+The path is kept in `lab.json.media.json` beside the inventory, like the saved disc, and is checked again before each start. A missing or resized file refuses the start with its path. Guided setup, live ISO sessions and software emulation have no floppy drive. Hyper-V and Apple guests are not offered one.
+
+On QEMU 11.1, MS-DOS 6.22 was installed this way from its three setup disks with a change at each prompt and then started from the disk with the drive empty, and Windows 3.1 was installed on it from six disks. The FreeDOS 1.4 Floppy Edition started from its boot disk, partitioned and formatted the disk and took its first package disk. OS/2 Warp 4 started from its Installation Diskette with the CD attached and took Diskette 1, then did not go on at the prompt for Diskette 2, which is not yet explained. In the desktop, Settings showed a saved image and stored the write choice, and **Eject floppy disk** emptied the drive of a running guest. **Choose floppy image…** and **Change floppy disk…** open the system file dialog, which the test display did not have, so picking a file there is unchecked. There is no second drive (B:).
+
 ## Reach a guest service over NAT
 
 Power off the machine before changing its network mode or rules. This example forwards TCP port 2222 on the host to port 22 in the guest, then displays the saved rules.

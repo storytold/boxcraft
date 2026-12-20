@@ -59,6 +59,8 @@ const DISK_NETWORK_HOST: bool = MANAGED_DISK_HOST;
 
 enum Pick {
     Installer(Option<MachineId>),
+    /// A floppy image for the open settings, or for the drive of the running machine named here.
+    Floppy(Option<MachineId>),
     Appliance,
     SharedFolder,
     /// The log text shown when Save was chosen, so the file matches what the user read.
@@ -435,6 +437,33 @@ impl Desktop {
         );
     }
 
+    fn choose_floppy(&mut self, machine: Option<MachineId>) {
+        self.dialogs.ask(
+            FileDialog::open()
+                .title("Choose a trusted floppy image")
+                .filter("Floppy image", &["img", "ima", "flp", "vfd", "dsk"])
+                .filter("All files", &["*"]),
+            Pick::Floppy(machine),
+        );
+    }
+
+    /// Put another disk, or none, in the drive of the running machine and remember it. The write
+    /// protection chosen in Settings is kept.
+    fn swap_floppy(&mut self, id: MachineId, image: Option<PathBuf>) {
+        let writable = self.manager.floppy(id).ok().flatten().is_some_and(|floppy| floppy.writable);
+        let name = image.as_ref().and_then(|image| image.file_name()).map(|name| name.to_string_lossy().into_owned());
+        let text = match self.manager.set_floppy(id, image.as_deref().map(|image| (image, writable))) {
+            Ok(_) if name.is_none() => "Floppy ejected".to_owned(),
+            Ok(true) => format!("Floppy changed to {}", name.unwrap_or_default()),
+            Ok(false) => "Floppy saved for the next start".to_owned(),
+            Err(error) => error,
+        };
+        match &mut self.session {
+            Some(active) if active.id == id => active.note(text),
+            _ => self.message = text,
+        }
+    }
+
     pub fn preview_appliance(&mut self, path: PathBuf) {
         match inspect(&path) {
             Ok(appliance) => {
@@ -490,11 +519,19 @@ impl Desktop {
             self.manager.create(config).map_err(|err| err.to_string())?
         };
         let iso = editor.iso.clone();
+        let floppy = (editor.fixed_disk && PERSISTENT_HOST).then(|| editor.floppy.clone());
         self.filter.clear();
         self.select(Some(id));
         self.message = "Machine definition saved".into();
         if iso.as_ref() != self.media.get(&id) {
             self.set_media(id, iso);
+        }
+        if let Some(floppy) = floppy
+            && self.manager.floppy(id).ok().flatten().map(|saved| (saved.image, saved.writable)) != floppy
+            && let Err(error) =
+                self.manager.set_floppy(id, floppy.as_ref().map(|(image, writable)| (image.as_path(), *writable)))
+        {
+            self.message = error;
         }
         if let Some(gib) = grow {
             self.begin(id, drives::Request::Resize(gib));
@@ -609,6 +646,7 @@ impl Desktop {
             match event {
                 Some(Event::Catalog) => self.catalog = Some(Default::default()),
                 Some(Event::ChooseIso) => self.choose_iso(None),
+                Some(Event::ChooseFloppy) => self.choose_floppy(None),
                 Some(Event::AddDataDisk(gib)) => {
                     if let Some(id) = self.editor.as_ref().and_then(|editor| editor.id) {
                         self.begin(id, drives::Request::AddDataDisk(gib));
@@ -665,6 +703,13 @@ impl ShellApp for Desktop {
                     if let Some(path) = paths.into_iter().next() {
                         match pick {
                             Pick::Installer(id) => self.attach(id, path),
+                            Pick::Floppy(Some(id)) => self.swap_floppy(id, Some(path)),
+                            Pick::Floppy(None) => {
+                                if let Some(editor) = &mut self.editor {
+                                    let writable = editor.floppy.as_ref().is_some_and(|(_, writable)| *writable);
+                                    editor.floppy = Some((path, writable));
+                                }
+                            }
                             Pick::Appliance => self.preview_appliance(path),
                             Pick::Log(text) => {
                                 self.message = match std::fs::write(&path, text) {
@@ -712,6 +757,11 @@ impl ShellApp for Desktop {
             if done {
                 self.autostart = None;
             }
+        }
+        match self.session.as_mut().and_then(|active| Some((active.id, active.floppy_request.take()?))) {
+            Some((id, true)) => self.choose_floppy(Some(id)),
+            Some((id, false)) => self.swap_floppy(id, None),
+            None => {}
         }
         #[cfg(target_os = "macos")]
         self.poll_native_menu(ctx);
