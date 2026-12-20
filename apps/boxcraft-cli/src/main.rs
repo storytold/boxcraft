@@ -388,6 +388,9 @@ struct Options {
     /// true or false. Give a disk guest on a Linux host a TPM 2.0 device. Needs swtpm on PATH. Snapshots and exports are refused while it is on.
     #[arg(long)]
     tpm: Option<bool>,
+    /// true or false. Give a Linux disk guest a playback-only sound card through PulseAudio or PipeWire. No microphone.
+    #[arg(long)]
+    sound: Option<bool>,
 }
 
 impl Options {
@@ -408,6 +411,7 @@ impl Options {
                 model: self.cpu_model.unwrap_or(current.processor.model),
             },
             serial: self.serial.unwrap_or(current.serial),
+            sound: self.sound.unwrap_or(current.sound),
             clipboard: boxcraft_engine::Clipboard {
                 to_guest: self.clipboard_to_guest.unwrap_or(current.clipboard.to_guest),
                 to_host: self.clipboard_to_host.unwrap_or(current.clipboard.to_host),

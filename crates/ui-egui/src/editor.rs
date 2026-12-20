@@ -80,6 +80,7 @@ pub struct Editor {
     sockets: String,
     processor: Processor,
     serial: Serial,
+    sound: bool,
 }
 
 pub enum Event {
@@ -139,6 +140,7 @@ impl Editor {
             sockets: config.processor.sockets.to_string(),
             processor: config.processor,
             serial: config.serial,
+            sound: config.sound,
         }
     }
 
@@ -209,6 +211,7 @@ impl Editor {
                 ..self.processor
             },
             serial: self.serial,
+            sound: self.sound,
         };
         definition.validate().map_err(|err| err.to_string())?;
         Ok(definition)
@@ -430,6 +433,16 @@ impl Editor {
                     caption(
                         ui,
                         "Off by default. Log file keeps what the guest writes to its first serial port in the VM's folder, up to 2 MiB, shown from the troubleshooting log page. Socket gives one local program at a time a private Unix socket in the VM's folder; boxcraft-cli serial-socket prints its path. Nothing listens on the network. Serial output can contain anything the guest prints, including passwords. Applies at the next start from disk, never during guided setup.",
+                    );
+                }
+                // Only the QEMU disk boot on Linux has a sound card.
+                if super::PERSISTENT_HOST {
+                    ui.add_space(14.);
+                    super::section(ui, "Sound");
+                    Checkbox::new(Bind::bound(&mut self.sound)).label("Play guest sound on this computer").show(ui);
+                    caption(
+                        ui,
+                        "Off by default. Adds an Intel HD Audio card for playback through PulseAudio or PipeWire at the next disk boot. The guest gets no microphone. Adjust or mute it in the host's volume mixer. Guided installs and live ISO sessions have no sound.",
                     );
                 }
             }

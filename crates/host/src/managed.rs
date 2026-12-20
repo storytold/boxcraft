@@ -529,11 +529,46 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
     }
     super::live::nested_allowed(cfg)?;
     match Host::probe().status {
-        Status::Available { max_vcpus, .. } if usize::from(cfg.cpus) <= max_vcpus => Ok(()),
-        Status::Available { max_vcpus, .. } => Err(format!("KVM allows up to {max_vcpus} virtual CPUs")),
-        Status::Unavailable { reason } => Err(reason),
-        _ => Err("KVM unavailable".into()),
+        Status::Available { max_vcpus, .. } if usize::from(cfg.cpus) <= max_vcpus => {}
+        Status::Available { max_vcpus, .. } => return Err(format!("KVM allows up to {max_vcpus} virtual CPUs")),
+        Status::Unavailable { reason } => return Err(reason),
+        _ => return Err("KVM unavailable".into()),
     }
+    // A missing QEMU is reported by the launch itself.
+    if let (true, false, Ok(out)) =
+        (cfg.sound, guided, Command::new("qemu-system-x86_64").args(["-audiodev", "help"]).output())
+    {
+        let server = std::env::var_os("PULSE_SERVER").is_some()
+            || std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("pulse/native").exists());
+        sound_backend(&String::from_utf8_lossy(&[out.stdout, out.stderr].concat()), server)?;
+    }
+    Ok(())
+}
+
+// Playback only: the codec has no input and `in.voices=0` keeps QEMU from opening a capture stream.
+// PipeWire hosts serve the same PulseAudio socket through pipewire-pulse.
+const SOUND: [&str; 6] =
+    ["-audiodev", "pa,id=sound,in.voices=0", "-device", "intel-hda", "-device", "hda-output,audiodev=sound"];
+
+/// Why a guest with sound cannot start. `drivers` is the output of `qemu-system-x86_64 -audiodev help`.
+fn sound_backend(drivers: &str, server: bool) -> Result<(), String> {
+    if !drivers.lines().any(|line| line.trim() == "pa") {
+        return Err("Sound is unavailable: this QEMU has no PulseAudio output. Install QEMU's PulseAudio audio module, or turn Sound off in Settings → Hardware.".into());
+    }
+    if !server {
+        return Err("Sound is unavailable: no PulseAudio or PipeWire sound server is running for this user. Start pipewire-pulse or PulseAudio, or turn Sound off in Settings → Hardware.".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn sound_preflight_names_the_missing_backend() {
+    let drivers = "Available audio drivers:\nnone\npa\npipewire\n";
+    assert_eq!(sound_backend(drivers, true), Ok(()));
+    assert!(sound_backend(drivers, false).unwrap_err().contains("sound server"));
+    assert!(
+        sound_backend("Available audio drivers:\nnone\nspa\nalsa\n", true).unwrap_err().contains("PulseAudio output")
+    );
 }
 
 fn optical(cmd: &mut Command, path: &Path, index: u8) -> Result<(), String> {
@@ -674,6 +709,9 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     }
     if wants_tpm(plan) {
         cmd.args(TPM);
+    }
+    if cfg.sound && plan.setup.is_none() {
+        cmd.args(SOUND);
     }
     if run.network {
         let netdev = match (plan.setup.is_some(), cfg.network) {
@@ -1277,7 +1315,7 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     let devices = Passthrough::default();
     let forwards = [Forward { protocol: boxcraft_model::Transport::Tcp, host_port: 2222, guest_port: 22 }];
     let argv = |network: Network, setup: Option<bool>| {
-        let cfg = Definition { network, serial: boxcraft_model::Serial::Log, ..Default::default() };
+        let cfg = Definition { network, serial: boxcraft_model::Serial::Log, sound: true, ..Default::default() };
         let path = Path::new("/nonexistent");
         let setup = setup.map(|online| Setup {
             kernel: Some(path),
@@ -1323,6 +1361,10 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     let disk = argv(Network::Nat, None);
     assert!(has(&disk, "-chardev", "file,id=serial0,path=serial.fifo") && has(&disk, "-serial", "chardev:serial0"));
     assert!(!argv(Network::Nat, Some(true)).iter().any(|arg| arg.contains("serial0")));
+    // A disk boot with sound plays through an output-only codec and opens no capture stream. An install has no card.
+    assert!(has(&disk, "-audiodev", "pa,id=sound,in.voices=0") && has(&disk, "-device", "hda-output,audiodev=sound"));
+    assert!(!disk.iter().any(|arg| arg.contains("hda-duplex") || arg.contains("hda-micro")));
+    assert!(!argv(Network::Nat, Some(true)).iter().any(|arg| arg.contains("audiodev") || arg.contains("hda")));
     let offline = argv(Network::Nat, Some(false));
     assert!(has(&offline, "-nic", "none") && !offline.iter().any(|arg| arg == "-netdev"));
     let online = argv(Network::Nat, Some(true));

@@ -193,6 +193,9 @@ pub struct Definition {
     pub auto_snapshots: u8,
     #[serde(default, skip_serializing_if = "Processor::is_default")]
     pub processor: Processor,
+    /// A playback-only sound card on a Linux disk boot. The guest never gets a microphone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sound: bool,
 }
 
 fn is_zero(count: &u8) -> bool {
@@ -216,6 +219,7 @@ impl Default for Definition {
             tpm: false,
             processor: Processor::default(),
             serial: Serial::default(),
+            sound: false,
         }
     }
 }
@@ -555,6 +559,18 @@ mod tests {
         let unknown = untouched.replacen('{', "{\"serial\":\"tcp\",", 1);
         assert!(serde_json::from_str::<Definition>(&unknown).is_err());
         assert_eq!("socket".parse(), Ok(Serial::Socket));
+    }
+
+    #[test]
+    fn sound_is_off_and_absent_until_chosen() {
+        let mut config = Definition::default();
+        let untouched = serde_json::to_string(&config).unwrap();
+        assert!(!config.sound && !untouched.contains("sound"), "{untouched}");
+        config.sound = true;
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(saved.contains("\"sound\":true"), "{saved}");
+        assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+        assert!(serde_json::from_str::<Definition>(&untouched.replacen('{', "{\"sound\":\"ac97\",", 1)).is_err());
     }
 
     #[test]
