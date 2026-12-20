@@ -1,4 +1,5 @@
 //! JSON on stdout, diagnostics on stderr.
+mod rest;
 mod rpc;
 
 use boxcraft_engine::{
@@ -346,6 +347,23 @@ enum Command {
     },
     /// Serve read-only, line-delimited JSON-RPC on stdin and stdout.
     Rpc,
+    /// Serve the local REST API on 127.0.0.1 until stopped. Read-only by default, no TLS.
+    /// Every request needs the bearer token from the token file.
+    Rest {
+        /// TCP port on 127.0.0.1. 0 picks a free one. The address is printed on start.
+        #[arg(long)]
+        port: u16,
+        /// File holding the bearer token. A missing file is created with a new random token.
+        /// An existing one must be readable only by you.
+        #[arg(long)]
+        token_file: PathBuf,
+        /// Restrict inventory and operations to one existing machine UUID.
+        #[arg(long)]
+        machine: Option<MachineId>,
+        /// Allow starting a machine from its disk and power actions.
+        #[arg(long)]
+        allow_write: bool,
+    },
 }
 
 #[derive(Args)]
@@ -768,6 +786,10 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 return Err("For remote access, the library is selected on the server.".into());
             }
             remote::request(&destination, ssh_config.as_deref(), request)?
+        }
+        Command::Rest { port, token_file, machine, allow_write } => {
+            rest::serve(cli.library, machine, allow_write, port, &token_file)?;
+            return Ok(None);
         }
         Command::Rpc => {
             rpc::serve(open()?)?;

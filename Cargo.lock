@@ -615,7 +615,10 @@ dependencies = [
  "clap",
  "craft-jsonrpc",
  "craft-png",
+ "getrandom 0.4.4",
+ "httparse",
  "serde_json",
+ "subtle",
  "tempfile",
  "zeroize",
 ]

@@ -29,6 +29,13 @@ jobs:
           else
             python3 scripts/smoke-provider.py target/debug/boxcraft-cli target/debug/boxcraft-server --skip-no-kvm
           fi
+      - name: Send real requests to the local REST API and drive a guest with it
+        run: |
+          if [[ -c /dev/kvm ]]; then
+            sg kvm -c 'python3 scripts/smoke-rest.py target/debug/boxcraft-cli --skip-no-kvm'
+          else
+            python3 scripts/smoke-rest.py target/debug/boxcraft-cli --skip-no-kvm
+          fi
       - name: Compare imported OVA and OVF disk contents
         run: python3 scripts/smoke-appliance.py target/debug/boxcraft-cli
       - name: Verify standalone VDI import

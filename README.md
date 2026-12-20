@@ -278,6 +278,7 @@ and what remains.
 | [Storage and networking](docs/STORAGE.md) | Disks, snapshots, clones, NAT and port forwarding, shared folders, TPM, import, export and recovery |
 | [Host setup](docs/HOSTS.md) | Linux, Windows and macOS requirements, limits and test notes, USB and GPU passthrough, software emulation |
 | [MCP server](docs/MCP.md) | Client configuration, tools and grants |
+| [REST API](docs/REST.md) | Opt-in loopback HTTP API: token, routes, grants and errors |
 | [SSH provider](docs/REMOTE.md) | Using another computer's library and guests |
 | [Security](SECURITY.md) | What a guest, a share, a log and a support bundle can expose |
 | [Architecture](docs/ARCHITECTURE.md) | Workspace layers, session ownership, inventory and protocols |

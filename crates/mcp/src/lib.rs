@@ -15,6 +15,11 @@ const CATALOG: &str = "boxcraft://installers";
 const INFO: Info =
     Info { name: "boxcraft", title: "BoxCraft", version: env!("CARGO_PKG_VERSION"), max_line: 64 * 1024 };
 
+enum Output {
+    Json(Value),
+    Frame(Frame),
+}
+
 struct LibraryTools {
     library: Option<PathBuf>,
     machine: Option<MachineId>,
@@ -37,6 +42,21 @@ pub fn serve(
     LibraryTools { library, machine, allow_write, allow_capture, allow_input }
         .run(io::stdin().lock(), io::stdout().lock())
         .map_err(|error| error.to_string())
+}
+
+/// Run one JSON tool for another local surface (the REST API) under the same scope, write grant
+/// and engine calls as an MCP session. Capture and input stay off.
+pub fn call(
+    library: Option<PathBuf>,
+    machine: Option<MachineId>,
+    allow_write: bool,
+    name: &str,
+    args: &Value,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    match (LibraryTools { library, machine, allow_write, allow_capture: false, allow_input: false }).data(name, args)? {
+        Output::Json(data) => Ok(data),
+        Output::Frame(_) => Err("Guest capture is disabled".into()),
+    }
 }
 
 impl LibraryTools {
@@ -73,6 +93,13 @@ impl LibraryTools {
     }
 
     fn execute(&self, name: &str, args: &Value) -> Result<Value, Box<dyn std::error::Error>> {
+        match self.data(name, args)? {
+            Output::Frame(frame) => image(frame),
+            Output::Json(data) => Ok(text_result(data.to_string(), false)),
+        }
+    }
+
+    fn data(&self, name: &str, args: &Value) -> Result<Output, Box<dyn std::error::Error>> {
         // Open afresh so an edit from the desktop or another CLI is visible immediately.
         let open = || Manager::open(self.library.clone());
         // Authorize the UUID before opening any guest-specific resource.
@@ -108,7 +135,7 @@ impl LibraryTools {
                 let snapshots = if manager.get(id)?.disk.is_some() { manager.snapshots(id)? } else { Vec::new() };
                 json!({"id":id, "snapshots":snapshots})
             }
-            "screenshot" if self.allow_capture => return image(open()?.capture(id()?)?),
+            "screenshot" if self.allow_capture => return Ok(Output::Frame(open()?.capture(id()?)?)),
             "screenshot" => return Err("Guest capture is disabled".into()),
             "send_key" if self.allow_input && self.machine.is_some() => {
                 let id = id()?;
@@ -175,7 +202,7 @@ impl LibraryTools {
             }
             _ => return Err("Unknown tool".into()),
         };
-        Ok(text_result(data.to_string(), false))
+        Ok(Output::Json(data))
     }
 }
 
