@@ -57,6 +57,8 @@ impl Manager {
             config: &machine.config,
             dir: &lease.dir,
             image: &lease.image,
+            // The preview names the secret object. It never holds a passphrase.
+            key: lease.encrypted.then_some(""),
             data: &lease.data,
             forwards: &machine.forwards,
             shares: &machine.shares,

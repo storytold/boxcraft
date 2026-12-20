@@ -3,6 +3,9 @@ use super::{DataDisk, Disk, DiskLease, Error, MachineId, Manager, SnapshotAction
 use boxcraft_io::{media, storage};
 use std::path::{Path, PathBuf};
 
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+const ENCRYPTION_HOST: &str = "Disk encryption requires a Linux x86-64 host";
+
 /// The definition was removed. Disk bytes are either in the library's Trash
 /// or still at their original path if the final filesystem move failed.
 #[derive(Debug, serde::Serialize)]
@@ -68,6 +71,7 @@ impl Manager {
         if machine.disk.is_none() {
             return Err("Create this machine's system disk before adding a data disk".into());
         }
+        self.without_encryption(id, "A data disk, which would not be encrypted,")?;
         let disk = DataDisk { id: MachineId::new_v4(), gib };
         machine.data_disks.push(disk.clone());
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -110,6 +114,7 @@ impl Manager {
         if !self.get(id).map_err(|e| e.to_string())?.data_disks.is_empty() {
             return Err("Cloning a machine with data disks is not supported. Clone copies the system disk only.".into());
         }
+        self.without_encryption(id, "A clone")?;
         let source = self.lease(id)?;
         let mut machine = self.get(id).map_err(|e| e.to_string())?.clone();
         let new_id = MachineId::new_v4();
@@ -263,6 +268,7 @@ impl Manager {
         let mut next = self.library.clone();
         let machine = next.machines.iter_mut().find(|m| m.id == id).ok_or_else(|| Error::Missing(id).to_string())?;
         let Some(disk) = &mut machine.disk else { return Err("No disk is attached".into()) };
+        self.without_encryption(id, "A resize")?;
         if gib <= disk.gib {
             return Err(format!("This disk already has {} GiB. A disk can grow but never shrink.", disk.gib));
         }
@@ -283,7 +289,53 @@ impl Manager {
     }
 
     pub fn allocate_disk(&mut self, id: MachineId) -> Result<Disk, String> {
-        self.attach_disk(id, false)
+        self.attach_disk(id, false, None)
+    }
+
+    /// Create the new disk LUKS-encrypted. The passphrase is not saved anywhere.
+    pub fn allocate_encrypted_disk(&mut self, id: MachineId, passphrase: &str) -> Result<Disk, String> {
+        self.attach_disk(id, false, Some(passphrase))
+    }
+
+    /// Whether the system disk is encrypted, read from the image header without opening the disk.
+    pub fn disk_encrypted(&self, id: MachineId) -> Result<bool, String> {
+        if self.get(id).map_err(|e| e.to_string())?.disk.is_none() {
+            return Ok(false);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        return storage::is_encrypted(&self.path, id).map_err(|e| e.to_string());
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        Ok(false)
+    }
+
+    /// Encrypt (`new` only), decrypt (`old` only) or change the passphrase of a powered-off
+    /// system disk. The inventory does not change, and neither passphrase is saved.
+    pub fn set_disk_passphrase(&self, id: MachineId, old: Option<&str>, new: Option<&str>) -> Result<(), String> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            if self.machine_state(id)? != "off" {
+                return Err("Shut down the machine before changing its disk encryption".into());
+            }
+            // The lease check also refuses a library that changed since it was loaded.
+            drop(self.lease(id)?);
+            storage::recrypt(&self.path, self.get(id).map_err(|e| e.to_string())?, old, new).map_err(|e| e.to_string())
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = (id, old, new);
+            Err(ENCRYPTION_HOST.into())
+        }
+    }
+
+    /// Only a start and `set_disk_passphrase` take a passphrase. Every other disk operation
+    /// would need one too, or would write the contents out unencrypted, so it is refused.
+    pub(super) fn without_encryption(&self, id: MachineId, what: &str) -> Result<(), String> {
+        if self.disk_encrypted(id) == Ok(true) {
+            return Err(format!(
+                "{what} is not available while this disk is encrypted. Remove the encryption first, then encrypt the disk again afterwards."
+            ));
+        }
+        Ok(())
     }
 
     /// Complete a pending commit, never used as a fallback during installation.
@@ -299,10 +351,10 @@ impl Manager {
             let _ = pending.registered();
             return Ok(pending.disk);
         }
-        self.attach_disk(id, true)
+        self.attach_disk(id, true, None)
     }
 
-    fn attach_disk(&mut self, id: MachineId, recover: bool) -> Result<Disk, String> {
+    fn attach_disk(&mut self, id: MachineId, recover: bool, key: Option<&str>) -> Result<Disk, String> {
         let mut next = self.library.clone();
         let machine = next.machines.iter_mut().find(|m| m.id == id).ok_or_else(|| Error::Missing(id).to_string())?;
         if machine.disk.is_some() {
@@ -319,7 +371,14 @@ impl Manager {
         if recover {
             self.commit(next).map_err(|e| e.to_string())?;
         } else {
-            storage::allocate(&self.path, &self.library, &next, id).map_err(|e| e.to_string())?;
+            match key {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                Some(key) => storage::allocate_encrypted(&self.path, &self.library, &next, id, key),
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                Some(_) => return Err(ENCRYPTION_HOST.into()),
+                None => storage::allocate(&self.path, &self.library, &next, id),
+            }
+            .map_err(|e| e.to_string())?;
             self.library = next;
         }
         Ok(disk)
@@ -368,6 +427,7 @@ impl Manager {
     /// A running Linux BIOS guest answers over QMP. Otherwise the disk must be free.
     pub fn snapshots(&self, id: MachineId) -> Result<Vec<String>, String> {
         self.without_tpm(id, "Snapshots")?;
+        self.without_encryption(id, "A snapshot")?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if self.is_running(id) {
             return Ok(self.live_snapshots(id)?.into_iter().map(|(name, _)| name).collect());
@@ -378,6 +438,7 @@ impl Manager {
     /// On a running Linux BIOS guest, create and restore include memory and device state.
     pub fn snapshot(&self, id: MachineId, name: &str, action: SnapshotAction) -> Result<(), String> {
         self.without_tpm(id, "Snapshots")?;
+        self.without_encryption(id, "A snapshot")?;
         if action == SnapshotAction::Create {
             super::autosnap::user_name(name)?;
         }
@@ -396,6 +457,7 @@ impl Manager {
 
     pub fn rename_snapshot(&self, id: MachineId, from: &str, to: &str) -> Result<(), String> {
         self.without_tpm(id, "Snapshots")?;
+        self.without_encryption(id, "A snapshot")?;
         if self.is_running(id) {
             return Err("Power off the guest to rename a snapshot.".into());
         }
@@ -481,5 +543,53 @@ mod tests {
         manager.resize_disk(id, 2).unwrap();
         let DiskRemoval::MovedToTrash { path } = manager.remove_with_disk(id).unwrap() else { panic!("kept") };
         assert!(boxcraft_io::storage::data_image(&path, third.id).is_file());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn an_encrypted_disk_keeps_its_passphrase_out_of_the_library_and_refuses_what_would_need_it() {
+        use crate::{ApplianceExport, SnapshotAction};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lab.json");
+        let mut manager = Manager::open(Some(path.clone())).unwrap();
+        let id = manager.create(Definition { name: "Lab".into(), disk_gib: 1, ..Default::default() }).unwrap();
+        assert!(manager.allocate_encrypted_disk(id, "two\nlines").is_err());
+        assert_eq!(manager.disk_encrypted(id), Ok(false));
+        manager.allocate_encrypted_disk(id, "only-a-fixture").unwrap();
+        assert_eq!(manager.disk_encrypted(id), Ok(true));
+        // The image header alone says the disk is encrypted. The library gains no field.
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("fixture") && !saved.contains("crypt"), "{saved}");
+        let argv = manager.qemu_preview(id).unwrap().join(" ");
+        assert!(argv.contains("secret,id=disk-key,file=/dev/stdin") && !argv.contains("fixture"), "{argv}");
+        for error in [
+            manager.snapshots(id).map(drop).unwrap_err(),
+            manager.snapshot(id, "Before", SnapshotAction::Create).unwrap_err(),
+            manager.clone_machine(id, "Copy".into()).map(drop).unwrap_err(),
+            manager.resize_disk(id, 2).map(drop).unwrap_err(),
+            manager.add_data_disk(id, 1).map(drop).unwrap_err(),
+            manager.export_disk(id, &dir.path().join("out.vdi")).map(drop).unwrap_err(),
+            manager.export_appliance(id, &dir.path().join("out.ova"), ApplianceExport::Ova).map(drop).unwrap_err(),
+            manager.start(id, None, &Default::default()).map(drop).unwrap_err(),
+        ] {
+            assert!(error.contains("encrypted"), "{error}");
+        }
+        // A wrong passphrase changes nothing, and the folder holds no staging file afterwards.
+        let folder = manager.disk_dir(id).unwrap();
+        let before = std::fs::read(folder.join("disk.qcow2")).unwrap();
+        assert!(manager.set_disk_passphrase(id, Some("wrong"), None).unwrap_err().contains("Wrong passphrase"));
+        assert!(manager.set_disk_passphrase(id, None, Some("another")).unwrap_err().contains("is encrypted"));
+        assert_eq!(std::fs::read(folder.join("disk.qcow2")).unwrap(), before);
+        manager.set_disk_passphrase(id, Some("only-a-fixture"), Some("second-fixture")).unwrap();
+        assert!(
+            manager.set_disk_passphrase(id, Some("only-a-fixture"), None).unwrap_err().contains("Wrong passphrase")
+        );
+        manager.set_disk_passphrase(id, Some("second-fixture"), None).unwrap();
+        assert_eq!(manager.disk_encrypted(id), Ok(false));
+        assert_eq!(folder.read_dir().unwrap().count(), 2, "disk and spec, no staging file");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        // Converting would drop snapshots, so a disk that has one is not encrypted.
+        manager.snapshot(id, "Plain", SnapshotAction::Create).unwrap();
+        assert!(manager.set_disk_passphrase(id, None, Some("third-fixture")).unwrap_err().contains("snapshots"));
     }
 }

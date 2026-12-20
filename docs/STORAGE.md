@@ -280,6 +280,39 @@ The TPM's keys and counters are kept in the `tpm` folder of the machine folder, 
 
 Back up the `tpm` folder together with the disk. There is no reset command, no endorsement certificate and no migration of the state to another host. The setting is hidden on Windows and macOS, and a machine that has it on does not start there.
 
+## Encrypt a disk
+
+On Linux x86-64 a machine's system disk can be encrypted at rest with LUKS inside its QCOW2 file. BoxCraft never saves the passphrase. It asks at every start, and a lost passphrase cannot be recovered.
+
+- **Create a disk encrypted.** Choose **Disk encryption…** from the machine menu before the machine has a disk, or pipe one line: `printf '%s\n' "$passphrase" | "$cli" disk "$id" --encrypt-stdin`.
+- **Encrypt, decrypt or change the passphrase** of a powered-off disk on the same page, or with `"$cli" disk-encryption "$id" --encrypt`, `--decrypt` or `--change`. Each reads the passphrase as one line from a pipe. `--change` reads the current one and then the new one. Without a flag the command prints whether the disk is encrypted. Delete the disk's snapshots and remove its data disks first.
+- **Start** from the desktop, which asks in a masked field, or with `printf '%s\n' "$passphrase" | "$cli" start "$id" --passphrase-stdin`. A wrong or missing passphrase starts nothing. The [MCP server](MCP.md) cannot start an encrypted machine because it accepts no secrets.
+
+A passphrase is one line of 1 to 512 bytes without control characters. Encrypting or decrypting writes a new image beside the old one, compares the two sector for sector, checks the new one and only then renames it over the old one, so a failure or a wrong passphrase leaves the disk as it was. An interrupted run can leave a file beginning with `encrypting-` or `snapshot-`, which BoxCraft never boots. Changing the passphrase adds a keyslot for the new one and erases the old one on a private copy published the same way. The data key stays the same, so a copy of the file made earlier still opens with the old passphrase.
+
+The library records nothing about encryption: the image header says whether the disk is encrypted. qemu-img and QEMU read the passphrase from their standard input through a secret object, so it never appears in a process argument, an environment variable, the troubleshooting log or a support bundle. Only a passphrase change needs a second secret, which is held in an unnamed, already deleted file in memory-backed `/dev/shm` and read through BoxCraft's own file descriptor.
+
+What is and is not covered:
+
+- **Covered:** the guest-visible contents of the system disk file `disk.qcow2`.
+- **Not covered:** the guest's memory while it runs, the EFI variables file `vars.fd`, TPM state, the serial log, screenshots, the troubleshooting log and the machine's name and settings. QEMU holds the key in memory while the guest runs.
+- **Not wiped:** encrypting an existing disk frees the old unencrypted file without overwriting it, so its blocks can remain in the filesystem's free space. Create the disk encrypted to avoid that. Decrypting writes the contents to the host unencrypted.
+
+Other disk operations with an encrypted disk:
+
+| Operation | Behavior |
+| --- | --- |
+| Snapshots, powered off or running with memory, and automatic snapshots | Refused. An automatic snapshot is skipped with a line in the troubleshooting log and the guest still starts. |
+| Clone, resize, disk export, appliance export | Refused. Remove the encryption, do the operation, then encrypt again. |
+| Data disks | Refused, because a data disk would not be encrypted. A machine with data disks cannot be encrypted. |
+| Import | Imported disks arrive unencrypted and can be encrypted afterwards. Encrypted VMware and VirtualBox inputs are refused as before. |
+| Guided setup | Creates an unencrypted disk. Encrypt it after the install. |
+| Boot installer, saved optical disc, NAT, shares, TPM | Work as usual after the passphrase is entered. |
+| Trash | Moves the folder. The disk stays encrypted. |
+| Recover an interrupted allocation | Works. The image is inspected but not checked, because a check needs the passphrase. |
+
+Remembering the passphrase in a system keyring, unattended unlock and key files are out of scope. Encryption was exercised with a BIOS test guest only, not with UEFI or an installed operating system. Windows and macOS hosts do not offer it.
+
 ## Where the files live
 
 For an inventory called `lab.json`, storage lives under `lab.json.machines/<machine-uuid>/`. The directory is private to the current user.

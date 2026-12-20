@@ -259,7 +259,7 @@ impl Review {
     }
 }
 
-fn field(ui: &mut Ui, label: &'static str, value: &mut String, hint: &'static str, secret: bool) {
+pub(super) fn field(ui: &mut Ui, label: &'static str, value: &mut String, hint: &'static str, secret: bool) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_width(106.);

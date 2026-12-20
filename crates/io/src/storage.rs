@@ -20,6 +20,9 @@ pub struct DiskLease {
     pub image: PathBuf,
     pub efi: Option<(PathBuf, PathBuf)>,
     pub disk: Disk,
+    /// The system disk is LUKS-encrypted QCOW2. Only start and `recrypt` take its passphrase.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub encrypted: bool,
     /// Validated data disk images in inventory order.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub data: Vec<PathBuf>,
@@ -99,6 +102,14 @@ pub fn data_image(dir: &Path, disk: MachineId) -> PathBuf {
     dir.join(format!("data-{disk}.qcow2"))
 }
 
+/// A passphrase is one line, so the CLI's pipe and the desktop's field accept the same ones.
+pub fn check_passphrase(passphrase: &str) -> Result<(), Error> {
+    if passphrase.is_empty() || passphrase.len() > 512 || passphrase.chars().any(char::is_control) {
+        return Err(Error::Disk("Use a passphrase of 1 to 512 bytes on one line, without control characters".into()));
+    }
+    Ok(())
+}
+
 pub fn validate_name(name: &str) -> Result<(), Error> {
     if name.len() > 64
         || !name.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -119,6 +130,14 @@ pub fn is_automatic(name: &str) -> bool {
             .bytes()
             .zip(*b"Auto 0000-00-00 00.00.00")
             .all(|(c, t)| if t == b'0' { c.is_ascii_digit() } else { c == t })
+}
+
+#[test]
+fn a_passphrase_is_one_line_without_control_characters() {
+    check_passphrase("correct horse battery staple").unwrap();
+    for bad in ["", "two\nlines", "tab\there", &"x".repeat(513)] {
+        assert!(check_passphrase(bad).is_err(), "{bad:?}");
+    }
 }
 
 #[test]
@@ -155,7 +174,7 @@ pub use platform::apple_disk_busy;
 #[cfg(target_os = "windows")]
 pub use platform::disk_busy;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use platform::{add_data_disk, grow};
+pub use platform::{add_data_disk, allocate_encrypted, grow, is_encrypted, recrypt};
 pub use platform::{
     allocate, copy_disk, directory, import_disk, lease, open_raw_appliance, open_standalone_disk, open_virtualbox,
     open_vmware, pending_clone,
@@ -336,15 +355,143 @@ mod platform {
     }
 
     pub(super) fn run(cmd: &mut Command) -> Result<Vec<u8>, Error> {
-        let out = cmd.stdin(Stdio::null()).output().map_err(|e| Error::Disk(format!("Cannot start qemu-img ({e})")))?;
+        feed(cmd, None)
+    }
+
+    /// Run qemu-img with a passphrase on its standard input, read there by a secret object
+    /// (`file=/dev/stdin`). It is never an argument, an environment variable or a file.
+    fn feed(cmd: &mut Command, key: Option<&str>) -> Result<Vec<u8>, Error> {
+        let mut child = cmd
+            .stdin(if key.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| Error::Disk(format!("Cannot start qemu-img ({e})")))?;
+        if let (Some(mut pipe), Some(key)) = (child.stdin.take(), key) {
+            // A qemu-img that failed early has closed the pipe. Its exit status reports that.
+            let _ = pipe.write_all(key.as_bytes());
+        }
+        let out = child.wait_with_output()?;
         if !out.status.success() {
             let detail = String::from_utf8_lossy(&out.stderr);
+            if detail.contains("Invalid password") {
+                return Err(Error::Disk("Wrong passphrase. Nothing was changed.".into()));
+            }
             return Err(Error::Disk(format!(
                 "Disk busy or unavailable. {}",
                 detail.trim().chars().take(400).collect::<String>()
             )));
         }
         Ok(out.stdout)
+    }
+
+    /// The QCOW2 header names the encryption method, so this needs no passphrase.
+    fn encrypted(image: &Path) -> Result<bool, Error> {
+        let mut header = [0; 36];
+        private_file(image)?.read_exact(&mut header)?;
+        match header[32..36] {
+            [0, 0, 0, 0] => Ok(false),
+            [0, 0, 0, 2] => Ok(true),
+            _ => Err(Error::Disk("Unsupported disk encryption method".into())),
+        }
+    }
+
+    pub fn is_encrypted(path: &Path, id: MachineId) -> Result<bool, Error> {
+        encrypted(&directory(path, id)?.join(IMAGE))
+    }
+
+    /// An image name that opens an encrypted image with the secret object `secret`.
+    fn keyed(image: &Path, secret: &str) -> Result<String, Error> {
+        let filename = image.to_str().ok_or_else(|| Error::Disk("Use UTF-8 disk paths".into()))?;
+        Ok(format!(
+            "json:{}",
+            serde_json::json!({"driver":"qcow2","file":{"driver":"file","filename":filename},"encrypt.key-secret":secret})
+        ))
+    }
+
+    /// Encrypt (`new` only), decrypt (`old` only) or change the passphrase of a powered-off
+    /// system disk. The work happens on a private file beside the image, which is compared with
+    /// the original sector for sector and checked before a rename replaces it. spec.json and the
+    /// inventory do not change. The replaced file's blocks are freed, not overwritten.
+    pub fn recrypt(path: &Path, machine: &Machine, old: Option<&str>, new: Option<&str>) -> Result<(), Error> {
+        new.map_or(Ok(()), super::check_passphrase)?;
+        let lease = lease(path, machine)?;
+        if lease.encrypted != old.is_some() || (old.is_none() && new.is_none()) {
+            return Err(Error::Disk(
+                if lease.encrypted {
+                    "This disk is encrypted. Supply its passphrase."
+                } else {
+                    "This disk is not encrypted."
+                }
+                .into(),
+            ));
+        }
+        if !lease.snapshots.is_empty() || !lease.data.is_empty() {
+            return Err(Error::Disk(
+                "Disk encryption covers one system disk without snapshots. Delete this disk's snapshots and remove its data disks first.".into(),
+            ));
+        }
+        // The current passphrase travels on standard input. Only a change needs a second secret.
+        // It is held in an unnamed, already deleted file in memory-backed /dev/shm that qemu-img
+        // reads through this process's descriptor, so nothing is left behind if either is killed.
+        let second = match (old, new) {
+            (Some(_), Some(new)) => {
+                let mut file = tempfile::tempfile_in("/dev/shm")?;
+                file.write_all(new.as_bytes())?;
+                Some(file)
+            }
+            _ => None,
+        };
+        let tool = |action: &str| {
+            let mut cmd = Command::new("qemu-img");
+            cmd.arg(action)
+                .arg("--object")
+                .arg(format!("secret,id={},file=/dev/stdin", if old.is_some() { "old" } else { "new" }));
+            if let Some(file) = &second {
+                cmd.arg("--object").arg(format!(
+                    "secret,id=new,file=/proc/{}/fd/{}",
+                    std::process::id(),
+                    std::os::fd::AsRawFd::as_raw_fd(file)
+                ));
+            }
+            cmd
+        };
+        let plain =
+            |image: &Path| image.to_str().map(str::to_owned).ok_or_else(|| Error::Disk("Use UTF-8 disk paths".into()));
+        let source = if old.is_some() { keyed(&lease.image, "old")? } else { plain(&lease.image)? };
+        let stage = if second.is_some() {
+            // Same data and master key: add a keyslot for the new passphrase, then erase the old one.
+            let stage = stage_snapshot(&lease)?;
+            for (options, secret) in [
+                ("encrypt.state=active,encrypt.new-secret=new", "old"),
+                ("encrypt.state=inactive,encrypt.old-secret=old", "new"),
+            ] {
+                feed(tool("amend").args(["-f", "qcow2", "-o", options]).arg(keyed(stage.path(), secret)?), old)?;
+            }
+            stage
+        } else {
+            free_space(&lease.dir, fs::metadata(&lease.image)?.len().saturating_add(GIB))?;
+            let stage = tempfile::Builder::new().prefix("encrypting-").tempfile_in(&lease.dir)?;
+            let mut cmd = tool("convert");
+            cmd.args(["-f", "qcow2", "-O", "qcow2"]);
+            if new.is_some() {
+                cmd.args(["-o", "encrypt.format=luks,encrypt.key-secret=new"]);
+            }
+            feed(cmd.arg(&source).arg(stage.path()), old.or(new))?;
+            stage
+        };
+        stage.as_file().sync_all()?;
+        let staged = if new.is_some() { keyed(stage.path(), "new")? } else { plain(stage.path())? };
+        // Guest-visible sectors must be identical, read back with the passphrase that will be needed.
+        feed(tool("compare").args(["-q", "-f", "qcow2", "-F", "qcow2", &source, &staged]), old.or(new))?;
+        feed(tool("check").args(["-q", "-f", "qcow2", &staged]), old.or(new))?;
+        if encrypted(stage.path())? != new.is_some() || !inspect(stage.path(), &lease.disk)?.is_empty() {
+            return Err(Error::Disk("Unexpected result. Original disk preserved.".into()));
+        }
+        recheck(&lease)?;
+        stage.persist(&lease.image).map_err(|e| e.error)?;
+        File::open(&lease.dir)?.sync_all()?;
+        Ok(())
     }
 
     fn inspect(image: &Path, disk: &Disk) -> Result<Vec<String>, Error> {
@@ -548,6 +695,8 @@ mod platform {
         Empty,
         Clone(&'a DiskLease),
         Raw(RawAppliance),
+        /// An empty disk encrypted with this passphrase.
+        Keyed(&'a str),
     }
 
     pub fn import_disk(
@@ -562,6 +711,17 @@ mod platform {
 
     pub fn allocate(path: &Path, previous: &Library, next: &Library, id: MachineId) -> Result<(), Error> {
         publish(path, previous, next, id, Source::Empty)
+    }
+
+    pub fn allocate_encrypted(
+        path: &Path,
+        previous: &Library,
+        next: &Library,
+        id: MachineId,
+        passphrase: &str,
+    ) -> Result<(), Error> {
+        super::check_passphrase(passphrase)?;
+        publish(path, previous, next, id, Source::Keyed(passphrase))
     }
 
     pub fn copy_disk(
@@ -628,7 +788,17 @@ mod platform {
             command(&["check", "-q", "-f", "qcow2"], image)?;
         } else {
             free_space(parent, GIB)?;
-            run(cmd.args(["create", "-q", "-f", "qcow2"]).arg(image).arg(format!("{}G", disk.gib)))?;
+            let key = if let Source::Keyed(key) = source { Some(*key) } else { None };
+            cmd.args(["create", "-q", "-f", "qcow2"]);
+            if key.is_some() {
+                cmd.args([
+                    "--object",
+                    "secret,id=new,file=/dev/stdin",
+                    "-o",
+                    "encrypt.format=luks,encrypt.key-secret=new",
+                ]);
+            }
+            feed(cmd.arg(image).arg(format!("{}G", disk.gib)), key)?;
         }
         let file = private_file(image)?;
         file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
@@ -789,7 +959,7 @@ mod platform {
         } else {
             None
         };
-        let pending_registration = !matches!(source, Source::Empty);
+        let pending_registration = matches!(source, Source::Clone(_) | Source::Raw(_));
         let mut published = false;
         let result = commit_volume(path, previous, next, || {
             if dir.try_exists()? {
@@ -921,7 +1091,9 @@ mod platform {
             }
             (result, _) => result?,
         };
-        if machine.disk.is_none() {
+        let encrypted = encrypted(&image)?;
+        // Checking an encrypted image needs its passphrase. Recovery then relies on the inspection above.
+        if machine.disk.is_none() && !encrypted {
             command(&["check", "-q", "-f", "qcow2"], &image)?;
         }
         let mut data = Vec::new();
@@ -935,7 +1107,7 @@ mod platform {
             }
             data.push(path);
         }
-        Ok(DiskLease { dir, image, disk, data, efi, _lock: lock, snapshots, stamp, spec_stamp })
+        Ok(DiskLease { dir, image, disk, encrypted, data, efi, _lock: lock, snapshots, stamp, spec_stamp })
     }
 
     /// Create the empty image for the last data disk `next` records, beside the system disk and under

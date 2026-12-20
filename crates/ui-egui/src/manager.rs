@@ -20,6 +20,7 @@ enum Command {
     Install,
     Snapshots,
     Clone,
+    Encryption,
     Forwarding,
     Shares,
     RawConfig,
@@ -45,7 +46,7 @@ impl Command {
         match self {
             Start | StartDisk | Install | Connect | Console | Pause | Shutdown | Reset | PowerOff => 1,
             Settings | Media | Eject | Forwarding | Shares | RawConfig => 2,
-            Snapshots | Clone | Reveal | Log => 3,
+            Snapshots | Clone | Encryption | Reveal | Log => 3,
             Remove => 4,
             _ => 0,
         }
@@ -104,7 +105,7 @@ impl ToolbarState {
         }
     }
 
-    fn machine_items(self) -> [(&'static str, &'static str, Command, bool); 21] {
+    fn machine_items(self) -> [(&'static str, &'static str, Command, bool); 22] {
         use Command::*;
         let Self { available, idle, disk, media, console, start, manage, snapshots, connect, paused, .. } = self;
         [
@@ -138,6 +139,7 @@ impl ToolbarState {
             ("boxcraft.raw-config", "Edit configuration…", RawConfig, idle),
             ("boxcraft.snapshots", "Snapshots…", Snapshots, (manage || connect) && snapshots),
             ("boxcraft.clone", "Clone…", Clone, manage && disk && DISK_COPY_HOST),
+            ("boxcraft.encryption", "Disk encryption…", Encryption, manage && PERSISTENT_HOST),
             ("boxcraft.reveal", "Show disk folder", Reveal, available && disk),
             ("boxcraft.log", "Troubleshooting log…", Log, available && disk && PERSISTENT_HOST),
             ("boxcraft.remove", "Remove…", Remove, idle),
@@ -245,6 +247,16 @@ impl Desktop {
                 {
                     let prefix: String = m.config.name.chars().take(75).collect();
                     self.page = Some(drives::Page::Clone(format!("{prefix} copy")));
+                }
+            }
+            Command::Encryption => {
+                if let Some(id) = selected {
+                    match self.manager.disk_encrypted(id) {
+                        Ok(encrypted) => {
+                            self.page = Some(drives::Page::Encryption(crate::encryption::Form::new(encrypted)))
+                        }
+                        Err(error) => self.message = error,
+                    }
                 }
             }
             Command::Detach => {

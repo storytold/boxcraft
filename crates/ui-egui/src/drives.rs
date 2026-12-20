@@ -8,6 +8,7 @@ use std::sync::{
     mpsc::{self, Receiver, TryRecvError},
 };
 use std::time::Instant;
+use zeroize::Zeroizing;
 
 pub(super) enum Page {
     Forwarding(network::Rules),
@@ -15,6 +16,7 @@ pub(super) enum Page {
     Install(Review),
     Snapshots(Snapshots),
     Clone(String),
+    Encryption(crate::encryption::Form),
     Log(Result<String, String>),
     /// What the guest wrote to its serial port. Reached from the troubleshooting log.
     Serial(Result<String, String>),
@@ -25,8 +27,15 @@ pub(super) enum Request {
     Allocate,
     Recover,
     Clone(String),
-    Start { installer: Option<PathBuf>, devices: Passthrough },
-    Install { iso: PathBuf, account: Account, online: bool },
+    Start {
+        installer: Option<PathBuf>,
+        devices: Passthrough,
+    },
+    Install {
+        iso: PathBuf,
+        account: Account,
+        online: bool,
+    },
     Connect,
     List,
     Snapshot(SnapshotAction, String),
@@ -35,6 +44,18 @@ pub(super) enum Request {
     Resize(u32),
     AddDataDisk(u32),
     RemoveDataDisk(MachineId),
+    AllocateEncrypted(Zeroizing<String>),
+    /// Start an encrypted disk. The passphrase is used for this start and dropped.
+    Unlock {
+        installer: Option<PathBuf>,
+        devices: Passthrough,
+        passphrase: Zeroizing<String>,
+    },
+    /// Encrypt (new only), decrypt (old only) or change the passphrase.
+    Encryption {
+        old: Option<Zeroizing<String>>,
+        new: Option<Zeroizing<String>>,
+    },
 }
 
 enum Outcome {
@@ -43,6 +64,7 @@ enum Outcome {
     Recovered,
     Resized(u32),
     DataDisks(&'static str),
+    Encryption(&'static str),
     Cloned(MachineId),
     Console(LiveSession),
     Snapshots(Vec<String>),
@@ -60,10 +82,13 @@ pub(super) struct Job {
 impl Job {
     fn launch(library: PathBuf, machine: Machine, request: Request) -> Self {
         let text = match &request {
-            Request::Allocate => "Creating a virtual disk…",
+            Request::Allocate | Request::AllocateEncrypted(_) => "Creating a virtual disk…",
+            Request::Encryption { .. } => {
+                "Rewriting and verifying the virtual disk. Large disks may take a few minutes."
+            }
             Request::Recover => "Checking the disk before recovery…",
             Request::Clone(_) => "Copying the virtual disk. Large disks may take a few minutes.",
-            Request::Start { .. } => "Starting the machine…",
+            Request::Start { .. } | Request::Unlock { .. } => "Starting the machine…",
             Request::Install { .. } => "Preparing guided setup…",
             Request::Connect => "Connecting to the running machine…",
             Request::List => "Reading disk snapshots…",
@@ -132,6 +157,21 @@ fn run(
     }
     match request {
         Request::Allocate => manager.allocate_disk(id).map(|_| Outcome::Allocated),
+        Request::AllocateEncrypted(passphrase) => {
+            manager.allocate_encrypted_disk(id, &passphrase).map(|_| Outcome::Allocated)
+        }
+        Request::Unlock { installer, devices, passphrase } => {
+            manager.start_encrypted(id, installer.as_deref(), &devices, &passphrase).map(Outcome::Console)
+        }
+        Request::Encryption { old, new } => manager
+            .set_disk_passphrase(id, old.as_ref().map(|p| p.as_str()), new.as_ref().map(|p| p.as_str()))
+            .map(|()| {
+                Outcome::Encryption(match (old, new) {
+                    (Some(_), Some(_)) => "Passphrase changed.",
+                    (Some(_), None) => "Encryption removed. The disk is stored unencrypted.",
+                    _ => "Disk encrypted. Its passphrase is needed at every start and is not saved.",
+                })
+            }),
         Request::Recover => manager.recover_disk(id).map(|_| Outcome::Recovered),
         Request::Clone(name) => manager.clone_machine(id, name).map(Outcome::Cloned),
         Request::Start { installer, devices } => {
@@ -210,6 +250,15 @@ impl Desktop {
             self.message = "Finish or detach the current session first.".into();
             return;
         }
+        // Every start of an encrypted disk first asks for its passphrase.
+        if PERSISTENT_HOST
+            && let Request::Start { installer, devices } = &request
+            && self.manager.disk_encrypted(id) == Ok(true)
+        {
+            self.message.clear();
+            self.page = Some(Page::Encryption(crate::encryption::Form::unlock(installer.clone(), devices.clone())));
+            return;
+        }
         if let Ok(machine) = self.manager.get(id) {
             self.message.clear();
             self.job = Some(Job::launch(self.manager.path().to_owned(), machine.clone(), request));
@@ -229,6 +278,7 @@ impl Desktop {
             Some(Page::Install(review)) => review.show(ui, m, self.manager.path()),
             Some(Page::Snapshots(view)) => view.show(ui, m),
             Some(Page::Clone(name)) => clone_view(ui, name, m, &self.manager),
+            Some(Page::Encryption(form)) => form.show(ui, m, &mut self.message),
             Some(Page::Log(log)) => {
                 log_view(ui, log, &m.config.name, Some(m.config.serial == boxcraft_engine::Serial::Log))
             }
@@ -320,7 +370,7 @@ impl Desktop {
                 Ok(Outcome::Resized(gib)) => {
                     format!("Disk resized to {gib} GiB. Extend the partitions and filesystems inside the guest.")
                 }
-                Ok(Outcome::DataDisks(text)) => text.into(),
+                Ok(Outcome::DataDisks(text) | Outcome::Encryption(text)) => text.into(),
                 Ok(Outcome::Cloned(copy)) => {
                     if self.manager.get(copy).is_ok() {
                         self.filter.clear();

@@ -6,6 +6,7 @@ mod console;
 mod download;
 mod drives;
 mod editor;
+mod encryption;
 mod guest_icons;
 mod guest_tools;
 mod install;

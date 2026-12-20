@@ -219,7 +219,18 @@ mod linux {
             )
         }
         pub fn start(&self, id: MachineId, iso: Option<&Path>, devices: &Passthrough) -> Result<LiveSession, String> {
-            self.launch(id, iso, devices, None)
+            self.launch(id, iso, devices, None, None)
+        }
+        /// Start an encrypted disk. The passphrase reaches QEMU on its standard input only, and
+        /// a wrong one starts nothing.
+        pub fn start_encrypted(
+            &self,
+            id: MachineId,
+            iso: Option<&Path>,
+            devices: &Passthrough,
+            passphrase: &str,
+        ) -> Result<LiveSession, String> {
+            self.launch(id, iso, devices, None, Some(passphrase))
         }
         fn launch(
             &self,
@@ -227,6 +238,7 @@ mod linux {
             optical: Option<&Path>,
             devices: &Passthrough,
             setup: Option<Setup<'_>>,
+            passphrase: Option<&str>,
         ) -> Result<LiveSession, String> {
             if self.is_running(id) {
                 return Err("This machine is running. Reconnect to it instead.".into());
@@ -235,6 +247,14 @@ mod linux {
                 self.auto_snapshot(id);
             }
             let lease = self.lease(id)?;
+            if lease.encrypted != passphrase.is_some() {
+                return Err(if lease.encrypted {
+                    "This disk is encrypted. Enter its passphrase to start the machine."
+                } else {
+                    "This disk is not encrypted. Start it without a passphrase."
+                }
+                .into());
+            }
             let machine = self.get(id).map_err(|e| e.to_string())?;
             let config = &machine.config;
             // An installer boots its disc once. Otherwise the saved disc is inserted and the disk boots.
@@ -251,6 +271,7 @@ mod linux {
                 config,
                 dir: &lease.dir,
                 image: &lease.image,
+                key: passphrase,
                 data: &lease.data,
                 forwards: &machine.forwards,
                 shares: &machine.shares,
@@ -310,7 +331,7 @@ mod linux {
                 seed: prepared.seed.as_deref(),
                 online: recipe.online.is_some(),
             };
-            self.launch(id, Some(&prepared.iso), &Passthrough::default(), Some(setup))
+            self.launch(id, Some(&prepared.iso), &Passthrough::default(), Some(setup), None)
         }
         /// Unverified against real Windows media, so neither the desktop nor the CLI calls this.
         /// Boots the installer disc on BIOS with an answer disc and lets Setup restart the guest.
@@ -347,7 +368,7 @@ mod linux {
                 seed: Some(&prepared.seed),
                 online: false,
             };
-            self.launch(id, Some(iso), &Passthrough::default(), Some(setup))
+            self.launch(id, Some(iso), &Passthrough::default(), Some(setup), None)
         }
     }
 }
@@ -441,6 +462,15 @@ mod unsupported {
             }
         }
         pub fn end_live(&self, _: MachineId) {}
+        pub fn start_encrypted(
+            &self,
+            _: MachineId,
+            _: Option<&Path>,
+            _: &Passthrough,
+            _: &str,
+        ) -> Result<LiveSession, String> {
+            Err("Disk encryption requires a Linux x86-64 host".into())
+        }
         #[cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))]
         pub fn start(&self, _: MachineId, _: Option<&Path>, _: &Passthrough) -> Result<LiveSession, String> {
             unavailable()

@@ -137,6 +137,24 @@ enum Command {
         id: MachineId,
         #[arg(long)]
         recover: bool,
+        /// Create the disk encrypted (Linux x86-64). Read one passphrase line from a pipe. It is not saved.
+        #[arg(long, conflicts_with = "recover")]
+        encrypt_stdin: bool,
+    },
+    /// Show whether a machine's disk is encrypted, or change that while it is powered off (Linux x86-64).
+    /// Passphrases are read as lines from a pipe and never saved. Memory, snapshots with memory
+    /// and EFI variables are not covered, and the old copy of the disk is not wiped from free space.
+    DiskEncryption {
+        id: MachineId,
+        /// Encrypt the disk. Read the new passphrase.
+        #[arg(long)]
+        encrypt: bool,
+        /// Remove the encryption. Read the current passphrase.
+        #[arg(long, conflicts_with_all = ["encrypt", "change"])]
+        decrypt: bool,
+        /// Change the passphrase. Read the current passphrase, then the new one.
+        #[arg(long, conflicts_with = "encrypt")]
+        change: bool,
     },
     /// Grow a powered-off managed disk to a larger capacity (Linux x86-64). Never shrinks. Delete its snapshots first.
     Resize { id: MachineId, gib: u32 },
@@ -170,6 +188,9 @@ enum Command {
         usb: Option<String>,
         #[arg(long)]
         gpu: Option<String>,
+        /// Unlock an encrypted disk (Linux x86-64). Read one passphrase line from a pipe.
+        #[arg(long)]
+        passphrase_stdin: bool,
     },
     /// Install a catalog image that has a guided recipe unattended onto a new disk. Read one password line from a pipe.
     Install {
@@ -485,6 +506,20 @@ impl Options {
     }
 }
 
+/// Read exactly `count` passphrase lines from a pipe, never from a terminal or an argument.
+fn passphrases(count: usize) -> Result<Vec<Zeroizing<String>>, Box<dyn std::error::Error>> {
+    if std::io::stdin().is_terminal() {
+        return Err("Supply the passphrase through a pipe, one line each".into());
+    }
+    let mut input = Zeroizing::new(String::new());
+    std::io::stdin().lock().take(2048).read_to_string(&mut input)?;
+    let lines: Vec<_> = input.lines().map(|line| Zeroizing::new(line.to_owned())).collect();
+    if lines.len() != count || lines.iter().any(|line| line.is_empty()) {
+        return Err(format!("Supply exactly {count} passphrase line(s) through a pipe").into());
+    }
+    Ok(lines)
+}
+
 fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
     let open = || Manager::open(cli.library.clone());
     let value = match cli.command {
@@ -540,10 +575,25 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Download { id, directory } => {
             json!({"iso":boxcraft_engine::catalog::download(&id,&directory,&mut |_,_,_|true).map_err(|e|e.to_string())?})
         }
-        Command::Disk { id, recover } => {
+        Command::Disk { id, recover, encrypt_stdin } => {
             let mut manager = open()?;
-            let disk = if recover { manager.recover_disk(id)? } else { manager.allocate_disk(id)? };
-            json!({"disk":disk,"directory":manager.disk_dir(id)?})
+            let disk = if recover {
+                manager.recover_disk(id)?
+            } else if encrypt_stdin {
+                manager.allocate_encrypted_disk(id, &passphrases(1)?[0])?
+            } else {
+                manager.allocate_disk(id)?
+            };
+            json!({"disk":disk,"directory":manager.disk_dir(id)?,"encrypted":manager.disk_encrypted(id)?})
+        }
+        Command::DiskEncryption { id, encrypt, decrypt, change } => {
+            let manager = open()?;
+            if encrypt || decrypt || change {
+                let lines = passphrases(if change { 2 } else { 1 })?;
+                let (first, last) = (Some(lines[0].as_str()), lines.last().map(|line| line.as_str()));
+                manager.set_disk_passphrase(id, first.filter(|_| !encrypt), last.filter(|_| !decrypt))?;
+            }
+            json!({"id":id,"encrypted":manager.disk_encrypted(id)?})
         }
         Command::Resize { id, gib } => json!({"id":id,"disk":open()?.resize_disk(id, gib)?}),
         Command::DataDisk { id, add, remove, confirm } => {
@@ -567,10 +617,14 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             }
             json!({"id":id,"optical":manager.optical(id)?})
         }
-        Command::Start { id, installer, usb, gpu } => {
+        Command::Start { id, installer, usb, gpu, passphrase_stdin } => {
             let manager = open()?;
-            let session =
-                manager.start_foreground(id, installer.as_deref(), &boxcraft_engine::Passthrough { usb, gpu })?;
+            let devices = boxcraft_engine::Passthrough { usb, gpu };
+            let session = if passphrase_stdin {
+                manager.start_encrypted(id, installer.as_deref(), &devices, &passphrases(1)?[0])?
+            } else {
+                manager.start_foreground(id, installer.as_deref(), &devices)?
+            };
             // A Hyper-V guest ends with its session, so stay until VMConnect closes or it powers off.
             if cfg!(target_os = "windows") {
                 session.wait()?;

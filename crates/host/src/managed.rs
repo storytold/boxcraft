@@ -40,6 +40,8 @@ pub struct Boot<'a> {
     pub config: &'a Definition,
     pub dir: &'a Path,
     pub image: &'a Path,
+    /// The passphrase of a LUKS-encrypted system disk. QEMU reads it from its standard input.
+    pub key: Option<&'a str>,
     /// Data disks, attached after the system disk in the drive slots it and the optical drives leave free.
     pub data: &'a [PathBuf],
     pub forwards: &'a [Forward],
@@ -961,14 +963,15 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             "virtserialport,chardev=agent,name=org.qemu.guest_agent.0",
             "-boot",
             if plan.optical.is_some() && plan.installer { "order=c,once=d,menu=on" } else { "order=c,menu=on" },
-        ])
-        .arg("-blockdev")
-        .arg(
-            json!({"driver":"qcow2","node-name":"system","backing":null,
-            "file":{"driver":"file","filename":plan.image.to_str().ok_or("Use UTF-8 disk paths")?,"locking":"on"}})
-            .to_string(),
-        )
-        .args(["-device", "ide-hd,bus=ide.0,unit=0,drive=system"]);
+        ]);
+    let mut system = json!({"driver":"qcow2","node-name":"system","backing":null,
+            "file":{"driver":"file","filename":plan.image.to_str().ok_or("Use UTF-8 disk paths")?,"locking":"on"}});
+    if plan.key.is_some() {
+        // The arguments only name the secret. `launch` writes the passphrase to standard input.
+        cmd.args(["-object", "secret,id=disk-key,file=/dev/stdin"]);
+        system["encrypt"] = json!({"format":"luks","key-secret":"disk-key"});
+    }
+    cmd.arg("-blockdev").arg(system.to_string()).args(["-device", "ide-hd,bus=ide.0,unit=0,drive=system"]);
     // Q35 has six one-drive ports and the optical drives use ports 2 and 3. A legacy PC has two
     // two-drive channels, and the optical drives fill the second.
     let slots: &[(u8, u8)] = if legacy { &[(0, 1)] } else { &[(1, 0), (4, 0), (5, 0)] };
@@ -1098,7 +1101,19 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
     if wants_tpm(&plan) {
         start_tpm(plan.dir)?;
     }
-    let output = cmd.stdin(Stdio::null()).output().map_err(|e| format!("Cannot start QEMU ({e})"));
+    let output = match plan.key {
+        None => cmd.stdin(Stdio::null()).output(),
+        Some(key) => {
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().and_then(|mut child| {
+                if let Some(mut pipe) = child.stdin.take() {
+                    // A QEMU that failed early has closed the pipe. Its exit status reports that.
+                    let _ = pipe.write_all(key.as_bytes());
+                }
+                child.wait_with_output()
+            })
+        }
+    }
+    .map_err(|e| format!("Cannot start QEMU ({e})"));
     if !output.as_ref().is_ok_and(|output| output.status.success()) {
         // swtpm leaves when its only client does. Without QEMU, be that client.
         drop(socket(plan.dir, TPM_SOCKET));
@@ -1106,6 +1121,9 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
     let output = output?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
+        if error.contains("Invalid password") {
+            return Err("Wrong passphrase. The machine was not started.".into());
+        }
         return Err(format!("QEMU startup failed. {}", error.trim().chars().take(550).collect::<String>()));
     }
     // Once detached, QEMU closes stderr, so only its startup messages can be kept.
@@ -1189,6 +1207,7 @@ fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
         config,
         dir,
         image: dir,
+        key: None,
         data: &[],
         forwards: &[],
         shares: &[],
@@ -1205,6 +1224,11 @@ fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
     assert!(!with.contains("tcp"), "{with}");
     assert!(!args(&boot(&plain, None)).contains("tpm"));
     assert!(wants_tpm(&boot(&cfg, None)) && !wants_tpm(&boot(&cfg, Some(setup))));
+    // An encrypted disk names a secret read from standard input. The passphrase is never an argument.
+    let keyed = args(&Boot { key: Some("synthetic-passphrase"), ..boot(&plain, None) });
+    assert!(keyed.contains("-object secret,id=disk-key,file=/dev/stdin"), "{keyed}");
+    assert!(keyed.contains(r#""encrypt":{"format":"luks","key-secret":"disk-key"}"#), "{keyed}");
+    assert!(!keyed.contains("synthetic") && !args(&boot(&plain, None)).contains("secret"));
     // A link in place of the state folder is refused before swtpm could follow it.
     let elsewhere = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(elsewhere.path(), dir.join(TPM_STATE)).unwrap();
@@ -1567,6 +1591,7 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
             config: &config,
             dir: dir.path(),
             image: &image,
+            key: None,
             data: &[],
             forwards: &[],
             shares: &[],
@@ -1615,6 +1640,7 @@ fn data_disks_fill_the_free_drive_slots_and_a_saved_disc_is_inserted_without_boo
             config: &config,
             dir: dir.path(),
             image: &image,
+            key: None,
             data,
             forwards: &[],
             shares: &[],
@@ -1679,6 +1705,7 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
             config: &cfg,
             dir: path,
             image: path,
+            key: None,
             data: &[],
             forwards: &forwards,
             shares: &[],
