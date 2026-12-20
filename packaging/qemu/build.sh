@@ -142,44 +142,12 @@ DOC="$BUNDLE/share/doc/boxcraft-qemu"
 mkdir -p "$DOC/licenses" "$WORK/lib-sources"
 : >"$DOC/LIBRARIES"
 : >"$DOC/COMPONENTS"
-# The version SeaBIOS prints at boot, as built into the blob.
-SEABIOS=$(LC_ALL=C grep -a -o -m1 'rel-[0-9][0-9.]*-[0-9]*-g[0-9a-f]*' "$DATA/bios-256k.bin" | head -n1)
-# QEMU and the firmware it ships, from the same tarball. Licences as QEMU's LICENSE, pc-bios/README,
-# pc-bios/edk2-licenses.txt and the roms/ source trees state them.
-{
-  printf '# name\tversion\tlicence\tsource\n'
-  printf 'QEMU (qemu-system-x86_64, -i386, -aarch64, qemu-img)\t%s\tGPL-2.0-only; parts GPL-2.0-or-later, LGPL-2.1-or-later, BSD-2-Clause, BSD-3-Clause, MIT\tqemu-%s.tar.xz, in the source archive\n' "$QEMU_VERSION" "$QEMU_VERSION"
-  printf 'QEMU option ROMs (kvmvapic, linuxboot, linuxboot_dma, multiboot, multiboot_dma, pvh)\t%s\tGPL-2.0-or-later\tpc-bios/optionrom in the QEMU tarball\n' "$QEMU_VERSION"
-  printf 'QEMU keymaps\t%s\tGPL-2.0-only\tpc-bios/keymaps in the QEMU tarball\n' "$QEMU_VERSION"
-  printf 'SeaBIOS (bios.bin, bios-256k.bin)\t%s\tLGPL-3.0-only\troms/seabios in the QEMU tarball\n' "$SEABIOS"
-  printf 'SeaVGABIOS (vgabios.bin, vgabios-stdvga.bin, vgabios-virtio.bin)\t%s\tLGPL-3.0-only\troms/seabios/vgasrc in the QEMU tarball\n' "$SEABIOS"
-  printf 'iPXE (efi-*.rom, pxe-*.rom for e1000, e1000e, rtl8139, virtio)\tas shipped in QEMU %s\tGPL-2.0-or-later AND UBDL\troms/ipxe in the QEMU tarball\n' "$QEMU_VERSION"
-  printf 'EDK II (edk2-x86_64-code.fd, edk2-i386-vars.fd, edk2-aarch64-code.fd, edk2-arm-vars.fd)\t%s\tBSD-2-Clause-Patent; bundled parts under OpenSSL Apache-2.0 and others in edk2-licenses.txt\troms/edk2 in the QEMU tarball\n' "$(sed -n 's/^EDK2_STABLE = //p' "$SRC/roms/edk2-version")"
-} >>"$DOC/COMPONENTS"
+"$HERE/notices.sh" "$SRC" "$BUNDLE" "$NAME-$OS-$ARCH-source.tar"
 # shellcheck source=libraries.sh
 . "$HERE/libraries.sh"
 bundle_libraries
 
 # ---- licences, configure line, build facts and the source offer --------------------------------
-cp "$SRC/COPYING" "$DOC/licenses/QEMU-COPYING"
-cp "$SRC/COPYING.LIB" "$DOC/licenses/QEMU-COPYING.LIB"
-cp "$SRC/LICENSE" "$DOC/licenses/QEMU-LICENSE"
-cp "$SRC/pc-bios/README" "$DOC/licenses/QEMU-pc-bios-README"
-cp "$SRC/pc-bios/edk2-licenses.txt" "$DOC/licenses/edk2-licenses.txt"
-cp "$SRC/roms/edk2-version" "$DOC/licenses/edk2-version"
-cp "$SRC/roms/seabios/COPYING.LESSER" "$DOC/licenses/SeaBIOS-COPYING.LESSER"
-cp "$SRC/roms/seabios/COPYING" "$DOC/licenses/SeaBIOS-COPYING"
-for file in COPYING COPYING.GPLv2 COPYING.UBDL; do cp "$SRC/roms/ipxe/$file" "$DOC/licenses/iPXE-$file"; done
-# EDK II and the libraries in its tree that firmware builds can include, from the source the
-# tarball carries (pc-bios/edk2-licenses.txt above is QEMU's own summary of the same).
-for file in License.txt License-History.txt OvmfPkg/License.txt \
-  CryptoPkg/Library/OpensslLib/openssl/LICENSE.txt CryptoPkg/Library/MbedTlsLib/mbedtls/LICENSE \
-  ArmPkg/Library/ArmSoftFloatLib/berkeley-softfloat-3/COPYING.txt \
-  MdeModulePkg/Library/BrotliCustomDecompressLib/brotli/LICENSE MdePkg/Library/MipiSysTLib/mipisyst/LICENSE \
-  MdeModulePkg/Universal/RegularExpressionDxe/oniguruma/COPYING SecurityPkg/DeviceSecurity/SpdmLib/libspdm/LICENSE.md \
-  RedfishPkg/Library/JsonLib/jansson/LICENSE; do
-  cp "$SRC/roms/edk2/$file" "$DOC/licenses/edk2-$(echo "$file" | tr / _)"
-done
 printf '%q ' ../configure "${OPTIONS[@]}" >"$DOC/CONFIGURE"
 echo >>"$DOC/CONFIGURE"
 {
@@ -190,8 +158,6 @@ echo >>"$DOC/CONFIGURE"
   echo "Compiler: $(cc --version 2>/dev/null | head -n1)"
   echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"
 } >"$DOC/BUILD-INFO"
-sed -e "s/@NAME@/$NAME/g" -e "s/@OS@/$OS/g" -e "s/@ARCH@/$ARCH/g" -e "s/@QEMU_VERSION@/$QEMU_VERSION/g" \
-  "$HERE/SOURCE-OFFER.in" >"$DOC/SOURCE-OFFER"
 "$BUNDLE/bin/qemu-system-x86_64$EXE" -display help >"$DOC/DISPLAYS"
 if grep -Eiq '^(gtk|sdl|cocoa|dbus|curses|egl-headless|spice-app)$' "$DOC/DISPLAYS"; then
   echo "error: the build has a window front end:" >&2

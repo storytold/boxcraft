@@ -12,17 +12,15 @@
 # editing definitions, inspecting an ISO or appliance, the installer catalog and its verified
 # downloads, the CLI's and MCP server's read-only tools.
 #
-# What does not work yet, because nothing below bundles it and the freedesktop runtime has none
-# of it (the app reports each as missing instead of pretending):
-#   - booting any guest: no qemu-system-x86_64; and the firmware search in crates/host and
-#     crates/io reads /usr/share/OVMF and /usr/share/edk2, which are runtime paths in a sandbox,
-#     so UEFI needs a search path under /app as well as the files
-#   - disk creation, import, export, clones and snapshots: no qemu-img
+# QEMU comes with the tarball when package.sh was given a bundle (BOXCRAFT_QEMU_BUNDLE, see
+# packaging/qemu/build.sh): lib/boxcraft/qemu holds the Ubuntu-built QEMU, its firmware and the
+# libraries it links, and guests boot in the sandbox with only the KVM device. Its source archive
+# is published beside the release (docs/BUNDLED-SOFTWARE.md). A tarball without a bundle gives a
+# Flatpak that cannot boot guests. Not bundled either way, so unavailable in the sandbox:
 #   - the TPM option: no swtpm
-#   - shared folders: no virtiofsd
+#   - shared folders: QEMU's 9p is built in, but the sandbox grants no host folders to share
+#   - sound: QEMU's PulseAudio module is built, but the sandbox has no --socket=pulseaudio
 #   - guided setup: no xorriso (openssl is in the runtime)
-# Each needs a module here and in the other manifest. QEMU and xorriso are GPL programs, so their
-# licences go on the suite's licence standard before a module is added.
 id: ai.storyteller.boxcraft
 runtime: org.freedesktop.Platform
 runtime-version: '25.08'
@@ -36,7 +34,7 @@ finish-args:
   - --share=ipc
   # GPU access for the wgpu renderer (Vulkan, or GL as a fallback).
   - --device=dri
-  # /dev/kvm, for a hypervisor process inside the sandbox. Nothing uses it until QEMU is bundled.
+  # /dev/kvm, for the bundled QEMU, which runs inside the sandbox.
   - --device=kvm
   # Verified installer downloads from the catalog, and guest networking once guests run.
   - --share=network

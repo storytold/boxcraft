@@ -14,7 +14,7 @@ Corresponding source
 --------------------
 The complete corresponding source for this bundle is the archive
 
-    @NAME@-@OS@-@ARCH@-source.tar
+    @ARCHIVE@
 
 It holds the unmodified upstream QEMU tarball and its signature, the exact configure line
 (CONFIGURE), the build facts (BUILD-INFO), the scripts that built and assembled this bundle,

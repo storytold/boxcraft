@@ -14,17 +14,13 @@
 # editing definitions, inspecting an ISO or appliance, the installer catalog and its verified
 # downloads, the CLI's and MCP server's read-only tools.
 #
-# What does not work yet, because nothing below bundles it and the freedesktop runtime has none
-# of it (the app reports each as missing instead of pretending):
-#   - booting any guest: no qemu-system-x86_64; and the firmware search in crates/host and
-#     crates/io reads /usr/share/OVMF and /usr/share/edk2, which are runtime paths in a sandbox,
-#     so UEFI needs a search path under /app as well as the files
-#   - disk creation, import, export, clones and snapshots: no qemu-img
+# QEMU, its firmware, libslirp and libfdt are modules below, so guests boot in the sandbox with
+# only the KVM device. What still does not work, because nothing below bundles it and the
+# freedesktop runtime has none of it (the app reports each as missing instead of pretending):
 #   - the TPM option: no swtpm
-#   - shared folders: no virtiofsd
+#   - shared folders: QEMU's 9p is built in, but the sandbox grants no host folders to share
+#   - sound: QEMU's PulseAudio module is built, but the sandbox has no --socket=pulseaudio
 #   - guided setup: no xorriso (openssl is in the runtime)
-# Each needs a module here and in the other manifest. QEMU and xorriso are GPL programs, so their
-# licences go on the suite's licence standard before a module is added.
 id: ai.storyteller.boxcraft
 runtime: org.freedesktop.Platform
 runtime-version: '25.08'
@@ -40,7 +36,7 @@ finish-args:
   - --share=ipc
   # GPU access for the wgpu renderer (Vulkan, or GL as a fallback).
   - --device=dri
-  # /dev/kvm, for a hypervisor process inside the sandbox. Nothing uses it until QEMU is bundled.
+  # /dev/kvm, for the bundled QEMU, which runs inside the sandbox.
   - --device=kvm
   # Verified installer downloads from the catalog, and guest networking once guests run.
   - --share=network
@@ -53,6 +49,105 @@ finish-args:
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
 modules:
+  # QEMU and the libraries the freedesktop runtime lacks, from their published releases, with the
+  # configure options of packaging/qemu/build.sh (keep the two lists the same). QEMU lands in
+  # /app/lib/boxcraft/qemu, beside BoxCraft's own programs, where crates/model's tools lookup
+  # finds it; its notices and source offer are in share/doc/boxcraft-qemu there
+  # (docs/BUNDLED-SOFTWARE.md). glib, pixman, nettle, zlib, libusb and libpulse come from the
+  # runtime. swtpm, virtiofsd and xorriso are not bundled, so the TPM option, shared folders and
+  # guided setup stay unavailable in the Flatpak.
+  - name: libslirp
+    buildsystem: meson
+    config-opts: [--libdir=lib]
+    post-install:
+      - install -Dm644 LICENSE /app/share/doc/boxcraft-qemu-libs/libslirp-LICENSE
+    sources:
+      - type: archive
+        url: https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v4.9.8/libslirp-v4.9.8.tar.gz
+        sha256: 8e6419aba575d9b35a188ae3c1f2c4ba5140469100823561122bd890e5b94bae
+  - name: dtc
+    buildsystem: meson
+    config-opts: [--libdir=lib, -Dtools=false, -Dpython=disabled, -Dtests=false, -Dvalgrind=disabled, -Dyaml=disabled]
+    post-install:
+      - install -Dm644 -t /app/share/doc/boxcraft-qemu-libs README.license BSD-2-Clause GPL
+    sources:
+      # The SHA-256 kernel.org publishes in sha256sums.asc.
+      - type: archive
+        url: https://www.kernel.org/pub/software/utils/dtc/dtc-1.8.1.tar.xz
+        sha256: 23526015a6f1550e0541a53fe7acea1b5a11e3697cdf3a3bdc076abc38f6045d
+  - name: spice-protocol
+    # Headers only, for the clipboard agent channel; nothing of it is installed in the app.
+    buildsystem: meson
+    cleanup: ['*']
+    sources:
+      - type: archive
+        url: https://www.spice-space.org/download/releases/spice-protocol-0.14.5.tar.xz
+        sha256: baf58449f6e89d19f475899ad5fb9196fdc46c03cc53233f4e39cf2978f9cff7
+  - name: qemu
+    buildsystem: autotools
+    config-opts:
+      - --prefix=/app/lib/boxcraft/qemu
+      - --libdir=lib
+      - --target-list=x86_64-softmmu,i386-softmmu,aarch64-softmmu
+      - --without-default-features
+      - --enable-system
+      - --disable-user
+      - --enable-tools
+      - --enable-tcg
+      - --enable-vnc
+      - --enable-pixman
+      - --enable-slirp
+      - --enable-fdt=system
+      - --enable-vdi
+      - --enable-vmdk
+      - --enable-vhdx
+      - --enable-vpc
+      - --enable-nettle
+      - --enable-spice-protocol
+      - --disable-gtk
+      - --disable-sdl
+      - --disable-cocoa
+      - --disable-dbus-display
+      - --disable-curses
+      - --disable-opengl
+      - --disable-spice
+      - --disable-vnc-sasl
+      - --disable-vnc-jpeg
+      - --disable-docs
+      - --disable-guest-agent
+      - --disable-download
+      - --disable-werror
+      - --with-pkgversion=BoxCraft Flatpak
+      - --enable-kvm
+      - --enable-tpm
+      - --enable-virtfs
+      - --enable-attr
+      - --enable-modules
+      - --enable-pa
+      - --audio-drv-list=pa
+      - --enable-libusb
+    post-install:
+      - >-
+        Q=/app/lib/boxcraft/qemu;
+        cd $Q/bin && for f in *; do case $f in qemu-system-x86_64|qemu-system-i386|qemu-system-aarch64|qemu-img) ;; *) rm -f $f ;; esac; done;
+        cd $Q/share/qemu && for f in *; do case " bios.bin bios-256k.bin vgabios.bin vgabios-stdvga.bin vgabios-virtio.bin kvmvapic.bin linuxboot.bin linuxboot_dma.bin multiboot.bin multiboot_dma.bin pvh.bin efi-e1000.rom efi-e1000e.rom efi-rtl8139.rom efi-virtio.rom pxe-e1000.rom pxe-rtl8139.rom pxe-virtio.rom edk2-x86_64-code.fd edk2-i386-vars.fd edk2-aarch64-code.fd edk2-arm-vars.fd keymaps firmware " in *" $f "*) ;; *) rm -rf $f ;; esac; done;
+        cd firmware && for f in *; do case $f in 60-edk2-x86_64.json|60-edk2-aarch64.json) ;; *) rm -f $f ;; esac; done;
+        rm -rf $Q/share/applications $Q/share/icons $Q/include $Q/libexec $Q/var
+      - boxcraft-packaging/notices.sh . /app/lib/boxcraft/qemu "the sources this Flatpak's manifest names, which flatpak-builder --bundle-sources packs"
+      - >-
+        D=/app/lib/boxcraft/qemu/share/doc/boxcraft-qemu;
+        printf 'libslirp (/app/lib)\t4.9.8\tBSD-3-Clause\tlibslirp-v4.9.8.tar.gz from gitlab.freedesktop.org\n' >>$D/COMPONENTS;
+        printf 'libfdt (/app/lib, from dtc)\t1.8.1\tBSD-2-Clause OR GPL-2.0-or-later\tdtc-1.8.1.tar.xz from kernel.org\n' >>$D/COMPONENTS;
+        cp /app/share/doc/boxcraft-qemu-libs/* $D/licenses/
+    sources:
+      - type: archive
+        url: https://download.qemu.org/qemu-11.1.4.tar.xz
+        # The tarball's SHA-256 as packaging/qemu/qemu.env pins it; build.sh also checks the
+        # release manager's signature.
+        sha256: 2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458
+      - type: dir
+        path: ../../qemu
+        dest: boxcraft-packaging
   - name: boxcraft
     buildsystem: simple
     build-options:
