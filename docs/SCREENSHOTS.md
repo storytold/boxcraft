@@ -42,3 +42,24 @@ Sign in, clear the terminal, and show the OS, login, virtualization type, root d
 Check all images for personal information, paths, host notifications and stray dialogs. Copy only reviewed images from the printed directory to docs. Skip churn from timers, cursor position and other incidental changes. For example, after a manager change use `cp "$candidate/manager.png" docs/manager.png` with `candidate` set to the path printed by the command. Review the Markdown and staged diff together.
 
 If a layout or media revision changes the interaction, update [the driver](../scripts/capture_screenshots.py) and rerun. A timed-out visual check saves target/capture-failure.png for local diagnosis. Keep that file, installers and reference product captures out of Git. When hardware is unavailable, document which screenshots still need recapture.
+
+## Look at the desktop without a screen
+
+An opt-in test draws the real desktop offscreen and saves PNGs, on Linux, Windows and macOS. It needs no display, window or session: wgpu picks a software adapter, so it also runs over SSH. Use it to check a page, a host state or a theme where no window can be shown. It is not a replacement for the captures above, which show real windows.
+
+```sh
+BOXCRAFT_SHOTS=/tmp/shots BOXCRAFT_SHOTS_LIBRARY=/tmp/scratch/library.json BOXCRAFT_SHOTS_SCRIPT=/tmp/steps.txt \
+  cargo test -p boxcraft-ui-egui walk_the_desktop -- --ignored
+```
+
+Always name a scratch library. The steps file has one step per line:
+
+| Step | Effect |
+| --- | --- |
+| `shot NAME` | Save NAME.png at 1000 × 700, and NAME.txt with the accessible role and name of every widget. |
+| `click LABEL` | Click the widget with that accessible name, such as `click New` or `click Alpine, Linux   ·   Powered off`. A name that is not on screen is listed in log.txt. |
+| `at X Y`, `type TEXT`, `key NAME` | Click a point, type into the focused field, press a key such as `Escape`. |
+| `size W H`, `wait MS` | Resize the window, or let a running guest draw. |
+| `host disabled`, `host denied`, `host ready` | Show the Hyper-V setup steps for a feature that is off or an account without permission, or probe the host again. |
+
+`click Start VM` starts a real guest on a host that can run one, and the console is drawn with its frames. The guest is powered off when the test ends. File dialogs and the window frame are not drawn.

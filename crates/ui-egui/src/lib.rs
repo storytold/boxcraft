@@ -14,6 +14,8 @@ mod network;
 mod raw;
 mod remote;
 mod shares;
+#[cfg(test)]
+mod shots;
 mod viewer;
 use boxcraft_engine::{Control, Device, Passthrough};
 use console::Running;
