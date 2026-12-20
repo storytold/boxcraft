@@ -738,7 +738,7 @@ impl Running {
                             "Fit"
                         };
                         let engine = if self.session.emulated() {
-                            "Software emulation"
+                            "Software emulation (slow)"
                         } else if cfg!(target_os = "windows") {
                             "Hyper-V"
                         } else if cfg!(target_os = "macos") {

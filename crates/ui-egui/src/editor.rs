@@ -1,7 +1,7 @@
 use super::{action, caption, heading};
 use boxcraft_engine::{
     Architecture, Clipboard, Clock, CpuModel, DataDisk, Definition, DisplayAdapter, Firmware, MachineId, Network,
-    Processor, Serial, SetupPlan, Status, compatibility,
+    Processor, Serial, SetupPlan, Status, live_compatibility,
 };
 use craft_theme::Variant;
 use craft_ui::buttons::Button;
@@ -275,7 +275,7 @@ impl Editor {
             return Err("The native macOS provider does not support Windows guests yet.".into());
         }
         let config = self.definition()?;
-        let firmware = compatibility(&config)?;
+        let firmware = live_compatibility(&config)?;
         if let Some((bios, uefi)) = self.iso_boot_modes
             && ((firmware == Firmware::Bios && !bios) || (firmware == Firmware::Uefi && !uefi))
         {
@@ -289,15 +289,15 @@ impl Editor {
         {
             return Err(format!("This host allows up to {max_vcpus} virtual CPUs."));
         }
-        Ok(
-            if (super::PERSISTENT_HOST && matches!(status, Status::Available { .. }))
-                || ((super::APPLE_MANAGED_HOST || super::HYPERV_MANAGED_HOST) && matches!(status, Status::NativeReady))
-            {
-                BootOffer::LiveAndInstall
-            } else {
-                BootOffer::Live
-            },
-        )
+        Ok(if boxcraft_engine::emulates(&config) {
+            BootOffer::Live
+        } else if (super::PERSISTENT_HOST && matches!(status, Status::Available { .. }))
+            || ((super::APPLE_MANAGED_HOST || super::HYPERV_MANAGED_HOST) && matches!(status, Status::NativeReady))
+        {
+            BootOffer::LiveAndInstall
+        } else {
+            BootOffer::Live
+        })
     }
 
     pub fn show(&mut self, ui: &mut Ui, status: &Status, session_open: bool) -> Option<Event> {

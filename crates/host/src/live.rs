@@ -10,6 +10,8 @@ pub struct LiveSession {
     pub(crate) console: Option<super::Console>,
     /// A writable Apple or Hyper-V disk, and whether it has NAT. The session still ends with its console.
     pub(crate) disk: Option<bool>,
+    /// A QEMU child under software emulation, drawn in the desktop's console.
+    pub(crate) emulated: bool,
     /// The exclusive lease on a managed Hyper-V disk, held for as long as this session.
     #[cfg(target_os = "windows")]
     pub(crate) _disk_lock: Option<std::fs::File>,
@@ -36,7 +38,7 @@ impl Drop for LiveSession {
                 }
                 // The Apple helper does the same and removes its temporary files, within seconds.
                 #[cfg(target_os = "macos")]
-                {
+                if !self.emulated {
                     self.console = None;
                     for _ in 0..60 {
                         if !matches!(child.try_wait(), Ok(None)) {
@@ -62,6 +64,7 @@ impl LiveSession {
             process: Process::Local(child),
             console,
             disk: None,
+            emulated: false,
             #[cfg(target_os = "windows")]
             _disk_lock: None,
         }
@@ -88,7 +91,7 @@ impl LiveSession {
     /// Software CPU emulation instead of the host's hypervisor.
     pub fn emulated(&self) -> bool {
         match &self.process {
-            Process::Local(_) => false,
+            Process::Local(_) => self.emulated,
             #[cfg(qemu_host)]
             Process::Managed(runtime) => runtime.emulated,
         }
@@ -226,6 +229,13 @@ pub fn boot_desktop(config: &Definition, iso: &Path, devices: &Passthrough) -> R
     boot(config, iso, devices, true)
 }
 fn boot(config: &Definition, iso: &Path, devices: &Passthrough, embedded: bool) -> Result<LiveSession, String> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if embedded && super::emulates(config) {
+        if !devices.is_empty() {
+            return Err("Software emulation has no device passthrough".into());
+        }
+        return super::emulation::console(config, iso);
+    }
     let (iso, firmware) = checked(config, iso, devices)?;
     launch(config, &iso, firmware, devices, embedded)
 }
@@ -371,6 +381,7 @@ pub fn boot_hyperv_disk(
             process: Process::Local(child),
             console: Some(console),
             disk: Some(nat),
+            emulated: false,
             _disk_lock: Some(lock),
         });
     }
@@ -379,7 +390,13 @@ pub fn boot_hyperv_disk(
         .stdout(Stdio::null())
         .spawn()
         .map_err(|e| format!("Cannot open the Hyper-V console ({e})"))?;
-    Ok(LiveSession { process: Process::Local(child), console: None, disk: Some(nat), _disk_lock: Some(lock) })
+    Ok(LiveSession {
+        process: Process::Local(child),
+        console: None,
+        disk: Some(nat),
+        emulated: false,
+        _disk_lock: Some(lock),
+    })
 }
 
 /// Each saved folder as the helper reads it: `tag=/folder`, or `tag:rw=/folder` when writable.

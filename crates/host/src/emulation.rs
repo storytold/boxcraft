@@ -1,8 +1,9 @@
 //! Opt-in, disposable software emulation using an explicitly chosen QEMU executable.
 
 use crate::LiveSession;
+use boxcraft_model::tools::{self, Tool};
 use boxcraft_model::{Architecture, Definition, Firmware};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Boot a trusted local x86 BIOS ISO using QEMU TCG and, on Windows, its own console window.
@@ -13,6 +14,44 @@ pub fn boot_emulated(config: &Definition, iso: &Path, qemu: &Path) -> Result<Liv
         .spawn()
         .map(|child| LiveSession::local(child, None))
         .map_err(|error| format!("Cannot open the QEMU console ({error})"))
+}
+
+/// Whether this host runs the machine only under software emulation: an x86 machine on an Apple silicon Mac.
+pub fn emulates(config: &Definition) -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64")) && config.architecture.resolved() != Architecture::Aarch64
+}
+
+/// The firmware a live boot of this machine gets here, with QEMU's absence as the reason when it is emulated.
+pub fn live_compatibility(config: &Definition) -> Result<Firmware, String> {
+    if !emulates(config) {
+        return crate::compatibility(config);
+    }
+    find_qemu()?;
+    match config.firmware {
+        Firmware::Auto | Firmware::Bios => Ok(Firmware::Bios),
+        _ => Err("Software emulation runs BIOS media only. Choose BIOS firmware in Settings.".into()),
+    }
+}
+
+pub const NO_QEMU: &str = if cfg!(target_os = "macos") {
+    "Software emulation needs QEMU, which BoxCraft did not find. Install it with `brew install qemu` and try again."
+} else {
+    "Software emulation needs qemu-system-x86_64, which BoxCraft did not find on PATH. Install QEMU's x86 system emulator."
+};
+
+/// The QEMU BoxCraft runs, bundled copy first, then PATH and the Homebrew and MacPorts folders,
+/// which an app started from the Finder does not have on its PATH.
+pub fn find_qemu() -> Result<PathBuf, String> {
+    tools::find(Tool::QemuX86_64).map(|found| found.path).ok_or_else(|| NO_QEMU.into())
+}
+
+/// A live ISO under software emulation in BoxCraft's own console, for the desktop.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn console(config: &Definition, iso: &Path) -> Result<LiveSession, String> {
+    let mut session = crate::console::qemu::launch(prepare(config, iso, &find_qemu()?, true)?)
+        .map_err(|error| format!("Cannot start QEMU ({error})"))?;
+    session.emulated = true;
+    Ok(session)
 }
 
 /// The checked command. `headless` leaves the display to the caller's private sockets.
@@ -142,6 +181,14 @@ mod tests {
         if cfg!(any(target_os = "linux", target_os = "macos")) {
             assert!(boot_emulated(&config, &iso, &qemu).is_err_and(|e| e.contains("BoxCraft's console")));
         }
+    }
+
+    #[test]
+    fn only_an_arm_mac_emulates_x86_machines() {
+        let x86 = Definition { architecture: Architecture::X86, ..Default::default() };
+        let arm = Definition { architecture: Architecture::Aarch64, ..Default::default() };
+        assert_eq!(emulates(&x86), cfg!(all(target_os = "macos", target_arch = "aarch64")));
+        assert!(!emulates(&arm));
     }
 
     #[test]

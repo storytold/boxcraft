@@ -563,7 +563,7 @@ impl Instance {
         let second = socket(&self.dir, SECOND_DISPLAY).ok();
         let console =
             qemu::attach(Writer(writer), stream, move || Ok(display), second, guard, Some(notice), self.clipboard);
-        Ok(LiveSession { process: Process::Managed(self), console: Some(console), disk: None })
+        Ok(LiveSession { process: Process::Managed(self), console: Some(console), disk: None, emulated: false })
     }
 }
 
@@ -1510,7 +1510,9 @@ pub(crate) fn headless(mut cmd: Command, dir: &Path, id: MachineId, emulated: bo
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    Ok(LiveSession::local(child, None))
+    let mut session = LiveSession::local(child, None);
+    session.emulated = emulated;
+    Ok(session)
 }
 
 #[test]

@@ -48,11 +48,16 @@ mod headless {
                 return Err("This machine is running. Reconnect to it instead.".into());
             }
             let config = &self.get(id).map_err(|e| e.to_string())?.config;
-            // Apple guests run in their own helper. Only software emulation runs headless on a Mac.
+            // Apple guests run in their own helper. Only software emulation runs headless on a Mac,
+            // and an x86 machine gets it without asking, from the QEMU found in a standard place.
             #[cfg(target_os = "macos")]
-            if emulator.is_none() {
-                return boxcraft_host::boot_with_devices(config, iso, devices);
-            }
+            let found = match emulator {
+                None if boxcraft_host::emulates(config) => Some(boxcraft_host::find_qemu()?),
+                None => return boxcraft_host::boot_with_devices(config, iso, devices),
+                Some(_) => None,
+            };
+            #[cfg(target_os = "macos")]
+            let emulator = emulator.or(found.as_deref());
             let dir = self.live_dir(id)?;
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|e| e.to_string())?;
             // The parent may be new. Check again that it is private before QEMU listens there.

@@ -142,7 +142,8 @@ enum Command {
         usb: Option<String>,
         #[arg(long)]
         gpu: Option<String>,
-        /// Use a trusted qemu-system-x86_64 executable for x86 BIOS software emulation.
+        /// Use a trusted qemu-system-x86_64 executable for x86 BIOS software emulation. On an Apple silicon
+        /// Mac an x86 machine is emulated without this, with QEMU from PATH, Homebrew or MacPorts.
         #[arg(long, conflicts_with_all = ["usb", "gpu"])]
         emulate_with: Option<PathBuf>,
     },
@@ -984,7 +985,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let manager = open()?;
             let session =
                 manager.live(id, &iso, &boxcraft_engine::Passthrough { usb, gpu }, emulate_with.as_deref())?;
-            if cfg!(all(target_os = "macos", target_arch = "aarch64")) && emulate_with.is_some() {
+            if session.emulated() && cfg!(target_os = "macos") {
                 eprintln!(
                     "Live guest running under software emulation with no window of its own. To see and use it, run \
                      `boxcraft-cli capture {id} FILE.png` and `boxcraft-cli send-key {id} KEY`. Stop it with \

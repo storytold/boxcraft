@@ -1,6 +1,6 @@
 use super::*;
 use crate::drives::{Request, snapshots_supported};
-use boxcraft_engine::{boot_desktop, compatibility, utc_label};
+use boxcraft_engine::{boot_desktop, live_compatibility, utc_label};
 use craft_behavior::Proposal;
 use craft_ui::contract::ShowContainer as _;
 use craft_ui::menu::{Menu, MenuBar, MenuItem, MenuTitle};
@@ -357,7 +357,9 @@ impl Desktop {
         let start = idle
             && self.session.is_none()
             && matches!(self.host.status, Status::Available { .. } | Status::NativeReady);
-        let manage = idle && self.session.is_none() && MANAGED_DISK_HOST;
+        // An emulated machine has no disk engine on this host yet.
+        let emulated = machine.is_some_and(|m| boxcraft_engine::emulates(&m.config));
+        let manage = idle && self.session.is_none() && MANAGED_DISK_HOST && !emulated;
         let connect = PERSISTENT_HOST && selected && background && self.session.is_none();
         ToolbarState {
             available,
@@ -661,7 +663,8 @@ impl Desktop {
         let path = self.media.get(&id);
         let file = path.and_then(|p| p.file_name()).map(|p| p.to_string_lossy().into_owned()).unwrap_or("Empty".into());
         let has_iso = path.is_some();
-        let firmware = compatibility(&cfg);
+        // An emulated machine also needs QEMU, and says how to get it.
+        let firmware = live_compatibility(&cfg);
         let fw = firmware.as_ref().map_or(cfg.firmware.label(), |f| f.label());
         if self.confirm_remove {
             use boxcraft_engine::DiskRemoval;
@@ -847,6 +850,9 @@ impl Desktop {
                     cpus = format!("{cpus} ({sockets} sockets × {} cores)", cfg.cpus / sockets);
                 }
                 let mut system = vec![("Memory", memory.as_str()), ("Processors", &cpus), ("Firmware", fw)];
+                if boxcraft_engine::emulates(&cfg) {
+                    system.push(("Engine", "Software emulation (slow)"));
+                }
                 // Only QEMU reads the processor model and display adapter settings.
                 if super::PERSISTENT_HOST {
                     system.insert(2, ("CPU", &cpu));
@@ -1025,7 +1031,7 @@ impl Desktop {
                 caption(ui, "Live boot has no writable disk or network. Changes are discarded.");
             }
         }
-        if MANAGED_DISK_HOST && self.session.is_none() {
+        if MANAGED_DISK_HOST && self.session.is_none() && !boxcraft_engine::emulates(&cfg) {
             let pending = PERSISTENT_HOST
                 && !attached
                 && self.manager.disk_dir(id).is_ok_and(|dir| dir.join("spec.json").is_file());
@@ -1066,7 +1072,10 @@ impl Desktop {
             if PERSISTENT_HOST && action(ui, "Port forwarding…", "network", Variant::SECONDARY) {
                 self.execute(Command::Forwarding);
             }
-            if SHARES_HOST && action(ui, "Shared folders…", "folder", Variant::SECONDARY) {
+            if SHARES_HOST
+                && !boxcraft_engine::emulates(&cfg)
+                && action(ui, "Shared folders…", "folder", Variant::SECONDARY)
+            {
                 self.execute(Command::Shares);
             }
             if cfg!(all(target_os = "linux", target_arch = "x86_64"))
