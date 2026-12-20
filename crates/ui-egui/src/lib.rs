@@ -336,7 +336,8 @@ impl Desktop {
         let setup = detail.as_deref().and_then(|reason| {
             if reason.contains("Hyper-V is not enabled") {
                 Some((
-                    "Open Windows Features",
+                    // "Open Windows Features" does not fit the side panel.
+                    "Windows Features",
                     [
                         "1. Open Windows Features and approve the prompt.",
                         "2. Tick Hyper-V, then choose OK.",

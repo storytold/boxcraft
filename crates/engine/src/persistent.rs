@@ -352,7 +352,7 @@ mod linux {
 mod unsupported {
     use super::{Control, LiveSession, MachineId, Manager, Passthrough, Path};
     fn unavailable<T>() -> Result<T, String> {
-        Err("Disk boot requires a Linux x86-64 host.".into())
+        Err("BoxCraft offers this on Linux x86-64 hosts only. On Windows and macOS, use the console of a running guest in the desktop.".into())
     }
     impl Manager {
         pub fn activity(&self, _: MachineId) -> Result<crate::Activity, String> {
