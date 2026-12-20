@@ -40,7 +40,10 @@ const PERSISTENT_HOST: bool = cfg!(all(target_os = "linux", target_arch = "x86_6
 // Linux has the existing QEMU-only device, snapshot and forwarding features.
 // Apple silicon can run a managed disk via the native console.
 const APPLE_MANAGED_HOST: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
-const MANAGED_DISK_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST;
+// Hyper-V runs a managed disk in BoxCraft's own console, without a network adapter yet.
+const HYPERV_MANAGED_HOST: bool = cfg!(all(target_os = "windows", target_arch = "x86_64"));
+const MANAGED_DISK_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST || HYPERV_MANAGED_HOST;
+const DISK_NETWORK_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST;
 
 enum Pick {
     Installer(Option<MachineId>),

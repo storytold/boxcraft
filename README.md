@@ -46,7 +46,7 @@ Only the guest display goes into the PNG. Click either image for the original re
 
 - **Linux x86-64** runs KVM guests through QEMU. We installed Ubuntu Server unattended and 32-bit Alpine manually, then signed in again after a cold boot. We also booted Debian 13.8 with BIOS and UEFI and reached the FreeDOS 1.4 shell.
 $1- **Shared library** in the Craft desktop and CLI. Create, search and edit machines, inspect OVF and descriptor-first OVA metadata or automate a lab over [MCP](docs/MCP.md). Inventory is also available over read-only JSON-RPC.
-- **Host support** includes persistent Linux x86-64 and Apple silicon guests. Windows Hyper-V live boot remains experimental. Linux USB and spare VFIO GPU assignment need physical hardware tests. See [host setup](docs/HOSTS.md).
+- **Host support** includes persistent Linux x86-64 and Apple silicon guests. Windows Hyper-V live boot and disk guests remain experimental. Linux USB and spare VFIO GPU assignment need physical hardware tests. See [host setup](docs/HOSTS.md).
 
 The [product spec](docs/SPEC.md), [feature matrix](docs/FEATURES.md), [hands-on reference audit](docs/REFERENCE-AUDIT.md) and [roadmap](ROADMAP.md) track the full scope and what remains.
 

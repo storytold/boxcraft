@@ -14,6 +14,8 @@ pub use keys::GuestKey;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use live::boot_apple_disk;
 pub use live::boot_desktop;
+#[cfg(target_os = "windows")]
+pub use live::boot_hyperv_disk;
 pub use live::{boot_with_devices, compatibility};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 #[path = "native.rs"]

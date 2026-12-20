@@ -1,6 +1,6 @@
 # Persistent disks, snapshots and clones
 
-A machine definition costs only its inventory entry. A **live ISO** starts a disposable guest without a writable disk. A **disk guest** can install an operating system and keep its changes between boots. Linux x86-64 uses a sparse QCOW2 image per machine. Apple silicon uses a private sparse raw image and keeps its EFI variables separately.
+A machine definition costs only its inventory entry. A **live ISO** starts a disposable guest without a writable disk. A **disk guest** can install an operating system and keep its changes between boots. Linux x86-64 uses a sparse QCOW2 image per machine. Apple silicon uses a private sparse raw image and keeps its EFI variables separately. Windows uses one dynamically expanding VHDX per machine with Hyper-V.
 
 On Linux, install QEMU with KVM support and `qemu-img`. UEFI guests also need a matching raw OVMF code and variable template pair. See [host setup](HOSTS.md) and [console controls](CONSOLE.md). Use a private local library on a filesystem with enough room for the eventual disk contents and snapshots.
 
@@ -9,6 +9,30 @@ On Linux, install QEMU with KVM support and `qemu-img`. UEFI guests also need a 
 In **New machine**, select an Arm64 UEFI installer ISO, set the disk size, then choose **Create and Install…**. Choose NAT in the machine's Network settings when the installer needs internet access. The installer opens in the embedded console and can write to the virtual disk. After it shuts down, choose **Start from disk** or clear the ISO and choose **Start VM**.
 
 **Live preview** is separate and does not attach a writable disk or network. Linux-only features such as guided setup, snapshots, cloning, host port forwarding and shared folders are not available on Apple silicon.
+
+## Install on Windows
+
+Hyper-V must be on and usable by your account, as for live media. In **New machine**, select an x86 installer ISO, set the disk size, then choose **Create and Install…**. BoxCraft asks Hyper-V to create `disk.vhdx` in a new folder under the library's `.machines` directory and records the machine, disk identity, firmware, architecture and capacity beside it in `hyperv-disk.json`. An existing folder is never reused or replaced. The installer runs in BoxCraft's own console with the disk attached. Shut the guest down, then choose **Start VM** to boot from the disk alone.
+
+```powershell
+boxcraft-cli create "Alpine lab" --firmware uefi --disk-gib 8
+boxcraft-cli disk MACHINE_ID
+boxcraft-cli start MACHINE_ID --installer C:\path\to\installer.iso
+boxcraft-cli start MACHINE_ID
+```
+
+The CLI shows the guest in VMConnect and `start` waits until that window closes or the guest powers off. `disk --recover` reattaches a complete folder left by an interrupted allocation after checking its identity.
+
+Each boot uses a temporary Hyper-V VM that attaches the disk and is removed afterwards. The disk stays. This has consequences:
+
+- **The guest runs only while its console is open.** Closing the console, the desktop or VMConnect cuts power, so shut the guest down first. There is no background running or reconnect.
+- **UEFI boot entries are not kept between boots.** The firmware starts the disk through its fallback loader, `\EFI\BOOT\BOOTX64.EFI`. Windows, Ubuntu, Fedora and Alpine install that file. A guest that only registers its own firmware entry, which is Debian's default, will not start from the disk until its loader is also installed to the removable media path. BIOS guests are not affected.
+- **Secure Boot is off and there is no TPM**, so Windows 11 Setup is not supported.
+- **Disk boots have no network adapter yet.** The saved network mode is kept but not applied.
+- A second start is refused while the disk is in use, by BoxCraft's lock on `hyperv-disk.json` and again by Hyper-V before the VM is created. Before each boot Hyper-V must report a dynamic VHDX of the recorded capacity with no parent disk.
+- The machine folders inherit the permissions of the library's folder. Keep the library in a folder only you can use, on a local drive.
+
+Snapshots, cloning, import, export, moving a disk to Trash, guided setup, port forwarding and device passthrough are not available on Windows. Removing a machine keeps its folder.
 
 ## Install manually and boot from disk
 
@@ -224,7 +248,7 @@ boxcraft-cli import-virtualbox ./Guest.vbox --architecture x86_64 --trust-source
 
 The import preserves the name, CPU count, RAM and supported BIOS/EFI firmware. For persistent UEFI, install a matching raw OVMF firmware pair on the host (the `ovmf` package on Ubuntu). Select `x86` or `x86_64` explicitly because the VirtualBox x86 platform alone does not specify the guest bitness. This is a powered-off copy with no inherited network, MAC address, port forwards, device/controller model, boot order, EFI variables or removable media. Only files owned by the importing user are accepted, and the source is left unchanged. Test the new VM before removing its source.
 
-[VirtualBox's storage guide](https://docs.oracle.com/en/virtualization/virtualbox/7.2/user/storage.html) distinguishes the VDI, VMDK, VHD and legacy HDD containers. A successful disk copy does not prove a guest will boot: Apple silicon already supports persistent native raw disks, but cannot import managed appliances yet. Windows lacks a persistent backend. Migrated guests may require firmware, drivers or security devices not provided by the target host.
+[VirtualBox's storage guide](https://docs.oracle.com/en/virtualization/virtualbox/7.2/user/storage.html) distinguishes the VDI, VMDK, VHD and legacy HDD containers. A successful disk copy does not prove a guest will boot: Apple silicon already supports persistent native raw disks, but cannot import managed appliances yet. Windows has persistent VHDX disks, but cannot import or export yet. Migrated guests may require firmware, drivers or security devices not provided by the target host.
 
 ## Remove a machine
 

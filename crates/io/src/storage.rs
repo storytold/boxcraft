@@ -20,8 +20,11 @@ pub struct DiskLease {
     pub image: PathBuf,
     pub efi: Option<(PathBuf, PathBuf)>,
     pub disk: Disk,
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))]
     _lock: crate::Locked,
+    // A plain handle: its duplicate keeps the lock after this lease is dropped.
+    #[cfg(target_os = "windows")]
+    hyperv_lock: std::fs::File,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     apple_lock: std::fs::File,
     snapshots: Vec<String>,
@@ -114,6 +117,8 @@ pub struct RawAppliance {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use platform::apple_disk_busy;
+#[cfg(target_os = "windows")]
+pub use platform::disk_busy;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use platform::grow;
 pub use platform::{
@@ -125,7 +130,15 @@ pub use platform::{
 #[path = "storage/apple.rs"]
 mod platform;
 
-#[cfg(not(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))))]
+#[cfg(target_os = "windows")]
+#[path = "storage/windows.rs"]
+mod platform;
+
+#[cfg(not(any(
+    target_os = "windows",
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+)))]
 mod platform {
     use super::{DiskLease, Error, Library, Machine, MachineId, Path, PathBuf, SnapshotAction, validate_name};
     fn unsupported<T>() -> Result<T, Error> {

@@ -10,6 +10,9 @@ pub struct LiveSession {
     pub(crate) console: Option<super::Console>,
     /// A writable Apple disk, and whether it has NAT. The session still ends with its console.
     pub(crate) disk: Option<bool>,
+    /// The exclusive lease on a managed Hyper-V disk, held for as long as this session.
+    #[cfg(target_os = "windows")]
+    pub(crate) _disk_lock: Option<std::fs::File>,
 }
 
 pub(crate) enum Process {
@@ -55,7 +58,13 @@ impl Drop for LiveSession {
 
 impl LiveSession {
     pub(crate) fn local(child: Child, console: Option<super::Console>) -> Self {
-        Self { process: Process::Local(child), console, disk: None }
+        Self {
+            process: Process::Local(child),
+            console,
+            disk: None,
+            #[cfg(target_os = "windows")]
+            _disk_lock: None,
+        }
     }
     /// Changes outlive the session on a virtual disk.
     pub fn has_disk(&self) -> bool {
@@ -199,6 +208,7 @@ fn launch(
     command
         .env("BOXCRAFT_FIRMWARE", firmware.label())
         .env("BOXCRAFT_ISO", path)
+        .env_remove("BOXCRAFT_DISK")
         .env("BOXCRAFT_CPUS", config.cpus.to_string())
         .env("BOXCRAFT_MIB", config.memory_mib.to_string());
     #[cfg(target_os = "windows")]
@@ -222,6 +232,64 @@ fn launch(
         .spawn()
         .map(|child| LiveSession::local(child, None))
         .map_err(|e| format!("Cannot open the native VM console ({e})"))
+}
+
+/// Boot a managed VHDX in a temporary Hyper-V VM. The session keeps the lock that marks the
+/// disk as in use: Windows does not pass a file lock on to the script's process.
+#[cfg(target_os = "windows")]
+pub fn boot_hyperv_disk(
+    config: &Definition,
+    iso: Option<&Path>,
+    image: &Path,
+    lock: std::fs::File,
+    embedded: bool,
+) -> Result<LiveSession, String> {
+    use std::process::Stdio;
+    config.validate().map_err(|e| e.to_string())?;
+    let firmware = compatibility(config)?;
+    let local = |path: &Path| {
+        let path = path.to_str().ok_or("Expected a Unicode image path")?;
+        let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+        if !matches!(path.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\', ..]) {
+            return Err("Choose a local drive for Hyper-V disks and media".to_owned());
+        }
+        Ok(path.to_owned())
+    };
+    let mut command = super::platform::command(if embedded { "console" } else { "live" })?;
+    command
+        .env("BOXCRAFT_FIRMWARE", firmware.label())
+        .env("BOXCRAFT_DISK", local(image)?)
+        .env("BOXCRAFT_GIB", config.disk_gib.to_string())
+        .env("BOXCRAFT_CPUS", config.cpus.to_string())
+        .env("BOXCRAFT_MIB", config.memory_mib.to_string())
+        .env_remove("BOXCRAFT_ISO");
+    if let Some(iso) = iso {
+        let iso = iso.canonicalize().map_err(|e| format!("Cannot locate ISO ({e})"))?;
+        if !iso.is_file() || !iso.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("iso")) {
+            return Err("Choose a regular .iso file".into());
+        }
+        command.env("BOXCRAFT_ISO", local(&iso)?);
+    }
+    if embedded {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Cannot start the Hyper-V console ({e})"))?;
+        let console = super::hyperv::attach(&mut child)?;
+        return Ok(LiveSession {
+            process: Process::Local(child),
+            console: Some(console),
+            disk: Some(false),
+            _disk_lock: Some(lock),
+        });
+    }
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Cannot open the Hyper-V console ({e})"))?;
+    Ok(LiveSession { process: Process::Local(child), console: None, disk: Some(false), _disk_lock: Some(lock) })
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

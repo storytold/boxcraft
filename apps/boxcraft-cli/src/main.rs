@@ -125,7 +125,7 @@ enum Command {
     },
     /// Grow a powered-off managed disk to a larger capacity (Linux x86-64). Never shrinks. Delete its snapshots first.
     Resize { id: MachineId, gib: u32 },
-    /// Start in the background. Optionally boot a manual installer once with the writable disk attached.
+    /// Start in the background, or on Windows wait in VMConnect. Optionally boot a manual installer once with the writable disk attached.
     Start {
         id: MachineId,
         #[arg(long)]
@@ -384,7 +384,12 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Resize { id, gib } => json!({"id":id,"disk":open()?.resize_disk(id, gib)?}),
         Command::Start { id, installer, usb, gpu } => {
             let manager = open()?;
-            let _session = manager.start(id, installer.as_deref(), &boxcraft_engine::Passthrough { usb, gpu })?;
+            let session =
+                manager.start_foreground(id, installer.as_deref(), &boxcraft_engine::Passthrough { usb, gpu })?;
+            // A Hyper-V guest ends with its session, so stay until VMConnect closes or it powers off.
+            if cfg!(target_os = "windows") {
+                session.wait()?;
+            }
             json!({"id":id,"state":manager.machine_state(id)?,"boot":if installer.is_some(){"installer"}else{"disk"}})
         }
         Command::Install { id, iso, user, hostname, password_stdin } => {

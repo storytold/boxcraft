@@ -96,7 +96,7 @@ impl Review {
             self.repeat.zeroize();
             return Ok(Request::Install { iso, account: std::mem::take(&mut self.account) });
         }
-        if !matches!(machine.config.network, Network::Disconnected | Network::Nat) {
+        if super::DISK_NETWORK_HOST && !matches!(machine.config.network, Network::Disconnected | Network::Nat) {
             return Err("For a disk boot, select Disconnected or NAT in Settings.".into());
         }
         Ok(Request::Start { installer: Some(iso), devices: Passthrough::default() })
@@ -167,9 +167,16 @@ impl Review {
         ui.separator();
         section(ui, if existing { "Existing disk" } else { "New virtual disk" });
         let firmware = compatibility(cfg).unwrap_or(cfg.firmware);
-        let network = if self.mode == Mode::Guided { "Offline install" } else { cfg.network.label() };
+        let network = if self.mode == Mode::Guided {
+            "Offline install"
+        } else if super::HYPERV_MANAGED_HOST {
+            "Offline on this host"
+        } else {
+            cfg.network.label()
+        };
+        let format = if super::HYPERV_MANAGED_HOST { "VHDX" } else { "QCOW2" };
         Text::new(format!(
-            "{} GiB QCOW2   ·   {}   ·   {}   ·   {}",
+            "{} GiB {format}   ·   {}   ·   {}   ·   {}",
             cfg.disk_gib,
             cfg.architecture.resolved().label(),
             firmware.label(),

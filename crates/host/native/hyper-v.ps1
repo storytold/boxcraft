@@ -19,19 +19,32 @@ try {
     $bytes = if ($live) { [int64]$env:BOXCRAFT_MIB * 1MB } else { 512MB }
     $legacy = $live -and $env:BOXCRAFT_FIRMWARE -eq 'BIOS'
     $generation = if ($legacy) { 1 } else { 2 }
+    $disk = if ($live) { $env:BOXCRAFT_DISK }
+    if ($disk) {
+        # Attach only the plain dynamic disk BoxCraft created, at its recorded capacity. Remove-VM keeps it.
+        $vhd = Get-VHD -Path $disk
+        if ($vhd.Attached) { throw 'This disk is already in use.' }
+        if ($vhd.VhdFormat -ne 'VHDX' -or $vhd.VhdType -ne 'Dynamic' -or $vhd.ParentPath -or $vhd.Size -ne [int64]$env:BOXCRAFT_GIB * 1GB) {
+            throw 'This disk is not the one BoxCraft created for this machine.'
+        }
+    }
     $machine = New-VM -Name $name -Generation $generation -NoVHD -MemoryStartupBytes $bytes
     if (-not $live) { return }
     Set-VM -VM $machine -AutomaticStartAction Nothing -AutomaticStopAction TurnOff -AutomaticCheckpointsEnabled $false -CheckpointType Disabled
     $machine | Get-VMNetworkAdapter | Remove-VMNetworkAdapter
     Set-VMProcessor -VM $machine -Count ([int]$env:BOXCRAFT_CPUS)
     if ($legacy) {
+        if ($disk) { Add-VMHardDiskDrive -VM $machine -ControllerType IDE -Path $disk }
         $dvd = Get-VMDvdDrive -VM $machine | Select-Object -First 1
-        if ($dvd) { Set-VMDvdDrive -VMDvdDrive $dvd -Path $env:BOXCRAFT_ISO }
+        if (-not $env:BOXCRAFT_ISO) { }
+        elseif ($dvd) { Set-VMDvdDrive -VMDvdDrive $dvd -Path $env:BOXCRAFT_ISO }
         else { Add-VMDvdDrive -VM $machine -Path $env:BOXCRAFT_ISO }
         Set-VMBios -VM $machine -StartupOrder @('CD','IDE','LegacyNetworkAdapter','Floppy')
     } else {
-        $dvd = Add-VMDvdDrive -VM $machine -Path $env:BOXCRAFT_ISO -Passthru
-        Set-VMFirmware -VM $machine -FirstBootDevice $dvd -EnableSecureBoot Off
+        # A temporary VM has fresh firmware variables, so a disk boots through its fallback loader.
+        $boot = if ($disk) { Add-VMHardDiskDrive -VM $machine -Path $disk -Passthru }
+        if ($env:BOXCRAFT_ISO) { $boot = Add-VMDvdDrive -VM $machine -Path $env:BOXCRAFT_ISO -Passthru }
+        Set-VMFirmware -VM $machine -FirstBootDevice $boot -EnableSecureBoot Off
     }
     Start-VM -VM $machine | Out-Null
     if ($env:BOXCRAFT_ACTION -eq 'live') {

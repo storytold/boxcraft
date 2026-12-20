@@ -214,7 +214,7 @@ impl Editor {
         }
         Ok(
             if (super::PERSISTENT_HOST && matches!(status, Status::Available { .. }))
-                || (super::APPLE_MANAGED_HOST && matches!(status, Status::NativeReady))
+                || ((super::APPLE_MANAGED_HOST || super::HYPERV_MANAGED_HOST) && matches!(status, Status::NativeReady))
             {
                 BootOffer::LiveAndInstall
             } else {
@@ -315,6 +315,8 @@ impl Editor {
             self.hardware(ui);
             if super::MANAGED_DISK_HOST {
                 self.disk_capacity(ui);
+            }
+            if super::DISK_NETWORK_HOST {
                 self.network_choices(ui);
             }
         } else {
@@ -325,11 +327,10 @@ impl Editor {
                 self.memory,
             );
             if super::MANAGED_DISK_HOST {
-                resources.push_str(&format!(
-                    "   ·   {} GiB for installation   ·   {}",
-                    self.disk,
-                    self.network.label()
-                ));
+                resources.push_str(&format!("   ·   {} GiB for installation", self.disk));
+            }
+            if super::DISK_NETWORK_HOST {
+                resources.push_str(&format!("   ·   {}", self.network.label()));
             }
             Text::new(resources).show(ui);
             caption(ui, &format!("{}  ·  Firmware  {}", self.architecture.label(), self.firmware.label()));
@@ -385,12 +386,12 @@ impl Editor {
             }
             SettingsPage::Storage => self.storage(ui, event),
             SettingsPage::Network => {
-                if super::MANAGED_DISK_HOST {
+                if super::DISK_NETWORK_HOST {
                     self.network_choices(ui);
                     caption(ui, "This setting takes effect on the next disk boot. Live ISO sessions are offline.");
                 } else {
                     readout(ui, "Saved network", self.network.label());
-                    caption(ui, "This host's live ISO sessions run offline. The saved configuration is unchanged.");
+                    caption(ui, "Guests on this host run offline. The saved configuration is unchanged.");
                 }
             }
         }
@@ -482,7 +483,7 @@ impl Editor {
                 if Button::new(mode.label())
                     .variant(if self.network == mode { Variant::PRIMARY } else { Variant::SECONDARY })
                     .selected(self.network == mode)
-                    .enabled(!super::MANAGED_DISK_HOST || matches!(mode, Network::Disconnected | Network::Nat))
+                    .enabled(!super::DISK_NETWORK_HOST || matches!(mode, Network::Disconnected | Network::Nat))
                     .show(ui)
                     .clicked()
                 {
@@ -632,7 +633,8 @@ mod tests {
         let firmware = if cfg!(target_os = "linux") { Firmware::Bios } else { Firmware::Uefi };
         media.config.firmware = firmware;
         editor.suggest("fedora.iso".into(), media);
-        let expected = if super::super::APPLE_MANAGED_HOST { BootOffer::LiveAndInstall } else { BootOffer::Live };
+        let install = super::super::APPLE_MANAGED_HOST || super::super::HYPERV_MANAGED_HOST;
+        let expected = if install { BootOffer::LiveAndInstall } else { BootOffer::Live };
         assert_eq!(editor.boot_offer(&Status::NativeReady, false), Ok(expected));
         assert!(editor.id.is_none(), "selecting media never creates or starts a VM");
         assert!(editor.boot_offer(&Status::NativeReady, true).unwrap_err().contains("current session"));

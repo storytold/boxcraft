@@ -4,7 +4,7 @@ use std::path::Path;
 
 impl Manager {
     /// Start from disk with the console the desktop draws. Other callers keep `start`, which
-    /// opens the separate Apple console window.
+    /// opens the separate Apple console window, or `start_foreground` on Windows.
     pub fn start_desktop(
         &self,
         id: MachineId,
@@ -13,7 +13,9 @@ impl Manager {
     ) -> Result<LiveSession, String> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         return self.apple_start(id, iso, devices, true);
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        #[cfg(target_os = "windows")]
+        return self.start_hyperv(id, iso, devices, true);
+        #[cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))]
         self.start(id, iso, devices)
     }
 }
@@ -223,23 +225,26 @@ mod unsupported {
         pub fn launch_log(&self, _: MachineId) -> Result<String, String> {
             unavailable()
         }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        #[cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))]
         pub fn is_running(&self, _: MachineId) -> bool {
             false
         }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        #[cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))]
         pub fn machine_state(&self, _: MachineId) -> Result<String, String> {
             unavailable()
         }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        #[cfg(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64")))]
         pub fn is_running(&self, id: MachineId) -> bool {
             self.machine_state(id).is_ok_and(|state| state == "running")
         }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        #[cfg(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64")))]
         pub fn machine_state(&self, id: MachineId) -> Result<String, String> {
+            #[cfg(target_os = "macos")]
+            use boxcraft_io::storage::apple_disk_busy as disk_busy;
+            #[cfg(target_os = "windows")]
+            use boxcraft_io::storage::disk_busy;
             let machine = self.get(id).map_err(|e| e.to_string())?;
-            let running = machine.disk.is_some()
-                && boxcraft_io::storage::apple_disk_busy(&self.path, id).map_err(|e| e.to_string())?;
+            let running = machine.disk.is_some() && disk_busy(&self.path, id).map_err(|e| e.to_string())?;
             Ok(if running { "running" } else { "off" }.into())
         }
         pub fn install_finished(&self, _: MachineId) -> bool {
@@ -260,9 +265,32 @@ mod unsupported {
         pub fn reconnect(&self, _: MachineId) -> Result<LiveSession, String> {
             unavailable()
         }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        #[cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))]
         pub fn start(&self, _: MachineId, _: Option<&Path>, _: &Passthrough) -> Result<LiveSession, String> {
             unavailable()
+        }
+
+        /// A Hyper-V guest lives inside its session, so nothing can start one and walk away.
+        #[cfg(target_os = "windows")]
+        pub fn start(&self, _: MachineId, _: Option<&Path>, _: &Passthrough) -> Result<LiveSession, String> {
+            Err("On Windows a disk guest runs only while its console is open. Start it from the desktop, or with boxcraft-cli start, which waits for it.".into())
+        }
+
+        #[cfg(target_os = "windows")]
+        pub(super) fn start_hyperv(
+            &self,
+            id: MachineId,
+            iso: Option<&Path>,
+            devices: &Passthrough,
+            console: bool,
+        ) -> Result<LiveSession, String> {
+            if !devices.is_empty() {
+                return Err("Device passthrough is unavailable for Hyper-V disks".into());
+            }
+            let lease = self.lease(id)?;
+            let lock = lease.hyperv_lock().map_err(|e| e.to_string())?;
+            let machine = self.get(id).map_err(|e| e.to_string())?;
+            boxcraft_host::boot_hyperv_disk(&machine.config, iso, &lease.image, lock, console)
         }
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -296,5 +324,21 @@ mod unsupported {
         ) -> Result<LiveSession, String> {
             unavailable()
         }
+    }
+}
+
+impl Manager {
+    /// Start a disk guest for a caller that waits for it. Only Hyper-V differs: its guest is
+    /// shown in VMConnect and is powered off and removed when the session ends.
+    pub fn start_foreground(
+        &self,
+        id: MachineId,
+        iso: Option<&Path>,
+        devices: &Passthrough,
+    ) -> Result<LiveSession, String> {
+        #[cfg(target_os = "windows")]
+        return self.start_hyperv(id, iso, devices, false);
+        #[cfg(not(target_os = "windows"))]
+        self.start(id, iso, devices)
     }
 }

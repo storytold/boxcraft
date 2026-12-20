@@ -756,7 +756,9 @@ impl Desktop {
                         Err(_) => format!("{} GiB", cfg.disk_gib),
                     };
                     group(ui, "Storage", "drive", &[("Virtual disk", &disk), optical]);
-                    if PERSISTENT_HOST && running.is_some_and(|r| !r.session.has_network()) {
+                    if super::HYPERV_MANAGED_HOST {
+                        group(ui, "Network", "network", &[("Disk boot", "Offline on this host")]);
+                    } else if PERSISTENT_HOST && running.is_some_and(|r| !r.session.has_network()) {
                         group(ui, "Network", "network", &[("This session", "Offline   ·   Rules inactive")]);
                     } else {
                         group(ui, "Network", "network", &[("Disk boot", &network)]);
@@ -797,7 +799,7 @@ impl Desktop {
                         });
                     }
                     ui.add_space(10.);
-                    if attached && (APPLE_MANAGED_HOST || running.is_none_or(|r| r.session.persistent())) {
+                    if attached && (APPLE_MANAGED_HOST || running.is_none_or(|r| r.session.has_disk())) {
                         if let Some(sample) = &sample {
                             activity::show(ui, sample);
                         } else {
