@@ -16,6 +16,7 @@ pub(super) enum Page {
     Snapshots(Snapshots),
     Clone(String),
     Log(Result<String, String>),
+    Raw(crate::raw::Raw),
 }
 
 pub(super) enum Request {
@@ -211,6 +212,7 @@ impl Desktop {
             Some(Page::Snapshots(view)) => view.show(ui, &m.config.name),
             Some(Page::Clone(name)) => clone_view(ui, name, m, &self.manager),
             Some(Page::Log(log)) => log_view(ui, log, &m.config.name),
+            Some(Page::Raw(raw)) => raw.show(ui, &m.config.name),
             None => return,
         };
         match response {
@@ -231,6 +233,14 @@ impl Desktop {
             Response::ChooseFolder => {
                 self.dialogs.ask(FileDialog::folder().title("Choose a host folder to share"), Pick::SharedFolder)
             }
+            Response::SaveRaw(json) => match (self.manager.set_raw_config(id, &json), &mut self.page) {
+                (Ok(()), _) => {
+                    self.select(Some(id));
+                    self.message = "Configuration saved.".into();
+                }
+                (Err(error), Some(Page::Raw(raw))) => raw.error = error,
+                (Err(error), _) => self.message = error,
+            },
             Response::Run(request) => self.begin(id, request),
             Response::Back => self.select(Some(id)),
             Response::None => {}
@@ -321,6 +331,7 @@ pub(super) enum Response {
     SaveRules(Vec<boxcraft_engine::Forward>),
     SaveShares(Vec<boxcraft_engine::Share>),
     ChooseFolder,
+    SaveRaw(String),
     Run(Request),
     None,
 }

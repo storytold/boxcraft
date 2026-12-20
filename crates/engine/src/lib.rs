@@ -5,6 +5,7 @@ pub use export::{ApplianceExport, DiskExport};
 pub use guest_tools::{GuestTools, PACKAGES as GUEST_PACKAGES, SCOPE as GUEST_TOOLS_SCOPE, guest_tools};
 mod network;
 mod persistent;
+mod raw;
 mod setup;
 mod shares;
 mod storage;

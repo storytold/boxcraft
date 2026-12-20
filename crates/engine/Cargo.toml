@@ -15,6 +15,7 @@ boxcraft-io.workspace = true
 boxcraft-model.workspace = true
 thiserror.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

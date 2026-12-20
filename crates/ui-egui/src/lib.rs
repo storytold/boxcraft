@@ -11,6 +11,7 @@ mod guest_tools;
 mod install;
 mod manager;
 mod network;
+mod raw;
 mod remote;
 mod shares;
 mod viewer;

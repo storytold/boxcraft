@@ -79,6 +79,8 @@ This example describes an already allocated guest. A new definition omits `disk`
 
 Apply a change to a copy, validate, lock a stable sibling `.lock` file, reread and compare with the original inventory, then replace via craft-atomic. Keep the lock file in place. Reload after conflicts or I/O failures, including an uncertain final flush. This scheme coordinates BoxCraft writers on a local filesystem. It cannot serialize arbitrary external editors.
 
+Advanced users can edit one machine's entry without opening the file. `boxcraft-cli config UUID` and the desktop's **Edit configuration** show the entry as JSON, and `config UUID --set FILE` or **Save** replaces `config` and `forwards` through the same validation and stale-writer check. The `id`, `disk` and `shares` entries must stay as shown, and the machine must be stopped. On Linux x86-64, `config UUID --qemu` and the same desktop page preview the QEMU arguments for a start from disk. The preview launches nothing, and it leaves out installer media, passthrough devices and the per-start session token.
+
 ### Storage transactions
 
 1. Under the inventory lock, check free space and create a private staging directory beside the destination. Create a sparse standalone QCOW2 v3, any UEFI variables and `spec.json`. Flush and publish the directory with a no-replace rename before committing the inventory.

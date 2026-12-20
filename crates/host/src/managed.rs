@@ -432,20 +432,9 @@ pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
     result
 }
 
-fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
+/// The QEMU invocation for a plan. Building it starts nothing and writes nothing.
+fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     let cfg = plan.config;
-    preflight(cfg, plan.setup.is_some())?;
-    if Instance::load(plan.dir, plan.id).is_ok_and(|run| run.running()) {
-        return Err("This machine is already running. Reconnect to its console.".into());
-    }
-    let run = Instance {
-        dir: plan.dir.into(),
-        token: MachineId::new_v4(),
-        id: plan.id,
-        guided: plan.setup.is_some(),
-        optical: plan.optical.is_some(),
-        network: plan.setup.is_none() && cfg.network == Network::Nat,
-    };
     let mut cmd = Command::new("qemu-system-x86_64");
     let legacy = cfg.architecture.resolved() == Architecture::X86;
     cmd.current_dir(plan.dir)
@@ -513,7 +502,7 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
             cmd.arg("-virtfs").arg(virtfs(share, index)?);
         }
     }
-    if let Some(setup) = plan.setup {
+    if let Some(setup) = &plan.setup {
         optical(&mut cmd, setup.seed, 3)?;
         cmd.arg("-kernel").arg(setup.kernel).arg("-initrd").arg(setup.initrd).args([
             "-append",
@@ -526,6 +515,43 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
         plan.devices.validate(&crate::devices())?;
         add_devices(&mut cmd, plan.devices)?;
     }
+    Ok(cmd)
+}
+
+/// The arguments `start` would pass for the saved definition, without installer media or
+/// passthrough devices. The session token in `-name` is new on every start, so it is a placeholder.
+pub fn preview(plan: &Boot<'_>) -> Result<Vec<String>, String> {
+    let run = Instance {
+        dir: plan.dir.into(),
+        token: MachineId::nil(),
+        id: plan.id,
+        guided: false,
+        optical: false,
+        network: plan.config.network == Network::Nat,
+    };
+    let cmd = command(plan, &run)?;
+    let token = run.name();
+    Ok(std::iter::once(cmd.get_program())
+        .chain(cmd.get_args())
+        .map(|arg| arg.to_string_lossy().replace(&token, "BoxCraft-SESSION"))
+        .collect())
+}
+
+fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
+    let cfg = plan.config;
+    preflight(cfg, plan.setup.is_some())?;
+    if Instance::load(plan.dir, plan.id).is_ok_and(|run| run.running()) {
+        return Err("This machine is already running. Reconnect to its console.".into());
+    }
+    let run = Instance {
+        dir: plan.dir.into(),
+        token: MachineId::new_v4(),
+        id: plan.id,
+        guided: plan.setup.is_some(),
+        optical: plan.optical.is_some(),
+        network: plan.setup.is_none() && cfg.network == Network::Nat,
+    };
+    let mut cmd = command(&plan, &run)?;
     let _guard = lock(plan.dir, "startup.lock")?;
     for name in ["display", "commands", "monitor"] {
         checked_path(plan.dir, name, true).map_err(text)?;

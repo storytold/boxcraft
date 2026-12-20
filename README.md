@@ -81,6 +81,9 @@ cli=target/debug/boxcraft-cli
 "$cli" list
 "$cli" edit UUID --memory-mib 8192
 "$cli" guest-tools UUID
+# Advanced: print the stored definition, then save an edited copy
+"$cli" config UUID > machine.json
+"$cli" config UUID --set machine.json
 "$cli" live UUID /path/to/installer.iso
 "$cli" inspect /path/to/appliance.ova
 printf '%s\n' '{"jsonrpc":"2.0","method":"machine.list","id":1}' | "$cli" rpc

@@ -29,6 +29,7 @@ The [desktop reference audit](REFERENCE-AUDIT.md) separates hands-on observation
 | LIB06 | W4 | Group startup order, delays, power actions, team conversion. Resume a failed group without starting running members twice. | M3 | Planned |
 | LIB07 | V W10 | Global defaults for working folders, screenshots, exit behavior, compatibility, display, taskbar previews, themes and hotkeys. Search settings across categories. Per-VM overrides survive restart. | M2 | Planned |
 | LIB08 | V W10 W11 | RAM reservation, overcommit policy, swap and page settings, priority by focus, background jobs. Reject unsafe launch plans with a resource explanation. | M2 | Planned |
+| CFG01 | Craft | View one machine's library entry as JSON and replace its settings and forwarding rules from edited JSON, in the CLI (`config`) and the desktop (Machine, Edit configuration). Unknown fields, a changed ID, disk entry or shared folder list, values fixed by an attached disk, invalid settings, a stale library and a running machine are refused and leave the file unchanged. On Linux x86-64 a read-only preview lists the QEMU arguments for a start from disk without launching. The preview omits installer media, passthrough devices and the per-start token. QEMU arguments themselves cannot be edited. | M1 | Working |
 
 ## Creation, migration and lifecycle
 

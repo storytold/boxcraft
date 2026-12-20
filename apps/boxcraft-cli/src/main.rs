@@ -245,6 +245,16 @@ enum Command {
         #[command(flatten)]
         options: Options,
     },
+    /// Print one machine's definition as JSON. Replace its settings from a file, or preview the QEMU arguments.
+    Config {
+        id: MachineId,
+        /// Validate this JSON file and save it. The ID, disk entry and shared folders must stay as printed.
+        #[arg(long, conflicts_with = "qemu")]
+        set: Option<PathBuf>,
+        /// Preview the QEMU arguments for a start from disk (Linux x86-64). Nothing is launched.
+        #[arg(long)]
+        qemu: bool,
+    },
     /// Forget a definition by UUID, optionally moving its own managed disk to BoxCraft Trash.
     Remove {
         id: MachineId,
@@ -502,6 +512,19 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let config = manager.get(id)?.config.clone();
             manager.update(id, options.apply(config, name))?;
             json!(manager.get(id)?)
+        }
+        Command::Config { id, qemu: true, .. } => {
+            json!({"id": id, "preview": true, "excludes": "installer media, passthrough devices and the per-start session token", "argv": open()?.qemu_preview(id)?})
+        }
+        Command::Config { id, set, .. } => {
+            let mut manager = open()?;
+            if let Some(file) = set {
+                let mut text = String::new();
+                std::fs::File::open(file)?.take(65_537).read_to_string(&mut text)?;
+                manager.set_raw_config(id, &text)?;
+            }
+            println!("{}", manager.raw_config(id)?);
+            return Ok(None);
         }
         Command::Remove { id, trash_disk: true, confirm: true } => {
             json!({"removed": id, "disk": open()?.remove_with_disk(id)?})
