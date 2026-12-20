@@ -549,6 +549,10 @@ impl Running {
     fn follow(&mut self, ctx: &Context, area: egui::Vec2, shown: egui::Vec2) {
         let want = (area.x.round().clamp(320., 8192.) as u16, area.y.round().clamp(200., 8192.) as u16);
         let matched = (shown.x as u16, shown.y as u16) == want;
+        // A guest whose display driver loads after the request follows late. Drop the stale note.
+        if matched && self.info.starts_with("The guest is using") {
+            self.info.clear();
+        }
         match self.resize {
             Some((size, at, sent)) if size == want => {
                 let waited = at.elapsed();
