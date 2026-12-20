@@ -299,6 +299,23 @@ impl Instance {
         }
         Ok(())
     }
+    /// Replace the packet delay of this session's adapter without a restart. 0 removes it.
+    pub fn network_delay(&self, ms: u16) -> Result<(), String> {
+        if !self.network || self.guided {
+            return Err("This device is not available in the current session".into());
+        }
+        let _lock = lock(&self.dir, "command.lock")?;
+        let mut stream = self.monitor("commands").map_err(text)?;
+        // Removing the filter releases what it holds. A session without one is not an error.
+        match execute(&mut stream, json!({"execute":"object-del","arguments":{"id":"delay0"}})) {
+            Err(e) if !e.to_string().contains("not found") => return Err(text(e)),
+            _ => {}
+        }
+        if ms > 0 {
+            execute(&mut stream, json!({"execute":"object-add","arguments":delay(ms)})).map_err(text)?;
+        }
+        Ok(())
+    }
     pub fn activity(&self) -> Result<crate::Activity, String> {
         let _lock = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(text)?;
@@ -1021,6 +1038,9 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         };
         cmd.args(["-netdev", &netdev, "-device"])
             .arg(format!("e1000,id=nic0,netdev=nat0,mac={}", super::live::mac(run.id)));
+        if plan.setup.is_none() && cfg.network_delay_ms > 0 {
+            cmd.arg("-object").arg(delay(cfg.network_delay_ms).to_string());
+        }
     } else {
         cmd.args(["-nic", "none"]);
     }
@@ -1304,6 +1324,13 @@ fn a_headless_session_is_named_and_reachable_only_through_private_sockets() {
         ]
     );
     assert_eq!(cmd.get_current_dir(), Some(Path::new("/x")));
+}
+
+/// QEMU's filter-buffer holds every packet of the adapter, in both directions, and releases them together
+/// each interval. It is not a fixed latency and has no rate or loss setting. `position=head` keeps it on the
+/// outer side of any filter added without a position, so a capture there sees packets when the guest does.
+fn delay(ms: u16) -> Value {
+    json!({"qom-type":"filter-buffer","id":"delay0","netdev":"nat0","queue":"all","position":"head","interval":u32::from(ms) * 1000})
 }
 
 /// Guided setup ignores the saved network: offline unless its recipe downloads packages.
@@ -1651,7 +1678,13 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     let devices = Passthrough::default();
     let forwards = [Forward { protocol: boxcraft_model::Transport::Tcp, host_port: 2222, guest_port: 22 }];
     let argv = |network: Network, setup: Option<bool>| {
-        let cfg = Definition { network, serial: boxcraft_model::Serial::Log, sound: true, ..Default::default() };
+        let cfg = Definition {
+            network,
+            serial: boxcraft_model::Serial::Log,
+            sound: true,
+            network_delay_ms: 50,
+            ..Default::default()
+        };
         let path = Path::new("/nonexistent");
         let setup = setup.map(|online| Setup {
             kernel: Some(path),
@@ -1705,6 +1738,10 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     // Only a session started with a balloon has the device.
     assert!(has(&disk, BALLOON[0], BALLOON[1]));
     assert!(!argv(Network::Nat, Some(true)).iter().any(|arg| arg.contains("balloon")));
+    // The saved delay is one filter-buffer on the adapter, in microseconds, and never part of an install.
+    let filter = r#"{"id":"delay0","interval":50000,"netdev":"nat0","position":"head","qom-type":"filter-buffer","queue":"all"}"#;
+    assert!(has(&disk, "-object", filter));
+    assert!(!argv(Network::Nat, Some(true)).iter().any(|arg| arg.contains("filter-buffer")));
     let offline = argv(Network::Nat, Some(false));
     assert!(has(&offline, "-nic", "none") && !offline.iter().any(|arg| arg == "-netdev"));
     let online = argv(Network::Nat, Some(true));
@@ -1714,7 +1751,7 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
         (Network::HostOnly, "user,id=nat0,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22".to_owned()),
         (Network::Internal, internal(Path::new("/"))),
     ] {
-        assert!(has(&argv(mode, None), "-netdev", &disk));
+        assert!(has(&argv(mode, None), "-netdev", &disk) && has(&argv(mode, None), "-object", filter));
         assert!(
             has(&argv(mode, Some(false)), "-nic", "none") && has(&argv(mode, Some(true)), "-netdev", "user,id=nat0")
         );

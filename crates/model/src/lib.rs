@@ -204,6 +204,9 @@ pub struct Definition {
     /// Start even when the host reports less available memory than the guest is given.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overcommit: bool,
+    /// Hold the adapter's packets and release them together every this many milliseconds on a Linux disk boot. 0 is off.
+    #[serde(default, skip_serializing_if = "no_delay")]
+    pub network_delay_ms: u16,
     // Organisation only, never read by a hypervisor. Each is left out while empty, so an untouched library stays byte-identical.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
@@ -221,6 +224,10 @@ pub fn balloon_floor_mib(memory_mib: u32) -> u32 {
 
 fn is_zero(count: &u8) -> bool {
     *count == 0
+}
+
+fn no_delay(ms: &u16) -> bool {
+    *ms == 0
 }
 
 impl Default for Definition {
@@ -243,6 +250,7 @@ impl Default for Definition {
             sound: false,
             balloon: false,
             overcommit: false,
+            network_delay_ms: 0,
             notes: String::new(),
             group: String::new(),
             favorite: false,
@@ -266,6 +274,8 @@ pub enum Invalid {
     Disk,
     #[error("Keep at most 32 automatic snapshots")]
     AutoSnapshots,
+    #[error("Choose a network delay of 0–1000 ms")]
+    NetworkDelay,
     #[error("A machine with this name already exists")]
     Duplicate,
     #[error("Missing, duplicate or invalid managed disk identity")]
@@ -292,6 +302,8 @@ pub enum Invalid {
 
 impl Definition {
     pub const MAX_AUTO_SNAPSHOTS: u8 = 32;
+    /// The range measured against a guest. Longer holds mostly time connections out.
+    pub const MAX_NETWORK_DELAY_MS: u16 = 1000;
 
     pub fn validate(&self) -> Result<(), Invalid> {
         for (label, value) in [("Name", &self.name), ("Guest OS", &self.guest), ("Group", &self.group)] {
@@ -320,6 +332,9 @@ impl Definition {
         }
         if self.auto_snapshots > Self::MAX_AUTO_SNAPSHOTS {
             return Err(Invalid::AutoSnapshots);
+        }
+        if self.network_delay_ms > Self::MAX_NETWORK_DELAY_MS {
+            return Err(Invalid::NetworkDelay);
         }
         Ok(())
     }
@@ -609,6 +624,20 @@ mod tests {
         let unknown = untouched.replacen('{', "{\"serial\":\"tcp\",", 1);
         assert!(serde_json::from_str::<Definition>(&unknown).is_err());
         assert_eq!("socket".parse(), Ok(Serial::Socket));
+    }
+
+    #[test]
+    fn the_network_delay_is_absent_until_set_and_bounded() {
+        let mut config = Definition { name: "Lab".into(), ..Default::default() };
+        let untouched = serde_json::to_string(&config).unwrap();
+        assert!(!untouched.contains("network_delay"), "{untouched}");
+        config.network_delay_ms = Definition::MAX_NETWORK_DELAY_MS;
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(saved.contains("\"network_delay_ms\":1000"), "{saved}");
+        assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+        config.validate().unwrap();
+        config.network_delay_ms += 1;
+        assert!(config.validate().is_err());
     }
 
     #[test]

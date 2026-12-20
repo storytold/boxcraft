@@ -238,6 +238,9 @@ enum Command {
     },
     /// Connect or disconnect the virtual cable, or request optical ejection.
     Device { id: MachineId, action: DeviceAction },
+    /// Change the packet delay of a running Linux disk guest now, for this session only: packets are held and
+    /// released together every MS milliseconds, 0 (off) to 1000. Save it with edit --network-delay-ms.
+    NetworkDelay { id: MachineId, ms: u16 },
     /// Send a power command to a disk guest. Off and reset require --confirm.
     Power {
         id: MachineId,
@@ -418,6 +421,10 @@ struct Options {
     /// internal guests of this library, no host or outside access) or bridged (saved, cannot start). Linux disk guests.
     #[arg(long)]
     network: Option<Network>,
+    /// Hold the adapter's packets and release them together every this many milliseconds, 0 (off) to 1000.
+    /// Linux disk guests, from the next start. It adds a varying delay and slows transfers; it is not a bandwidth limit.
+    #[arg(long)]
+    network_delay_ms: Option<u16>,
     /// Guest serial port for a QEMU disk boot on Linux: off, log (a capped file) or socket (a private Unix socket).
     #[arg(long)]
     serial: Option<Serial>,
@@ -472,6 +479,7 @@ impl Options {
             sound: self.sound.unwrap_or(current.sound),
             balloon: self.balloon.unwrap_or(current.balloon),
             overcommit: self.overcommit.unwrap_or(current.overcommit),
+            network_delay_ms: self.network_delay_ms.unwrap_or(current.network_delay_ms),
             clipboard: boxcraft_engine::Clipboard {
                 to_guest: self.clipboard_to_guest.unwrap_or(current.clipboard.to_guest),
                 to_host: self.clipboard_to_host.unwrap_or(current.clipboard.to_host),
@@ -679,6 +687,10 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             };
             open()?.control(id, control)?;
             json!({"id":id,"requested":format!("{control:?}")})
+        }
+        Command::NetworkDelay { id, ms } => {
+            open()?.network_delay(id, ms)?;
+            json!({"id":id,"network_delay_ms":ms})
         }
         Command::Power { id, action, confirm } => {
             let control = action.control(confirm)?;

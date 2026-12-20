@@ -141,6 +141,14 @@ mod linux {
         pub fn control(&self, id: MachineId, action: Control) -> Result<(), String> {
             self.instance(id)?.control(action)
         }
+        /// Change the packet delay of a running disk guest for this session. 0 removes it.
+        /// The saved setting is untouched and applies again at the next start.
+        pub fn network_delay(&self, id: MachineId, ms: u16) -> Result<(), String> {
+            if ms > crate::Definition::MAX_NETWORK_DELAY_MS {
+                return Err(boxcraft_model::Invalid::NetworkDelay.to_string());
+            }
+            self.instance(id)?.network_delay(ms)
+        }
         pub(crate) fn live_snapshots(&self, id: MachineId) -> Result<Vec<(String, bool)>, String> {
             let run = self.instance(id)?;
             // Only the system disk is captured. EFI variables and an unfinished install are not.
@@ -409,6 +417,9 @@ mod unsupported {
             unavailable()
         }
         pub fn control(&self, _: MachineId, _: Control) -> Result<(), String> {
+            unavailable()
+        }
+        pub fn network_delay(&self, _: MachineId, _: u16) -> Result<(), String> {
             unavailable()
         }
         pub fn send_file(&self, _: MachineId, _: &Path, _: &str) -> Result<u64, String> {

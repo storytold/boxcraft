@@ -83,6 +83,7 @@ pub struct Editor {
     sound: bool,
     balloon: bool,
     overcommit: bool,
+    network_delay: String,
     notes: String,
     group: String,
     favorite: bool,
@@ -148,6 +149,7 @@ impl Editor {
             sound: config.sound,
             balloon: config.balloon,
             overcommit: config.overcommit,
+            network_delay: config.network_delay_ms.to_string(),
             notes: config.notes,
             group: config.group,
             favorite: config.favorite,
@@ -224,6 +226,11 @@ impl Editor {
             sound: self.sound,
             balloon: self.balloon,
             overcommit: self.overcommit,
+            network_delay_ms: self
+                .network_delay
+                .trim()
+                .parse()
+                .map_err(|_| "Enter the packet delay in whole milliseconds")?,
             notes: self.notes.trim().to_owned(),
             group: self.group.trim().to_owned(),
             favorite: self.favorite,
@@ -708,6 +715,14 @@ impl Editor {
         });
         if super::PERSISTENT_HOST {
             caption(ui, network_note(self.network));
+            // Only where QEMU builds the adapter. Hidden while Disconnected or Bridged, which have none.
+            if self.id.is_some() && matches!(self.network, Network::Nat | Network::HostOnly | Network::Internal) {
+                field(ui, "Hold packets (ms)", &mut self.network_delay, "ms");
+                caption(
+                    ui,
+                    "0 is off. Otherwise QEMU holds this adapter's packets in both directions and releases them together every so many milliseconds, up to 1000. A reply from another computer takes between one and two intervals longer, and transfers slow down sharply. This is not a fixed latency, a bandwidth limit or packet loss.",
+                );
+            }
         }
     }
 }
@@ -812,6 +827,18 @@ mod tests {
         }
         assert_eq!(network_offered(Network::Bridged), !managed);
         assert!(network_note(Network::Bridged).contains("cannot start"));
+    }
+
+    #[test]
+    fn the_packet_delay_is_whole_milliseconds_up_to_the_limit() {
+        let mut editor = Editor::new(None, Definition { name: "Lab".into(), ..Definition::default() });
+        assert_eq!(editor.definition().unwrap().network_delay_ms, 0);
+        editor.network_delay = " 250 ".into();
+        assert_eq!(editor.definition().unwrap().network_delay_ms, 250);
+        for bad in ["", "fast", "1.5", "1001", "-1"] {
+            editor.network_delay = bad.into();
+            assert!(editor.definition().is_err(), "accepted {bad}");
+        }
     }
 
     #[test]
