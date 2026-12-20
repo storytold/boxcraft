@@ -247,8 +247,9 @@ mod linux {
                 return Err("Setup cancelled. The new empty disk was kept.".into());
             }
             let setup = Setup {
-                kernel: Some(&prepared.kernel),
-                initrd: Some(&prepared.initrd),
+                kernel: prepared.kernel.as_deref(),
+                initrd: prepared.kernel.as_ref().map(|_| prepared.initrd.as_path()),
+                restarts: false,
                 append: prepared.append,
                 seed: prepared.seed.as_deref(),
                 online: recipe.online.is_some(),
@@ -282,7 +283,14 @@ mod linux {
             managed::preflight(cfg, true)?;
             let prepared = guided::windows::prepare(iso, answers)?;
             self.allocate_disk(id)?;
-            let setup = Setup { kernel: None, initrd: None, append: "", seed: Some(&prepared.seed), online: false };
+            let setup = Setup {
+                kernel: None,
+                initrd: None,
+                restarts: true,
+                append: "",
+                seed: Some(&prepared.seed),
+                online: false,
+            };
             self.launch(id, Some(iso), &Passthrough::default(), Some(setup))
         }
     }

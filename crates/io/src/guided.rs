@@ -21,7 +21,7 @@ macro_rules! recipes {
     };
 }
 // Register a recipe by adding its file name here. See docs/GUIDED-SETUP.md.
-recipes!(ubuntu, debian, alpine, leap, leap160, rocky, alma, fedora, arch);
+recipes!(ubuntu, debian, alpine, leap, leap160, rocky, alma, fedora, arch, freebsd, freebsd151);
 // Unverified, so not a recipe and not offered. See docs/GUIDED-SETUP.md.
 pub mod windows;
 
@@ -42,6 +42,7 @@ pub struct Recipe {
     pub memory_mib: u32,
     pub disk_gib: u32,
     /// Installer kernel and initrd inside the ISO, booted directly with `append`.
+    /// An empty `kernel` boots the disc with its own loader instead.
     pub kernel: &'static str,
     pub initrd: &'static str,
     pub append: &'static str,
@@ -62,6 +63,8 @@ pub struct Account<'a> {
 /// What a recipe gets to stage its answers. `hash` is a salted SHA-512 crypt of the password.
 struct Stage<'a> {
     dir: &'a Path,
+    /// The private, writable copy of the installer disc under `/var/tmp`.
+    iso: &'a Path,
     initrd: &'a Path,
     account: &'a Account<'a>,
     hash: &'a str,
@@ -120,7 +123,8 @@ pub fn media_error() -> String {
 /// There is intentionally no Debug or Serialize implementation.
 pub struct Prepared {
     pub iso: PathBuf,
-    pub kernel: PathBuf,
+    /// `None` boots the disc itself; `initrd` and `append` are then unused.
+    pub kernel: Option<PathBuf>,
     pub initrd: PathBuf,
     pub append: &'static str,
     pub seed: Option<PathBuf>,
@@ -252,6 +256,19 @@ fn initrd_with(stage: &Stage, files: &[(&str, &[u8])]) -> Result<PathBuf, String
     Ok(path)
 }
 
+/// Adds these files to the private copy of the installer disc, keeping its boot
+/// records. The copy sits on disk in `/var/tmp`, so keep secrets on a seed disc.
+fn disc_with(stage: &Stage, files: &[(&str, &[u8])]) -> Result<(), String> {
+    let iso = stage.iso.to_str().ok_or("Use UTF-8 paths")?;
+    let mut args = vec!["-dev", iso, "-boot_image", "any", "keep"];
+    for (name, data) in files {
+        fs::write(stage.dir.join("disc"), data).map_err(|_| "Cannot write a private answer file in /dev/shm.")?;
+        args.extend(["-map", "disc", name]);
+    }
+    run_xorriso(stage.dir, &args)?;
+    fs::remove_file(stage.dir.join("disc")).map_err(|_| "Cannot remove temporary answer files.".into())
+}
+
 pub fn prepare(
     recipe: &Recipe,
     iso: &Path,
@@ -288,28 +305,31 @@ pub fn prepare(
             media_error()
         }
     })?;
-    if !progress("Extracting installer kernel and initial RAM disk") {
+    let direct = !recipe.kernel.is_empty();
+    if direct && !progress("Extracting installer kernel and initial RAM disk") {
         return Err("Cancelled".into());
     }
-    run_xorriso(
-        media.path(),
-        &[
-            "-osirrox",
-            "on",
-            "-indev",
-            "source.iso",
-            "-extract",
-            recipe.kernel,
-            "vmlinuz",
-            "-extract",
-            recipe.initrd,
-            "initrd",
-        ],
-    )?;
+    if direct {
+        run_xorriso(
+            media.path(),
+            &[
+                "-osirrox",
+                "on",
+                "-indev",
+                "source.iso",
+                "-extract",
+                recipe.kernel,
+                "vmlinuz",
+                "-extract",
+                recipe.initrd,
+                "initrd",
+            ],
+        )?;
+    }
     let kernel = media.path().join("vmlinuz");
     let initrd = media.path().join("initrd");
     for artifact in [&kernel, &initrd] {
-        if !artifact.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+        if direct && !artifact.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
             return Err(media_error());
         }
     }
@@ -319,13 +339,13 @@ pub fn prepare(
     let answers = private_dir("/dev/shm")?;
     let encoded = password_hash(account.password)?;
     let hash = std::str::from_utf8(&encoded).map_err(|_| "Invalid OpenSSL output.")?;
-    let staged = (recipe.stage)(&Stage { dir: answers.path(), initrd: &initrd, account, hash })?;
+    let staged = (recipe.stage)(&Stage { dir: answers.path(), iso: &iso, initrd: &initrd, account, hash })?;
     if !progress("Installation media ready") {
         return Err("Cancelled".into());
     }
     Ok(Prepared {
         iso,
-        kernel,
+        kernel: direct.then_some(kernel),
         initrd: staged.initrd.unwrap_or(initrd),
         append: recipe.append,
         seed: staged.seed,
@@ -377,7 +397,9 @@ mod tests {
             assert_eq!(image.arch, boxcraft_model::Architecture::X86_64);
             // Size picks the candidate recipe, so no two recipes may share one.
             assert!(sizes.insert(image.iso_size));
-            assert!(recipe.append.ends_with("---") && recipe.cpus > 0 && recipe.disk_gib > 0);
+            assert!(
+                (recipe.kernel.is_empty() || recipe.append.ends_with("---")) && recipe.cpus > 0 && recipe.disk_gib > 0
+            );
             assert!(media_error().contains(&recipe.name()));
             // Only a recipe that names its server may reach the network, and it must say so.
             assert_eq!(recipe.online_notice().is_some(), recipe.online.is_some());
@@ -410,7 +432,7 @@ mod tests {
         let initrd = dir.path().join("source");
         fs::write(&initrd, b"12345").unwrap();
         let account = Account { user: "tester", hostname: "lab", password: "" };
-        let stage = Stage { dir: dir.path(), initrd: &initrd, account: &account, hash: "" };
+        let stage = Stage { dir: dir.path(), iso: &initrd, initrd: &initrd, account: &account, hash: "" };
         let data = fs::read(initrd_with(&stage, &[("preseed.cfg", b"abc")]).unwrap()).unwrap();
         assert!(data.starts_with(b"12345\0\0\x00070701") && data.len().is_multiple_of(4));
         let header = std::str::from_utf8(&data[8..118]).unwrap();

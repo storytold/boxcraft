@@ -108,6 +108,19 @@ It needs x86-64, BIOS, one CPU, 2048 MiB RAM, a new disk of at least 8 GiB and a
 printf '%s\n' "$guest_password" | "$cli" install "$id" /path/to/archlinux-2026.12.01-x86_64.iso --user labuser --hostname lab --password-stdin --online
 ```
 
+### Install FreeBSD unattended
+
+The same steps install **FreeBSD 15.2 disc1** or **FreeBSD 15.1 disc1** for amd64 from **Download ISO**. Each needs x86-64, BIOS, one CPU, 1024 MiB RAM and a new disk of at least 8 GiB. **Install FreeBSD** boots the disc with its own loader, because there is no Linux kernel to start directly. BoxCraft adds an [`/etc/installerconfig`](https://man.freebsd.org/cgi/man.cgi?query=bsdinstall&sektion=8#SCRIPTING) to its private copy of the disc, which makes bsdinstall run without questions. That file holds no account data. The username, hostname and password hash sit on a seed disc in memory, which the new system reads once at the end of setup.
+
+The install uses the base system packages on the disc and no network. The result is a console system on one UFS partition with swap, the account you entered in the wheel group with `/bin/sh`, the US keyboard and UTC. The base system has no sudo, so root gets the same password and `su` works from the new account. No SSH server is enabled. DHCP is set for any adapter, so a later NAT boot gets an address. The installer restarts when it finishes, which stops the guest. If a step fails, the installer shows its log and waits. Power the guest off; the disk is kept. A username FreeBSD already uses for a system account, such as `www`, fails this way.
+
+```bash
+"$cli" create "FreeBSD lab" --iso /path/to/FreeBSD-15.2-RELEASE-amd64-disc1.iso --firmware bios
+printf '%s\n' "$guest_password" | "$cli" install "$id" /path/to/FreeBSD-15.2-RELEASE-amd64-disc1.iso --user labuser --hostname lab --password-stdin
+```
+
+For each of the FreeBSD 15.2 and 15.1 recipes on Linux KVM, at its minimum hardware, we verified the unattended install to the completion marker and guest exit in under two minutes, no staging directory left in `/var/tmp` or `/dev/shm`, a disk-only boot to a login prompt, sign-in as the new account, `su` to root, a file kept across a cold restart, and after switching to NAT a DHCP lease and an HTTPS fetch. Interrupted installs and the desktop review were not exercised.
+
 ### Boot and networking checks
 
 On Linux KVM, we verified a disk-only boot, non-root login, a saved marker after a cold restart and no installer or seed in the disk boot. The CLI reports a successful install only after the guest writes its completion marker and QEMU exits. Sign in to verify the account.
@@ -143,29 +156,31 @@ Blank definitions and unknown media start with **1 vCPU, 2 GiB RAM and 30 GiB di
 A recipe is one file in `crates/io/src/guided/` plus its name in one list. The shared code in `crates/io/src/guided.rs` verifies the image, extracts the kernel and initrd, hashes the password, owns the private directories and removes them. The engine, CLI and desktop pick the recipe from the image and need no change.
 
 1. **Pin the image.** The ISO must be a row in `crates/io/src/images.rs` with its size and SHA-256. Add the row first if it is missing, following [the catalog notes](CATALOG.md).
-2. **Copy `crates/io/src/guided/debian.rs`** (answers inside the initrd) or `ubuntu.rs` or `alpine.rs` (answers on a second disc) to `yourdistro.rs` and fill in `RECIPE`. For another Anaconda disc that carries its packages, copy `rocky.rs`; it shares the kickstart text in `kickstart.rs` and only names the image and the package environment:
+2. **Copy `crates/io/src/guided/debian.rs`** (answers inside the initrd), `ubuntu.rs` or `alpine.rs` (answers on a second disc) or `freebsd.rs` (answers added to the disc, which boots itself) to `yourdistro.rs` and fill in `RECIPE`. For another Anaconda disc that carries its packages, copy `rocky.rs`; it shares the kickstart text in `kickstart.rs` and only names the image and the package environment:
 
    | Field | Meaning |
    | --- | --- |
    | `os`, `release` | Shown in the review, the install button, progress and errors. |
    | `image`, `sha256` | Catalog ID and the digest again. The second pin means a catalog refresh cannot move a recipe onto media nobody tested. |
    | `cpus`, `memory_mib`, `disk_gib` | Smallest hardware you actually installed on. The engine and the review refuse less. |
-   | `kernel`, `initrd`, `append` | Paths inside the ISO and the kernel command line. End `append` with `---`. |
+   | `kernel`, `initrd`, `append` | Paths inside the ISO and the kernel command line. End `append` with `---`. Leave all three empty for an installer that is not a Linux kernel: the guest then boots the disc with its own loader. |
 | `online` | `None` for every installer that can finish from its disc. `Some("server.name")` only when the distribution cannot install offline; see the rule below. |
    | `stage` | Your function. It renders the answer file and returns what to attach. |
 
-3. **Write `stage`.** It receives `Stage { dir, initrd, account, hash }`. `dir` is a private directory on `/dev/shm`; write nowhere else. `hash` is a salted SHA-512 crypt of the password. Return `Staged { seed, initrd }`:
+3. **Write `stage`.** It receives `Stage { dir, iso, initrd, account, hash }`. `dir` is a private directory on `/dev/shm`; write nowhere else. `hash` is a salted SHA-512 crypt of the password. Return `Staged { seed, initrd }`:
    - `seed_iso(dir, label, files)` builds a second disc, attached read-only as the second optical drive. Use it for NoCloud, Kickstart `OEMDRV` or AutoYaST media.
    - `initrd_with(stage, files)` returns a copy of the initrd with your files added at its root. Use it for preseed and similar.
-4. **Keep the answer file inside the contract.** Install offline from the disc alone, with no mirror or update step. If the distribution has no installer that can do that, set `online` to the one server the answer file downloads from and name no other. The shared code then shows the notice, requires the user's agreement, and attaches NAT without port forwards for the install; the recipe gets nothing else. Say in this file that the result is not pinned. Partition only `/dev/sda`. Create the account from `account.user` and `hash`; never write the plain password when the installer accepts a hash. Finish by writing the line `BOXCRAFT_INSTALLED` to `/dev/ttyS0` (`guided::MARKER`) and powering off. That line plus the QEMU exit is how completion is detected; a reboot would also stop the guest, without the line.
+   - `disc_with(stage, files)` adds files to `iso`, the private copy of the installer disc under `/var/tmp`, and keeps its boot records. Use it when the installer only looks for answers on its own disc. That copy is on disk, so put nothing secret in it: have the file read the account from a `seed_iso` disc, as `freebsd.rs` does.
+4. **Keep the answer file inside the contract.** Install offline from the disc alone, with no mirror or update step. If the distribution has no installer that can do that, set `online` to the one server the answer file downloads from and name no other. The shared code then shows the notice, requires the user's agreement, and attaches NAT without port forwards for the install; the recipe gets nothing else. Say in this file that the result is not pinned. Partition only `/dev/sda`. Create the account from `account.user` and `hash`; never write the plain password when the installer accepts a hash. Finish by writing the line `BOXCRAFT_INSTALLED` to `/dev/ttyS0` (`guided::MARKER`) and powering off. That line plus the QEMU exit is how completion is detected; a reboot would also stop the guest, without the line. An installer that can only restart, like bsdinstall, may end that way after writing the line.
 5. **Register it.** Add the file name to `recipes!(ubuntu, debian, yourdistro);` in `crates/io/src/guided.rs`.
 6. **Test.** Add a unit test for the rendered answer text beside the recipe. The registry tests already check the pin, the architecture and that no two recipes share an image size. Then install on a real KVM guest with a scratch `--library` and synthetic credentials, boot from disk, sign in, and check that no `boxcraft-setup-*` directory remains in `/var/tmp` or `/dev/shm`. Record what you saw in this file and in [the feature matrix](FEATURES.md).
 
 Limits of the current shape, to extend when a recipe needs them:
 
-- Every recipe boots the installer kernel directly on x86-64 BIOS with the ISO as the first optical drive. `Setup` in `crates/host/src/managed.rs` can also boot the disc's own loader (`kernel: None`); `Recipe` cannot ask for that yet, and UEFI-only media is still out.
+- Every recipe runs on x86-64 BIOS with the ISO as the first optical drive, booting either the installer kernel directly or the disc itself. UEFI-only media needs firmware added to `Recipe`.
+- `disc_with` can add files to the disc but not to an image inside it. OpenBSD reads `auto_install.conf` only from the RAM disk built into its `bsd.rd` kernel or over the network, so it has no recipe.
 - Seed media is an ISO. A floppy needs a drive added in `managed::start`.
-- A directly booted guest runs with `-no-reboot`, so an installer that restarts midway stops there. A disc-booted guest may restart: the disc is tried once and later boots use the disk.
+- A recipe guest runs with `-no-reboot`, so an installer that restarts midway stops there. `Setup { restarts: true }` in `crates/host/src/managed.rs` lets a disc-booted guest restart: the disc is tried once and later boots use the disk. `Recipe` cannot ask for that yet.
 - All recipes ask for the same username, hostname and password, checked by `guided::validate`. Windows keeps its extra answers in `guided::windows::Answers`; the review has no fields for them.
 
 ## Windows: built, not verified, not offered

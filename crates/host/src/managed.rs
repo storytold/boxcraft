@@ -25,9 +25,11 @@ use std::{
 };
 
 pub struct Setup<'a> {
-    /// None boots the installer disc's own loader and lets Setup restart the guest.
+    /// None boots the installer disc's own loader.
     pub kernel: Option<&'a Path>,
     pub initrd: Option<&'a Path>,
+    /// Lets the installer restart the guest. Otherwise the first restart stops it.
+    pub restarts: bool,
     pub append: &'a str,
     pub seed: Option<&'a Path>,
     /// The recipe downloads packages. Attach NAT with no port forwards for this install only.
@@ -655,7 +657,10 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         }
         cmd.args(["-serial", "file:install.log"]);
         if let (Some(kernel), Some(initrd)) = (setup.kernel, setup.initrd) {
-            cmd.arg("-kernel").arg(kernel).arg("-initrd").arg(initrd).args(["-append", setup.append, "-no-reboot"]);
+            cmd.arg("-kernel").arg(kernel).arg("-initrd").arg(initrd).args(["-append", setup.append]);
+        }
+        if !setup.restarts {
+            cmd.arg("-no-reboot");
         }
     } else if !plan.devices.is_empty() {
         plan.devices.validate(&crate::devices())?;
@@ -1004,8 +1009,8 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
     let run: Instance =
         serde_json::from_value(json!({"id":MachineId::nil(),"token":MachineId::nil(),"guided":true,"optical":true}))
             .unwrap();
-    let args = |kernel: Option<&Path>| {
-        let setup = Setup { kernel, initrd: kernel, append: "quiet ---", seed: Some(&seed), online: false };
+    let args = |kernel: Option<&Path>, restarts: bool| {
+        let setup = Setup { kernel, initrd: kernel, restarts, append: "quiet ---", seed: Some(&seed), online: false };
         let plan = Boot {
             id: run.id,
             config: &config,
@@ -1022,13 +1027,16 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
         cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
     };
     let has = |args: &[String], part: &str| args.iter().any(|arg| arg.contains(part));
-    let disc = args(None);
+    let disc = args(None, true);
     assert!(!has(&disc, "-kernel") && !has(&disc, "-initrd") && !has(&disc, "-no-reboot") && !has(&disc, "quiet"));
     // The installer is tried once, then every restart boots the new disk. Nothing else is attached.
     for part in ["order=c,once=d", "index=2,id=optical2", "index=3,id=optical3", "file:install.log", "none"] {
         assert!(has(&disc, part), "{part}");
     }
-    let direct = args(Some(&kernel));
+    // An installer that only restarts when it is done, like bsdinstall, stops there instead.
+    let once = args(None, false);
+    assert!(!has(&once, "-kernel") && has(&once, "-no-reboot") && has(&once, "order=c,once=d"));
+    let direct = args(Some(&kernel), false);
     assert!(has(&direct, "-kernel") && has(&direct, "-no-reboot") && has(&direct, "file:install.log"));
 }
 
@@ -1038,8 +1046,14 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     let forwards = [Forward { protocol: boxcraft_model::Transport::Tcp, host_port: 2222, guest_port: 22 }];
     let argv = |setup: Option<bool>| {
         let path = Path::new("/nonexistent");
-        let setup =
-            setup.map(|online| Setup { kernel: Some(path), initrd: Some(path), append: "---", seed: None, online });
+        let setup = setup.map(|online| Setup {
+            kernel: Some(path),
+            initrd: Some(path),
+            restarts: false,
+            append: "---",
+            seed: None,
+            online,
+        });
         let network = wants_network(&cfg, setup.as_ref());
         let run = Instance {
             dir: path.into(),
