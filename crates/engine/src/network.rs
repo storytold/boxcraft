@@ -84,6 +84,7 @@ mod tests {
         manager.update(id, Definition { tpm: true, ..manager.get(id).unwrap().config.clone() }).unwrap();
         manager.reload().unwrap();
         assert!(fs::read_to_string(&path).unwrap().contains("\"tpm\": true"));
+        #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(unused_mut))]
         let mut refused = vec![
             manager.snapshots(id).map(drop),
             manager.snapshot(id, "Before", Create),

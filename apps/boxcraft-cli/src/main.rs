@@ -726,6 +726,18 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
 }
 
 fn main() -> std::process::ExitCode {
+    // The command match in `run` is one large stack frame in a debug build. It overflows the
+    // 1 MiB main-thread stack on Windows, so every command crashed there. Run on a roomier thread.
+    match std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(execute) {
+        Ok(thread) => thread.join().unwrap_or(std::process::ExitCode::FAILURE),
+        Err(error) => {
+            eprintln!("boxcraft-cli: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn execute() -> std::process::ExitCode {
     match run(Cli::parse()) {
         Ok(value) => {
             if let Some(value) = value {
