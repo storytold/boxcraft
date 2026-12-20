@@ -134,15 +134,15 @@ pub struct Prepared {
 /// catalog are read as evidence that the answer file fits, and the user must confirm the file.
 pub fn prepare(iso: &Path, answers: &Answers) -> Result<Prepared, String> {
     let text = Zeroizing::new(autounattend(answers)?);
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        return Err("Guided install currently requires Linux x86-64.".into());
-    }
     let label = crate::volume_id(iso).map_err(|e| e.to_string())?.unwrap_or_default().to_ascii_uppercase();
     if !label.contains("X64FRE") || !label.contains("EN-US") || !boot_modes(iso).is_some_and(|modes| modes.bios) {
         return Err("Guided Windows setup needs stock 64-bit English (United States) Microsoft media that boots with BIOS. Choose manual install for other media.".into());
     }
     if !answers.unverified_media {
         return Err(UNVERIFIED.into());
+    }
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Err("Guided install currently requires Linux x86-64.".into());
     }
     let answers = private_dir("/dev/shm")?;
     let seed = seed_iso(answers.path(), "BOXCRAFT", &[("autounattend.xml", text.as_bytes())])?;
