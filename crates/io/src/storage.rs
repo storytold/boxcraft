@@ -641,7 +641,7 @@ mod platform {
             Ok(serde_json::from_reader(file)?)
         };
         let machine = read()?;
-        if machine.id != id || machine.disk.is_none() || !machine.forwards.is_empty() {
+        if machine.id != id || machine.disk.is_none() || !machine.forwards.is_empty() || !machine.shares.is_empty() {
             return Err(Error::Disk("Invalid pending clone identity or settings".into()));
         }
         machine.config.validate()?;
@@ -946,6 +946,7 @@ mod platform {
                     config: Definition { name: "Other".into(), ..Default::default() },
                     disk: None,
                     forwards: vec![],
+                    shares: vec![],
                 }],
             };
             crate::save(&path, &before, &before).unwrap();

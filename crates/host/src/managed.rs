@@ -5,7 +5,7 @@ use crate::{
     console::qemu,
     live::{Process, add_devices},
 };
-use boxcraft_model::{Architecture, Definition, Forward, MachineId, Network};
+use boxcraft_model::{Architecture, Definition, Forward, MachineId, Network, Share};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -35,6 +35,7 @@ pub struct Boot<'a> {
     pub dir: &'a Path,
     pub image: &'a Path,
     pub forwards: &'a [Forward],
+    pub shares: &'a [Share],
     pub efi: Option<&'a (PathBuf, PathBuf)>,
     pub devices: &'a Passthrough,
     pub optical: Option<&'a Path>,
@@ -439,6 +440,11 @@ pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
     } else {
         cmd.args(["-nic", "none"]);
     }
+    if plan.setup.is_none() {
+        for (index, share) in plan.shares.iter().enumerate() {
+            cmd.arg("-virtfs").arg(virtfs(share, index)?);
+        }
+    }
     if let Some(setup) = plan.setup {
         optical(&mut cmd, setup.seed, 3)?;
         cmd.arg("-kernel").arg(setup.kernel).arg("-initrd").arg(setup.initrd).args([
@@ -480,6 +486,45 @@ fn nat(forwards: &[Forward]) -> Result<String, String> {
         options.push_str(&format!(",hostfwd={}:127.0.0.1:{}-:{}", rule.protocol, rule.host_port, rule.guest_port));
     }
     Ok(options)
+}
+
+// QEMU serves 9p requests inside the exported folder. The guest decides whether to mount it.
+// Without a privileged helper, security_model=none is the only one that keeps host files
+// readable as ordinary files, so a writable share lets the guest act there as the host user.
+fn virtfs(share: &Share, index: usize) -> Result<String, String> {
+    share.validate().map_err(text)?;
+    let path = Path::new(&share.path);
+    // The engine saved a resolved path. A link or missing folder means it changed since review.
+    if !path.is_dir() || path.canonicalize().ok().as_deref() != Some(path) {
+        return Err(format!("Shared folder {} is missing or has moved. Review the shared folders.", share.tag));
+    }
+    Ok(format!(
+        "local,id=share{index},mount_tag={},security_model=none,readonly={},path={}",
+        share.tag,
+        if share.read_only { "on" } else { "off" },
+        share.path.replace(',', ",,")
+    ))
+}
+
+#[test]
+fn shared_folders_are_read_only_unless_asked_and_must_still_be_the_saved_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap().join("a,readonly=off");
+    fs::create_dir(&dir).unwrap();
+    let mut share = Share { tag: "docs".into(), path: dir.to_str().unwrap().into(), read_only: true };
+    let escaped = share.path.replace(',', ",,");
+    assert_eq!(
+        virtfs(&share, 0).unwrap(),
+        format!("local,id=share0,mount_tag=docs,security_model=none,readonly=on,path={escaped}")
+    );
+    share.read_only = false;
+    assert!(virtfs(&share, 1).unwrap().starts_with("local,id=share1,mount_tag=docs,security_model=none,readonly=off,"));
+    let link = dir.with_file_name("link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    for (tag, path) in [("docs", link.as_path()), ("docs", &dir.join("missing")), ("docs,x=y", &dir)] {
+        let bad = Share { tag: tag.into(), path: path.to_str().unwrap().into(), read_only: true };
+        assert!(virtfs(&bad, 0).is_err());
+    }
 }
 
 #[test]

@@ -83,6 +83,7 @@ mod linux {
                 dir: &lease.dir,
                 image: &lease.image,
                 forwards: &machine.forwards,
+                shares: &machine.shares,
                 efi: lease.efi.as_ref(),
                 devices,
                 optical,

@@ -255,6 +255,7 @@ mod tests {
             },
             disk: None,
             forwards: vec![],
+            shares: vec![],
         }
     }
 

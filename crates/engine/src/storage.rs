@@ -49,6 +49,8 @@ impl Manager {
         machine.config.name = name;
         // A clone has its own network identity and must not inherit host listeners.
         machine.forwards.clear();
+        // Host folder access is granted per machine, never copied.
+        machine.shares.clear();
         machine.disk = Some(Disk { id: MachineId::new_v4(), ..source.disk.clone() });
         let mut next = self.library.clone();
         next.machines.push(machine);
@@ -128,7 +130,7 @@ impl Manager {
         compatibility(&config)?;
         let disk = Disk { id: MachineId::new_v4(), gib: config.disk_gib, architecture, firmware };
         let mut next = self.library.clone();
-        next.machines.push(Machine { id, config, disk: Some(disk), forwards: Vec::new() });
+        next.machines.push(Machine { id, config, disk: Some(disk), forwards: Vec::new(), shares: Vec::new() });
         storage::import_disk(&self.path, &self.library, &next, id, raw).map_err(|err| err.to_string())?;
         self.library = next;
         Ok(id)

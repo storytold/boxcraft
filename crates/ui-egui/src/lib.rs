@@ -11,6 +11,7 @@ mod install;
 mod manager;
 mod network;
 mod remote;
+mod shares;
 mod viewer;
 use boxcraft_engine::{Control, Device, Passthrough};
 use console::Running;
@@ -42,6 +43,7 @@ const MANAGED_DISK_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST;
 enum Pick {
     Installer(Option<MachineId>),
     Appliance,
+    SharedFolder,
 }
 
 pub struct Desktop {
@@ -481,6 +483,11 @@ impl ShellApp for Desktop {
                         match pick {
                             Pick::Installer(id) => self.attach(id, path),
                             Pick::Appliance => self.preview_appliance(path),
+                            Pick::SharedFolder => {
+                                if let Some(drives::Page::Shares(folders)) = &mut self.page {
+                                    folders.add(&path);
+                                }
+                            }
                         }
                     }
                 }

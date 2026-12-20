@@ -155,6 +155,15 @@ enum Command {
         #[arg(long, conflicts_with = "rule")]
         clear: bool,
     },
+    /// Show or replace host folders a Linux x86-64 disk guest may mount. Repeat --folder docs=/host/folder
+    /// (read-only) or docs:rw=/host/folder. Prints the mount command to run in the guest.
+    Share {
+        id: MachineId,
+        #[arg(long)]
+        folder: Vec<boxcraft_engine::Share>,
+        #[arg(long, conflicts_with = "folder")]
+        clear: bool,
+    },
     /// Connect or disconnect the virtual cable, or request optical ejection.
     Device { id: MachineId, action: DeviceAction },
     /// Send a power command to a disk guest. Off and reset require --confirm.
@@ -373,6 +382,14 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 manager.set_forwards(id, rule)?;
             }
             json!({"id":id,"forwards":manager.get(id)?.forwards})
+        }
+        Command::Share { id, folder, clear } => {
+            let mut manager = open()?;
+            if clear || !folder.is_empty() {
+                manager.set_shares(id, folder)?;
+            }
+            let shares: Vec<_> = manager.get(id)?.shares.iter().map(|share| json!({"tag":share.tag,"path":share.path,"read_only":share.read_only,"guest_mount":share.mount_command()})).collect();
+            json!({"id":id,"shares":shares})
         }
         Command::SendKey { id, key, confirm } => {
             open()?.send_key(id, key, confirm)?;

@@ -21,6 +21,7 @@ enum Command {
     Snapshots,
     Clone,
     Forwarding,
+    Shares,
     Connect,
     Detach,
     Eject,
@@ -40,7 +41,7 @@ impl Command {
         use Command::*;
         match self {
             Start | StartDisk | Install | Connect | Console | Pause | Shutdown | Reset | PowerOff => 1,
-            Settings | Media | Eject | Forwarding => 2,
+            Settings | Media | Eject | Forwarding | Shares => 2,
             Snapshots | Clone | Reveal => 3,
             Remove => 4,
             _ => 0,
@@ -93,7 +94,7 @@ impl ToolbarState {
         }
     }
 
-    fn machine_items(self) -> [(&'static str, &'static str, Command, bool); 18] {
+    fn machine_items(self) -> [(&'static str, &'static str, Command, bool); 19] {
         use Command::*;
         let Self { available, idle, disk, media, console, start, manage, snapshots, connect, paused, .. } = self;
         [
@@ -123,6 +124,7 @@ impl ToolbarState {
             ("boxcraft.media", "Choose ISO…", Media, idle),
             ("boxcraft.eject", "Clear ISO", Eject, idle && media),
             ("boxcraft.forwarding", "Port forwarding…", Forwarding, idle && PERSISTENT_HOST),
+            ("boxcraft.shares", "Shared folders…", Shares, idle && PERSISTENT_HOST),
             ("boxcraft.snapshots", "Snapshots…", Snapshots, manage && snapshots),
             ("boxcraft.clone", "Clone…", Clone, manage && disk && PERSISTENT_HOST),
             ("boxcraft.reveal", "Show disk folder", Reveal, available && disk),
@@ -199,6 +201,13 @@ impl Desktop {
                     && let Ok(m) = self.manager.get(id)
                 {
                     self.page = Some(drives::Page::Forwarding(network::Rules::new(&m.forwards)));
+                }
+            }
+            Command::Shares => {
+                if let Some(id) = selected
+                    && let Ok(m) = self.manager.get(id)
+                {
+                    self.page = Some(drives::Page::Shares(shares::Folders::new(&m.shares)));
                 }
             }
             Command::Clone => {
@@ -905,6 +914,9 @@ impl Desktop {
         ui.horizontal_wrapped(|ui| {
             if PERSISTENT_HOST && action(ui, "Port forwarding…", "network", Variant::SECONDARY) {
                 self.execute(Command::Forwarding);
+            }
+            if PERSISTENT_HOST && action(ui, "Shared folders…", "folder", Variant::SECONDARY) {
+                self.execute(Command::Shares);
             }
             if cfg!(all(target_os = "linux", target_arch = "x86_64"))
                 && action(ui, "USB & GPU", "settings", Variant::SECONDARY)

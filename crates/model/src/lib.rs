@@ -1,6 +1,8 @@
 //! Host-independent VM intent and explicit managed disk identities.
 mod network;
+mod share;
 pub use network::{Forward, Transport};
+pub use share::Share;
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
@@ -128,6 +130,8 @@ pub enum Invalid {
     ForwardLimit,
     #[error("Multiple rules use {0} host port {1}")]
     ForwardConflict(Transport, u16),
+    #[error("{0}")]
+    Share(&'static str),
     #[error("Missing or duplicate machine ID")]
     Identity,
     #[error("The library already contains 1024 machines")]
@@ -176,6 +180,8 @@ pub struct Machine {
     pub disk: Option<Disk>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forwards: Vec<Forward>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<Share>,
 }
 
 impl Machine {
@@ -219,6 +225,7 @@ impl Library {
             machine.config.validate()?;
             machine.validate_disk()?;
             machine.validate_forwards()?;
+            machine.validate_shares()?;
             if machine.disk.as_ref().is_some_and(|d| !disks.insert(d.id)) {
                 return Err(Invalid::DiskIdentity);
             }

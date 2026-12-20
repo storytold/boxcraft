@@ -11,6 +11,7 @@ use std::time::Instant;
 
 pub(super) enum Page {
     Forwarding(network::Rules),
+    Shares(shares::Folders),
     Install(Review),
     Snapshots(Snapshots),
     Clone(String),
@@ -200,6 +201,7 @@ impl Desktop {
         let Ok(m) = self.manager.get(id) else { return };
         let response = match &mut self.page {
             Some(Page::Forwarding(rules)) => rules.show(ui, m),
+            Some(Page::Shares(folders)) => folders.show(ui, m),
             Some(Page::Install(review)) => review.show(ui, m, self.manager.path()),
             Some(Page::Snapshots(view)) => view.show(ui, &m.config.name),
             Some(Page::Clone(name)) => clone_view(ui, name, m, &self.manager),
@@ -213,6 +215,16 @@ impl Desktop {
                 }
                 Err(error) => self.message = error.to_string(),
             },
+            Response::SaveShares(shares) => match self.manager.set_shares(id, shares) {
+                Ok(()) => {
+                    self.page = None;
+                    self.message = "Shared folders saved. Mount them from inside the guest after it starts.".into();
+                }
+                Err(error) => self.message = error.to_string(),
+            },
+            Response::ChooseFolder => {
+                self.dialogs.ask(FileDialog::folder().title("Choose a host folder to share"), Pick::SharedFolder)
+            }
             Response::Run(request) => self.begin(id, request),
             Response::Back => self.select(Some(id)),
             Response::None => {}
@@ -298,6 +310,8 @@ impl Desktop {
 pub(super) enum Response {
     Back,
     SaveRules(Vec<boxcraft_engine::Forward>),
+    SaveShares(Vec<boxcraft_engine::Share>),
+    ChooseFolder,
     Run(Request),
     None,
 }
