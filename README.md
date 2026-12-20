@@ -277,6 +277,7 @@ and what remains.
 | [Console](docs/CONSOLE.md) | Input capture, keys, view modes, devices, clipboard, sound and detaching |
 | [Storage and networking](docs/STORAGE.md) | Disks, snapshots, clones, NAT and port forwarding, shared folders, TPM, import, export and recovery |
 | [Host setup](docs/HOSTS.md) | Linux, Windows and macOS requirements, limits and test notes, USB and GPU passthrough, software emulation |
+| [Guest compatibility](docs/GUESTS.md) | Which operating systems were booted on which host, and how far each got |
 | [MCP server](docs/MCP.md) | Client configuration, tools and grants |
 | [REST API](docs/REST.md) | Opt-in loopback HTTP API: token, routes, grants and errors |
 | [SSH provider](docs/REMOTE.md) | Using another computer's library and guests |
