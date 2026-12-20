@@ -52,6 +52,26 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_sharing_is_off_until_chosen_and_unknown_choices_fail_closed() {
+        use crate::Clipboard;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lab.json");
+        let mut manager = Manager::open(Some(path.clone())).unwrap();
+        let id = manager.create(Definition { name: "Lab".into(), ..Default::default() }).unwrap();
+        assert!(manager.get(id).unwrap().config.clipboard.is_off());
+        assert!(!fs::read_to_string(&path).unwrap().contains("clipboard"));
+        let one_way = Clipboard { to_guest: true, to_host: false };
+        let config = Definition { clipboard: one_way, ..manager.get(id).unwrap().config.clone() };
+        manager.update(id, config).unwrap();
+        manager.reload().unwrap();
+        assert_eq!(manager.get(id).unwrap().config.clipboard, one_way);
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("\"to_guest\": true") && !saved.contains("to_host"));
+        fs::write(&path, saved.replace("\"to_guest\": true", "\"to_guest\": true, \"files\": true")).unwrap();
+        assert!(manager.reload().is_err());
+    }
+
+    #[test]
     fn edited_json_cannot_bind_outside_loopback_or_skip_port_validation() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lab.json");

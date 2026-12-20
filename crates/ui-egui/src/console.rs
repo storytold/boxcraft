@@ -30,6 +30,8 @@ pub(super) struct Running {
     pub stopping: Option<Instant>,
     exit_after_stop: bool,
     info: String,
+    /// The last text the guest copied, kept until the user copies it to the host.
+    guest_text: Option<String>,
     // Requested guest size, when it last changed, and once sent whether a mismatch was reported.
     resize: Option<((u16, u16), Instant, Option<bool>)>,
     transfer: Option<(PathBuf, String)>,
@@ -91,6 +93,7 @@ impl Running {
             resize: None,
             transfer: None,
             sending: None,
+            guest_text: None,
         }
     }
     pub fn status(&self) -> &'static str {
@@ -142,6 +145,13 @@ impl Running {
                     self.info.clear();
                 }
                 Notice::Message(m) | Notice::Error(m) => self.info = m,
+                Notice::Clipboard(text) => {
+                    self.info = format!(
+                        "The guest copied {} characters. Devices → Copy guest clipboard text to host.",
+                        text.chars().count()
+                    );
+                    self.guest_text = Some(text);
+                }
             }
         }
         if let Some(done) = &self.sending {
@@ -277,6 +287,27 @@ impl Running {
                 }
             }
             Choice::Keys(_) => {}
+            Choice::Paste => {
+                let Some(console) = self.session.console() else { return };
+                self.info = match host_clipboard().read_text() {
+                    Ok(text) => match console.send_clipboard(text.unwrap_or_default()) {
+                        Ok(count) => format!(
+                            "Offered {count} characters to the guest clipboard. The guest receives them only while spice-vdagent runs."
+                        ),
+                        Err(e) => e,
+                    },
+                    Err(e) => format!("Cannot read the host clipboard ({e})"),
+                };
+            }
+            Choice::Copy => {
+                let Some(text) = &self.guest_text else { return };
+                self.info = match host_clipboard().write_text(text) {
+                    Ok(_) => {
+                        format!("Copied {} characters from the guest to the host clipboard.", text.chars().count())
+                    }
+                    Err(e) => format!("Cannot write the host clipboard ({e})"),
+                };
+            }
         }
     }
     pub fn show(&mut self, ui: &mut Ui, library: &Path, view: &mut View) {
@@ -316,6 +347,9 @@ impl Running {
             blocked: self.confirm.is_some() || self.closing || self.stopping.is_some() || self.transfer.is_some(),
             optical: self.session.can_eject(),
             network: self.session.has_network(),
+            paste: self.session.clipboard().to_guest,
+            copy: self.session.clipboard().to_host,
+            copied: self.guest_text.is_some(),
         };
         let mut block_input = self.menu_open;
         let mut command = None;
@@ -673,6 +707,11 @@ impl Running {
         }
     }
 }
+// The OS clipboard, opened only for an explicit Devices command. The framework's own clipboard cannot read.
+fn host_clipboard() -> craft_platform::clipboard::Clipboard {
+    craft_platform::clipboard::Clipboard::new(craft_platform::clipboard::SystemClipboard::new())
+}
+
 // Use the image rectangle, excluding letterboxing. Clamp drags that end outside the guest.
 fn guest_position(p: egui::Pos2, rect: egui::Rect, size: egui::Vec2) -> (u16, u16) {
     let relative = (p - rect.min) / rect.size() * size;

@@ -21,6 +21,8 @@ pub(super) enum Choice {
     Center,
     Eject,
     Network(bool),
+    Paste,
+    Copy,
 }
 
 impl View {
@@ -57,7 +59,7 @@ impl View {
                 }
             }),
         ];
-        if options.optical || options.network {
+        if options.optical || options.network || options.paste || options.copy {
             titles.push(MenuTitle::new("Devices", |ui| {
                 if options.optical
                     && MenuItem::new("Eject installer ISO").enabled(options.active && !options.blocked).show(ui).ran
@@ -70,6 +72,22 @@ impl View {
                             pick.set(Some(Choice::Network(on)));
                         }
                     }
+                }
+                if options.paste
+                    && MenuItem::new("Send host clipboard text to guest")
+                        .enabled(options.active && !options.blocked)
+                        .show(ui)
+                        .ran
+                {
+                    pick.set(Some(Choice::Paste));
+                }
+                if options.copy
+                    && MenuItem::new("Copy guest clipboard text to host")
+                        .enabled(options.copied && !options.blocked)
+                        .show(ui)
+                        .ran
+                {
+                    pick.set(Some(Choice::Copy));
                 }
             }));
         }

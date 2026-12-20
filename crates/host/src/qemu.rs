@@ -1,6 +1,7 @@
 //! QMP on child stdio and the raw framebuffer subset of RFB 3.8 on a private Unix socket.
 use super::{Console, Control, Frame, Notice};
 use crate::live::LiveSession;
+use boxcraft_model::Clipboard;
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
@@ -26,7 +27,7 @@ pub(crate) fn launch(mut cmd: Command) -> io::Result<LiveSession> {
         .spawn()?;
     let input = child.stdin.take().expect("piped");
     let output = child.stdout.take().expect("piped");
-    let console = attach(input, output, move || connect(&socket), dir, None);
+    let console = attach(input, output, move || connect(&socket), dir, None, Clipboard::default());
     Ok(LiveSession::local(child, Some(console)))
 }
 
@@ -38,11 +39,13 @@ pub(crate) fn attach(
     open: impl FnOnce() -> io::Result<UnixStream> + Send + 'static,
     guard: impl Send + 'static,
     initial: Option<Notice>,
+    clipboard: Clipboard,
 ) -> Console {
     let (tx, rx) = mpsc::sync_channel(1024);
     let (events, feed) = mpsc::channel();
     let frame = Arc::new(Mutex::new(None));
-    let console = Console { tx, events: feed, frame: frame.clone() };
+    let paste = Arc::new(Mutex::new(None));
+    let console = Console { tx, events: feed, frame: frame.clone(), paste: paste.clone() };
     let notify = events.clone();
     thread::spawn(move || {
         for line in BufReader::new(output).lines().map_while(Result::ok) {
@@ -78,11 +81,14 @@ pub(crate) fn attach(
                 writeln!(input, "{}", json!({"execute":"qmp_capabilities"}))?;
             }
             let mut display = open()?;
-            let (width, height) = handshake(&mut display)?;
+            let (width, height) = handshake(&mut display, clipboard.to_host)?;
             let reader = display.try_clone()?;
             let feedback = events.clone();
+            // Both threads write to the display. A long clipboard message must not interleave.
+            let gate = Arc::new(Mutex::new(()));
+            let turn = gate.clone();
             thread::spawn(move || {
-                if let Err(e) = receive(reader, width, height, Some(frame), Some(&feedback)) {
+                if let Err(e) = receive(reader, width, height, Some(frame), Some(&feedback), &turn, clipboard.to_host) {
                     let _ = feedback.send(Notice::Error(format!("Display closed ({e})")));
                 }
             });
@@ -124,6 +130,18 @@ pub(crate) fn attach(
                     Shutdown => json!({"execute":"system_powerdown"}),
                     Reset => json!({"execute":"system_reset"}),
                     PowerOff => json!({"execute":"quit"}),
+                    Paste => {
+                        let text = paste.lock().ok().and_then(|mut slot| slot.take());
+                        // The machine's choice is enforced here, not only by the client.
+                        if let Some(text) = text.filter(|_| clipboard.to_guest) {
+                            let mut msg = vec![6, 0, 0, 0];
+                            msg.extend((text.len() as u32).to_be_bytes());
+                            msg.extend(text.as_bytes());
+                            let _turn = gate.lock();
+                            display.write_all(&msg)?;
+                        }
+                        continue;
+                    }
                     Eject => eject(),
                     Link(up) => link(up),
                 };
@@ -174,7 +192,7 @@ fn skip_string(s: &mut impl Read) -> io::Result<()> {
     check(len <= 1024 * 1024)?;
     s.read_exact(&mut vec![0; len])
 }
-fn handshake(s: &mut UnixStream) -> io::Result<(usize, usize)> {
+fn handshake(s: &mut UnixStream, clipboard: bool) -> io::Result<(usize, usize)> {
     let version = b"RFB 003.008\n";
     check(bytes::<12>(s)? == *version)?;
     s.write_all(version)?;
@@ -189,8 +207,14 @@ fn handshake(s: &mut UnixStream) -> io::Result<(usize, usize)> {
     bytes::<16>(s)?;
     skip_string(s)?;
     s.write_all(&[0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0])?;
-    // Raw, DesktopSize (-223) and ExtendedDesktopSize (-308). No compressed, clipboard or cursor extensions.
-    s.write_all(&[2, 0, 0, 3, 0, 0, 0, 0, 255, 255, 255, 33, 255, 255, 254, 204])?;
+    // Raw, DesktopSize (-223) and ExtendedDesktopSize (-308). No compressed or cursor extensions. QEMU only
+    // reports guest clipboard text to a viewer that asks for its extended clipboard (0xC0A1E5CE).
+    let mut encodings = vec![2, 0, 0, 3, 0, 0, 0, 0, 255, 255, 255, 33, 255, 255, 254, 204];
+    if clipboard {
+        encodings[3] = 4;
+        encodings.extend([0xc0, 0xa1, 0xe5, 0xce]);
+    }
+    s.write_all(&encodings)?;
     s.set_read_timeout(None)?;
     Ok((w, h))
 }
@@ -215,9 +239,48 @@ fn resize_request(w: u16, h: u16) -> Option<[u8; 24]> {
 
 /// Read a full non-incremental frame without opening an input or control channel.
 pub(crate) fn capture(mut display: UnixStream) -> io::Result<Frame> {
-    let (w, h) = handshake(&mut display)?;
+    let (w, h) = handshake(&mut display, false)?;
     display.set_read_timeout(Some(Duration::from_secs(8)))?;
-    receive(display, w, h, None, None)
+    receive(display, w, h, None, None, &Mutex::new(()), false)
+}
+
+enum Cut {
+    Ignore,
+    Request,
+    Tell(Notice),
+}
+
+/// One extended clipboard message from QEMU: flags, then for a provide the deflated
+/// length-prefixed text. Text is the only format read and oversized text is refused whole.
+fn guest_cut(data: &[u8]) -> Cut {
+    const TEXT: u32 = 1;
+    const CAPS: u32 = 1 << 24;
+    const NOTIFY: u32 = 1 << 27;
+    const PROVIDE: u32 = 1 << 28;
+    let Some((flags, packed)) = data.split_first_chunk::<4>() else { return Cut::Ignore };
+    let flags = u32::from_be_bytes(*flags);
+    if flags & CAPS != 0 || flags & TEXT == 0 {
+        return Cut::Ignore;
+    }
+    if flags & NOTIFY != 0 {
+        return Cut::Request;
+    }
+    if flags & PROVIDE == 0 {
+        return Cut::Ignore;
+    }
+    let mut plain = Vec::new();
+    let limit = Clipboard::MAX_BYTES + 4;
+    if flate2::read::ZlibDecoder::new(packed).take(limit as u64 + 1).read_to_end(&mut plain).is_err() {
+        return Cut::Ignore;
+    }
+    if plain.len() > limit {
+        return Cut::Tell(Notice::Message("The guest clipboard text is larger than 64 KiB and was not copied".into()));
+    }
+    let Some((len, text)) = plain.split_first_chunk::<4>() else { return Cut::Ignore };
+    let Some(text) = text.get(..u32::from_be_bytes(*len) as usize) else { return Cut::Ignore };
+    let text = String::from_utf8_lossy(text);
+    let text = text.trim_end_matches('\0');
+    if text.is_empty() { Cut::Ignore } else { Cut::Tell(Notice::Clipboard(text.to_owned())) }
 }
 
 fn receive(
@@ -226,13 +289,18 @@ fn receive(
     h: usize,
     latest: Option<Arc<Mutex<Option<Frame>>>>,
     notes: Option<&mpsc::Sender<Notice>>,
+    gate: &Mutex<()>,
+    guest_text: bool,
 ) -> io::Result<Frame> {
     let mut frame = canvas(w, h)?;
     let mut incremental = false;
     loop {
         let [a, b] = (frame.width as u16).to_be_bytes();
         let [c, d] = (frame.height as u16).to_be_bytes();
-        s.write_all(&[3, incremental as u8, 0, 0, 0, 0, a, b, c, d])?;
+        {
+            let _turn = gate.lock();
+            s.write_all(&[3, incremental as u8, 0, 0, 0, 0, a, b, c, d])?;
+        }
         incremental = true;
         loop {
             match bytes::<1>(&mut s)?[0] {
@@ -240,7 +308,22 @@ fn receive(
                 2 => continue,
                 3 => {
                     bytes::<3>(&mut s)?;
-                    skip_string(&mut s)?
+                    // A negative length marks an extended clipboard message.
+                    let len = i32::from_be_bytes(bytes(&mut s)?);
+                    check(len.unsigned_abs() <= 1024 * 1024)?;
+                    let mut data = vec![0; len.unsigned_abs() as usize];
+                    s.read_exact(&mut data)?;
+                    let reply = if len < 0 { guest_cut(&data) } else { Cut::Ignore };
+                    match (reply, notes.filter(|_| guest_text)) {
+                        (Cut::Request, Some(_)) => {
+                            let _turn = gate.lock();
+                            s.write_all(&[6, 0, 0, 0, 255, 255, 255, 252, 2, 0, 0, 1])?;
+                        }
+                        (Cut::Tell(notice), Some(events)) => {
+                            let _ = events.send(notice);
+                        }
+                        _ => {}
+                    }
                 }
                 _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Unexpected RFB message")),
             }
@@ -314,7 +397,7 @@ fn guest_resize_requests_a_full_frame_at_the_new_size() {
     peer.set_read_timeout(timeout).unwrap();
     let latest = Arc::new(Mutex::new(None));
     let screen = latest.clone();
-    let reader = thread::spawn(move || receive(viewer, 2, 1, Some(screen), None));
+    let reader = thread::spawn(move || receive(viewer, 2, 1, Some(screen), None, &Mutex::new(()), false));
 
     assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 0, 0, 0, 0, 0, 0, 2, 0, 1]);
     // One DesktopSize pseudo-rectangle of 3 × 2, with no pixel payload.
@@ -348,7 +431,8 @@ fn size_requests_stay_within_the_canvas_and_refusals_are_reported() {
     viewer.set_read_timeout(timeout).unwrap();
     peer.set_read_timeout(timeout).unwrap();
     let (notes, heard) = mpsc::channel();
-    let reader = thread::spawn(move || receive(viewer, 2, 1, Some(Default::default()), Some(&notes)));
+    let reader =
+        thread::spawn(move || receive(viewer, 2, 1, Some(Default::default()), Some(&notes), &Mutex::new(()), false));
     assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 0, 0, 0, 0, 0, 0, 2, 0, 1]);
     let reply =
         |x, y, w| [vec![0, 0, 0, 1, 0, x, 0, y, 0, w, 0, 1, 255, 255, 254, 204, 1, 0, 0, 0], vec![0; 16]].concat();
@@ -364,6 +448,89 @@ fn size_requests_stay_within_the_canvas_and_refusals_are_reported() {
     assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 0, 0, 0, 0, 0, 0, 5, 0, 1]);
     drop(peer);
     assert!(reader.join().unwrap().is_err());
+}
+
+#[test]
+fn guest_clipboard_messages_are_text_only_and_bounded() {
+    let provide = |text: &[u8]| {
+        let mut packed = flate2::write::ZlibEncoder::new(vec![0x10, 0, 0, 1], flate2::Compression::fast());
+        packed.write_all(&(text.len() as u32).to_be_bytes()).unwrap();
+        packed.write_all(text).unwrap();
+        packed.finish().unwrap()
+    };
+    // QEMU's capability list names every action. It is not a notification.
+    assert!(matches!(guest_cut(&[0x1b, 0, 0, 1, 0, 0, 0, 0]), Cut::Ignore));
+    assert!(matches!(guest_cut(&[8, 0, 0, 1]), Cut::Request));
+    // Rich text, a truncated header and a corrupt stream are never requested or delivered.
+    for ignored in [&[8, 0, 0, 2][..], &[8, 0, 0], &[0x10, 0, 0, 1, 1, 2, 3], &provide(b"")] {
+        assert!(matches!(guest_cut(ignored), Cut::Ignore));
+    }
+    let text = "caf\u{e9}\0";
+    assert!(matches!(guest_cut(&provide(text.as_bytes())), Cut::Tell(Notice::Clipboard(t)) if t == "caf\u{e9}"));
+    let most = vec![b'a'; Clipboard::MAX_BYTES];
+    assert!(matches!(guest_cut(&provide(&most)), Cut::Tell(Notice::Clipboard(t)) if t.len() == most.len()));
+    let over = vec![b'a'; Clipboard::MAX_BYTES + 1];
+    assert!(matches!(guest_cut(&provide(&over)), Cut::Tell(Notice::Message(_))));
+    // A declared length beyond the payload is dropped, not read out of bounds.
+    let mut lying = flate2::write::ZlibEncoder::new(vec![0x10, 0, 0, 1], flate2::Compression::fast());
+    lying.write_all(&[0, 0, 1, 0, b'a']).unwrap();
+    assert!(matches!(guest_cut(&lying.finish().unwrap()), Cut::Ignore));
+}
+
+#[test]
+fn only_a_viewer_allowed_guest_text_asks_for_it() {
+    let exchange = |allowed: bool| {
+        let (viewer, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (events, feed) = mpsc::channel();
+        let reader = thread::spawn(move || receive(viewer, 2, 1, None, Some(&events), &Mutex::new(()), allowed));
+        bytes::<10>(&mut peer).unwrap();
+        // Text is available in the guest, then one bell so the next read is observable.
+        peer.write_all(&[3, 0, 0, 0, 255, 255, 255, 252, 8, 0, 0, 1, 2]).unwrap();
+        let asked = allowed && bytes::<12>(&mut peer).unwrap() == [6, 0, 0, 0, 255, 255, 255, 252, 2, 0, 0, 1];
+        drop(peer);
+        assert!(reader.join().unwrap().is_err());
+        (asked, feed.try_recv().is_ok())
+    };
+    assert_eq!(exchange(true), (true, false));
+    assert_eq!(exchange(false), (false, false));
+}
+
+#[test]
+#[ignore = "requires QEMU"]
+fn clipboard_text_crosses_qemu_only_in_the_allowed_direction() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("screen");
+    let mut qemu = Command::new("qemu-system-x86_64")
+        .args(["-nodefaults", "-display", "none", "-vnc"])
+        .arg(format!("unix:{}", socket.display()))
+        .spawn()
+        .unwrap();
+    let viewer = |to_guest| {
+        let path = socket.clone();
+        let allow = Clipboard { to_guest, to_host: !to_guest };
+        attach(io::sink(), io::empty(), move || connect(&path), (), Some(Notice::Running), allow)
+    };
+    let (sender, receiver) = (viewer(true), viewer(false));
+    let copied = |console: &Console| loop {
+        match console.events.recv_timeout(Duration::from_secs(2)) {
+            Ok(Notice::Clipboard(text)) => return Some(text),
+            Ok(Notice::Error(e)) => panic!("{e}"),
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    };
+    // Both viewers must be registered with QEMU before the first offer.
+    thread::sleep(Duration::from_millis(500));
+    let text = "caf\u{e9} \u{4e16}\u{754c}\nline 2";
+    sender.send_clipboard(text.into()).unwrap();
+    let got = copied(&receiver);
+    receiver.send_clipboard("must not pass".into()).unwrap();
+    let leaked = copied(&sender);
+    qemu.kill().unwrap();
+    qemu.wait().unwrap();
+    assert_eq!(got.as_deref(), Some(text));
+    assert_eq!(leaked, None);
 }
 
 #[test]

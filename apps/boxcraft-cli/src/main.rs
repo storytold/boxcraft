@@ -302,6 +302,12 @@ struct Options {
     /// disconnected, nat, host-only or bridged
     #[arg(long)]
     network: Option<Network>,
+    /// true or false. Let the desktop console send host clipboard text to a guest running spice-vdagent.
+    #[arg(long)]
+    clipboard_to_guest: Option<bool>,
+    /// true or false. Let the desktop console copy clipboard text from a guest running spice-vdagent.
+    #[arg(long)]
+    clipboard_to_host: Option<bool>,
 }
 
 impl Options {
@@ -316,6 +322,10 @@ impl Options {
             display: self.display.unwrap_or(current.display),
             architecture: self.architecture.unwrap_or(current.architecture),
             network: self.network.unwrap_or(current.network),
+            clipboard: boxcraft_engine::Clipboard {
+                to_guest: self.clipboard_to_guest.unwrap_or(current.clipboard.to_guest),
+                to_host: self.clipboard_to_host.unwrap_or(current.clipboard.to_host),
+            },
         }
     }
 }

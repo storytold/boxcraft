@@ -1,10 +1,10 @@
 use super::{action, caption, heading};
 use boxcraft_engine::{
-    Architecture, Definition, DisplayAdapter, Firmware, MachineId, Network, SetupPlan, Status, compatibility,
+    Architecture, Clipboard, Definition, DisplayAdapter, Firmware, MachineId, Network, SetupPlan, Status, compatibility,
 };
 use craft_theme::Variant;
 use craft_ui::buttons::Button;
-use craft_ui::choice::Segmented;
+use craft_ui::choice::{Checkbox, Segmented};
 use craft_ui::contract::{Bind, Entry, Props as _, Show as _, Sizing};
 use craft_ui::display::Text;
 use craft_ui::pickers::ComboBox;
@@ -66,6 +66,7 @@ pub struct Editor {
     architecture: Architecture,
     firmware: Firmware,
     display: DisplayAdapter,
+    clipboard: Clipboard,
 }
 
 pub enum Event {
@@ -112,6 +113,7 @@ impl Editor {
             architecture: config.architecture,
             firmware: config.firmware,
             display: config.display,
+            clipboard: config.clipboard,
         }
     }
 
@@ -174,6 +176,7 @@ impl Editor {
             architecture: self.architecture,
             firmware: self.firmware,
             display: self.display,
+            clipboard: self.clipboard,
         };
         definition.validate().map_err(|err| err.to_string())?;
         Ok(definition)
@@ -354,7 +357,23 @@ impl Editor {
         ui.separator();
         ui.add_space(8.);
         match self.settings_page {
-            SettingsPage::General => self.general(ui),
+            SettingsPage::General => {
+                self.general(ui);
+                if super::PERSISTENT_HOST {
+                    ui.add_space(14.);
+                    super::section(ui, "Clipboard");
+                    Checkbox::new(Bind::bound(&mut self.clipboard.to_guest))
+                        .label("Allow sending host clipboard text to the guest")
+                        .show(ui);
+                    Checkbox::new(Bind::bound(&mut self.clipboard.to_host))
+                        .label("Allow copying guest clipboard text to the host")
+                        .show(ui);
+                    caption(
+                        ui,
+                        "Off by default. The guest must run spice-vdagent, otherwise nothing is shared. Text only, up to 64 KiB, from the console's Devices menu after the next disk boot.",
+                    );
+                }
+            }
             SettingsPage::Hardware => self.hardware(ui),
             SettingsPage::Display => {
                 choices(ui, "Adapter", &mut self.display, DisplayAdapter::ALL, DisplayAdapter::label);

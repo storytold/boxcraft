@@ -18,7 +18,7 @@ egui.workspace = true
 craft-behavior.workspace = true
 craft-theme.workspace = true
 craft-dialogs.workspace = true
-craft-platform.workspace = true
+craft-platform = { workspace = true, features = ["clipboard-system"] }
 eframe.workspace = true
 zeroize = "1.9"
 

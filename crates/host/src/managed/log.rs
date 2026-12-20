@@ -123,7 +123,15 @@ fn log_hides_outside_paths_rotates_and_notes_an_observed_stop() {
     assert!(log.contains("Z Start failed. qemu") && log.contains("\n    disk.qcow2") && !log.contains("someone"));
 
     let id = boxcraft_model::MachineId::new_v4();
-    let run = Instance { dir: dir.into(), token: id, id, guided: false, optical: false, network: false };
+    let run = Instance {
+        dir: dir.into(),
+        token: id,
+        id,
+        guided: false,
+        optical: false,
+        network: false,
+        clipboard: Default::default(),
+    };
     serde_json::to_writer(File::create(dir.join("runtime.json")).unwrap(), &run).unwrap();
     record(dir, &[], "QEMU started.");
     assert!(read(dir, id).unwrap().ends_with("Guest stopped. QEMU exited normally before this entry.\n"));

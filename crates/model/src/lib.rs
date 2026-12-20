@@ -92,6 +92,26 @@ impl Architecture {
     }
 }
 
+/// Opt-in text clipboard sharing with the embedded console, one choice per direction.
+/// Nothing is shared unless the guest runs spice-vdagent.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Clipboard {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub to_guest: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub to_host: bool,
+}
+
+impl Clipboard {
+    /// Largest UTF-8 text passed in either direction. Longer text is refused, never truncated.
+    pub const MAX_BYTES: usize = 64 * 1024;
+
+    pub fn is_off(&self) -> bool {
+        !(self.to_guest || self.to_host)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
@@ -108,6 +128,8 @@ pub struct Definition {
     // Left out while Automatic, so an untouched library still opens in builds that predate the setting.
     #[serde(default, skip_serializing_if = "DisplayAdapter::is_auto")]
     pub display: DisplayAdapter,
+    #[serde(default, skip_serializing_if = "Clipboard::is_off")]
+    pub clipboard: Clipboard,
 }
 
 impl Default for Definition {
@@ -122,6 +144,7 @@ impl Default for Definition {
             architecture: Architecture::default(),
             firmware: Firmware::default(),
             display: DisplayAdapter::default(),
+            clipboard: Clipboard::default(),
         }
     }
 }

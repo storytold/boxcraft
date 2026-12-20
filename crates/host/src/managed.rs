@@ -5,7 +5,7 @@ use crate::{
     console::qemu,
     live::{Process, add_devices},
 };
-use boxcraft_model::{Architecture, Definition, Forward, MachineId, Network, Share};
+use boxcraft_model::{Architecture, Clipboard, Definition, Forward, MachineId, Network, Share};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -53,6 +53,9 @@ pub struct Instance {
     pub optical: bool,
     #[serde(default)]
     pub network: bool,
+    /// The sharing this QEMU process was started with, not the saved setting.
+    #[serde(default)]
+    pub clipboard: Clipboard,
 }
 
 fn text(err: impl std::fmt::Display) -> String {
@@ -393,7 +396,7 @@ impl Instance {
         stream.get_ref().set_read_timeout(None).map_err(text)?;
         let writer = stream.get_ref().try_clone().map_err(text)?;
         let display = socket(&self.dir, "display").map_err(text)?;
-        let console = qemu::attach(Writer(writer), stream, move || Ok(display), guard, Some(notice));
+        let console = qemu::attach(Writer(writer), stream, move || Ok(display), guard, Some(notice), self.clipboard);
         Ok(LiveSession { process: Process::Managed(self), console: Some(console), disk: None })
     }
 }
@@ -619,6 +622,9 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     if let Some(path) = plan.optical {
         optical(&mut cmd, path, 2)?;
     }
+    if !run.clipboard.is_off() {
+        cmd.args(VDAGENT);
+    }
     if run.network {
         let b = run.id.as_bytes();
         cmd.args(["-netdev", &nat(plan.forwards)?, "-device"])
@@ -659,6 +665,7 @@ pub fn preview(plan: &Boot<'_>) -> Result<Vec<String>, String> {
         guided: false,
         optical: false,
         network: plan.config.network == Network::Nat,
+        clipboard: plan.config.clipboard,
     };
     let cmd = command(plan, &run)?;
     let token = run.name();
@@ -681,6 +688,7 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
         guided: plan.setup.is_some(),
         optical: plan.optical.is_some(),
         network: plan.setup.is_none() && cfg.network == Network::Nat,
+        clipboard: if plan.setup.is_some() { Clipboard::default() } else { cfg.clipboard },
     };
     let mut cmd = command(&plan, &run)?;
     let _guard = lock(plan.dir, "startup.lock")?;
@@ -706,6 +714,15 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
     log::record(plan.dir, known, &format!("QEMU started. {}", warnings.trim()));
     run.attach().map_err(|err| format!("Guest launched. Reconnect to the console. {err}"))
 }
+
+// QEMU relays clipboard text between its display server and a spice-vdagent in the guest over
+// one more port on the guest agent's controller. Without that agent the port stays closed.
+const VDAGENT: [&str; 4] = [
+    "-chardev",
+    "qemu-vdagent,id=vdagent,name=vdagent,clipboard=on,mouse=off",
+    "-device",
+    "virtserialport,chardev=vdagent,name=com.redhat.spice.0",
+];
 
 fn nat(forwards: &[Forward]) -> Result<String, String> {
     let mut options = String::from("user,id=nat0");

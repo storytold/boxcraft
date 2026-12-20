@@ -82,6 +82,14 @@ impl LiveSession {
             Process::Managed(r) => r.network,
         }
     }
+    /// Clipboard directions this session was started with. Off without an embedded disk guest.
+    pub fn clipboard(&self) -> boxcraft_model::Clipboard {
+        match &self.process {
+            Process::Local(_) => Default::default(),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Process::Managed(r) => r.clipboard,
+        }
+    }
     pub fn can_eject(&self) -> bool {
         match &self.process {
             Process::Local(_) => false,

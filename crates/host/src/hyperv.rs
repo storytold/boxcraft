@@ -29,14 +29,14 @@ pub(crate) fn attach(child: &mut Child) -> Result<Console, String> {
                 Control::Reset => "reset".into(),
                 Control::PowerOff => "off".into(),
                 Control::Pointer(x, y, buttons) => pointer(&mut held, x, y, buttons),
-                Control::Eject | Control::Link(_) | Control::Resize(..) => continue,
+                Control::Eject | Control::Link(_) | Control::Resize(..) | Control::Paste => continue,
             };
             if writeln!(stdin, "{line}").and_then(|()| stdin.flush()).is_err() {
                 break;
             }
         }
     });
-    Ok(Console { tx, events, frame })
+    Ok(Console { tx, events, frame, paste: Default::default() })
 }
 
 /// The console's mask is left 1, middle 2, right 4, wheel up 8 and wheel down 16. Hyper-V

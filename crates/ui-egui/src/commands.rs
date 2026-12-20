@@ -13,6 +13,11 @@ pub(super) struct Options {
     pub blocked: bool,
     pub optical: bool,
     pub network: bool,
+    /// This session may send host clipboard text to the guest.
+    pub paste: bool,
+    /// This session may copy guest clipboard text, and whether the guest has offered any.
+    pub copy: bool,
+    pub copied: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

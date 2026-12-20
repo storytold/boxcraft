@@ -35,7 +35,7 @@ pub(crate) fn spawn(mut command: std::process::Command) -> Result<super::LiveSes
         // guest off, remove its temporary files and exit.
         let _ = ours.shutdown(std::net::Shutdown::Write);
     });
-    Ok(super::LiveSession::local(child, Some(super::Console { tx, events, frame })))
+    Ok(super::LiveSession::local(child, Some(super::Console { tx, events, frame, paste: Default::default() })))
 }
 
 fn line(control: Control) -> Option<String> {
@@ -48,7 +48,7 @@ fn line(control: Control) -> Option<String> {
         Control::Shutdown => "shutdown".into(),
         Control::Reset => "reset".into(),
         Control::PowerOff => "off".into(),
-        Control::Eject | Control::Link(_) | Control::Resize(..) => return None,
+        Control::Eject | Control::Link(_) | Control::Resize(..) | Control::Paste => return None,
     })
 }
 
