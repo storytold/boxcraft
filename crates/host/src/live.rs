@@ -1,4 +1,4 @@
-//! Temporary ISO sessions with an embedded or platform console.
+//! Temporary ISO sessions. Linux guests have no window of their own: BoxCraft draws them.
 use std::path::Path;
 use std::process::{Child, ExitStatus};
 
@@ -68,7 +68,7 @@ impl LiveSession {
     }
     /// Changes outlive the session on a virtual disk.
     pub fn has_disk(&self) -> bool {
-        self.persistent() || self.disk.is_some()
+        (self.persistent() && !self.live()) || self.disk.is_some()
     }
     /// The guest has a NAT adapter, whether or not its cable can be toggled from the console.
     pub fn online(&self) -> bool {
@@ -76,6 +76,22 @@ impl LiveSession {
     }
     pub fn persistent(&self) -> bool {
         !matches!(self.process, Process::Local(_))
+    }
+    /// A live ISO session with no disk, also when another client started it and this one reconnected.
+    fn live(&self) -> bool {
+        match &self.process {
+            Process::Local(_) => false,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Process::Managed(runtime) => runtime.live,
+        }
+    }
+    /// Software CPU emulation instead of the host's hypervisor.
+    pub fn emulated(&self) -> bool {
+        match &self.process {
+            Process::Local(_) => false,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Process::Managed(runtime) => runtime.emulated,
+        }
     }
     pub fn installing(&self) -> bool {
         match &self.process {
@@ -163,10 +179,6 @@ pub fn compatibility(config: &Definition) -> Result<Firmware, String> {
     Ok(firmware)
 }
 
-pub fn boot_live(config: &Definition, iso: &Path) -> Result<LiveSession, String> {
-    boot_with_devices(config, iso, &Passthrough::default())
-}
-
 pub fn boot_with_devices(config: &Definition, iso: &Path, devices: &Passthrough) -> Result<LiveSession, String> {
     boot(config, iso, devices, false)
 }
@@ -174,6 +186,10 @@ pub fn boot_desktop(config: &Definition, iso: &Path, devices: &Passthrough) -> R
     boot(config, iso, devices, true)
 }
 fn boot(config: &Definition, iso: &Path, devices: &Passthrough, embedded: bool) -> Result<LiveSession, String> {
+    let (iso, firmware) = checked(config, iso, devices)?;
+    launch(config, &iso, firmware, devices, embedded)
+}
+fn checked(config: &Definition, iso: &Path, devices: &Passthrough) -> Result<(std::path::PathBuf, Firmware), String> {
     config.validate().map_err(|e| e.to_string())?;
     let firmware = compatibility(config)?;
     let iso = iso.canonicalize().map_err(|e| format!("Cannot locate ISO ({e})"))?;
@@ -183,7 +199,30 @@ fn boot(config: &Definition, iso: &Path, devices: &Passthrough, embedded: bool) 
     if !devices.is_empty() {
         devices.validate(&super::devices())?
     }
-    launch(config, &iso, firmware, devices, embedded)
+    Ok((iso, firmware))
+}
+
+/// A live boot for a client with no window. QEMU runs headless as a child of this process and
+/// keeps a disk guest's private display and control sockets in `dir`, so capture, named keys,
+/// power requests and the desktop console all reach it. `emulator` selects software emulation.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn boot_headless(
+    config: &Definition,
+    iso: &Path,
+    devices: &Passthrough,
+    emulator: Option<&Path>,
+    id: boxcraft_model::MachineId,
+    dir: &Path,
+) -> Result<LiveSession, String> {
+    let cmd = match emulator {
+        Some(_) if !devices.is_empty() => return Err("Software emulation has no device passthrough".into()),
+        Some(qemu) => super::emulation::prepare(config, iso, qemu, true)?,
+        None => {
+            let (iso, firmware) = checked(config, iso, devices)?;
+            prepare(config, &iso, firmware, devices)?
+        }
+    };
+    super::managed::headless(cmd, dir, id, emulator.is_some())
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -349,6 +388,21 @@ fn launch(
     devices: &Passthrough,
     embedded: bool,
 ) -> Result<LiveSession, String> {
+    if !embedded {
+        // QEMU never gets a window of its own. A client without one uses `boot_headless`.
+        return Err("A live guest on Linux needs a BoxCraft console or a session folder".into());
+    }
+    super::console::qemu::launch(prepare(config, iso, firmware, devices)?)
+        .map_err(|e| format!("Cannot start embedded QEMU ({e})"))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn prepare(
+    config: &Definition,
+    iso: &Path,
+    firmware: Firmware,
+    devices: &Passthrough,
+) -> Result<std::process::Command, String> {
     use super::{Host, Status};
     match Host::probe().status {
         Status::Available { max_vcpus, .. } if usize::from(config.cpus) <= max_vcpus => {}
@@ -356,7 +410,7 @@ fn launch(
         Status::Unavailable { reason } => return Err(reason),
         _ => return Err("KVM is unavailable".into()),
     }
-    let mut cmd = command(config, iso.to_str().ok_or("Expected a UTF-8 image path")?, embedded);
+    let mut cmd = command(config, iso.to_str().ok_or("Expected a UTF-8 image path")?);
     if firmware == Firmware::Uefi {
         // Stateless ROM or immutable code plus a temporary QEMU overlay for the variable store.
         if Path::new("/usr/share/edk2/ovmf/OVMF.stateless.fd").is_file() {
@@ -376,19 +430,14 @@ fn launch(
         }
     }
     add_devices(&mut cmd, devices)?;
-    if embedded {
-        if config.architecture.resolved() != Architecture::X86 {
-            cmd.args(["-device", "qemu-xhci,id=pointer", "-device", "usb-tablet,bus=pointer.0"]);
-        }
-        return super::console::qemu::launch(cmd).map_err(|e| format!("Cannot start embedded QEMU ({e})"));
+    if config.architecture.resolved() != Architecture::X86 {
+        cmd.args(["-device", "qemu-xhci,id=pointer", "-device", "usb-tablet,bus=pointer.0"]);
     }
-    cmd.spawn()
-        .map(|child| LiveSession::local(child, None))
-        .map_err(|e| format!("Cannot start QEMU. Install qemu-system-x86_64 and GTK ({e})"))
+    Ok(cmd)
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn command(config: &Definition, path: &str, embedded: bool) -> std::process::Command {
+fn command(config: &Definition, path: &str) -> std::process::Command {
     use std::process::{Command, Stdio};
     let mut cmd = Command::new("qemu-system-x86_64");
     // QEMU parses commas in -drive even when the OS passes one argument.
@@ -406,8 +455,9 @@ fn command(config: &Definition, path: &str, embedded: bool) -> std::process::Com
         "kvm",
         "-cpu",
         if legacy { "host,-lm" } else { "host" },
+        // BoxCraft draws the guest from a private display socket. QEMU opens no window.
         "-display",
-        if embedded { "none" } else { "gtk" },
+        "none",
         "-device",
         display_device(config),
         "-nic",
@@ -447,7 +497,7 @@ fn display_setting_picks_the_qemu_device() {
         (Architecture::X86, Virtio, "virtio-vga"),
     ] {
         let config = Definition { architecture, display, ..Default::default() };
-        let cmd = command(&config, "/tmp/live.iso", true);
+        let cmd = command(&config, "/tmp/live.iso");
         let args: Vec<_> = cmd.get_args().collect();
         assert!(args.windows(2).any(|pair| pair[0] == "-device" && pair[1] == device), "{architecture:?} {display:?}");
     }
@@ -456,10 +506,24 @@ fn display_setting_picks_the_qemu_device() {
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn media_cannot_add_drive_options() {
-    let cmd = command(&Definition::default(), "/tmp/live,readonly=off.iso", false);
+    let cmd = command(&Definition::default(), "/tmp/live,readonly=off.iso");
     let args: Vec<_> = cmd.get_args().collect();
     let drive = args.windows(2).find(|pair| pair[0] == "-drive").unwrap();
     assert_eq!(drive[1], "media=cdrom,readonly=on,format=raw,file=/tmp/live,,readonly=off.iso");
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn qemu_never_opens_a_window_and_a_caller_without_a_console_is_refused() {
+    for architecture in [Architecture::X86, Architecture::X86_64] {
+        let cmd = command(&Definition { architecture, ..Default::default() }, "/tmp/live.iso");
+        let args: Vec<_> = cmd.get_args().collect();
+        let displays: Vec<_> = args.windows(2).filter(|pair| pair[0] == "-display").map(|pair| pair[1]).collect();
+        assert_eq!(displays, ["none"]);
+    }
+    let error =
+        launch(&Definition::default(), Path::new("/tmp/live.iso"), Firmware::Bios, &Passthrough::default(), false);
+    assert!(error.is_err_and(|e| e.contains("BoxCraft console")));
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]

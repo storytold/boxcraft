@@ -14,13 +14,15 @@ pub use keys::GuestKey;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use live::boot_apple_disk;
 pub use live::boot_desktop;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use live::boot_headless;
 #[cfg(target_os = "windows")]
 pub use live::boot_hyperv_disk;
 pub use live::{boot_with_devices, compatibility};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 #[path = "native.rs"]
 mod platform;
-pub use live::{LiveSession, boot_live};
+pub use live::LiveSession;
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod vz;
 use std::env::consts::{ARCH, OS};

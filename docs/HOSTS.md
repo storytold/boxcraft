@@ -1,17 +1,17 @@
 # Boot modes and host testing
 
-Live media opens without a persistent guest disk or a configured network adapter. On Linux x86-64, [managed disk sessions](STORAGE.md) can keep an installed OS and use NAT. Windows can keep an installed OS on a [managed VHDX](STORAGE.md#install-on-windows), without a network. The selected firmware and architecture are saved on the definition. **Auto** defaults to BIOS on Linux and UEFI for native 64-bit guests on Windows and macOS. The 32-bit x86 profile selects BIOS. Use native images with the default providers. An explicit CLI-only [QEMU preview](#cross-architecture-software-emulation) can run x86 BIOS media on other hosts.
+Live media opens without a persistent guest disk or a configured network adapter. On Linux x86-64, [managed disk sessions](STORAGE.md) can keep an installed OS and use NAT. Windows can keep an installed OS on a [managed VHDX](STORAGE.md#install-on-windows), without a network. The selected firmware and architecture are saved on the definition. **Auto** defaults to BIOS on Linux and UEFI for native 64-bit guests on Windows and macOS. The 32-bit x86 profile selects BIOS. Use native images with the default providers. An explicit CLI-started [QEMU preview](#cross-architecture-software-emulation) can run x86 BIOS media on other hosts.
 
 | Host | Provider and display | Status |
 | --- | --- | --- |
-| Linux x86-64 | KVM with QEMU. The desktop has an [embedded console](CONSOLE.md). CLI live opens GTK. | Booted FreeDOS 1.4 through legacy BIOS, Alpine x86 through BIOS and Debian 13.8 through both BIOS and UEFI. |
+| Linux x86-64 | KVM with QEMU. The desktop draws every guest in its [embedded console](CONSOLE.md). CLI live runs with no window and can be reconnected there. | Booted FreeDOS 1.4 through legacy BIOS, Alpine x86 through BIOS and Debian 13.8 through both BIOS and UEFI. CLI live with no window ran FreeDOS and Debian under BIOS; UEFI from the CLI was not rerun. |
 | Linux Arm64 | KVM | Probe only, live boot pending. |
 | Windows x64 | Hyper-V with VMConnect. Generation 1 for BIOS and Generation 2 for UEFI. | Rust host code cross-checked. Windows execution, cleanup and console handoff pending. On Windows 11 Pro, FreeDOS 1.4 was installed to a managed BIOS disk and booted from it, and a UEFI disk booted through its fallback loader, each with saved data intact. |
 | macOS 13+ | Apple Virtualization.framework. The desktop has the [embedded console](CONSOLE.md). The CLI opens a native window. EFI, native architecture only. | On macOS 27 with Apple silicon, Alpine 3.25 Arm64 booted from an ISO and from a writable disk without any helper window. Frames, keyboard, pointer, pause, reset and power-off went through the helper. The desktop window itself has not been inspected on a Mac. |
 
 ## Linux
 
-Install QEMU with x86 system emulation, VGA, VNC and KVM support. CLI live boot also needs GTK. Install qemu-img for disk operations. [Guided setup](GUIDED-SETUP.md) uses xorriso and OpenSSL. Use SeaBIOS for ordinary or legacy boot. For UEFI install the distribution's OVMF package. Detection checks the Fedora stateless firmware and raw code/variable pairs in /usr/share/OVMF. Live boot uses a temporary overlay for writable variables. A persistent UEFI guest needs raw code and variable templates and receives a private writable copy of the variables. 32-bit UEFI, Secure Boot, floppy images, suspend and TPM are pending. Booting a 16-bit DOS payload uses a legacy PC profile on the 64-bit host.
+Install QEMU with x86 system emulation, VGA, VNC and KVM support. No QEMU display front end such as GTK or SDL is needed, because BoxCraft never lets QEMU open a window. Install qemu-img for disk operations. [Guided setup](GUIDED-SETUP.md) uses xorriso and OpenSSL. Use SeaBIOS for ordinary or legacy boot. For UEFI install the distribution's OVMF package. Detection checks the Fedora stateless firmware and raw code/variable pairs in /usr/share/OVMF. Live boot uses a temporary overlay for writable variables. A persistent UEFI guest needs raw code and variable templates and receives a private writable copy of the variables. 32-bit UEFI, Secure Boot, floppy images, suspend and TPM are pending. Booting a 16-bit DOS payload uses a legacy PC profile on the 64-bit host.
 
 We installed 32-bit Alpine Linux 3.25.1 with BIOS on an 8 GiB managed disk. The installed guest booted without the ISO. We logged in, saved a file, cloned the disk and checked that a change in the clone stayed there. An offline snapshot restore brought back the original file. With NAT, a TCP message sent to the host’s loopback port reached a listener inside Alpine. Debian 13.8 also reached the UEFI installer from an optical drive alongside a writable disk.
 
@@ -37,14 +37,14 @@ When every function is on vfio-pci, selecting the GPU passes all functions of th
 
 The default providers stay hardware accelerated. An explicit `live --emulate-with` path uses [QEMU's TCG accelerator](https://www.qemu.org/docs/master/system/introduction.html#virtualisation-accelerators) instead. Software CPU emulation is slower than native virtualization, but can run a 32-bit or 64-bit x86 BIOS guest on an Arm host. It is not a fallback when a native VM fails.
 
-Use a current, trusted installation of QEMU with its x86 system emulator and Cocoa display on macOS, GTK on Linux, or SDL on Windows. BoxCraft does not install, bundle or elevate QEMU. On a scratch library, select a trusted BIOS ISO such as FreeDOS:
+Use a current, trusted installation of QEMU with its x86 system emulator. Linux x86-64 needs VNC support and no display front end. macOS needs the Cocoa display and Windows needs SDL. BoxCraft does not install, bundle or elevate QEMU. On a scratch library, select a trusted BIOS ISO such as FreeDOS:
 
 ```sh
 boxcraft-cli --library ./scratch.json create FreeDOS --architecture x86 --firmware bios
 boxcraft-cli --library ./scratch.json live MACHINE_ID ./FD14LIVE.iso --emulate-with /path/to/qemu-system-x86_64
 ```
 
-Use the UUID printed by `create`. A preview opens QEMU's own console window and never adds a writable disk, a guest NIC, device passthrough or a listening display. This first slice does not support Arm guests, UEFI, Windows 11 Setup, persistent disks or the embedded desktop console. Use only trusted media: running a guest is not a way to make an untrusted image safe.
+Use the UUID printed by `create`. A preview never adds a writable disk, a guest NIC, device passthrough or a network-reachable display. On Linux x86-64 it runs with no window, like any CLI live boot: open the same library in the desktop and choose **Reconnect** to use it in the embedded console, which labels it **Software emulation**, or use `capture`, `send-key` and `power`. On macOS and Windows it still opens QEMU's own console window, and other Linux hosts refuse it until BoxCraft can draw it. This first slice does not support Arm guests, UEFI, Windows 11 Setup, persistent disks or starting an emulated guest from the desktop. Use only trusted media: running a guest is not a way to make an untrusted image safe.
 
 ## Windows 11 as a guest
 

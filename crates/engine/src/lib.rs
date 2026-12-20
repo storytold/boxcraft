@@ -83,13 +83,10 @@ impl Manager {
         self.commit(next)
     }
 
-    pub fn boot_live(&self, id: MachineId, iso: &Path) -> Result<LiveSession, String> {
-        let machine = self.get(id).map_err(|err| err.to_string())?;
-        boxcraft_host::boot_live(&machine.config, iso)
-    }
-
     pub fn remove(&mut self, id: MachineId) -> Result<(), Error> {
         let _lease = self.edit_guard(id)?;
+        // An interrupted CLI can leave the files of a stopped live session behind.
+        self.end_live(id);
         let mut next = self.library.clone();
         next.machines.retain(|m| m.id != id);
         self.commit(next)

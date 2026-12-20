@@ -2,7 +2,7 @@
 # Explicit hardware test for Linux x86-64. Builds a self-contained BIOS CD.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-for program in as ld xorriso xvfb-run xauth timeout qemu-system-x86_64; do
+for program in as ld xorriso timeout qemu-system-x86_64; do
     command -v "$program" >/dev/null || { echo "Missing $program" >&2; exit 1; }
 done
 cargo build --locked -p boxcraft-cli
@@ -21,4 +21,6 @@ id=$(printf '%s\n' "$machine" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
 test -n "$id"
 # The guest powers itself down after displaying a message. A firmware loop
 # never exits and fails via timeout. The comma in the path checks escaping.
-GDK_BACKEND=x11 xvfb-run -a timeout --kill-after=5 30 "$cli" --library "$library" live "$id" "$iso"
+# QEMU gets no display server: a live guest never opens a window of its own.
+env -u DISPLAY -u WAYLAND_DISPLAY timeout --kill-after=5 30 "$cli" --library "$library" live "$id" "$iso"
+test ! -e "$library.machines/$id.live"

@@ -322,14 +322,15 @@ impl Desktop {
         }
         if self.next_probe.is_none_or(|when| Instant::now() >= when) {
             self.background.clear();
-            for m in self.manager.machines().iter().filter(|m| m.disk.is_some()) {
+            // A live guest started by the CLI has no disk and is reconnected the same way.
+            for m in self.manager.machines() {
                 if !self.session.as_ref().is_some_and(|r| r.id == m.id) && self.manager.is_running(m.id) {
                     self.background.insert(m.id);
                 }
             }
             self.next_probe = Some(Instant::now() + Duration::from_secs(2));
         }
-        if self.manager.machines().iter().any(|m| m.disk.is_some()) {
+        if PERSISTENT_HOST && !self.manager.machines().is_empty() {
             ctx.request_repaint_after(Duration::from_secs(2));
         }
     }

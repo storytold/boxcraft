@@ -105,7 +105,8 @@ enum Command {
         #[arg(long, required = true)]
         trust_source: bool,
     },
-    /// Boot a disposable ISO (no disks or network). Wait for exit.
+    /// Boot a disposable ISO (no disks or network). Wait for exit. On Linux the guest has no window:
+    /// reconnect from the BoxCraft desktop or use capture, send-key and power with the same ID.
     Live {
         id: MachineId,
         iso: PathBuf,
@@ -511,12 +512,18 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::GpuReadiness => json!(boxcraft_engine::gpu_readiness()),
         Command::Live { id, iso, usb, gpu, emulate_with } => {
             let manager = open()?;
-            let cfg = &manager.get(id)?.config;
-            let session = match emulate_with {
-                Some(qemu) => boxcraft_engine::boot_emulated(cfg, &iso, &qemu)?,
-                None => boxcraft_engine::boot_with_devices(cfg, &iso, &boxcraft_engine::Passthrough { usb, gpu })?,
-            };
-            let status = session.wait()?;
+            let session =
+                manager.live(id, &iso, &boxcraft_engine::Passthrough { usb, gpu }, emulate_with.as_deref())?;
+            if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                eprintln!(
+                    "Live guest running with no window of its own. To see and use it, open BoxCraft on this library, \
+                     select the machine and choose Reconnect, or run `boxcraft-cli capture {id} FILE.png` and \
+                     `boxcraft-cli send-key {id} KEY`. Stop it with `boxcraft-cli power {id} off --confirm` or Ctrl+C."
+                );
+            }
+            let status = session.wait();
+            manager.end_live(id);
+            let status = status?;
             if !status.success() {
                 return Err(format!("Console exited with {status}").into());
             }

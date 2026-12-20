@@ -131,6 +131,8 @@ fn log_hides_outside_paths_rotates_and_notes_an_observed_stop() {
         optical: false,
         network: false,
         clipboard: Default::default(),
+        live: false,
+        emulated: false,
     };
     serde_json::to_writer(File::create(dir.join("runtime.json")).unwrap(), &run).unwrap();
     record(dir, &[], "QEMU started.");

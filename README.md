@@ -62,7 +62,7 @@ cargo run --locked -- --iso /path/to/installer.iso
 cargo run --locked -- --inspect /path/to/appliance.ova
 ```
 
-For Linux x86-64 boot, make sure your account can access `/dev/kvm` and install `qemu-system-x86_64` with VNC support and SeaBIOS. Install `qemu-img` for disk operations and OVMF for UEFI. Guided setup also needs xorriso, OpenSSL and temporary space for a verified copy of the installer. The desktop renders the console locally over a private socket. The CLI uses QEMU GTK for live ISO sessions. Managed VMs run in the background and expose a reconnectable console. The manager itself needs no hypervisor. ISO selection lasts for the current window. Choose media again after reopening a definition. Use trusted media and read [the security notes](SECURITY.md).
+For Linux x86-64 boot, make sure your account can access `/dev/kvm` and install `qemu-system-x86_64` with VNC support and SeaBIOS. Install `qemu-img` for disk operations and OVMF for UEFI. Guided setup also needs xorriso, OpenSSL and temporary space for a verified copy of the installer. QEMU never opens a window of its own. The desktop renders every guest in its console over a private socket. A CLI live ISO session runs with no window and can be opened in the desktop console while it runs. Managed VMs run in the background and expose a reconnectable console. The manager itself needs no hypervisor. ISO selection lasts for the current window. Choose media again after reopening a definition. Use trusted media and read [the security notes](SECURITY.md).
 
 ## Command line
 
@@ -88,7 +88,7 @@ cli=target/debug/boxcraft-cli
 printf '%s\n' '{"jsonrpc":"2.0","method":"machine.list","id":1}' | "$cli" rpc
 ```
 
-Replace `UUID` with the ID returned by `create`. Use `--library PATH` in either client to work with a separate inventory. Commands emit JSON on stdout. The live command opens a graphical console and waits for it to exit. See [architecture and protocol details](docs/ARCHITECTURE.md).
+Replace `UUID` with the ID returned by `create`. Use `--library PATH` in either client to work with a separate inventory. Commands emit JSON on stdout. On Linux the live command starts the guest with no window and waits for it to stop. While it waits, open the same library in the desktop and choose **Reconnect**, or use `capture`, `send-key` and `power` with the same UUID. Ctrl+C stops the guest. On Windows and macOS it still opens the provider's console. See [architecture and protocol details](docs/ARCHITECTURE.md).
 
 For a manual install on Linux, use a new machine and replace the UUID below. The installer can write to the new virtual disk. Open the same library in the desktop to interact with the VM.
 
@@ -126,7 +126,7 @@ cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-For a separate Linux x86-64 hardware smoke test, run `scripts/smoke-live.sh`. It builds an original bootable test CD in a temporary directory with GNU binutils and xorriso, then boots it through BoxCraft using KVM, QEMU GTK, Xvfb and xauth. It requires no downloaded guest image. The test guest writes a banner and powers itself off.
+For a separate Linux x86-64 hardware smoke test, run `scripts/smoke-live.sh`. It builds an original bootable test CD in a temporary directory with GNU binutils and xorriso, then boots it through BoxCraft using KVM and QEMU with no display server. It requires no downloaded guest image. The test guest writes a banner and powers itself off.
 
 Run `scripts/smoke-disk.sh` for writable disk boot and recovery checks and `scripts/smoke-mcp.py` for a complete MCP session with that test guest. For an actual unattended install, `scripts/smoke-ubuntu.py /path/to/ubuntu-24.04.5-live-server-amd64.iso` checks a new account and a saved file across two boots. See [the test requirements](docs/GUIDED-SETUP.md#repeat-the-full-test). The [screenshot guide](docs/SCREENSHOTS.md) explains how to refresh the images when the interface changes.
 

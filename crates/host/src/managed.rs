@@ -56,6 +56,11 @@ pub struct Instance {
     /// The sharing this QEMU process was started with, not the saved setting.
     #[serde(default)]
     pub clipboard: Clipboard,
+    /// A disposable ISO session with no disk.
+    #[serde(default)]
+    pub live: bool,
+    #[serde(default)]
+    pub emulated: bool,
 }
 
 fn text(err: impl std::fmt::Display) -> String {
@@ -666,6 +671,8 @@ pub fn preview(plan: &Boot<'_>) -> Result<Vec<String>, String> {
         optical: false,
         network: plan.config.network == Network::Nat,
         clipboard: plan.config.clipboard,
+        live: false,
+        emulated: false,
     };
     let cmd = command(plan, &run)?;
     let token = run.name();
@@ -689,21 +696,14 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
         optical: plan.optical.is_some(),
         network: plan.setup.is_none() && cfg.network == Network::Nat,
         clipboard: if plan.setup.is_some() { Clipboard::default() } else { cfg.clipboard },
+        live: false,
+        emulated: false,
     };
     let mut cmd = command(&plan, &run)?;
-    let _guard = lock(plan.dir, "startup.lock")?;
-    for name in ["display", "commands", "monitor", "agent"] {
-        checked_path(plan.dir, name, true).map_err(text)?;
-    }
-    checked_path(plan.dir, "qemu.pid", false).map_err(text)?;
-    checked_path(plan.dir, "runtime.json", false).map_err(text)?;
     if run.guided {
         checked_path(plan.dir, "install.log", false).map_err(text)?;
     }
-    let mut file = tempfile::NamedTempFile::new_in(plan.dir).map_err(text)?;
-    serde_json::to_writer(file.as_file_mut(), &run).map_err(text)?;
-    file.as_file().sync_all().map_err(text)?;
-    file.persist(plan.dir.join("runtime.json")).map_err(text)?;
+    let _guard = register(&run)?;
     let output = cmd.stdin(Stdio::null()).output().map_err(|e| format!("Cannot start QEMU ({e})"))?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
@@ -723,6 +723,97 @@ const VDAGENT: [&str; 4] = [
     "-device",
     "virtserialport,chardev=vdagent,name=com.redhat.spice.0",
 ];
+
+/// Take the startup lease, check the session entries QEMU will replace and record the new identity.
+fn register(run: &Instance) -> Result<File, String> {
+    let guard = lock(&run.dir, "startup.lock")?;
+    for name in ["display", "commands", "monitor", "agent"] {
+        checked_path(&run.dir, name, true).map_err(text)?;
+    }
+    checked_path(&run.dir, "qemu.pid", false).map_err(text)?;
+    checked_path(&run.dir, "runtime.json", false).map_err(text)?;
+    let mut file = tempfile::NamedTempFile::new_in(&run.dir).map_err(text)?;
+    serde_json::to_writer(file.as_file_mut(), run).map_err(text)?;
+    file.as_file().sync_all().map_err(text)?;
+    file.persist(run.dir.join("runtime.json")).map_err(text)?;
+    Ok(guard)
+}
+
+/// The identity, private sockets and pid file that let other BoxCraft clients find this QEMU.
+fn session_args(cmd: &mut Command, run: &Instance) {
+    cmd.current_dir(&run.dir).arg("-pidfile").arg(run.dir.join("qemu.pid")).args([
+        "-name",
+        &run.name(),
+        "-qmp",
+        "unix:monitor,server=on,wait=off",
+        "-qmp",
+        "unix:commands,server=on,wait=off",
+        "-vnc",
+        "unix:display",
+    ]);
+}
+
+/// Run a disposable guest as a child of this process, with no window and no console attached here.
+/// It ends with the caller's terminal session, unlike a detached disk guest. `cmd` holds the
+/// machine and media; `dir` is a private folder for this machine's live session.
+pub(crate) fn headless(mut cmd: Command, dir: &Path, id: MachineId, emulated: bool) -> Result<LiveSession, String> {
+    if Instance::load(dir, id).is_ok_and(|run| run.running()) {
+        return Err("This machine already has a live session. Reconnect to its console or power it off.".into());
+    }
+    let run = Instance {
+        dir: dir.into(),
+        token: MachineId::new_v4(),
+        id,
+        guided: false,
+        optical: false,
+        network: false,
+        clipboard: Default::default(),
+        live: true,
+        emulated,
+    };
+    session_args(&mut cmd, &run);
+    let _guard = register(&run)?;
+    let mut child = cmd.spawn().map_err(|e| format!("Cannot start QEMU. Install qemu-system-x86_64 ({e})"))?;
+    // Hold the startup lease until the pid file names this QEMU, so a second start cannot replace its sockets.
+    for _ in 0..500 {
+        if run.running() {
+            break;
+        }
+        if let Some(status) = child.try_wait().map_err(text)? {
+            return Err(format!("QEMU stopped during startup ({status})"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(LiveSession::local(child, None))
+}
+
+#[test]
+fn a_headless_session_is_named_and_reachable_only_through_private_sockets() {
+    let id = MachineId::new_v4();
+    let run: Instance = serde_json::from_value(json!({"id":id,"token":id,"guided":false,"optical":false})).unwrap();
+    assert!(!run.live && !run.emulated);
+    let run = Instance { dir: "/x".into(), ..run };
+    let mut cmd = Command::new("qemu");
+    session_args(&mut cmd, &run);
+    let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+    let name = format!("BoxCraft-{id}");
+    assert_eq!(
+        args,
+        [
+            "-pidfile",
+            "/x/qemu.pid",
+            "-name",
+            name.as_str(),
+            "-qmp",
+            "unix:monitor,server=on,wait=off",
+            "-qmp",
+            "unix:commands,server=on,wait=off",
+            "-vnc",
+            "unix:display"
+        ]
+    );
+    assert_eq!(cmd.get_current_dir(), Some(Path::new("/x")));
+}
 
 fn nat(forwards: &[Forward]) -> Result<String, String> {
     let mut options = String::from("user,id=nat0");
@@ -849,10 +940,9 @@ fn sample(
     counters: &Value,
 ) -> Result<crate::Activity, String> {
     let invalid = "QEMU returned an incomplete activity sample";
-    let disk = counters
-        .as_array()
-        .and_then(|devices| devices.iter().find(|d| d["node-name"] == "system"))
-        .ok_or("No counters available for the system disk")?;
+    // A live ISO session has no system disk and reports no disk traffic.
+    let disk = counters.as_array().and_then(|devices| devices.iter().find(|d| d["node-name"] == "system"));
+    let bytes = |name: &str| disk.map_or(Some(0), |d| d["stats"][name].as_u64()).ok_or(invalid);
     let optical_media =
         blocks.as_array().ok_or(invalid)?.iter().any(|d| d["removable"] == true && d["inserted"].is_object());
     Ok(crate::Activity {
@@ -861,8 +951,8 @@ fn sample(
         memory_bytes: memory["base-memory"].as_u64().ok_or(invalid)?,
         nat,
         optical_media,
-        read_bytes: disk["stats"]["rd_bytes"].as_u64().ok_or(invalid)?,
-        written_bytes: disk["stats"]["wr_bytes"].as_u64().ok_or(invalid)?,
+        read_bytes: bytes("rd_bytes")?,
+        written_bytes: bytes("wr_bytes")?,
     })
 }
 
@@ -886,6 +976,7 @@ fn activity_uses_only_the_system_disk_and_excludes_private_paths() {
     assert!(data.optical_media && data.nat);
     assert_eq!((data.cpus, data.read_bytes, data.written_bytes), (2, 5, 17));
     assert!(!serde_json::to_string(&data).unwrap().contains("private"));
-    assert!(probe(&json!([])).is_err());
+    let live = probe(&json!([{"node-name":"cdrom","stats":{"rd_bytes":99,"wr_bytes":99}}])).unwrap();
+    assert_eq!((live.read_bytes, live.written_bytes), (0, 0));
     assert!(probe(&json!([{"node-name":"system","stats":{"rd_bytes":1}}])).is_err());
 }

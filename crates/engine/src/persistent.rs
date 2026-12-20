@@ -28,7 +28,49 @@ mod linux {
     use boxcraft_io::storage;
 
     impl Manager {
+        // A CLI live boot keeps its session beside the machine folder, which only a disk creates.
+        fn live_dir(&self, id: MachineId) -> Result<std::path::PathBuf, String> {
+            Ok(self.disk_dir(id)?.with_file_name(format!("{id}.live")))
+        }
+        fn live_instance(&self, id: MachineId) -> Option<Instance> {
+            Instance::load(&self.live_dir(id).ok()?, id).ok().filter(Instance::running)
+        }
+        /// Boot a disposable ISO with no window, for the CLI. Capture, named keys, power requests and the
+        /// desktop console reach it by machine ID until it stops. `emulator` selects software emulation.
+        pub fn live(
+            &self,
+            id: MachineId,
+            iso: &Path,
+            devices: &Passthrough,
+            emulator: Option<&Path>,
+        ) -> Result<LiveSession, String> {
+            use std::os::unix::fs::DirBuilderExt;
+            if self.is_running(id) {
+                return Err("This machine is running. Reconnect to it instead.".into());
+            }
+            let dir = self.live_dir(id)?;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|e| e.to_string())?;
+            // The parent may be new. Check again that it is private before QEMU listens there.
+            self.live_dir(id)?;
+            let config = &self.get(id).map_err(|e| e.to_string())?.config;
+            let session = boxcraft_host::boot_headless(config, iso, devices, emulator, id, &dir);
+            if session.is_err() {
+                self.end_live(id);
+            }
+            session
+        }
+        /// Remove the files of a finished live session. A running one is left alone.
+        pub fn end_live(&self, id: MachineId) {
+            if let Ok(dir) = self.live_dir(id)
+                && !Instance::load(&dir, id).is_ok_and(|run| run.running())
+            {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
         fn instance(&self, id: MachineId) -> Result<Instance, String> {
+            if let Some(live) = self.live_instance(id) {
+                return Ok(live);
+            }
             if self.get(id).map_err(|err| err.to_string())?.disk.is_none() {
                 return Err("No disk attached".into());
             }
@@ -52,6 +94,9 @@ mod linux {
             self.instance(id).is_ok_and(|r| r.running())
         }
         pub fn machine_state(&self, id: MachineId) -> Result<String, String> {
+            if let Some(live) = self.live_instance(id) {
+                return live.state();
+            }
             if !self.disk_dir(id)?.join("runtime.json").try_exists().map_err(|e| e.to_string())? {
                 return Ok("off".into());
             }
@@ -265,6 +310,21 @@ mod unsupported {
         pub fn reconnect(&self, _: MachineId) -> Result<LiveSession, String> {
             unavailable()
         }
+        /// Boot a disposable ISO for the CLI. These hosts still open the provider's own console.
+        pub fn live(
+            &self,
+            id: MachineId,
+            iso: &Path,
+            devices: &Passthrough,
+            emulator: Option<&Path>,
+        ) -> Result<LiveSession, String> {
+            let config = &self.get(id).map_err(|e| e.to_string())?.config;
+            match emulator {
+                Some(qemu) => boxcraft_host::boot_emulated(config, iso, qemu),
+                None => boxcraft_host::boot_with_devices(config, iso, devices),
+            }
+        }
+        pub fn end_live(&self, _: MachineId) {}
         #[cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))]
         pub fn start(&self, _: MachineId, _: Option<&Path>, _: &Passthrough) -> Result<LiveSession, String> {
             unavailable()

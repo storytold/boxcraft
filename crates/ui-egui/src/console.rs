@@ -487,7 +487,9 @@ impl Running {
                         } else {
                             "Fit"
                         };
-                        let engine = if cfg!(target_os = "windows") {
+                        let engine = if self.session.emulated() {
+                            "Software emulation"
+                        } else if cfg!(target_os = "windows") {
                             "Hyper-V"
                         } else if cfg!(target_os = "macos") {
                             "Apple Virtualization"

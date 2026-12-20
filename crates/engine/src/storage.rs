@@ -145,6 +145,7 @@ impl Manager {
             return Err("Shut down the machine before moving its disk to Trash".into());
         }
         lease.trash_destination().map_err(|e| e.to_string())?;
+        self.end_live(id);
         let mut next = self.library.clone();
         next.machines.retain(|m| m.id != id);
         // Publish the removal first. A stale library or failed save cannot
@@ -244,6 +245,10 @@ impl Manager {
 
     pub(super) fn edit_guard(&self, id: MachineId) -> Result<Option<DiskLease>, Error> {
         if self.get(id)?.disk.is_none() {
+            // A live guest started by the CLI holds no disk lease to protect its definition.
+            if self.is_running(id) {
+                return Err(Error::ManagedDisk("This machine is running. Power it off first.".into()));
+            }
             return Ok(None);
         }
         let lease = self.lease(id).map_err(Error::ManagedDisk)?;
