@@ -1,6 +1,7 @@
 use super::{action, caption, heading};
 use boxcraft_engine::{
-    Architecture, Clipboard, Definition, DisplayAdapter, Firmware, MachineId, Network, SetupPlan, Status, compatibility,
+    Architecture, Clipboard, CpuModel, Definition, DisplayAdapter, Firmware, MachineId, Network, Processor, SetupPlan,
+    Status, compatibility,
 };
 use craft_theme::Variant;
 use craft_ui::buttons::Button;
@@ -71,6 +72,8 @@ pub struct Editor {
     tpm: bool,
     /// Why this host cannot run a TPM, read once when the settings open.
     tpm_missing: Option<String>,
+    sockets: String,
+    processor: Processor,
 }
 
 pub enum Event {
@@ -121,6 +124,8 @@ impl Editor {
             clipboard: config.clipboard,
             tpm: config.tpm,
             tpm_missing: boxcraft_engine::tpm_available().err(),
+            sockets: config.processor.sockets.to_string(),
+            processor: config.processor,
         }
     }
 
@@ -186,6 +191,10 @@ impl Editor {
             clipboard: self.clipboard,
             auto_snapshots: self.auto_snapshots,
             tpm: self.tpm,
+            processor: Processor {
+                sockets: self.sockets.trim().parse().map_err(|_| "Enter a whole socket count")?,
+                ..self.processor
+            },
         };
         definition.validate().map_err(|err| err.to_string())?;
         Ok(definition)
@@ -493,7 +502,48 @@ impl Editor {
             choices(ui, "Firmware", &mut self.firmware, Firmware::ALL, Firmware::label);
         }
         field(ui, "Virtual CPUs", &mut self.cpus, "Count");
+        // Only QEMU reads the processor settings. Hyper-V and Apple guests get the count alone.
+        if super::PERSISTENT_HOST {
+            self.processor(ui);
+        }
         field(ui, "Memory (MiB)", &mut self.memory, "MiB");
+    }
+
+    fn processor(&mut self, ui: &mut Ui) {
+        field(ui, "Sockets", &mut self.sockets, "Count");
+        let cores = match (self.cpus.trim().parse::<u16>(), self.sockets.trim().parse::<u16>()) {
+            (Ok(cpus), Ok(sockets)) if sockets > 0 && cpus.is_multiple_of(sockets) => (cpus / sockets).to_string(),
+            _ => "The sockets must divide the virtual CPUs evenly".into(),
+        };
+        readout(ui, "Cores per socket", &cores);
+        choices(ui, "CPU model", &mut self.processor.model, CpuModel::ALL, CpuModel::label);
+        let host = &*super::NESTED;
+        ui.horizontal_wrapped(|ui| {
+            field_label(ui, "Nested virtualization");
+            for (choice, label) in [(None, "Follow CPU model"), (Some(true), "Expose"), (Some(false), "Hide")] {
+                let selected = self.processor.nested == choice;
+                if Button::new(label)
+                    .variant(if selected { Variant::PRIMARY } else { Variant::SECONDARY })
+                    .selected(selected)
+                    .enabled(choice != Some(true) || host.is_ok())
+                    .show(ui)
+                    .clicked()
+                {
+                    self.processor.nested = choice;
+                }
+            }
+        });
+        let exposed = self.processor.exposes_virtualization(host.is_ok());
+        readout(ui, "This machine gets", if exposed { "Virtualization exposed" } else { "Virtualization hidden" });
+        caption(
+            ui,
+            match host {
+                Ok(_) => {
+                    "Host passthrough gives the guest this computer's processor, including its virtualization extension unless hidden. Baseline is a fixed older Intel model for guests that must not depend on this processor. The settings apply at the next start."
+                }
+                Err(reason) => reason,
+            },
+        );
     }
 
     fn disk_capacity(&mut self, ui: &mut Ui) {

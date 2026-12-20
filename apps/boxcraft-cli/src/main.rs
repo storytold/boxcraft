@@ -310,6 +310,16 @@ struct Options {
     guest: Option<String>,
     #[arg(long)]
     cpus: Option<u16>,
+    /// Sockets the virtual CPUs are split across evenly, for QEMU guests on Linux. 1 is the default.
+    #[arg(long)]
+    sockets: Option<u16>,
+    /// CPU model for QEMU guests on Linux: host (passthrough, the default) or baseline (Nehalem).
+    #[arg(long)]
+    cpu_model: Option<boxcraft_engine::CpuModel>,
+    /// true or false. Expose or hide the host's virtualization extension in a QEMU guest on Linux.
+    /// Unset, host passthrough exposes it when the host kernel allows nesting and baseline does not.
+    #[arg(long)]
+    nested: Option<bool>,
     #[arg(long)]
     memory_mib: Option<u32>,
     #[arg(long)]
@@ -350,6 +360,11 @@ impl Options {
             display: self.display.unwrap_or(current.display),
             architecture: self.architecture.unwrap_or(current.architecture),
             network: self.network.unwrap_or(current.network),
+            processor: boxcraft_engine::Processor {
+                sockets: self.sockets.unwrap_or(current.processor.sockets),
+                nested: self.nested.or(current.processor.nested),
+                model: self.cpu_model.unwrap_or(current.processor.model),
+            },
             clipboard: boxcraft_engine::Clipboard {
                 to_guest: self.clipboard_to_guest.unwrap_or(current.clipboard.to_guest),
                 to_host: self.clipboard_to_host.unwrap_or(current.clipboard.to_host),

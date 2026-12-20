@@ -20,14 +20,16 @@ use thiserror::Error;
 pub use boxcraft_host::{
     Activity, Console, Control, Device, Frame, GpuReadiness, GuestKey, Host, LiveSession, Notice, Passthrough, Status,
     boot_desktop, boot_emulated, boot_with_devices, check_vm_creation, compatibility, devices, gpu_readiness,
-    open_hypervisor_setup, tpm_available,
+    nested_virtualization, open_hypervisor_setup, tpm_available,
 };
 pub use boxcraft_io::catalog;
 pub use boxcraft_io::guided;
 pub use boxcraft_io::osinfo;
 pub use boxcraft_io::{Appliance, inspect};
 use boxcraft_model::Library;
-pub use boxcraft_model::{Architecture, Clipboard, Definition, DisplayAdapter, Firmware, Machine, MachineId, Network};
+pub use boxcraft_model::{
+    Architecture, Clipboard, CpuModel, Definition, DisplayAdapter, Firmware, Machine, MachineId, Network, Processor,
+};
 
 #[derive(Debug, Error)]
 pub enum Error {

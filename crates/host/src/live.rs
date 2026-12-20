@@ -440,6 +440,7 @@ fn prepare(
         Status::Unavailable { reason } => return Err(reason),
         _ => return Err("KVM is unavailable".into()),
     }
+    nested_allowed(config)?;
     let mut cmd = command(config, iso.to_str().ok_or("Expected a UTF-8 image path")?);
     if firmware == Firmware::Uefi {
         // Stateless ROM or immutable code plus a temporary QEMU overlay for the variable store.
@@ -474,6 +475,7 @@ fn command(config: &Definition, path: &str) -> std::process::Command {
     // Explicit raw + an absolute local path prevent format and URI probing.
     let media = format!("media=cdrom,readonly=on,format=raw,file={}", path.replace(',', ",,"));
     let legacy = config.architecture.resolved() == Architecture::X86;
+    let (cpu, smp) = processor_args(config, crate::nested_virtualization().ok());
     cmd.args([
         "-no-user-config",
         "-nodefaults",
@@ -484,7 +486,7 @@ fn command(config: &Definition, path: &str) -> std::process::Command {
         "-accel",
         "kvm",
         "-cpu",
-        if legacy { "host,-lm" } else { "host" },
+        &cpu,
         // BoxCraft draws the guest from a private display socket. QEMU opens no window.
         "-display",
         "none",
@@ -498,12 +500,64 @@ fn command(config: &Definition, path: &str) -> std::process::Command {
         &media,
     ])
     .arg("-smp")
-    .arg(config.cpus.to_string())
+    .arg(smp)
     .arg("-m")
     .arg(format!("{}M", config.memory_mib))
     .stdin(Stdio::null())
     .stdout(Stdio::null());
     cmd
+}
+
+/// A start that asks for nested virtualization is refused with the host's reason when the kernel forbids it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn nested_allowed(config: &Definition) -> Result<(), String> {
+    if config.processor.nested == Some(true) {
+        crate::nested_virtualization()?;
+    }
+    Ok(())
+}
+
+/// QEMU's -cpu and -smp values. `extension` is the host's vmx or svm flag when guests may use it.
+/// Untouched processor settings give the arguments used before the settings existed.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn processor_args(config: &Definition, extension: Option<&str>) -> (String, String) {
+    let processor = config.processor;
+    let mut cpu = String::from(match processor.model {
+        boxcraft_model::CpuModel::Host => "host",
+        boxcraft_model::CpuModel::Baseline => "Nehalem",
+    });
+    if config.architecture.resolved() == Architecture::X86 {
+        cpu.push_str(",-lm");
+    }
+    if let (Some(on), Some(flag)) = (processor.nested, extension) {
+        cpu.push_str(&format!(",{flag}={}", if on { "on" } else { "off" }));
+    }
+    let smp = match processor.sockets {
+        1 => config.cpus.to_string(),
+        sockets => format!("{},sockets={sockets},cores={},threads=1", config.cpus, config.cpus / sockets),
+    };
+    (cpu, smp)
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn processor_settings_pick_the_qemu_cpu_and_topology() {
+    use boxcraft_model::{CpuModel, Processor};
+    let args = |architecture, processor, extension| {
+        processor_args(&Definition { cpus: 4, architecture, processor, ..Default::default() }, extension)
+    };
+    let (x64, x86) = (Architecture::X86_64, Architecture::X86);
+    let untouched = Processor::default();
+    for extension in [None, Some("vmx")] {
+        assert_eq!(args(x64, untouched, extension), ("host".into(), "4".into()));
+        assert_eq!(args(x86, untouched, extension), ("host,-lm".into(), "4".into()));
+    }
+    let split = Processor { sockets: 2, nested: Some(true), model: CpuModel::Baseline };
+    assert_eq!(args(x64, split, Some("svm")), ("Nehalem,svm=on".into(), "4,sockets=2,cores=2,threads=1".into()));
+    let hidden = Processor { nested: Some(false), ..untouched };
+    assert_eq!(args(x86, hidden, Some("vmx")).0, "host,-lm,vmx=off");
+    // Without a usable extension there is nothing to hide, and asking for it is refused before launch.
+    assert_eq!(args(x64, hidden, None).0, "host");
 }
 
 /// QEMU's device for the machine's display setting. Only virtio-vga takes a display size from the console.

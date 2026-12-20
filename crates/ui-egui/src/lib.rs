@@ -37,6 +37,9 @@ use editor::{AfterSave, Editor, Event};
 use egui::{Context, Panel, ScrollArea, Ui};
 
 const PERSISTENT_HOST: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+// Read once: the kernel module parameter changes only when the module is reloaded.
+static NESTED: std::sync::LazyLock<Result<&'static str, String>> =
+    std::sync::LazyLock::new(boxcraft_engine::nested_virtualization);
 // Linux has the existing QEMU-only device, snapshot and forwarding features.
 // Apple silicon can run a managed disk via the native console.
 const APPLE_MANAGED_HOST: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));

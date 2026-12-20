@@ -72,6 +72,38 @@ impl Host {
     }
 }
 
+/// The CPU flag of the host's virtualization extension when the kernel lets KVM guests use it, or why they cannot.
+pub fn nested_virtualization() -> Result<&'static str, String> {
+    let read = |module: &str| std::fs::read_to_string(format!("/sys/module/{module}/parameters/nested")).ok();
+    nested_flag(read("kvm_intel").as_deref(), read("kvm_amd").as_deref())
+}
+
+fn nested_flag(intel: Option<&str>, amd: Option<&str>) -> Result<&'static str, String> {
+    let (module, flag, value) = match (intel, amd) {
+        (Some(value), _) => ("kvm_intel", "vmx", value),
+        (None, Some(value)) => ("kvm_amd", "svm", value),
+        _ => {
+            return Err(
+                "Nested virtualization needs the kvm_intel or kvm_amd kernel module, and neither is loaded.".into()
+            );
+        }
+    };
+    if matches!(value.trim(), "Y" | "1") {
+        Ok(flag)
+    } else {
+        Err(format!("The host kernel has nested virtualization turned off. Reload {module} with nested=1 to allow it."))
+    }
+}
+
+#[test]
+fn nested_virtualization_follows_the_kernel_module_parameter() {
+    assert_eq!(nested_flag(Some("Y\n"), None), Ok("vmx"));
+    assert_eq!(nested_flag(None, Some("1\n")), Ok("svm"));
+    assert!(nested_flag(Some("N\n"), None).unwrap_err().contains("kvm_intel"));
+    assert!(nested_flag(None, Some("0\n")).unwrap_err().contains("kvm_amd"));
+    assert!(nested_flag(None, None).unwrap_err().contains("neither"));
+}
+
 /// Explicit diagnostic only. Never maps RAM, attaches media or starts a vCPU.
 pub fn check_vm_creation() -> Result<(), String> {
     platform::check_vm_creation()

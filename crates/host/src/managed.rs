@@ -523,6 +523,7 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
     if cfg.tpm && !guided {
         crate::tpm_available()?;
     }
+    super::live::nested_allowed(cfg)?;
     match Host::probe().status {
         Status::Available { max_vcpus, .. } if usize::from(cfg.cpus) <= max_vcpus => Ok(()),
         Status::Available { max_vcpus, .. } => Err(format!("KVM allows up to {max_vcpus} virtual CPUs")),
@@ -582,6 +583,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     let cfg = plan.config;
     let mut cmd = Command::new("qemu-system-x86_64");
     let legacy = cfg.architecture.resolved() == Architecture::X86;
+    let (cpu, smp) = super::live::processor_args(cfg, crate::nested_virtualization().ok());
     cmd.current_dir(plan.dir)
         .args(["-no-user-config", "-nodefaults", "-daemonize", "-pidfile"])
         .arg(plan.dir.join("qemu.pid"))
@@ -595,9 +597,9 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             "-machine",
             if legacy { "pc" } else { "q35" },
             "-cpu",
-            if legacy { "host,-lm" } else { "host" },
+            &cpu,
             "-smp",
-            &cfg.cpus.to_string(),
+            &smp,
             "-m",
             &format!("{}M", cfg.memory_mib),
             "-display",

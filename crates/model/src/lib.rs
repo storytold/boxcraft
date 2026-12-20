@@ -67,6 +67,7 @@ macro_rules! choices {
 
 choices!(Firmware, Auto, Auto => "Auto", Bios => "BIOS", Uefi => "UEFI");
 choices!(DisplayAdapter, Auto, Auto => "Automatic", Vga => "Standard VGA", Virtio => "VirtIO");
+choices!(CpuModel, Host, Host => "Host passthrough", Baseline => "Baseline (Nehalem)");
 choices!(Architecture, Native, Native => "Native", X86 => "x86 (32-bit)", X86_64 => "x86-64", Aarch64 => "Arm64");
 
 impl DisplayAdapter {
@@ -81,6 +82,48 @@ impl DisplayAdapter {
             Self::Auto => Self::Virtio,
             chosen => chosen,
         }
+    }
+}
+
+/// Processor settings beyond the count. Each one is left out while unset, so an untouched machine starts as before.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Processor {
+    /// Sockets the virtual CPUs are split across evenly. One socket is what QEMU gives a plain count.
+    #[serde(skip_serializing_if = "is_one")]
+    pub sockets: u16,
+    /// Expose or hide the host's virtualization extension. Unset keeps what the CPU model gives.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nested: Option<bool>,
+    #[serde(skip_serializing_if = "CpuModel::is_host")]
+    pub model: CpuModel,
+}
+
+fn is_one(value: &u16) -> bool {
+    *value == 1
+}
+
+impl CpuModel {
+    fn is_host(&self) -> bool {
+        *self == Self::Host
+    }
+}
+
+impl Default for Processor {
+    fn default() -> Self {
+        Self { sockets: 1, nested: None, model: CpuModel::Host }
+    }
+}
+
+impl Processor {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether the guest sees the virtualization extension, given whether the host lets guests use it.
+    /// Host passthrough carries it along unless it is hidden. A baseline model has it only when asked.
+    pub fn exposes_virtualization(self, host_allows: bool) -> bool {
+        host_allows && self.nested.unwrap_or(self.model == CpuModel::Host)
     }
 }
 
@@ -138,6 +181,8 @@ pub struct Definition {
     /// How many automatic snapshots to keep. One is taken before each start from disk. 0 is off.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub auto_snapshots: u8,
+    #[serde(default, skip_serializing_if = "Processor::is_default")]
+    pub processor: Processor,
 }
 
 fn is_zero(count: &u8) -> bool {
@@ -159,6 +204,7 @@ impl Default for Definition {
             clipboard: Clipboard::default(),
             auto_snapshots: 0,
             tpm: false,
+            processor: Processor::default(),
         }
     }
 }
@@ -169,6 +215,8 @@ pub enum Invalid {
     Label(&'static str),
     #[error("Choose 1–1024 virtual CPUs")]
     Cpus,
+    #[error("Choose a socket count that divides the virtual CPUs evenly")]
+    Topology,
     #[error("Choose 4–16777216 MiB of memory")]
     Memory,
     #[error("Choose 1–1048576 GiB of disk space")]
@@ -212,6 +260,9 @@ impl Definition {
         }
         if !(1..=1024).contains(&self.cpus) {
             return Err(Invalid::Cpus);
+        }
+        if self.processor.sockets == 0 || !self.cpus.is_multiple_of(self.processor.sockets) {
+            return Err(Invalid::Topology);
         }
         if !(4..=16_777_216).contains(&self.memory_mib) {
             return Err(Invalid::Memory);
@@ -351,6 +402,49 @@ mod tests {
         assert!(saved.contains("\"tpm\":true"), "{saved}");
         assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
         assert!(serde_json::from_str::<Definition>(&saved.replace("true", "\"2.0\"")).is_err());
+    }
+
+    #[test]
+    fn untouched_processor_settings_are_absent_and_chosen_ones_round_trip() {
+        let mut config = Definition { cpus: 4, ..Default::default() };
+        let untouched = serde_json::to_string(&config).unwrap();
+        assert!(!untouched.contains("processor"), "{untouched}");
+        assert_eq!(serde_json::from_str::<Definition>(&untouched).unwrap(), config);
+        config.processor = Processor { sockets: 2, nested: Some(false), model: CpuModel::Baseline };
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(saved.contains(r#""processor":{"sockets":2,"nested":false,"model":"baseline"}"#), "{saved}");
+        assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+        config.processor = Processor { nested: Some(true), ..Default::default() };
+        assert!(serde_json::to_string(&config).unwrap().contains(r#""processor":{"nested":true}"#));
+        let unknown = untouched.replacen('{', "{\"processor\":{\"threads\":2},", 1);
+        assert!(serde_json::from_str::<Definition>(&unknown).is_err());
+    }
+
+    #[test]
+    fn sockets_must_divide_the_cpu_count() {
+        let with = |cpus, sockets| {
+            Definition {
+                name: "a".into(),
+                cpus,
+                processor: Processor { sockets, ..Default::default() },
+                ..Default::default()
+            }
+            .validate()
+        };
+        assert!(with(4, 2).is_ok() && with(4, 4).is_ok() && with(1, 1).is_ok());
+        for (cpus, sockets) in [(4, 3), (2, 4), (4, 0)] {
+            assert!(matches!(with(cpus, sockets), Err(Invalid::Topology)), "{cpus} {sockets}");
+        }
+    }
+
+    #[test]
+    fn the_guest_sees_virtualization_only_when_the_host_allows_it() {
+        let with = |nested, model| Processor { nested, model, ..Default::default() };
+        assert!(with(None, CpuModel::Host).exposes_virtualization(true));
+        assert!(!with(None, CpuModel::Baseline).exposes_virtualization(true));
+        assert!(with(Some(true), CpuModel::Baseline).exposes_virtualization(true));
+        assert!(!with(Some(false), CpuModel::Host).exposes_virtualization(true));
+        assert!(!with(Some(true), CpuModel::Host).exposes_virtualization(false));
     }
 
     #[test]

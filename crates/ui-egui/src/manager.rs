@@ -736,10 +736,20 @@ impl Desktop {
                     "cube",
                     &[("Guest OS", &cfg.guest), ("Architecture", cfg.architecture.resolved().label())],
                 );
-                let (memory, cpus) = (format!("{} MiB", cfg.memory_mib), cfg.cpus.to_string());
+                let (memory, mut cpus) = (format!("{} MiB", cfg.memory_mib), cfg.cpus.to_string());
+                let sockets = cfg.processor.sockets;
+                let cpu = format!(
+                    "{}, virtualization {}",
+                    cfg.processor.model.label(),
+                    if cfg.processor.exposes_virtualization(super::NESTED.is_ok()) { "exposed" } else { "hidden" }
+                );
+                if super::PERSISTENT_HOST && sockets > 1 {
+                    cpus = format!("{cpus} ({sockets} sockets × {} cores)", cfg.cpus / sockets);
+                }
                 let mut system = vec![("Memory", memory.as_str()), ("Processors", &cpus), ("Firmware", fw)];
-                // Only QEMU reads the display adapter setting.
+                // Only QEMU reads the processor model and display adapter settings.
                 if super::PERSISTENT_HOST {
+                    system.insert(2, ("CPU", &cpu));
                     system.push(("Display", cfg.display.resolved(cfg.architecture).label()));
                     if cfg.tpm {
                         system.push(("TPM", "2.0"));
