@@ -20,7 +20,7 @@ macro_rules! recipes {
     };
 }
 // Register a recipe by adding its file name here. See docs/GUIDED-SETUP.md.
-recipes!(ubuntu, debian);
+recipes!(ubuntu, debian, alpine);
 // Unverified, so not a recipe and not offered. See docs/GUIDED-SETUP.md.
 pub mod windows;
 

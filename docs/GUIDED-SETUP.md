@@ -54,6 +54,19 @@ The netinst disc carries only the base system and the install runs with no netwo
 printf '%s\n' "$guest_password" | "$cli" install "$id" /path/to/debian-13.8.0-amd64-netinst.iso --user labuser --hostname lab --password-stdin
 ```
 
+### Install Alpine Linux unattended
+
+The same steps install **Alpine Linux 3.25.1 Extended** for x86-64 from **Download ISO**. It needs x86-64, BIOS, one CPU, 1024 MiB RAM and a new disk of at least 2 GiB. **Install Alpine Linux** boots the disc's kernel with a second disc labelled `cidata`. Alpine's [tiny-cloud](https://gitlab.alpinelinux.org/alpine/cloud/tiny-cloud) finds it, creates the account from an `#alpine-config` document and runs [`setup-disk`](https://wiki.alpinelinux.org/wiki/Alpine_setup_scripts#setup-disk) in `sys` mode on `/dev/sda`.
+
+The install runs with no network and takes about a minute. The result is a console system with the account you entered in the wheel group, `doas` that asks for its password, a locked root account, a swap partition, the US keyboard and UTC. The SSH server is switched off and tiny-cloud stays installed with its services disabled. The first Ethernet adapter uses DHCP, so a later NAT boot is online. The disc is the only package source during setup and is commented out afterwards; run `doas setup-apkrepos -1` once on NAT to add the Alpine mirror.
+
+The Alpine Standard images cannot be installed this way. Their disc carries no kernel or boot loader package, so `setup-disk` stops at `syslinux (no such package)` without a network. The 32-bit Extended image is not covered either, because every recipe needs an x86-64 machine.
+
+```bash
+"$cli" create "Alpine lab" --iso /path/to/alpine-extended-3.25.1-x86_64.iso --firmware bios
+printf '%s\n' "$guest_password" | "$cli" install "$id" /path/to/alpine-extended-3.25.1-x86_64.iso --user labuser --hostname lab --password-stdin
+```
+
 ### Boot and networking checks
 
 On Linux KVM, we verified a disk-only boot, non-root login, a saved marker after a cold restart and no installer or seed in the disk boot. The CLI reports a successful install only after the guest writes its completion marker and QEMU exits. Sign in to verify the account.
@@ -61,6 +74,8 @@ On Linux KVM, we verified a disk-only boot, non-root login, a saved marker after
 A [late command](https://canonical-subiquity.readthedocs-hosted.com/en/latest/reference/autoinstall-reference.html#late-commands) writes a [Netplan configuration](https://netplan.readthedocs.io/en/stable/netplan-yaml/) for the virtual e1000 adapter inside the new guest. DHCP is optional at boot. A [systemd unit condition](https://manpages.ubuntu.com/manpages/noble/man5/systemd.unit.5.html) skips the network wait when the guest has only loopback. Switching a powered-off VM from Disconnected to NAT then enables DHCP on the next boot. No host network settings change. Older guests retain their original configuration.
 
 For the Debian recipe on Linux KVM, at its minimum hardware, we verified the unattended install to the completion marker and power-off, no staging directory left in `/var/tmp` or `/dev/shm`, a disk-only boot to a login prompt, sign-in as the new account, `sudo`, a file kept across a cold restart, and after switching to NAT a DHCP lease and `apt-get update` against the Debian archive. Interrupted installs were not exercised.
+
+For the Alpine recipe on Linux KVM, at its minimum hardware, we verified the unattended install to the completion marker and power-off, no staging directory left in `/var/tmp` or `/dev/shm`, a disk-only boot to a login prompt with no optical drive, sign-in as the new account, `doas` with the account password, a locked root account, no tiny-cloud state or answer file on the disk, a clean shutdown from the power button, a file kept across a cold restart, and after switching to NAT a DHCP lease, `setup-apkrepos -1` and `apk add` from the Alpine mirror. A by-hand run of the same answers against the Standard image stopped at the missing `syslinux` package. Interrupted installs were not exercised.
 
 ### Repeat the full test
 
@@ -81,7 +96,7 @@ Blank definitions and unknown media start with **1 vCPU, 2 GiB RAM and 30 GiB di
 A recipe is one file in `crates/io/src/guided/` plus its name in one list. The shared code in `crates/io/src/guided.rs` verifies the image, extracts the kernel and initrd, hashes the password, owns the private directories and removes them. The engine, CLI and desktop pick the recipe from the image and need no change.
 
 1. **Pin the image.** The ISO must be a row in `crates/io/src/images.rs` with its size and SHA-256. Add the row first if it is missing, following [the catalog notes](CATALOG.md).
-2. **Copy `crates/io/src/guided/debian.rs`** (answers inside the initrd) or `ubuntu.rs` (answers on a second disc) to `yourdistro.rs` and fill in `RECIPE`:
+2. **Copy `crates/io/src/guided/debian.rs`** (answers inside the initrd) or `ubuntu.rs` or `alpine.rs` (answers on a second disc) to `yourdistro.rs` and fill in `RECIPE`:
 
    | Field | Meaning |
    | --- | --- |

@@ -268,6 +268,17 @@ pub static IMAGES: &[Image] = &[
         iso_sha256: "af3d7942c0302eb524649f282c704c217e86826040173285ca10ba1a644e5cfe",
     },
     Image {
+        id: "alpine-extended",
+        name: "Alpine Linux 3.25.1 Extended",
+        arch: Architecture::X86_64,
+        url: "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-extended-3.25.1-x86_64.iso",
+        download_size: 1575518208,
+        sha256: "13aafcc944ad8d6a57c1ebc1b1c732f898cf7a32a093109e06c58b665d110a08",
+        filename: "alpine-extended-3.25.1-x86_64.iso",
+        iso_size: 1575518208,
+        iso_sha256: "13aafcc944ad8d6a57c1ebc1b1c732f898cf7a32a093109e06c58b665d110a08",
+    },
+    Image {
         id: "rocky",
         name: "Rocky Linux 10.3 Boot",
         arch: Architecture::X86_64,

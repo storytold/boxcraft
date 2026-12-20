@@ -21,7 +21,7 @@ The desktop uses the system Downloads folder, falling back to the library’s Me
 | --- | --- | --- |
 | Ubuntu Desktop and Server 26.10, 26.04.1 LTS, and 24.04 LTS | x86-64, Arm64 | [26.10](https://releases.ubuntu.com/26.10/SHA256SUMS) · [26.04](https://releases.ubuntu.com/26.04/SHA256SUMS) · [Arm images](https://cdimage.ubuntu.com/releases/) |
 | Debian 13.8 netinst | x86-64, Arm64 | [amd64](https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/SHA256SUMS) and [arm64](https://cdimage.debian.org/debian-cd/current/arm64/iso-cd/SHA256SUMS) |
-| Alpine Standard 3.25.1 | x86, x86-64, Arm64 | [x86](https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86/latest-releases.yaml), [x86-64](https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/latest-releases.yaml) and [Arm64](https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/latest-releases.yaml) |
+| Alpine Standard 3.25.1, and Extended 3.25.1 for x86-64 (the one with a [guided recipe](GUIDED-SETUP.md#install-alpine-linux-unattended)) | x86, x86-64, Arm64 | [x86](https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86/latest-releases.yaml), [x86-64](https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/latest-releases.yaml) and [Arm64](https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/latest-releases.yaml) |
 | FreeDOS 1.4 LiveCD | x86 BIOS | [FreeDOS release](https://www.freedos.org/download/) and [published ZIP checksums](https://www.ibiblio.org/pub/micro/pc-stuff/freedos/files/distributions/1.4/verify.txt) |
 
 ## GNOME Boxes recommendations and additional installers
