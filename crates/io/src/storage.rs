@@ -694,11 +694,16 @@ mod platform {
                 let kind_ok = match entry.file_name().to_str() {
                     Some(
                         IMAGE | SPEC | PENDING_CLONE | "runtime.json" | "install.log" | "startup.lock" | "console.lock"
-                        | "command.lock" | "agent.lock" | "boxcraft.log" | "boxcraft.log.1",
+                        | "command.lock" | "agent.lock" | "boxcraft.log" | "boxcraft.log.1" | "serial.log"
+                        | "serial.log.1",
                     ) => meta.is_file(),
                     Some(VARS) if self.efi.is_some() => meta.is_file(),
                     Some(_) if self.data.contains(&entry.path()) => meta.is_file(),
-                    Some("display" | "monitor" | "commands" | "agent" | "tpm.sock") => meta.file_type().is_socket(),
+                    Some("display" | "monitor" | "commands" | "agent" | "tpm.sock" | "serial") => {
+                        meta.file_type().is_socket()
+                    }
+                    // The serial log helper's pipe; nothing is queued in it once QEMU has stopped.
+                    Some("serial.fifo") => meta.file_type().is_fifo(),
                     // swtpm's state folder travels with the disk it belongs to.
                     Some(TPM_STATE) => meta.is_dir(),
                     _ => false,
