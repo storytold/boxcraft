@@ -31,7 +31,7 @@ license_of() {
     libselinux) echo "LicenseRef-libselinux-public-domain" ;;
     gettext) echo "LGPL-2.1-or-later" ;;
     libiconv) echo "LGPL-2.1-or-later" ;;
-    gcc-*) echo "GPL-3.0-or-later WITH GCC-exception-3.1" ;;
+    gcc | gcc-*) echo "GPL-3.0-or-later WITH GCC-exception-3.1" ;;
     winpthreads | winpthreads-git) echo "MIT AND BSD-3-Clause" ;;
     *) echo "error: no licence recorded for library $1; read its terms and add it to license_of" >&2; return 1 ;;
   esac
@@ -140,7 +140,8 @@ windows_libraries() {
     cp "$dep" "$BUNDLE/bin/$name"
     owner=$(pacman -Qqo "$dep")
     version=$(pacman -Q "$owner" | cut -d' ' -f2)
-    base=mingw-w64-${owner#mingw-w64-ucrt-x86_64-}
+    # The source package is named after the package base, which pacman records but does not print.
+    base=$(sed -n '/^%BASE%$/{n;p;}' "/var/lib/pacman/local/$owner-$version/desc")
     record "$name  bundled  MSYS2 $owner $version  source $base-$version  licence licenses/$owner-*"
     component "$name (MSYS2 $owner)" "$version" "$(license_of "${base#mingw-w64-}")" "MSYS2 source package $base-$version, in the source archive"
     for lic in /ucrt64/share/licenses/"${owner#mingw-w64-ucrt-x86_64-}"/*; do
