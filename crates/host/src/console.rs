@@ -23,6 +23,8 @@ pub enum Control {
     Paste,
     /// Show this guest monitor, counted from 0. Frames, pointer positions and size requests follow it.
     Monitor(usize),
+    /// Copy the file queued by [`Console::send_file`] into the guest.
+    SendFile,
 }
 #[derive(Debug)]
 pub enum Notice {
@@ -68,11 +70,57 @@ impl Console {
         self.send(Control::Paste)?;
         Ok(count)
     }
+    /// Queue one host file of up to 64 MiB for a console that copies files itself, which only
+    /// Hyper-V's does. The guest path is new and ends with the file's own name. The outcome
+    /// arrives as a message or an error notice.
+    pub fn send_file(&self, source: &std::path::Path, guest_path: &str) -> Result<(), String> {
+        let unusable = |text: &str| text.chars().any(char::is_control);
+        let meta = source.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("Choose a regular file to send".into());
+        }
+        // The same limit as the QEMU guest agent path, so a machine behaves alike on both hosts.
+        if meta.len() > 64 << 20 {
+            return Err("Files over 64 MiB cannot be sent".into());
+        }
+        let name = source.file_name().and_then(|name| name.to_str()).ok_or("Expected a Unicode file name")?;
+        let folder = copy_folder(name, guest_path)?;
+        let source = source.to_str().ok_or("Expected a Unicode file path")?;
+        let source = source.strip_prefix(r"\\?\").unwrap_or(source);
+        if unusable(source) || unusable(folder) {
+            return Err("File names with control characters cannot be sent".into());
+        }
+        *self.paste.lock().map_err(|e| e.to_string())? = Some(format!("copy\t{source}\t{folder}"));
+        self.send(Control::SendFile)
+    }
     pub fn next_event(&self) -> Option<Notice> {
         self.events.try_recv().ok()
     }
     pub fn frame(&self) -> Option<Frame> {
         self.frame.lock().ok()?.take()
+    }
+}
+
+/// The guest folder for a file called `name` sent to `guest_path`. Hyper-V takes a folder and
+/// names the copy after the host file, and only a Linux guest's side of that was checked.
+fn copy_folder<'a>(name: &str, guest_path: &'a str) -> Result<&'a str, String> {
+    let Some((folder, last)) = guest_path.rsplit_once('/').filter(|_| guest_path.starts_with('/')) else {
+        return Err("Enter an absolute guest path such as /tmp/file. Windows guest paths are not supported yet.".into());
+    };
+    if last != name {
+        return Err(format!("Hyper-V keeps the file's name. End the guest path with /{name}"));
+    }
+    Ok(if folder.is_empty() { "/" } else { folder })
+}
+
+#[test]
+fn a_hyperv_copy_goes_to_the_folder_of_a_guest_path_that_keeps_the_file_name() {
+    assert_eq!(copy_folder("notes one.txt", "/tmp/notes one.txt"), Ok("/tmp"));
+    assert_eq!(copy_folder("a", "/a"), Ok("/"));
+    assert_eq!(copy_folder("a", "/srv/in/a"), Ok("/srv/in"));
+    assert!(copy_folder("a", "/tmp/b").unwrap_err().contains("End the guest path with /a"));
+    for refused in ["", "a", "tmp/a", r"C:\Temp\a", "/tmp/"] {
+        assert!(copy_folder("a", refused).is_err(), "{refused}");
     }
 }
 

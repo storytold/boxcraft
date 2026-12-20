@@ -14,10 +14,13 @@ const QEMU_PACKAGES: &[(&str, &str)] = &[
 ];
 
 // The display, keyboard, mouse, network, time and shutdown drivers are in the Linux kernel and need no package.
-const HYPERV_PACKAGES: &[(&str, &str)] = &[(
-    "hv_kvp_daemon",
-    "tells Hyper-V the guest's OS, hostname and IP addresses, which the machine details then show",
-)];
+const HYPERV_PACKAGES: &[(&str, &str)] = &[
+    ("hv_kvp_daemon", "tells Hyper-V the guest's OS, hostname and IP addresses, which the machine details then show"),
+    (
+        "hv_fcopy_uio_daemon",
+        "receives a file dropped on the console. The Debian and Alpine packages below do not include one that works, so build it from tools/hv in the kernel source",
+    ),
+];
 
 /// Shown wherever the commands are shown, so no client implies more than this.
 pub const SCOPE: &str = if cfg!(target_os = "windows") { HYPERV_SCOPE } else { QEMU_SCOPE };

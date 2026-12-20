@@ -283,6 +283,8 @@ pub(crate) fn attach(
                     Shutdown => json!({"execute":"system_powerdown"}),
                     Reset => json!({"execute":"system_reset"}),
                     PowerOff => json!({"execute":"quit"}),
+                    // Files reach a QEMU guest through its agent socket, not this console.
+                    SendFile => continue,
                     Paste => {
                         let text = paste.lock().ok().and_then(|mut slot| slot.take());
                         // The machine's choice is enforced here, not only by the client.

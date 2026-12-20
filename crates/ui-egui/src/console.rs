@@ -367,14 +367,26 @@ impl Running {
     fn transfer_prompt(&mut self, ui: &mut Ui, library: &Path) {
         let Some((path, dest)) = &mut self.transfer else { return };
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        Text::new(format!("Send {name} to a new path in the guest. The guest must run qemu-guest-agent.")).show(ui);
+        let needs = if cfg!(target_os = "windows") {
+            "The guest must run Hyper-V's file copy daemon, and the file keeps its name."
+        } else {
+            "The guest must run qemu-guest-agent."
+        };
+        Text::new(format!("Send {name} to a new path in the guest. {needs}")).show(ui);
         let (mut send, mut cancel) = (false, false);
         ui.horizontal(|ui| {
             TextField::new("Guest path", Bind::bound(dest)).placeholder("Guest path").show(ui);
             send = action(ui, "Send file", "check", Variant::PRIMARY);
             cancel = action(ui, "Cancel", "x_circle", Variant::SECONDARY);
         });
-        if send && let Some((path, dest)) = self.transfer.take() {
+        if send
+            && cfg!(target_os = "windows")
+            && let Some((path, dest)) = self.transfer.take()
+        {
+            // Hyper-V copies through the console's own helper, which reports the outcome as a notice.
+            let sent = self.session.console().map_or(Ok(()), |console| console.send_file(&path, &dest));
+            self.info = sent.map_or_else(|e| e, |()| "Sending the file to the guest…".into());
+        } else if send && let Some((path, dest)) = self.transfer.take() {
             let (sender, done) = mpsc::channel();
             let (library, id, ctx) = (library.to_owned(), self.id, ui.ctx().clone());
             std::thread::spawn(move || {
@@ -525,9 +537,13 @@ impl Running {
             });
             self.sending = Some(done);
         }
-        // Only QEMU disk guests have a guest agent channel.
-        if cfg!(all(target_os = "linux", target_arch = "x86_64"))
-            && persistent
+        // QEMU disk guests have a guest agent channel, and Hyper-V disk guests a file copy service.
+        let receives = if cfg!(target_os = "windows") {
+            self.session.has_disk() && self.session.console().is_some()
+        } else {
+            cfg!(all(target_os = "linux", target_arch = "x86_64")) && persistent
+        };
+        if receives
             && ready
             && !self.session.installing()
             && self.confirm.is_none()
