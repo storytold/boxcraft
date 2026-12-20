@@ -761,6 +761,10 @@ impl Desktop {
                         &[("Planned mode", &network), ("Live session", "Offline   ·   Rules inactive")],
                     );
                 }
+                // These packages only apply to the QEMU path.
+                if PERSISTENT_HOST {
+                    guest_tools::show(ui, &cfg.guest);
+                }
             });
             if width >= 570. {
                 ui.vertical(|ui| {

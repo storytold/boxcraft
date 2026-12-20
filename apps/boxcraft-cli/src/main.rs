@@ -224,6 +224,8 @@ enum Command {
     Download { id: String, directory: PathBuf },
     /// List machine definitions.
     List,
+    /// Show the guest packages QEMU features rely on and the install commands for this machine's guest OS.
+    GuestTools { id: MachineId },
     /// Save a definition without allocating any disks.
     Create {
         name: String,
@@ -478,6 +480,11 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!({"live_session": "ended"})
         }
         Command::List => json!(open()?.machines()),
+        Command::GuestTools { id } => {
+            let manager = open()?;
+            let guest = &manager.get(id)?.config.guest;
+            json!({"id":id,"guest":guest,"packages":boxcraft_engine::GUEST_PACKAGES,"install":boxcraft_engine::guest_tools(guest),"scope":boxcraft_engine::GUEST_TOOLS_SCOPE})
+        }
         Command::Create { name, iso, options } => {
             let mut manager = open()?;
             let defaults = iso.as_deref().map(plan_install).transpose()?.map(|plan| plan.config).unwrap_or_default();

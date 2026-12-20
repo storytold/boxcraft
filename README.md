@@ -80,6 +80,7 @@ cli=target/debug/boxcraft-cli
 "$cli" create "Linux lab" --iso /path/to/installer.iso --cpus 4
 "$cli" list
 "$cli" edit UUID --memory-mib 8192
+"$cli" guest-tools UUID
 "$cli" live UUID /path/to/installer.iso
 "$cli" inspect /path/to/appliance.ova
 printf '%s\n' '{"jsonrpc":"2.0","method":"machine.list","id":1}' | "$cli" rpc

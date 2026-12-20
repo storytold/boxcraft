@@ -7,6 +7,7 @@ mod download;
 mod drives;
 mod editor;
 mod guest_icons;
+mod guest_tools;
 mod install;
 mod manager;
 mod network;
