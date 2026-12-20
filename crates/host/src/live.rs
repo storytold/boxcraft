@@ -12,6 +12,8 @@ pub struct LiveSession {
     pub(crate) disk: Option<bool>,
     /// A QEMU child under software emulation, drawn in the desktop's console.
     pub(crate) emulated: bool,
+    /// A QEMU child on the host's hypervisor where BoxCraft would otherwise use a native provider.
+    pub(crate) hypervisor: bool,
     /// The exclusive lease on a managed Hyper-V disk, held for as long as this session.
     #[cfg(target_os = "windows")]
     pub(crate) _disk_lock: Option<std::fs::File>,
@@ -38,7 +40,7 @@ impl Drop for LiveSession {
                 }
                 // The Apple helper does the same and removes its temporary files, within seconds.
                 #[cfg(target_os = "macos")]
-                if !self.emulated {
+                if !self.emulated && !self.hypervisor {
                     self.console = None;
                     for _ in 0..60 {
                         if !matches!(child.try_wait(), Ok(None)) {
@@ -65,6 +67,7 @@ impl LiveSession {
             console,
             disk: None,
             emulated: false,
+            hypervisor: false,
             #[cfg(target_os = "windows")]
             _disk_lock: None,
         }
@@ -95,6 +98,10 @@ impl LiveSession {
             #[cfg(qemu_host)]
             Process::Managed(runtime) => runtime.emulated,
         }
+    }
+    /// QEMU on Apple's hypervisor, in place of Virtualization.framework.
+    pub fn hypervisor_qemu(&self) -> bool {
+        self.hypervisor
     }
     pub fn installing(&self) -> bool {
         match &self.process {
@@ -230,7 +237,7 @@ pub fn boot_desktop(config: &Definition, iso: &Path, devices: &Passthrough) -> R
 }
 fn boot(config: &Definition, iso: &Path, devices: &Passthrough, embedded: bool) -> Result<LiveSession, String> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if embedded && super::emulates(config) {
+    if embedded && (super::emulates(config) || super::hypervisor_qemu(config)) {
         if !devices.is_empty() {
             return Err("Software emulation has no device passthrough".into());
         }
@@ -268,14 +275,18 @@ pub fn boot_headless(
         Some(_) if !devices.is_empty() => return Err("Software emulation has no device passthrough".into()),
         Some(qemu) => super::emulation::prepare(config, iso, qemu, true)?,
         #[cfg(target_os = "macos")]
-        None => return Err("On a Mac only software emulation runs headless. Apple guests use their own helper.".into()),
+        None => return Err("On a Mac only QEMU runs headless. Apple guests use their own helper.".into()),
         #[cfg(target_os = "linux")]
         None => {
             let (iso, firmware) = checked(config, iso, devices)?;
             prepare(config, &iso, firmware, devices)?
         }
     };
-    super::managed::headless(cmd, dir, id, emulator.is_some())
+    // An Arm64 guest under QEMU on a Mac runs on the hypervisor and is not emulated.
+    let emulated = emulator.is_some() && config.architecture.resolved() != Architecture::Aarch64;
+    let mut session = super::managed::headless(cmd, dir, id, emulated)?;
+    session.hypervisor = emulator.is_some() && !emulated;
+    Ok(session)
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -382,6 +393,7 @@ pub fn boot_hyperv_disk(
             console: Some(console),
             disk: Some(nat),
             emulated: false,
+            hypervisor: false,
             _disk_lock: Some(lock),
         });
     }
@@ -395,6 +407,7 @@ pub fn boot_hyperv_disk(
         console: None,
         disk: Some(nat),
         emulated: false,
+        hypervisor: false,
         _disk_lock: Some(lock),
     })
 }

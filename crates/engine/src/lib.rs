@@ -28,8 +28,8 @@ use thiserror::Error;
 pub use boxcraft_host::{
     Activity, Console, Control, Device, Frame, GpuReadiness, GuestExec, GuestInfo, GuestKey, Host, LiveSession,
     NO_GUEST_AGENT, Notice, Passthrough, Status, boot_desktop, boot_emulated, boot_with_devices, check_vm_creation,
-    compatibility, devices, emulates, find_qemu, gpu_readiness, live_compatibility, nested_virtualization,
-    open_hypervisor_setup, tpm_available, typed_keys,
+    compatibility, devices, emulates, find_qemu, gpu_readiness, hypervisor_qemu, live_compatibility,
+    nested_virtualization, open_hypervisor_setup, tpm_available, typed_keys,
 };
 pub use boxcraft_host::{CAPTURE_LIMIT, TrafficCapture};
 pub use boxcraft_io::catalog;

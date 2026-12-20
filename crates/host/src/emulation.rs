@@ -21,8 +21,22 @@ pub fn emulates(config: &Definition) -> bool {
     cfg!(all(target_os = "macos", target_arch = "aarch64")) && config.architecture.resolved() != Architecture::Aarch64
 }
 
+/// Whether this Mac runs the machine's live ISO with QEMU on Apple's hypervisor instead of
+/// Virtualization.framework: an Arm64 machine, once QEMU's Arm system emulator is installed.
+pub fn hypervisor_qemu(config: &Definition) -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && config.architecture.resolved() == Architecture::Aarch64
+        && find_qemu_for(config).is_ok()
+}
+
 /// The firmware a live boot of this machine gets here, with QEMU's absence as the reason when it is emulated.
 pub fn live_compatibility(config: &Definition) -> Result<Firmware, String> {
+    if hypervisor_qemu(config) {
+        return match config.firmware {
+            Firmware::Auto | Firmware::Uefi => Ok(Firmware::Uefi),
+            _ => Err("Arm64 guests start with UEFI firmware".into()),
+        };
+    }
     if !emulates(config) {
         return crate::compatibility(config);
     }
@@ -43,15 +57,23 @@ pub const NO_QEMU: &str = if cfg!(target_os = "macos") {
 /// The QEMU BoxCraft runs, bundled copy first, then PATH and the Homebrew and MacPorts folders,
 /// which an app started from the Finder does not have on its PATH.
 pub fn find_qemu() -> Result<PathBuf, String> {
-    tools::find(Tool::QemuX86_64).map(|found| found.path).ok_or_else(|| NO_QEMU.into())
+    find_qemu_for(&Definition { architecture: Architecture::X86_64, ..Default::default() })
 }
 
-/// A live ISO under software emulation in BoxCraft's own console, for the desktop.
+/// The QEMU system emulator for the machine's architecture.
+pub fn find_qemu_for(config: &Definition) -> Result<PathBuf, String> {
+    let tool =
+        if config.architecture.resolved() == Architecture::Aarch64 { Tool::QemuAarch64 } else { Tool::QemuX86_64 };
+    tools::find(tool).map(|found| found.path).ok_or_else(|| NO_QEMU.into())
+}
+
+/// A live ISO under QEMU in BoxCraft's own console, for the desktop: emulated x86, or Arm64 on the hypervisor.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn console(config: &Definition, iso: &Path) -> Result<LiveSession, String> {
-    let mut session = crate::console::qemu::launch(prepare(config, iso, &find_qemu()?, true)?)
+    let mut session = crate::console::qemu::launch(prepare(config, iso, &find_qemu_for(config)?, true)?)
         .map_err(|error| format!("Cannot start QEMU ({error})"))?;
-    session.emulated = true;
+    session.emulated = emulates(config);
+    session.hypervisor = !session.emulated;
     Ok(session)
 }
 
@@ -63,6 +85,12 @@ pub(crate) fn prepare(config: &Definition, iso: &Path, qemu: &Path, headless: bo
         (Architecture::X86_64, Firmware::Auto | Firmware::Bios) => ("q35", "max"),
         // The firmware files come from the same lookup as KVM guests. Windows has no such lookup yet.
         (Architecture::X86_64, Firmware::Uefi) if cfg!(qemu_host) => ("q35", "max"),
+        // Not emulation: Apple's hypervisor runs the guest's CPU, QEMU supplies the devices.
+        (Architecture::Aarch64, Firmware::Auto | Firmware::Uefi)
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) =>
+        {
+            ("virt", "host")
+        }
         _ => return Err("Software emulation supports x86 BIOS media and x86-64 BIOS or UEFI media".into()),
     };
     if config.cpus > 16 || config.memory_mib > 16 * 1024 {
@@ -102,6 +130,10 @@ pub(crate) fn prepare(config: &Definition, iso: &Path, qemu: &Path, headless: bo
         return Err("Choose a trusted qemu-system-x86_64 executable".into());
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if machine == "virt" {
+        return arm(config, &qemu, iso, display);
+    }
     let mut cmd = command(&qemu, config, machine, cpu, display, iso);
     // Read-only code and a temporary overlay over the variables template, as for a KVM live session.
     #[cfg(qemu_host)]
@@ -114,6 +146,74 @@ pub(crate) fn prepare(config: &Definition, iso: &Path, qemu: &Path, headless: bo
     if headless && machine == "q35" {
         cmd.args(["-device", "qemu-xhci,id=pointer", "-device", "usb-tablet,bus=pointer.0"]);
     }
+    Ok(cmd)
+}
+
+/// An Arm64 live ISO on Apple's hypervisor, with the UEFI build that ships with that QEMU. The display
+/// setting picks a plain framebuffer (ramfb) that early kernels can keep, or VirtIO graphics.
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+fn arm(config: &Definition, qemu: &Path, iso: &str, display: &str) -> Result<Command, String> {
+    let share = qemu.parent().and_then(Path::parent).ok_or("Unexpected QEMU location")?.join("share/qemu");
+    let (code, vars) = (share.join("edk2-aarch64-code.fd"), share.join("edk2-arm-vars.fd"));
+    if let Some(missing) = [&code, &vars].into_iter().find(|file| !file.is_file()) {
+        return Err(format!("QEMU's Arm UEFI firmware {} is missing. Reinstall QEMU.", missing.display()));
+    }
+    let adapter = match config.display.resolved(config.architecture) {
+        boxcraft_model::DisplayAdapter::Vga => "ramfb",
+        _ => "virtio-gpu-pci",
+    };
+    let media = format!("if=none,id=cd,media=cdrom,readonly=on,format=raw,file={}", iso.replace(',', ",,"));
+    let flash = |unit: u8, file: &Path, mode: &str| {
+        Ok::<_, String>(format!(
+            "if=pflash,unit={unit},format=raw,{mode},file={}",
+            file.to_str().ok_or("Use UTF-8 paths")?.replace(',', ",,")
+        ))
+    };
+    let mut cmd = Command::new(qemu);
+    cmd.args([
+        "-no-user-config",
+        "-nodefaults",
+        "-name",
+        "BoxCraft Live",
+        "-machine",
+        "virt",
+        "-accel",
+        "hvf",
+        "-cpu",
+        "host",
+        "-display",
+        display,
+        "-device",
+        adapter,
+        "-device",
+        "qemu-xhci,id=usb",
+        "-device",
+        "usb-kbd,bus=usb.0",
+        "-device",
+        "usb-tablet,bus=usb.0",
+        "-device",
+        "virtio-scsi-pci,id=scsi",
+        "-drive",
+        &media,
+        "-device",
+        "scsi-cd,drive=cd,bus=scsi.0",
+        "-monitor",
+        "none",
+        "-serial",
+        "none",
+        "-nic",
+        "none",
+    ])
+    .arg("-drive")
+    .arg(flash(0, &code, "readonly=on")?)
+    .arg("-drive")
+    .arg(flash(1, &vars, "snapshot=on")?)
+    .arg("-smp")
+    .arg(config.cpus.to_string())
+    .arg("-m")
+    .arg(format!("{}M", config.memory_mib))
+    .stdin(Stdio::null())
+    .stdout(Stdio::null());
     Ok(cmd)
 }
 
@@ -195,6 +295,31 @@ mod tests {
     }
 
     #[test]
+    fn an_arm_guest_runs_on_the_hypervisor_with_the_firmware_beside_its_qemu() {
+        let root = tempfile::tempdir().unwrap();
+        let qemu = root.path().join("bin/qemu-system-aarch64");
+        let config = Definition { architecture: Architecture::Aarch64, ..Default::default() };
+        std::fs::create_dir_all(root.path().join("share/qemu")).unwrap();
+        assert!(arm(&config, &qemu, "/m/a,b.iso", "none").unwrap_err().contains("edk2-aarch64-code.fd"));
+        for file in ["edk2-aarch64-code.fd", "edk2-arm-vars.fd"] {
+            std::fs::write(root.path().join("share/qemu").join(file), "").unwrap();
+        }
+        let cmd = arm(&config, &qemu, "/m/a,b.iso", "none").unwrap();
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        let value = |flag: &str| args.windows(2).filter(|pair| pair[0] == flag).map(|pair| pair[1]).collect::<Vec<_>>();
+        assert_eq!(value("-accel"), ["hvf"]);
+        assert_eq!(value("-display"), ["none"]);
+        assert_eq!(value("-nic"), ["none"]);
+        assert!(value("-device").contains(&"virtio-gpu-pci"));
+        assert!(value("-drive").contains(&"if=none,id=cd,media=cdrom,readonly=on,format=raw,file=/m/a,,b.iso"));
+        assert!(value("-drive").iter().any(|d| d.starts_with("if=pflash,unit=0,format=raw,readonly=on,")));
+        assert!(value("-drive").iter().any(|d| d.starts_with("if=pflash,unit=1,format=raw,snapshot=on,")));
+        let plain = Definition { display: boxcraft_model::DisplayAdapter::Vga, ..config };
+        let cmd = arm(&plain, &qemu, "/m/a.iso", "none").unwrap();
+        assert!(cmd.get_args().any(|arg| arg == "ramfb"));
+    }
+
+    #[test]
     fn only_an_arm_mac_emulates_x86_machines() {
         let x86 = Definition { architecture: Architecture::X86, ..Default::default() };
         let arm = Definition { architecture: Architecture::Aarch64, ..Default::default() };
@@ -205,7 +330,13 @@ mod tests {
     #[test]
     fn arm_and_uefi_are_rejected_before_touching_media_or_running_qemu() {
         let missing = Path::new("missing");
-        let mut config = Definition { name: "Test".into(), architecture: Architecture::Aarch64, ..Default::default() };
+        // Arm64 runs on a Mac's hypervisor with UEFI only, and nowhere else.
+        let mut config = Definition {
+            name: "Test".into(),
+            architecture: Architecture::Aarch64,
+            firmware: Firmware::Bios,
+            ..Default::default()
+        };
         assert!(matches!(boot_emulated(&config, missing, missing), Err(error) if error.contains("BIOS media")));
         config.architecture = Architecture::X86;
         config.firmware = Firmware::Uefi;

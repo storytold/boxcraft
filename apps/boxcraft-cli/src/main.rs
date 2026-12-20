@@ -985,9 +985,10 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let manager = open()?;
             let session =
                 manager.live(id, &iso, &boxcraft_engine::Passthrough { usb, gpu }, emulate_with.as_deref())?;
-            if session.emulated() && cfg!(target_os = "macos") {
+            if (session.emulated() || session.hypervisor_qemu()) && cfg!(target_os = "macos") {
+                let how = if session.emulated() { "under software emulation" } else { "in QEMU on Apple's hypervisor" };
                 eprintln!(
-                    "Live guest running under software emulation with no window of its own. To see and use it, run \
+                    "Live guest running {how} with no window of its own. To see and use it, run \
                      `boxcraft-cli capture {id} FILE.png` and `boxcraft-cli send-key {id} KEY`. Stop it with \
                      `boxcraft-cli power {id} off --confirm` or Ctrl+C."
                 );

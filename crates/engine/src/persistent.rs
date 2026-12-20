@@ -48,11 +48,13 @@ mod headless {
                 return Err("This machine is running. Reconnect to it instead.".into());
             }
             let config = &self.get(id).map_err(|e| e.to_string())?.config;
-            // Apple guests run in their own helper. Only software emulation runs headless on a Mac,
-            // and an x86 machine gets it without asking, from the QEMU found in a standard place.
+            // Apple guests run in their own helper. Only QEMU runs headless on a Mac: an x86 machine under
+            // emulation, or an Arm64 machine on the hypervisor once QEMU is installed in a standard place.
             #[cfg(target_os = "macos")]
             let found = match emulator {
-                None if boxcraft_host::emulates(config) => Some(boxcraft_host::find_qemu()?),
+                None if boxcraft_host::emulates(config) || boxcraft_host::hypervisor_qemu(config) => {
+                    Some(boxcraft_host::find_qemu_for(config)?)
+                }
                 None => return boxcraft_host::boot_with_devices(config, iso, devices),
                 Some(_) => None,
             };

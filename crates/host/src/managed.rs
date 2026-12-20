@@ -563,7 +563,13 @@ impl Instance {
         let second = socket(&self.dir, SECOND_DISPLAY).ok();
         let console =
             qemu::attach(Writer(writer), stream, move || Ok(display), second, guard, Some(notice), self.clipboard);
-        Ok(LiveSession { process: Process::Managed(self), console: Some(console), disk: None, emulated: false })
+        Ok(LiveSession {
+            process: Process::Managed(self),
+            console: Some(console),
+            disk: None,
+            emulated: false,
+            hypervisor: false,
+        })
     }
 }
 

@@ -110,6 +110,16 @@ Ordered by how many of the systems above each one touches.
 5. **Shut down.** The request was ignored by KolibriOS, AROS, Redox, 9front, Tiny Core, Debian 3.1 and every installer environment. That is the guest's choice, and the console's Power off still works.
 6. **Floppy speed.** The drive runs at the speed of a real one: about a minute for each full disk.
 
+## Arm64 guests through QEMU on macOS
+
+Tested on 2026-12-20 on macOS 27.4, Apple silicon (M5 Max), with Homebrew's QEMU 11.1.4 on Apple's hypervisor ([how](HOSTS.md#arm64-live-isos-through-qemu-on-a-mac)), with the changes of the same pull request as this section. Live ISOs only, 2 CPUs, 1 or 2 GiB, UEFI, VirtIO graphics, no disk and no network. Frames came from `boxcraft-cli capture` and keys from `send-key`, except where the notes name the desktop's console in an [offscreen walk](SCREENSHOTS.md#look-at-the-desktop-without-a-screen). Every download matched its published SHA-256 or SHA-512. Every guest was ended with **Power off**. Haiku and Redox for Arm64 ship only as disk images, and QEMU disks on a Mac are not done yet, so they were not tried again.
+
+| Guest | Media | Result | Display | Keys | Pointer | Disk | NAT address | Shutdown | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| FreeBSD 15.2 | `FreeBSD-15.2-RELEASE-arm64-aarch64-bootonly.iso` | Works | yes | yes | – | – | – | – | Installer welcome in about 25 s with VirtIO graphics, and with the plain framebuffer in a manual QEMU run. Enter chose Install and reached the keymap list. Did not boot under Virtualization.framework. |
+| NetBSD 11.1 | `NetBSD-11.1-evbarm-aarch64.iso` | Works | yes | yes | – | – | – | – | Boot menu in under 30 s, then the installer's language menu. Enter reached the install menu. VirtIO graphics. Under Virtualization.framework it stopped at "GOP: PixelBltOnly pixel format not supported". |
+| Alpine Linux 3.25.1 | `alpine-virt-3.25.1-aarch64.iso` | Works | yes | yes | – | – | – | – | Started from the desktop with **Start from ISO**. Login prompt in under 25 s. `root` and `uname -m` typed in the console answered `aarch64`. Power off ended the session. |
+
 ## x86 guests under software emulation on macOS
 
 Tested on 2026-12-20 on top of commit 48b11a2 with the emulation changes of the same pull request as this section, on macOS 27.4, Apple silicon (M5 Max), with Homebrew's QEMU 11.1.4 under TCG. An Apple silicon Mac has no x86 hardware virtualization, so these guests run with every x86 instruction emulated. Each guest was a live ISO with BIOS firmware unless the notes say otherwise, with no disk and no network, which is all BoxCraft offers for an emulated machine so far. Frames were read with `boxcraft-cli capture` and keys sent with `send-key`, and the pointer and typed text went through the desktop's own console in an [offscreen walk](SCREENSHOTS.md#look-at-the-desktop-without-a-screen). No QEMU window opened. Times run from **Start from ISO** or `live`, or from the key that left the boot menu, to the screen named. Alpine and Haiku matched their published SHA-256. The ReactOS, KolibriOS and Tiny Core downloads were not checked against a checksum, and FreeDOS was a copy already on hand. The Shutdown column is about the guest's own shutdown: every guest here was ended with **Power off**.

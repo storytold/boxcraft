@@ -739,6 +739,8 @@ impl Running {
                         };
                         let engine = if self.session.emulated() {
                             "Software emulation (slow)"
+                        } else if self.session.hypervisor_qemu() {
+                            "QEMU, Apple hypervisor"
                         } else if cfg!(target_os = "windows") {
                             "Hyper-V"
                         } else if cfg!(target_os = "macos") {
