@@ -16,6 +16,8 @@ pub enum Control {
     Link(bool),
     Key(u32, bool),
     Pointer(u16, u16, u8),
+    /// Ask the guest for a display of this many pixels. The guest decides whether to follow.
+    Resize(u16, u16),
 }
 #[derive(Debug)]
 pub enum Notice {

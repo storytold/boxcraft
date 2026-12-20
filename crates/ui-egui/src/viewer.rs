@@ -7,6 +7,7 @@ use egui::{Rect, Vec2};
 #[derive(Default)]
 pub(super) struct View {
     actual: bool,
+    follow: bool,
     pan: Vec2,
 }
 
@@ -16,6 +17,7 @@ pub(super) enum Choice {
     Host(Command),
     Fit,
     Actual,
+    Follow,
     Center,
     Eject,
     Network(bool),
@@ -38,11 +40,17 @@ impl View {
                 }
             }),
             MenuTitle::new("View", |ui| {
-                if MenuItem::new("Fit to window").radio_mark(!self.actual).show(ui).ran {
+                if MenuItem::new("Fit to window").radio_mark(!self.actual && !self.follow).show(ui).ran {
                     pick.set(Some(Choice::Fit));
                 }
                 if MenuItem::new("Actual size").radio_mark(self.actual).show(ui).ran {
                     pick.set(Some(Choice::Actual));
+                }
+                // Only QEMU's display takes a size request. Hyper-V shares this console.
+                if cfg!(target_os = "linux")
+                    && MenuItem::new("Resize guest to window").radio_mark(self.follow).show(ui).ran
+                {
+                    pick.set(Some(Choice::Follow));
                 }
                 if MenuItem::new("Center display").enabled(self.actual).show(ui).ran {
                     pick.set(Some(Choice::Center));
@@ -71,8 +79,16 @@ impl View {
     }
 
     pub fn set_size(&mut self, actual: bool) {
-        self.actual = actual;
-        self.pan = Vec2::ZERO;
+        *self = Self { actual, ..Default::default() };
+    }
+
+    /// Draw fitted, and ask the guest for the size of the console area.
+    pub fn set_follow(&mut self) {
+        *self = Self { follow: true, ..Default::default() };
+    }
+
+    pub fn follow(&self) -> bool {
+        self.follow
     }
 
     pub fn actual(&self) -> bool {

@@ -82,7 +82,7 @@ pub(crate) fn attach(
             let reader = display.try_clone()?;
             let feedback = events.clone();
             thread::spawn(move || {
-                if let Err(e) = receive(reader, width, height, Some(frame)) {
+                if let Err(e) = receive(reader, width, height, Some(frame), Some(&feedback)) {
                     let _ = feedback.send(Notice::Error(format!("Display closed ({e})")));
                 }
             });
@@ -104,6 +104,16 @@ pub(crate) fn attach(
                         let [a, b] = x.to_be_bytes();
                         let [c, d] = y.to_be_bytes();
                         display.write_all(&[5, buttons, a, b, c, d])?;
+                        continue;
+                    }
+                    Resize(w, h) => {
+                        match resize_request(w, h) {
+                            Some(msg) => display.write_all(&msg)?,
+                            None => {
+                                let _ = events
+                                    .send(Notice::Error("That console size is outside the display limits".into()));
+                            }
+                        }
                         continue;
                     }
                     CtrlAltDel => {
@@ -179,24 +189,44 @@ fn handshake(s: &mut UnixStream) -> io::Result<(usize, usize)> {
     bytes::<16>(s)?;
     skip_string(s)?;
     s.write_all(&[0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0])?;
-    // Raw plus DesktopSize (-223). No compressed, clipboard or cursor extensions.
-    s.write_all(&[2, 0, 0, 2, 0, 0, 0, 0, 255, 255, 255, 33])?;
+    // Raw, DesktopSize (-223) and ExtendedDesktopSize (-308). No compressed, clipboard or cursor extensions.
+    s.write_all(&[2, 0, 0, 3, 0, 0, 0, 0, 255, 255, 255, 33, 255, 255, 254, 204])?;
     s.set_read_timeout(None)?;
     Ok((w, h))
 }
+fn fits(width: usize, height: usize) -> bool {
+    width > 0 && height > 0 && width <= 8192 && height <= 8192 && width * height <= 16_777_216
+}
 fn canvas(width: usize, height: usize) -> io::Result<Frame> {
-    check(width > 0 && height > 0 && width <= 8192 && height <= 8192 && width * height <= 16_777_216)?;
+    check(fits(width, height))?;
     Ok(Frame { width, height, pixels: vec![0; width * height * 4] })
+}
+/// RFB SetDesktopSize for one screen, or nothing for a size the reader would refuse to draw.
+fn resize_request(w: u16, h: u16) -> Option<[u8; 24]> {
+    let mut msg = [0; 24];
+    msg[0] = 251;
+    msg[6] = 1;
+    for at in [2, 16] {
+        msg[at..at + 2].copy_from_slice(&w.to_be_bytes());
+        msg[at + 2..at + 4].copy_from_slice(&h.to_be_bytes());
+    }
+    fits(w as usize, h as usize).then_some(msg)
 }
 
 /// Read a full non-incremental frame without opening an input or control channel.
 pub(crate) fn capture(mut display: UnixStream) -> io::Result<Frame> {
     let (w, h) = handshake(&mut display)?;
     display.set_read_timeout(Some(Duration::from_secs(8)))?;
-    receive(display, w, h, None)
+    receive(display, w, h, None, None)
 }
 
-fn receive(mut s: UnixStream, w: usize, h: usize, latest: Option<Arc<Mutex<Option<Frame>>>>) -> io::Result<Frame> {
+fn receive(
+    mut s: UnixStream,
+    w: usize,
+    h: usize,
+    latest: Option<Arc<Mutex<Option<Frame>>>>,
+    notes: Option<&mpsc::Sender<Notice>>,
+) -> io::Result<Frame> {
     let mut frame = canvas(w, h)?;
     let mut incremental = false;
     loop {
@@ -226,6 +256,24 @@ fn receive(mut s: UnixStream, w: usize, h: usize, latest: Option<Arc<Mutex<Optio
                 -223 => {
                     frame = canvas(w, h)?;
                     incremental = false;
+                }
+                -308 => {
+                    let screens = bytes::<4>(&mut s)?[0] as usize;
+                    s.read_exact(&mut vec![0; screens * 16])?;
+                    // x is 1 for an answer to our request, and y is then its status. QEMU answers 4 after
+                    // passing the size to the guest; a new size arrives later as a change with y 0.
+                    if y == 0 {
+                        frame = canvas(w, h)?;
+                        incremental = false;
+                    } else if x == 1
+                        && y != 4
+                        && let Some(notes) = notes
+                    {
+                        let _ = notes.send(Notice::Error(
+                            "This guest's display adapter cannot follow the console size. 32-bit guests and guests started by an older BoxCraft keep a fixed adapter."
+                                .into(),
+                        ));
+                    }
                 }
                 0 => {
                     check(x + w <= frame.width && y + h <= frame.height)?;
@@ -266,7 +314,7 @@ fn guest_resize_requests_a_full_frame_at_the_new_size() {
     peer.set_read_timeout(timeout).unwrap();
     let latest = Arc::new(Mutex::new(None));
     let screen = latest.clone();
-    let reader = thread::spawn(move || receive(viewer, 2, 1, Some(screen)));
+    let reader = thread::spawn(move || receive(viewer, 2, 1, Some(screen), None));
 
     assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 0, 0, 0, 0, 0, 0, 2, 0, 1]);
     // One DesktopSize pseudo-rectangle of 3 × 2, with no pixel payload.
@@ -284,6 +332,36 @@ fn guest_resize_requests_a_full_frame_at_the_new_size() {
         assert_eq!((frame.width, frame.height), (3, 2));
         assert_eq!(frame.pixels, [17, 34, 51, 255].repeat(6));
     }
+    drop(peer);
+    assert!(reader.join().unwrap().is_err());
+}
+
+#[test]
+fn size_requests_stay_within_the_canvas_and_refusals_are_reported() {
+    let msg = resize_request(1024, 768).unwrap();
+    assert_eq!(msg, [251, 0, 4, 0, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 3, 0, 0, 0, 0, 0]);
+    assert!(resize_request(0, 768).is_none());
+    assert!(resize_request(8192, 8192).is_none());
+
+    let (viewer, mut peer) = UnixStream::pair().unwrap();
+    let timeout = Some(Duration::from_secs(2));
+    viewer.set_read_timeout(timeout).unwrap();
+    peer.set_read_timeout(timeout).unwrap();
+    let (notes, heard) = mpsc::channel();
+    let reader = thread::spawn(move || receive(viewer, 2, 1, Some(Default::default()), Some(&notes)));
+    assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 0, 0, 0, 0, 0, 0, 2, 0, 1]);
+    let reply =
+        |x, y, w| [vec![0, 0, 0, 1, 0, x, 0, y, 0, w, 0, 1, 255, 255, 254, 204, 1, 0, 0, 0], vec![0; 16]].concat();
+    // Forwarded to the guest: no note and no size change. Then a refusal, which keeps the old size.
+    peer.write_all(&reply(1, 4, 2)).unwrap();
+    assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 1, 0, 0, 0, 0, 0, 2, 0, 1]);
+    assert!(heard.try_recv().is_err());
+    peer.write_all(&reply(1, 3, 2)).unwrap();
+    assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 1, 0, 0, 0, 0, 0, 2, 0, 1]);
+    assert!(matches!(heard.recv_timeout(Duration::from_secs(2)), Ok(Notice::Error(_))));
+    // The guest followed: a full frame is requested at the new size.
+    peer.write_all(&reply(0, 0, 5)).unwrap();
+    assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 0, 0, 0, 0, 0, 0, 5, 0, 1]);
     drop(peer);
     assert!(reader.join().unwrap().is_err());
 }

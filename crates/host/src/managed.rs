@@ -402,7 +402,8 @@ pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
             "-display",
             "none",
             "-device",
-            "VGA",
+            // VGA-compatible, and the only adapter here that takes a display size from the console.
+            if legacy { "VGA" } else { "virtio-vga" },
             "-qmp",
             "unix:monitor,server=on,wait=off",
             "-qmp",

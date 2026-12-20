@@ -28,6 +28,8 @@ pub(super) struct Running {
     pub stopping: Option<Instant>,
     exit_after_stop: bool,
     info: String,
+    // Requested guest size, when it last changed, and once sent whether a mismatch was reported.
+    resize: Option<((u16, u16), Instant, Option<bool>)>,
 }
 
 impl Running {
@@ -54,6 +56,7 @@ impl Running {
             stopping: None,
             exit_after_stop: false,
             info: String::new(),
+            resize: None,
         }
     }
     pub fn status(&self) -> &'static str {
@@ -192,6 +195,7 @@ impl Running {
             Choice::Host(cmd) => *command = Some(cmd),
             Choice::Fit => view.set_size(false),
             Choice::Actual | Choice::Center => view.set_size(true),
+            Choice::Follow => view.set_follow(),
             Choice::Eject => self.send(Control::Eject),
             Choice::Network(on) => self.send(Control::Link(on)),
             Choice::Keys(keys) if self.pressed.is_empty() => {
@@ -353,7 +357,13 @@ impl Running {
                     Text::new(hint).show(ui);
                     if let Some(frame) = self.frame.as_ref() {
                         ui.separator();
-                        let scale = if view.actual() { "Actual size" } else { "Fit" };
+                        let scale = if view.actual() {
+                            "Actual size"
+                        } else if view.follow() {
+                            "Resize guest"
+                        } else {
+                            "Fit"
+                        };
                         let engine = if cfg!(target_os = "windows") { "Hyper-V" } else { "KVM" };
                         let network = if self.session.has_network() { "NAT" } else { "Offline" };
                         let keys = if self.captured {
@@ -393,12 +403,17 @@ impl Running {
                 self.release();
                 return;
             }
-            let size = texture.size_vec2();
+            let (texture, size) = (texture.id(), texture.size_vec2());
+            if view.follow() && ready {
+                self.follow(ui.ctx(), area.size() * ui.ctx().pixels_per_point(), size);
+            } else {
+                self.resize = None;
+            }
             let available = !block_input && self.confirm.is_none() && !self.closing;
             let pan = view.pan_delta(ui, !self.captured && available && ui.rect_contains_pointer(area));
             let rect = view.rect(area, size, ui.ctx().pixels_per_point(), pan.unwrap_or_default());
             ui.painter().with_clip_rect(area).image(
-                texture.id(),
+                texture,
                 rect,
                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
                 Color32::WHITE,
@@ -434,6 +449,36 @@ impl Running {
                 ui.memory_mut(|memory| memory.surrender_focus(target));
             }
         });
+    }
+    /// Ask once the console area has held still, then say so once if the guest chose another size.
+    fn follow(&mut self, ctx: &Context, area: egui::Vec2, shown: egui::Vec2) {
+        let want = (area.x.round().clamp(320., 8192.) as u16, area.y.round().clamp(200., 8192.) as u16);
+        let matched = (shown.x as u16, shown.y as u16) == want;
+        match self.resize {
+            Some((size, at, sent)) if size == want => {
+                let waited = at.elapsed();
+                if sent.is_none() && waited >= Duration::from_millis(400) {
+                    if !matched {
+                        self.send(Control::Resize(want.0, want.1));
+                    }
+                    self.resize = Some((size, at, Some(false)));
+                } else if sent == Some(false) && !matched && waited >= Duration::from_secs(4) {
+                    // Keep a refusal from the display adapter, which says more than this does.
+                    if self.info.is_empty() {
+                        self.info = format!(
+                            "The guest is using {} × {}. Its display driver may not follow the console size.",
+                            shown.x, shown.y
+                        );
+                    }
+                    self.resize = Some((size, at, Some(true)));
+                }
+                if matched || sent == Some(true) {
+                    return;
+                }
+            }
+            _ => self.resize = Some((want, Instant::now(), None)),
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
     }
     fn input(&mut self, ui: &mut Ui, area: egui::Rect, rect: egui::Rect, size: egui::Vec2) {
         let visible = rect.intersect(area);

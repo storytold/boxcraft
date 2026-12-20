@@ -29,7 +29,7 @@ pub(crate) fn attach(child: &mut Child) -> Result<Console, String> {
                 Control::PowerOff => "off".into(),
                 // shortcut: no pointer yet. Hyper-V only moves a guest pointer through its
                 // synthetic mouse, which needs guest drivers. Add it with absolute positions.
-                Control::Eject | Control::Link(_) | Control::Pointer(..) => continue,
+                Control::Eject | Control::Link(_) | Control::Pointer(..) | Control::Resize(..) => continue,
             };
             if writeln!(stdin, "{line}").and_then(|()| stdin.flush()).is_err() {
                 break;

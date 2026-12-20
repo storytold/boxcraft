@@ -303,7 +303,7 @@ fn command(config: &Definition, path: &str, embedded: bool) -> std::process::Com
         "-display",
         if embedded { "none" } else { "gtk" },
         "-device",
-        "VGA",
+        if legacy { "VGA" } else { "virtio-vga" },
         "-nic",
         "none",
         "-boot",
