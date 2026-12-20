@@ -79,6 +79,101 @@ fn named_guest_keys_are_unique_and_raw_input_is_unsupported() {
     }
 }
 
+/// Most characters [`typed_keys`] turns into key presses.
+pub const TYPE_LIMIT: usize = 2000;
+
+/// Console key presses and releases that type `text` on a US keyboard, with Shift held where
+/// that layout needs it. A line break presses Enter. Refuses anything a US keyboard cannot type.
+pub fn typed_keys(text: &str) -> Result<Vec<(u32, bool)>, String> {
+    const SHIFT: u32 = 0xffe1;
+    // Each shifted character is followed by the key that carries it.
+    const SHIFTED: &str = "!1@2#3$4%5^6&7*8(9)0_-+={[}]|\\:;\"'<,>.?/~`";
+    let text = text.replace("\r\n", "\n");
+    if text.is_empty() {
+        return Err("The host clipboard has no text".into());
+    }
+    if text.chars().count() > TYPE_LIMIT {
+        return Err(format!("The host clipboard text is longer than {TYPE_LIMIT} characters and was not typed"));
+    }
+    let mut keys = Vec::new();
+    for c in text.chars() {
+        let (sym, shift) = match c {
+            '\n' => (0xff0d, false),
+            '\t' => (0xff09, false),
+            'A'..='Z' => (c.to_ascii_lowercase() as u32, true),
+            ' ' | 'a'..='z' | '0'..='9' => (c as u32, false),
+            _ if c.is_ascii_punctuation() => match SHIFTED.find(c) {
+                Some(at) if at % 2 == 0 => (SHIFTED.as_bytes()[at + 1] as u32, true),
+                _ => (c as u32, false),
+            },
+            _ => {
+                return Err(format!(
+                    "The host clipboard text has a character a US keyboard cannot type ({}) and was not typed",
+                    c.escape_default()
+                ));
+            }
+        };
+        if shift {
+            keys.push((SHIFT, true));
+        }
+        keys.extend([(sym, true), (sym, false)]);
+        if shift {
+            keys.push((SHIFT, false));
+        }
+    }
+    Ok(keys)
+}
+
+#[test]
+fn text_becomes_us_keyboard_presses_or_is_refused_whole() {
+    const SHIFT: u32 = 0xffe1;
+    assert_eq!(typed_keys("a1").unwrap(), [(0x61, true), (0x61, false), (0x31, true), (0x31, false)]);
+    assert_eq!(
+        typed_keys("A!").unwrap(),
+        [
+            (SHIFT, true),
+            (0x61, true),
+            (0x61, false),
+            (SHIFT, false),
+            (SHIFT, true),
+            (0x31, true),
+            (0x31, false),
+            (SHIFT, false)
+        ]
+    );
+    // Windows line ends press Enter once.
+    assert_eq!(typed_keys("\r\n\t").unwrap(), [(0xff0d, true), (0xff0d, false), (0xff09, true), (0xff09, false)]);
+    // Every printable ASCII character is typed with a key both native consoles know.
+    let all: String = (' '..='~').collect();
+    let keys = typed_keys(&all).unwrap();
+    assert_eq!(keys.iter().filter(|key| **key == (SHIFT, true)).count(), 26 + 21);
+    assert!(keys.iter().all(|(sym, _)| virtual_key(*sym).is_some() && mac_key(*sym).is_some()));
+    // This line was typed into an Alpine guest on Hyper-V and read back with a matching checksum.
+    let lines: Vec<_> =
+        typed_keys("B|~").unwrap().iter().map(|(sym, down)| (virtual_key(*sym).unwrap(), *down)).collect();
+    let (hold, free) = ((0x10, true), (0x10, false));
+    let expected = [
+        hold,
+        (0x42, true),
+        (0x42, false),
+        free,
+        hold,
+        (0xdc, true),
+        (0xdc, false),
+        free,
+        hold,
+        (0xc0, true),
+        (0xc0, false),
+        free,
+    ];
+    assert_eq!(lines, expected);
+    for refused in ["", "caf\u{e9}", "\u{1b}[A", "a\rb"] {
+        assert!(typed_keys(refused).is_err(), "{refused:?}");
+    }
+    assert!(typed_keys(&"a".repeat(TYPE_LIMIT)).is_ok());
+    assert!(typed_keys(&"a".repeat(TYPE_LIMIT + 1)).unwrap_err().contains("longer than 2000"));
+}
+
 /// The Windows virtual key for an X keysym from the console, for Hyper-V's keyboard.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn virtual_key(sym: u32) -> Option<u8> {

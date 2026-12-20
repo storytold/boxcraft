@@ -20,6 +20,8 @@ pub(super) struct Options {
     /// This session may copy guest clipboard text, and whether the guest has offered any.
     pub copy: bool,
     pub copied: bool,
+    /// This console can type host clipboard text into the guest as key presses.
+    pub type_text: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -128,7 +128,8 @@ host; the [Status](#status) table says what Windows and macOS can do.
   with a printed command, exchange clipboard text in the directions you allow, receive a file
   dropped on its console, play sound through the host, write its serial port to a log or a private
   socket, and have a TPM 2.0 device. Clipboard text needs spice-vdagent in the guest and file
-  transfer needs qemu-guest-agent, which BoxCraft names but does not install.
+  transfer needs qemu-guest-agent, which BoxCraft names but does not install. On Windows the
+  console can type the host clipboard's text into any guest as key presses.
 - **Bring machines in, take disks out.** Every desktop host can preview OVF and descriptor-first
   OVA metadata. On Linux x86-64, BoxCraft can also import a trusted appliance with one raw or
   stream-optimized VMDK disk. From the CLI it can import a standalone VDI, VHD or sparse VMDK, or

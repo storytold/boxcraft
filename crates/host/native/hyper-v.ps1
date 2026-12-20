@@ -111,7 +111,7 @@ try {
     Say 'N running'
     $width = 0; $height = 0; $tick = 0; $paused = $false; $point = $null; $ready = $false; $warned = $false
     :session while ($true) {
-        $line = $null
+        $line = $null; $burst = 0
         while ($true) {
             $more = $queue.TryDequeue([ref]$line)
             $part = @(if ($more) { $line -split ' ' })
@@ -168,6 +168,8 @@ try {
                 $message = if ($part[0] -eq 'shutdown') { 'This guest has no shutdown service. Use Power off.' } else { "$_" }
                 Say ('E ' + ($message -replace '\s+', ' '))
             }
+            # Typed text queues keys for many seconds. Draw a frame between bursts.
+            if (++$burst -ge 40) { break }
         }
         try {
             if (($tick++ % 10) -eq 0) {

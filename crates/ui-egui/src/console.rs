@@ -38,6 +38,41 @@ pub(super) struct Running {
     sending: Option<mpsc::Receiver<String>>,
     /// A resume was seen and the guest clock has not been set from the host yet.
     sync_time: bool,
+    typing: Option<Typing>,
+}
+
+/// Host clipboard text on its way to the guest as key presses.
+struct Typing {
+    keys: std::collections::VecDeque<(u32, bool)>,
+    characters: usize,
+    lines: usize,
+    /// When keys last went out. None while long or multi-line text waits for confirmation.
+    sent: Option<Instant>,
+}
+
+impl Typing {
+    /// Short single-line text is typed at once. Anything else asks first.
+    fn new(text: &str) -> Result<Self, String> {
+        let keys = boxcraft_engine::typed_keys(text)?;
+        let characters = keys.iter().filter(|(sym, down)| *down && *sym != SHIFT).count();
+        let lines = 1 + keys.iter().filter(|key| **key == (0xff0d, true)).count();
+        let sent = (characters <= 80 && lines == 1).then(Instant::now);
+        Ok(Self { keys: keys.into(), characters, lines, sent })
+    }
+}
+
+const SHIFT: u32 = 0xffe1;
+
+#[test]
+fn only_short_single_line_text_is_typed_without_asking() {
+    let short = Typing::new("apk add hvtools").unwrap();
+    assert!(short.sent.is_some());
+    assert_eq!((short.characters, short.lines), (15, 1));
+    let command = Typing::new("Echo hi\r\n").unwrap();
+    assert!(command.sent.is_none());
+    assert_eq!((command.characters, command.lines), (8, 2));
+    assert!(Typing::new(&"a".repeat(81)).unwrap().sent.is_none());
+    assert!(Typing::new("caf\u{e9}").is_err());
 }
 
 /// A file dropped on the window and a suggested guest path for it.
@@ -95,6 +130,7 @@ impl Running {
             resize: None,
             transfer: None,
             sending: None,
+            typing: None,
             guest_text: None,
             sync_time: false,
         }
@@ -171,6 +207,28 @@ impl Running {
                     self.sending = None;
                 }
             }
+        }
+        if let Some(typing) = &mut self.typing
+            && let Some(sent) = typing.sent
+        {
+            if self.status != "Running" {
+                let _ = console.send(Control::Key(SHIFT, false));
+                self.typing = None;
+                self.info = "Typing stopped because the guest is not running.".into();
+            } else if sent.elapsed() >= Duration::from_millis(20) {
+                // Hyper-V's keyboard takes about 50 key events a second. Sending no faster keeps Stop prompt.
+                if let Some(&(sym, down)) = typing.keys.front()
+                    && console.send(Control::Key(sym, down)).is_ok()
+                {
+                    typing.keys.pop_front();
+                }
+                typing.sent = Some(Instant::now());
+                if typing.keys.is_empty() {
+                    self.info = format!("Typed {} characters into the guest as US keyboard keys.", typing.characters);
+                    self.typing = None;
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(20));
         }
         if let Some(frame) = console.frame() {
             let image = egui::ColorImage::from_rgba_premultiplied([frame.width, frame.height], &frame.pixels);
@@ -279,6 +337,40 @@ impl Running {
         }
     }
 
+    /// Confirm long or multi-line text, then show progress with a way to stop.
+    fn typing_prompt(&mut self, ui: &mut Ui) {
+        let Some(typing) = &mut self.typing else { return };
+        let (mut start, mut stop) = (false, false);
+        if typing.sent.is_some() {
+            ui.horizontal(|ui| {
+                Text::new(format!("Typing into the guest. {} key events left.", typing.keys.len())).show(ui);
+                stop = action(ui, "Stop typing", "x_circle", Variant::SECONDARY);
+            });
+        } else {
+            Text::new(format!(
+                "Type {} characters on {} lines into the guest as key presses? Each line break presses Enter. The guest must use a US keyboard layout.",
+                typing.characters, typing.lines
+            ))
+            .show(ui);
+            ui.horizontal(|ui| {
+                start = action(ui, "Type text", "keyboard", Variant::PRIMARY);
+                stop = action(ui, "Cancel", "x_circle", Variant::SECONDARY);
+            });
+        }
+        if start {
+            typing.sent = Some(Instant::now());
+        } else if stop {
+            self.stop_typing();
+        }
+    }
+    /// Drop the keys not yet sent. Shift may be down between two of them.
+    fn stop_typing(&mut self) {
+        if self.typing.take().is_some_and(|typing| typing.sent.is_some()) {
+            self.send(Control::Key(SHIFT, false));
+            self.info = "Typing stopped.".into();
+        }
+    }
+
     fn menu_choice(
         &mut self,
         choice: Choice,
@@ -288,6 +380,13 @@ impl Running {
         ctx: &Context,
     ) {
         match choice {
+            Choice::TypeText => match host_clipboard().read_text() {
+                Ok(text) => match Typing::new(&text.unwrap_or_default()) {
+                    Ok(typing) => self.typing = Some(typing),
+                    Err(e) => self.info = e,
+                },
+                Err(e) => self.info = format!("Cannot read the host clipboard ({e})"),
+            },
             Choice::Memory(percent) => {
                 let (sender, done) = mpsc::channel();
                 let (library, id, ctx) = (library.to_owned(), self.id, ctx.clone());
@@ -398,13 +497,19 @@ impl Running {
             captured: self.captured,
             frame: self.frame.is_some(),
             fullscreen: self.fullscreen,
-            blocked: self.confirm.is_some() || self.closing || self.stopping.is_some() || self.transfer.is_some(),
+            blocked: self.confirm.is_some()
+                || self.closing
+                || self.stopping.is_some()
+                || self.transfer.is_some()
+                || self.typing.is_some(),
             optical: self.session.can_eject(),
             network: self.session.has_network(),
             balloon: self.session.has_balloon() && self.sending.is_none(),
             paste: self.session.clipboard().to_guest,
             copy: self.session.clipboard().to_host,
             copied: self.guest_text.is_some(),
+            // Keys reach any guest that reads its keyboard. Checked in real guests on Hyper-V only.
+            type_text: cfg!(target_os = "windows") && self.session.console().is_some() && !self.session.installing(),
         };
         let mut block_input = self.menu_open;
         let mut command = None;
@@ -416,6 +521,7 @@ impl Running {
                 self.confirm = None;
                 self.closing = false;
                 self.transfer = None;
+                self.stop_typing();
                 block_input = true;
             } else {
                 command = commands::take_shortcut(ui.ctx(), options);
@@ -505,6 +611,8 @@ impl Running {
                     });
                 } else if self.transfer.is_some() {
                     self.transfer_prompt(ui, library);
+                } else if self.typing.is_some() {
+                    self.typing_prompt(ui);
                 } else {
                     if let Some(cmd) = commands::toolbar(ui, options) {
                         command = Some(cmd);
@@ -521,7 +629,7 @@ impl Running {
                 ui.horizontal(|ui| {
                     let width = ui.available_width();
                     Icon::new(IconId::new("keyboard").into()).show(ui);
-                    let hint = if self.confirm.is_some() || self.closing || self.transfer.is_some() {
+                    let hint = if self.confirm.is_some() || self.closing || self.transfer.is_some() || self.typing.is_some() {
                         "Esc to cancel"
                     } else if paused {
                         "Paused  ·  Ctrl+P to resume"
@@ -595,7 +703,11 @@ impl Running {
             } else {
                 self.resize = None;
             }
-            let available = !block_input && self.confirm.is_none() && !self.closing && self.transfer.is_none();
+            let available = !block_input
+                && self.confirm.is_none()
+                && !self.closing
+                && self.transfer.is_none()
+                && self.typing.is_none();
             let pan = view.pan_delta(ui, !self.captured && available && ui.rect_contains_pointer(area));
             let rect = view.rect(area, size, ui.ctx().pixels_per_point(), pan.unwrap_or_default());
             ui.painter().with_clip_rect(area).image(
