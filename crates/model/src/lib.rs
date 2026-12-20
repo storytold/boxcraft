@@ -70,6 +70,8 @@ choices!(Firmware, Auto, Auto => "Auto", Bios => "BIOS", Uefi => "UEFI");
 choices!(DisplayAdapter, Auto, Auto => "Automatic", Vga => "Standard VGA", Virtio => "VirtIO");
 choices!(CpuModel, Host, Host => "Host passthrough", Baseline => "Baseline (Nehalem)");
 choices!(Serial, Off, Off => "Off", Log => "Log file", Socket => "Socket");
+// What the guest's hardware clock reads at boot. UTC is what QEMU gives when nothing is asked.
+choices!(Clock, Utc, Utc => "UTC", Local => "Host local time");
 // "Added" keeps the order machines were saved in, so an untouched list looks as it always did.
 choices!(Sort, Added, Added => "Date added", Name => "Name", Started => "Last started");
 choices!(Architecture, Native, Native => "Native", X86 => "x86 (32-bit)", X86_64 => "x86-64", Aarch64 => "Arm64");
@@ -128,6 +130,12 @@ impl Processor {
     /// Host passthrough carries it along unless it is hidden. A baseline model has it only when asked.
     pub fn exposes_virtualization(self, host_allows: bool) -> bool {
         host_allows && self.nested.unwrap_or(self.model == CpuModel::Host)
+    }
+}
+
+impl Clock {
+    fn is_utc(&self) -> bool {
+        *self == Self::Utc
     }
 }
 
@@ -216,6 +224,15 @@ pub struct Definition {
     pub group: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub favorite: bool,
+    /// Start this machine in the background when the desktop opens or `autostart` runs. Left out while off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub autostart: bool,
+    /// The hardware clock of a QEMU disk guest on Linux. Left out while UTC.
+    #[serde(default, skip_serializing_if = "Clock::is_utc")]
+    pub clock: Clock,
+    /// Closing the desktop window leaves this guest running without asking. Left out while off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_running_on_close: bool,
 }
 
 /// The least memory a balloon may leave a guest configured with `memory_mib`: a quarter, and never under 256 MiB.
@@ -255,6 +272,9 @@ impl Default for Definition {
             notes: String::new(),
             group: String::new(),
             favorite: false,
+            autostart: false,
+            clock: Clock::default(),
+            keep_running_on_close: false,
         }
     }
 }
@@ -696,6 +716,23 @@ mod tests {
         let dated = serde_json::to_string(&machine(Some(5))).unwrap();
         assert_eq!(serde_json::from_str::<Machine>(&dated).unwrap().created, Some(5));
         assert_eq!("started".parse(), Ok(Sort::Started));
+    }
+
+    #[test]
+    fn power_settings_are_absent_until_chosen_and_unknown_clocks_fail_closed() {
+        let mut config = Definition::default();
+        let untouched = serde_json::to_string(&config).unwrap();
+        for field in ["autostart", "clock", "keep_running_on_close"] {
+            assert!(!untouched.contains(field), "{untouched}");
+        }
+        config.autostart = true;
+        config.clock = Clock::Local;
+        config.keep_running_on_close = true;
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(saved.contains(r#""autostart":true,"clock":"local","keep_running_on_close":true"#), "{saved}");
+        assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+        assert!(serde_json::from_str::<Definition>(&untouched.replacen('{', "{\"clock\":\"guest\",", 1)).is_err());
+        assert_eq!("local".parse(), Ok(Clock::Local));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use super::{action, caption, heading};
 use boxcraft_engine::{
-    Architecture, Clipboard, CpuModel, DataDisk, Definition, DisplayAdapter, Firmware, MachineId, Network, Processor,
-    Serial, SetupPlan, Status, compatibility,
+    Architecture, Clipboard, Clock, CpuModel, DataDisk, Definition, DisplayAdapter, Firmware, MachineId, Network,
+    Processor, Serial, SetupPlan, Status, compatibility,
 };
 use craft_theme::Variant;
 use craft_ui::buttons::Button;
@@ -87,6 +87,9 @@ pub struct Editor {
     notes: String,
     group: String,
     favorite: bool,
+    autostart: bool,
+    clock: Clock,
+    keep_running_on_close: bool,
 }
 
 pub enum Event {
@@ -153,6 +156,9 @@ impl Editor {
             notes: config.notes,
             group: config.group,
             favorite: config.favorite,
+            autostart: config.autostart,
+            clock: config.clock,
+            keep_running_on_close: config.keep_running_on_close,
         }
     }
 
@@ -234,6 +240,9 @@ impl Editor {
             notes: self.notes.trim().to_owned(),
             group: self.group.trim().to_owned(),
             favorite: self.favorite,
+            autostart: self.autostart,
+            clock: self.clock,
+            keep_running_on_close: self.keep_running_on_close,
         };
         definition.validate().map_err(|err| err.to_string())?;
         Ok(definition)
@@ -448,6 +457,26 @@ impl Editor {
                     caption(
                         ui,
                         "Off by default. The guest must run spice-vdagent, otherwise nothing is shared. Text only, up to 64 KiB, from the console's Devices menu after the next disk boot.",
+                    );
+                    // Only a QEMU disk guest on Linux keeps running without its window, and only QEMU reads the clock.
+                    ui.add_space(14.);
+                    super::section(ui, "Power and clock");
+                    Checkbox::new(Bind::bound(&mut self.autostart)).label("Start when BoxCraft opens").show(ui);
+                    caption(
+                        ui,
+                        "Off by default. When the BoxCraft desktop opens, powered-off machines with this setting start from disk in the background, one after another, and the status line names them. Nothing starts before you log in or while BoxCraft is closed: there is no system service. To start them without the desktop, run boxcraft-cli autostart from your own login script.",
+                    );
+                    Checkbox::new(Bind::bound(&mut self.keep_running_on_close))
+                        .label("Keep running when the BoxCraft window closes")
+                        .show(ui);
+                    caption(
+                        ui,
+                        "Off by default: closing the window while this machine's console is open asks whether to keep it running or cut power. With this on, the guest keeps running in the background without the question.",
+                    );
+                    choices(ui, "Hardware clock", &mut self.clock, Clock::ALL, Clock::label);
+                    caption(
+                        ui,
+                        "What the guest's hardware clock reads at the next start from disk. UTC suits Linux guests. Windows guests expect host local time. When a paused guest is resumed, BoxCraft sets its clock from this computer if the guest runs qemu-guest-agent, and says so when it does not. A host sleep is not detected: run boxcraft-cli sync-time afterwards.",
                     );
                 }
             }

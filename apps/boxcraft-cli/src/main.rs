@@ -206,6 +206,13 @@ enum Command {
         #[arg(long)]
         online: bool,
     },
+    /// Start every powered-off machine marked with --autostart true, in the background, one after another (Linux
+    /// x86-64 disk guests). BoxCraft has no service that runs before login: call this from your own login script.
+    /// A machine that fails to start is listed under `failed` and the others still start.
+    Autostart,
+    /// Set a running disk guest's clock from this computer's, for example after the host slept (Linux x86-64).
+    /// The guest must run qemu-guest-agent. `power UUID resume` does this by itself.
+    SyncTime { id: MachineId },
     /// Query the persistent session and last installer state.
     Status { id: MachineId },
     /// Print the troubleshooting log of a disk guest: start, stop and failure lines and QEMU startup messages.
@@ -468,6 +475,16 @@ struct Options {
     /// true or false. Start a Linux disk guest even when the host has less memory available than the guest is given.
     #[arg(long)]
     overcommit: Option<bool>,
+    /// true or false. Start this Linux disk guest in the background when the BoxCraft desktop opens or
+    /// `boxcraft-cli autostart` runs. Nothing starts before login.
+    #[arg(long)]
+    autostart: Option<bool>,
+    /// Hardware clock of a QEMU disk guest on Linux: utc (the default) or local (host local time, which Windows expects).
+    #[arg(long)]
+    clock: Option<boxcraft_engine::Clock>,
+    /// true or false. Closing the desktop window leaves this Linux disk guest running without asking.
+    #[arg(long)]
+    keep_running_on_close: Option<bool>,
     /// Free-text description of up to 2000 characters. Pass an empty string to clear it.
     #[arg(long)]
     notes: Option<String>,
@@ -510,6 +527,9 @@ impl Options {
             notes: self.notes.unwrap_or(current.notes),
             group: self.group.unwrap_or(current.group),
             favorite: self.favorite.unwrap_or(current.favorite),
+            autostart: self.autostart.unwrap_or(current.autostart),
+            clock: self.clock.unwrap_or(current.clock),
+            keep_running_on_close: self.keep_running_on_close.unwrap_or(current.keep_running_on_close),
         }
     }
 }
@@ -701,6 +721,18 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             // QEMU leaves the socket file behind when it stops.
             json!({"id":id,"listening":manager.is_running(id) && socket.exists(),"socket":socket})
         }
+        Command::Autostart => {
+            let (mut started, mut failed) = (Vec::new(), Vec::new());
+            open()?.autostart(boxcraft_engine::AUTOSTART_DELAY, &mut |machine, result| match result {
+                Ok(()) => started.push(json!({"id":machine.id,"name":machine.config.name})),
+                Err(error) => failed.push(json!({"id":machine.id,"name":machine.config.name,"error":error})),
+            })?;
+            json!({"started":started,"failed":failed})
+        }
+        Command::SyncTime { id } => {
+            open()?.sync_time(id)?;
+            json!({"id":id,"time_sync":"set"})
+        }
         Command::Activity { id } => json!({"id":id,"activity":open()?.activity(id)?}),
         Command::Memory { id, mib } => json!({"id":id,"target_mib":mib,"actual_mib":open()?.set_memory(id, mib)?}),
         Command::Status { id } => {
@@ -748,8 +780,14 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::Power { id, action, confirm } => {
             let control = action.control(confirm)?;
-            open()?.control(id, control)?;
-            json!({"id":id,"requested":format!("{control:?}")})
+            let manager = open()?;
+            manager.control(id, control)?;
+            let mut done = json!({"id":id,"requested":format!("{control:?}")});
+            // A paused guest's clock stood still. Say whether it was corrected.
+            if control == Control::Resume {
+                done["time_sync"] = json!(manager.sync_time(id).map_or_else(|reason| reason, |()| "set".into()));
+            }
+            done
         }
         Command::ExportDisk { id, destination } => {
             json!(open()?.export_disk(id, &destination)?)

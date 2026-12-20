@@ -36,6 +36,8 @@ pub(super) struct Running {
     resize: Option<((u16, u16), Instant, Option<bool>)>,
     transfer: Option<(PathBuf, String)>,
     sending: Option<mpsc::Receiver<String>>,
+    /// A resume was seen and the guest clock has not been set from the host yet.
+    sync_time: bool,
 }
 
 /// A file dropped on the window and a suggested guest path for it.
@@ -94,10 +96,15 @@ impl Running {
             transfer: None,
             sending: None,
             guest_text: None,
+            sync_time: false,
         }
     }
     pub fn status(&self) -> &'static str {
         self.status
+    }
+    /// Let the window close without the question. A persistent guest outlives it.
+    pub fn keep_running(&mut self) {
+        self.exit_after_stop = true;
     }
     fn send(&mut self, action: Control) {
         self.dispatch(action);
@@ -137,6 +144,8 @@ impl Running {
         while let Some(event) = console.next_event() {
             match event {
                 Notice::Running => {
+                    // The guest's clock stood still while it was paused.
+                    self.sync_time = self.status == "Paused";
                     self.status = "Running";
                     self.info.clear();
                 }
@@ -343,6 +352,23 @@ impl Running {
         let paused = self.status == "Paused";
         let ready = self.status == "Running";
         let persistent = self.session.persistent();
+        // Only a QEMU disk guest has the agent channel, and an installer has no agent to answer.
+        if std::mem::take(&mut self.sync_time)
+            && cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && persistent
+            && !self.session.installing()
+            && self.sending.is_none()
+        {
+            let (sender, done) = mpsc::channel();
+            let (library, id, ctx) = (library.to_owned(), self.id, ui.ctx().clone());
+            std::thread::spawn(move || {
+                let result =
+                    Manager::open(Some(library)).map_err(|e| e.to_string()).and_then(|manager| manager.sync_time(id));
+                let _ = sender.send(result.map_or_else(|e| e, |()| "Guest clock set from this computer.".into()));
+                ctx.request_repaint();
+            });
+            self.sending = Some(done);
+        }
         // Only QEMU disk guests have a guest agent channel.
         if cfg!(all(target_os = "linux", target_arch = "x86_64"))
             && persistent

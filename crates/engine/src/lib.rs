@@ -15,6 +15,7 @@ mod storage;
 mod support;
 pub use boxcraft_io::storage::{DiskLease, SnapshotAction, is_automatic as is_automatic_snapshot};
 pub use boxcraft_model::{DataDisk, Disk, Forward, Share, Transport};
+pub use persistent::AUTOSTART_DELAY;
 pub use setup::{SetupPlan, plan_install};
 use std::path::{Path, PathBuf};
 pub use storage::DiskRemoval;
@@ -32,8 +33,8 @@ pub use boxcraft_io::osinfo;
 pub use boxcraft_io::{Appliance, inspect};
 use boxcraft_model::Library;
 pub use boxcraft_model::{
-    Architecture, Clipboard, CpuModel, Definition, DisplayAdapter, Firmware, Machine, MachineId, Network, Processor,
-    Serial, Sort, balloon_floor_mib, utc_label,
+    Architecture, Clipboard, Clock, CpuModel, Definition, DisplayAdapter, Firmware, Machine, MachineId, Network,
+    Processor, Serial, Sort, balloon_floor_mib, utc_label,
 };
 
 #[derive(Debug, Error)]
@@ -93,9 +94,16 @@ impl Manager {
 
     pub fn update(&mut self, id: MachineId, config: Definition) -> Result<(), Error> {
         let mut next = self.library.clone();
-        // Notes, group and favorite are labels. Changing only those needs no disk lease and works while the guest runs.
-        let labels =
-            |c: &Definition| Definition { notes: String::new(), group: String::new(), favorite: false, ..c.clone() };
+        // Notes, group, favorite, autostart and the close choice never reach a hypervisor. Changing only those
+        // needs no disk lease and works while the guest runs.
+        let labels = |c: &Definition| Definition {
+            notes: String::new(),
+            group: String::new(),
+            favorite: false,
+            autostart: false,
+            keep_running_on_close: false,
+            ..c.clone()
+        };
         let _lease = if labels(&self.get(id)?.config) == labels(&config) { None } else { self.edit_guard(id)? };
         let machine = next.machines.iter_mut().find(|m| m.id == id).ok_or(Error::Missing(id))?;
         machine.config = config;

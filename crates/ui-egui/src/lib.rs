@@ -101,6 +101,32 @@ pub struct Desktop {
     job: Option<drives::Job>,
     background: std::collections::HashSet<MachineId>,
     next_probe: Option<std::time::Instant>,
+    /// Results of the starts made when the window opened, then the names started and the failures so far.
+    autostart: Option<(AutostartResults, Vec<String>, Vec<String>)>,
+}
+
+/// A machine name and how its start went.
+type AutostartResults = std::sync::mpsc::Receiver<(String, Result<(), String>)>;
+
+/// The status line for the machines started when the window opened.
+fn autostart_line(started: &[String], failed: &[String]) -> String {
+    let mut parts = Vec::new();
+    if !started.is_empty() {
+        parts.push(format!("Autostart: {} started in the background.", started.join(", ")));
+    }
+    parts.extend(failed.iter().map(|failure| format!("Autostart could not start {}.", failure.trim_end_matches('.'))));
+    parts.join("  ")
+}
+
+#[test]
+fn the_autostart_line_names_what_started_and_every_failure() {
+    let (web, db) = ("Web".to_owned(), "Database: The disk is in use".to_owned());
+    assert_eq!(autostart_line(&[], &[]), "");
+    assert_eq!(autostart_line(&[web.clone(), "Mail".into()], &[]), "Autostart: Web, Mail started in the background.");
+    assert_eq!(
+        autostart_line(&[web], &[db]),
+        "Autostart: Web started in the background.  Autostart could not start Database: The disk is in use."
+    );
 }
 
 impl Desktop {
@@ -122,7 +148,7 @@ impl Desktop {
                 set: ComponentSet::Creative,
             },
         );
-        let ctx = ctx.clone();
+        let (ctx, egui_ctx) = (ctx.clone(), ctx.clone());
         let mut desktop = Self {
             #[cfg(target_os = "macos")]
             native_menu: Self::install_native_menu(&ctx),
@@ -154,7 +180,21 @@ impl Desktop {
             background: Default::default(),
             next_probe: None,
             preview: None,
+            autostart: None,
         };
+        // Only a QEMU guest on Linux keeps running without a console. No console opens and the selection stays.
+        if PERSISTENT_HOST && desktop.manager.machines().iter().any(|m| m.config.autostart) {
+            let (sender, results) = std::sync::mpsc::channel();
+            let (path, ctx) = (desktop.manager.path().to_owned(), egui_ctx);
+            std::thread::spawn(move || {
+                let Ok(manager) = Manager::open(Some(path)) else { return };
+                let _ = manager.autostart(boxcraft_engine::AUTOSTART_DELAY, &mut |machine, result| {
+                    let _ = sender.send((machine.config.name.clone(), result));
+                    ctx.request_repaint();
+                });
+            });
+            desktop.autostart = Some((results, Vec::new(), Vec::new()));
+        }
         if PERSISTENT_HOST {
             // Discs saved on this computer. A missing file is reported when the machine starts.
             let saved =
@@ -653,11 +693,38 @@ impl ShellApp for Desktop {
                 _ => {}
             }
         }
+        if let Some((results, started, failed)) = &mut self.autostart {
+            let mut done = false;
+            loop {
+                match results.try_recv() {
+                    Ok((name, Ok(()))) => started.push(name),
+                    Ok((name, Err(error))) => failed.push(format!("{name}: {error}")),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        done = true;
+                        break;
+                    }
+                }
+                self.message = autostart_line(started, failed);
+                self.starts = self.manager.last_starts();
+                self.next_probe = None;
+            }
+            if done {
+                self.autostart = None;
+            }
+        }
         #[cfg(target_os = "macos")]
         self.poll_native_menu(ctx);
         self.poll_storage(ctx);
         self.poll_appliance_import(ctx);
         if let Some(active) = &mut self.session {
+            // The saved choice answers the close question before it is asked.
+            if ctx.input(|i| i.viewport().close_requested())
+                && active.session.persistent()
+                && self.manager.get(active.id).is_ok_and(|m| m.config.keep_running_on_close)
+            {
+                active.keep_running();
+            }
             active.update(ctx);
             match active.session.try_wait() {
                 Ok(None) => {

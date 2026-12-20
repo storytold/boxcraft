@@ -5,7 +5,7 @@ use crate::{
     console::qemu,
     live::{Process, add_devices},
 };
-use boxcraft_model::{Architecture, Clipboard, Definition, Forward, MachineId, Network, Share};
+use boxcraft_model::{Architecture, Clipboard, Clock, Definition, Forward, MachineId, Network, Share};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -21,7 +21,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub struct Setup<'a> {
@@ -485,6 +485,12 @@ impl Instance {
         let (_lock, mut stream) = self.agent_channel()?;
         exec(&mut stream, command, Duration::from_secs(60))
     }
+    /// Sets the guest's clock from this computer's through the guest agent. A paused guest's clock stands still,
+    /// so call this after a resume. A guest without the agent is left alone and the reason is returned.
+    pub fn sync_time(&self) -> Result<(), String> {
+        let (_lock, mut stream) = self.agent_channel()?;
+        set_time(&mut stream)
+    }
     pub fn attach(self) -> Result<LiveSession, String> {
         let guard = lock(&self.dir, "console.lock")?;
         let mut stream = self.monitor("monitor").map_err(text)?;
@@ -558,6 +564,21 @@ fn agent_limited(stream: &mut Monitor, name: &str, arguments: Value, limit: u64)
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::UnexpectedEof => NO_AGENT.into(),
         _ => format!("Guest agent: {}", e.to_string().chars().take(200).collect::<String>()),
     })
+}
+
+/// What a guest without the agent gets in place of a time correction.
+pub const TIME_SYNC_NEEDS_AGENT: &str =
+    "The guest clock was not set. Time sync needs qemu-guest-agent running in the guest.";
+
+fn set_time(stream: &mut Monitor) -> Result<(), String> {
+    sync(stream).map_err(|_| TIME_SYNC_NEEDS_AGENT)?;
+    // Read the host clock after the guest answered, so a slow answer does not date the value.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(text)?.as_nanos() as u64;
+    match agent(stream, "guest-set-time", json!({"time":now})) {
+        Ok(_) => Ok(()),
+        Err(error) if error == NO_AGENT => Err(TIME_SYNC_NEEDS_AGENT.into()),
+        Err(error) => Err(format!("The guest clock was not set. {error}")),
+    }
 }
 
 /// An answer to this proves a guest agent is running.
@@ -733,6 +754,28 @@ fn a_file_reaches_the_guest_agent_and_a_silent_guest_is_reported() {
     );
     let (mut host, _guest) = pair();
     assert_eq!(transfer(&mut host, b"abc", "/tmp/a").unwrap_err(), NO_AGENT);
+    // Time sync sends the host clock in nanoseconds, and a silent or refusing guest is reported, not retried.
+    let (mut host, mut guest) = pair();
+    let fake = std::thread::spawn(move || {
+        let mut times = Vec::new();
+        while let Ok(call) = read_message(&mut guest) {
+            let answer = match call["execute"].as_str().unwrap() {
+                "guest-sync" => json!({"return":call["arguments"]["id"]}),
+                _ if times.is_empty() => json!({"return":{}}),
+                _ => json!({"error":{"class":"GenericError","desc":"denied"}}),
+            };
+            times.extend(call["arguments"]["time"].as_u64());
+            writeln!(guest.get_mut(), "{answer}").unwrap();
+        }
+        times
+    });
+    let before = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+    assert_eq!(set_time(&mut host), Ok(()));
+    assert_eq!(set_time(&mut host).unwrap_err(), "The guest clock was not set. Guest agent: denied");
+    drop(host);
+    assert!(fake.join().unwrap()[0] >= before);
+    let (mut host, _guest) = pair();
+    assert_eq!(set_time(&mut host).unwrap_err(), TIME_SYNC_NEEDS_AGENT);
 }
 
 #[test]
@@ -1018,6 +1061,10 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     }
     if let Some(path) = plan.optical {
         optical(&mut cmd, path, 2)?;
+    }
+    // QEMU's own default is base=utc, so an untouched machine keeps the arguments it always had.
+    if cfg.clock == Clock::Local {
+        cmd.args(["-rtc", "base=localtime"]);
     }
     if !run.clipboard.is_off() {
         cmd.args(VDAGENT);
@@ -1693,6 +1740,8 @@ fn data_disks_fill_the_free_drive_slots_and_a_saved_disc_is_inserted_without_boo
     }
     // A saved disc is inserted but the disk boots. Only an installer start boots the disc once.
     assert!(has(&modern, "order=c,menu=on") && !has(&modern, "once=d"));
+    // An untouched clock adds nothing, which leaves QEMU's UTC base.
+    assert!(!has(&modern, "-rtc"));
     assert!(has(&args(Architecture::X86_64, &data, true).unwrap(), "order=c,once=d"));
     let legacy = args(Architecture::X86, &data[..1], false).unwrap();
     assert!(has(&legacy, "ide-hd,bus=ide.0,unit=1,drive=data0"));
@@ -1709,6 +1758,7 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
             serial: boxcraft_model::Serial::Log,
             sound: true,
             network_delay_ms: 50,
+            clock: Clock::Local,
             ..Default::default()
         };
         let path = Path::new("/nonexistent");
@@ -1758,6 +1808,8 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     let disk = argv(Network::Nat, None);
     assert!(has(&disk, "-chardev", "file,id=serial0,path=serial.fifo") && has(&disk, "-serial", "chardev:serial0"));
     assert!(!argv(Network::Nat, Some(true)).iter().any(|arg| arg.contains("serial0")));
+    // A host-local clock is asked for by name.
+    assert!(has(&disk, "-rtc", "base=localtime"));
     // A disk boot with sound plays through an output-only codec and opens no capture stream. An install has no card.
     assert!(has(&disk, "-audiodev", "pa,id=sound,in.voices=0") && has(&disk, "-device", "hda-output,audiodev=sound"));
     assert!(!disk.iter().any(|arg| arg.contains("hda-duplex") || arg.contains("hda-micro")));

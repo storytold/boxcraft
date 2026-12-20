@@ -59,7 +59,8 @@ pub(super) enum Request {
 }
 
 enum Outcome {
-    Power(Control),
+    /// The request and, after a resume, what happened to the guest clock.
+    Power(Control, String),
     Allocated,
     Recovered,
     Resized(u32),
@@ -193,7 +194,16 @@ fn run(
             manager.install(id, &iso, &account, online, progress).map(Outcome::Console)
         }
         Request::Connect => manager.reconnect(id).map(Outcome::Console),
-        Request::Power(action) => manager.control(id, action).map(|()| Outcome::Power(action)),
+        Request::Power(action) => manager.control(id, action).map(|()| {
+            // A paused guest's clock stood still.
+            let clock = match action {
+                Control::Resume => {
+                    manager.sync_time(id).map_or_else(|e| e, |()| "Guest clock set from this computer.".into())
+                }
+                _ => String::new(),
+            };
+            Outcome::Power(action, clock)
+        }),
         Request::Resize(gib) => manager.resize_disk(id, gib).map(|disk| Outcome::Resized(disk.gib)),
         Request::AddDataDisk(gib) => manager
             .add_data_disk(id, gib)
@@ -387,16 +397,16 @@ impl Desktop {
                     self.page = Some(Page::Snapshots(Snapshots { names, ..Default::default() }));
                     String::new()
                 }
-                Ok(Outcome::Power(action)) => {
+                Ok(Outcome::Power(action, clock)) => {
                     self.meter = Default::default();
-                    match action {
+                    let done = match action {
                         Control::Pause => "Machine paused. It keeps its memory and its disk open.",
                         Control::Resume => "Machine resumed.",
                         Control::Shutdown => "Shutdown requested. The guest decides when to power off.",
                         Control::Reset => "Machine reset.",
                         _ => "Machine powered off.",
-                    }
-                    .into()
+                    };
+                    format!("{done} {clock}").trim_end().to_owned()
                 }
                 Err(error) => error,
             };

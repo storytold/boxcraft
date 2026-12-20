@@ -207,6 +207,11 @@ mod linux {
         pub fn guest_exec(&self, id: MachineId, command: &[String]) -> Result<crate::GuestExec, String> {
             self.instance(id)?.guest_exec(command)
         }
+        /// Sets a running guest's clock from this computer's through qemu-guest-agent. BoxCraft cannot see the
+        /// host sleep, so call it after a resume from pause or after the host wakes.
+        pub fn sync_time(&self, id: MachineId) -> Result<(), String> {
+            self.instance(id)?.sync_time()
+        }
         pub fn install_finished(&self, id: MachineId) -> bool {
             self.instance(id).is_ok_and(|r| r.guided && !r.running() && r.installed())
         }
@@ -455,6 +460,9 @@ mod unsupported {
         pub fn guest_exec(&self, _: MachineId, _: &[String]) -> Result<crate::GuestExec, String> {
             Err("Guest agent operations require a Linux x86-64 host.".into())
         }
+        pub fn sync_time(&self, _: MachineId) -> Result<(), String> {
+            Err("Setting a guest's clock requires a Linux x86-64 host.".into())
+        }
         pub fn reconnect(&self, _: MachineId) -> Result<LiveSession, String> {
             unavailable()
         }
@@ -559,7 +567,53 @@ mod unsupported {
     }
 }
 
+/// Pause between two automatic starts, so the guests do not all boot at once.
+pub const AUTOSTART_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[test]
+fn only_marked_machines_are_pending_and_the_flag_changes_without_a_disk_lease() {
+    use crate::Definition;
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+    let mut add = |name: &str, autostart| {
+        manager.create(Definition { name: name.into(), autostart, ..Default::default() }).unwrap()
+    };
+    let (_plain, marked, later) = (add("Plain", false), add("Marked", true), add("Later", false));
+    assert_eq!(manager.autostart_pending(), [marked]);
+    let config =
+        Definition { autostart: true, keep_running_on_close: true, ..manager.get(later).unwrap().config.clone() };
+    manager.update(later, config).unwrap();
+    assert_eq!(manager.autostart_pending(), [marked, later]);
+}
+
 impl Manager {
+    /// Powered-off machines marked autostart, in saved order.
+    pub fn autostart_pending(&self) -> Vec<MachineId> {
+        self.machines().iter().filter(|m| m.config.autostart && !self.is_running(m.id)).map(|m| m.id).collect()
+    }
+
+    /// Start each of them from disk in the background, one after another with `pause` in between. Every result
+    /// is reported and a failure does not stop the rest. Only a Linux QEMU guest outlives its caller, so other
+    /// hosts start nothing. Nothing calls this before the user runs a client: there is no system service.
+    pub fn autostart(
+        &self,
+        pause: std::time::Duration,
+        report: &mut dyn FnMut(&crate::Machine, Result<(), String>),
+    ) -> Result<(), String> {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err("Autostart is available for disk guests on a Linux x86-64 host.".into());
+        }
+        for (n, id) in self.autostart_pending().into_iter().enumerate() {
+            if n > 0 {
+                std::thread::sleep(pause);
+            }
+            if let Ok(machine) = self.get(id) {
+                report(machine, self.start_foreground(id, None, &Passthrough::default()).map(drop));
+            }
+        }
+        Ok(())
+    }
+
     /// Start a disk guest for a caller that waits for it. Only Hyper-V differs: its guest is
     /// shown in VMConnect and is powered off and removed when the session ends.
     pub fn start_foreground(
