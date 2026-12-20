@@ -866,7 +866,7 @@ mod platform {
                     ) => meta.is_file(),
                     Some(VARS) if self.efi.is_some() => meta.is_file(),
                     Some(_) if self.data.contains(&entry.path()) => meta.is_file(),
-                    Some("display" | "monitor" | "commands" | "agent" | "tpm.sock" | "serial") => {
+                    Some("display" | "display2" | "monitor" | "commands" | "agent" | "tpm.sock" | "serial") => {
                         meta.file_type().is_socket()
                     }
                     // Recorded traffic stays with the machine.

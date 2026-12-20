@@ -493,6 +493,9 @@ struct Options {
     /// Display adapter for QEMU guests on Linux: auto, vga or virtio. Resize-to-window needs virtio.
     #[arg(long)]
     display: Option<DisplayAdapter>,
+    /// 1 or 2 guest monitors for a QEMU disk boot on Linux. 2 needs a 64-bit guest on the virtio display adapter.
+    #[arg(long)]
+    monitors: Option<u8>,
     /// disconnected, nat, host-only (forwarded ports only, no outside access), internal (a segment shared with other
     /// internal guests of this library, no host or outside access) or bridged (saved, cannot start). Linux disk guests.
     #[arg(long)]
@@ -554,6 +557,7 @@ impl Options {
             disk_gib: self.disk_gib.unwrap_or(current.disk_gib),
             firmware: self.firmware.unwrap_or(current.firmware),
             display: self.display.unwrap_or(current.display),
+            monitors: self.monitors.unwrap_or(current.monitors),
             architecture: self.architecture.unwrap_or(current.architecture),
             network: self.network.unwrap_or(current.network),
             processor: boxcraft_engine::Processor {

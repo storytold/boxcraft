@@ -26,6 +26,8 @@ pub(super) struct Options {
     pub copied: bool,
     /// This console can type host clipboard text into the guest as key presses.
     pub type_text: bool,
+    /// The guest monitor being shown, counted from 0, when the session has more than one.
+    pub monitor: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,13 +38,15 @@ pub(super) enum Command {
     SecureAttention,
     Screenshot,
     FullScreen,
+    /// Switch to the other guest monitor. Offered in the toolbar of a session with two.
+    Monitor,
     Shutdown,
     Reset,
     PowerOff,
 }
 
 use Command::*;
-const TOOLBAR: &[Command] = &[Pause, SecureAttention, Screenshot, FullScreen, Shutdown, Reset, PowerOff];
+const TOOLBAR: &[Command] = &[Pause, SecureAttention, Screenshot, FullScreen, Monitor, Shutdown, Reset, PowerOff];
 const MENU: &[Command] = &[Manager, Capture, Pause, SecureAttention, Screenshot, FullScreen, Shutdown, Reset, PowerOff];
 
 impl Command {
@@ -56,6 +60,8 @@ impl Command {
             Screenshot => "Screenshot",
             FullScreen if options.fullscreen => "Window",
             FullScreen => "Full screen",
+            Monitor if options.monitor == Some(1) => "Show monitor 1",
+            Monitor => "Show monitor 2",
             Shutdown => "Shut down",
             Reset => "Reset",
             PowerOff => "Power off",
@@ -69,7 +75,7 @@ impl Command {
             Pause if options.paused => "play",
             Pause => "pause",
             Screenshot => "camera",
-            FullScreen => "monitor",
+            FullScreen | Monitor => "monitor",
             Shutdown => "circle",
             Reset => "refresh",
             PowerOff => "square",
@@ -80,6 +86,7 @@ impl Command {
         !options.blocked
             && match self {
                 Manager | FullScreen | PowerOff => true,
+                Monitor => options.monitor.is_some(),
                 Pause => options.active || options.paused,
                 Screenshot => options.frame,
                 Capture => options.active && options.frame,
@@ -96,7 +103,7 @@ impl Command {
             Screenshot => Some((Key::S, "Ctrl+Shift+S")),
             FullScreen => Some((Key::F11, "F11")),
             Reset => Some((Key::R, "Ctrl+R")),
-            Shutdown | PowerOff => None,
+            Monitor | Shutdown | PowerOff => None,
         }
     }
 
@@ -195,6 +202,9 @@ pub(super) fn toolbar(ui: &mut Ui, options: Options) -> Option<Command> {
     let mut choice = None;
     ui.horizontal_wrapped(|ui| {
         for &cmd in TOOLBAR {
+            if cmd == Monitor && options.monitor.is_none() {
+                continue;
+            }
             if cmd == Shutdown {
                 ui.separator();
             }
@@ -202,6 +212,8 @@ pub(super) fn toolbar(ui: &mut Ui, options: Options) -> Option<Command> {
                 < match cmd {
                     SecureAttention => 450.,
                     PowerOff | Pause => 595.,
+                    // One more button than a single-monitor toolbar: keep the row from wrapping at the default width.
+                    Monitor => 1200.,
                     Reset | FullScreen | Screenshot => 960.,
                     _ => 750.,
                 };

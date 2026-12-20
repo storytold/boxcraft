@@ -30,6 +30,7 @@ pub(super) enum Choice {
     Paste,
     Copy,
     TypeText,
+    Monitor(usize),
 }
 
 impl View {
@@ -69,6 +70,13 @@ impl View {
                 }
                 if MenuItem::new("Center display").enabled(self.actual).show(ui).ran {
                     pick.set(Some(Choice::Center));
+                }
+                if let Some(shown) = options.monitor {
+                    for (head, label) in ["Monitor 1", "Monitor 2"].into_iter().enumerate() {
+                        if MenuItem::new(label).radio_mark(shown == head).enabled(!options.blocked).show(ui).ran {
+                            pick.set(Some(Choice::Monitor(head)));
+                        }
+                    }
                 }
             }),
         ];

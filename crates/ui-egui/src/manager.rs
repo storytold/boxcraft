@@ -851,6 +851,9 @@ impl Desktop {
                 if super::PERSISTENT_HOST {
                     system.insert(2, ("CPU", &cpu));
                     system.push(("Display", cfg.display.resolved(cfg.architecture).label()));
+                    if cfg.monitors == 2 {
+                        system.push(("Monitors", "2"));
+                    }
                     if cfg.tpm {
                         system.push(("TPM", "2.0"));
                     }

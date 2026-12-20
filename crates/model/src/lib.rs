@@ -198,6 +198,9 @@ pub struct Definition {
     // Left out while Automatic, so an untouched library still opens in builds that predate the setting.
     #[serde(default, skip_serializing_if = "DisplayAdapter::is_auto")]
     pub display: DisplayAdapter,
+    /// Guest monitors on a QEMU disk boot on Linux: 1 or 2. Left out while 1.
+    #[serde(default = "one_monitor", skip_serializing_if = "is_one_monitor")]
+    pub monitors: u8,
     #[serde(default, skip_serializing_if = "Clipboard::is_off")]
     pub clipboard: Clipboard,
     /// One guest serial port for a QEMU disk boot on Linux: a capped log file or a private socket in the machine folder.
@@ -258,6 +261,14 @@ fn no_delay(ms: &u16) -> bool {
     *ms == 0
 }
 
+fn one_monitor() -> u8 {
+    1
+}
+
+fn is_one_monitor(count: &u8) -> bool {
+    *count == 1
+}
+
 impl Default for Definition {
     fn default() -> Self {
         Self {
@@ -270,6 +281,7 @@ impl Default for Definition {
             architecture: Architecture::default(),
             firmware: Firmware::default(),
             display: DisplayAdapter::default(),
+            monitors: 1,
             clipboard: Clipboard::default(),
             auto_snapshots: 0,
             tpm: false,
@@ -308,6 +320,8 @@ pub enum Invalid {
     AutoSnapshots,
     #[error("Choose a network delay of 0–1000 ms")]
     NetworkDelay,
+    #[error("{0}")]
+    Monitors(&'static str),
     #[error("A machine with this name already exists")]
     Duplicate,
     #[error("Missing, duplicate or invalid managed disk identity")]
@@ -372,6 +386,19 @@ impl Definition {
         }
         if let Some(remote) = &self.remote_display {
             remote.validate()?;
+        }
+        match self.monitors {
+            1 => {}
+            2 if self.architecture.resolved() == Architecture::X86 => {
+                return Err(Invalid::Monitors("A second monitor is offered for 64-bit guests only. Choose 1 monitor."));
+            }
+            2 if self.display.resolved(self.architecture) != DisplayAdapter::Virtio => {
+                return Err(Invalid::Monitors(
+                    "A second monitor needs the VirtIO display adapter. Choose VirtIO or Automatic under Display, or 1 monitor.",
+                ));
+            }
+            2 => {}
+            _ => return Err(Invalid::Monitors("Choose 1 or 2 monitors")),
         }
         Ok(())
     }
@@ -675,6 +702,32 @@ mod tests {
         config.validate().unwrap();
         config.network_delay_ms += 1;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn a_second_monitor_is_absent_until_chosen_and_needs_a_64_bit_virtio_display() {
+        let mut config = Definition { name: "Two".into(), ..Default::default() };
+        let untouched = serde_json::to_string(&config).unwrap();
+        assert!(config.monitors == 1 && !untouched.contains("monitors"), "{untouched}");
+        assert_eq!(serde_json::from_str::<Definition>(&untouched).unwrap().monitors, 1);
+        config.monitors = 2;
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(saved.contains("\"monitors\":2"), "{saved}");
+        assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+        for display in [DisplayAdapter::Auto, DisplayAdapter::Virtio] {
+            assert!(Definition { display, ..config.clone() }.validate().is_ok());
+        }
+        let refused = |config: Definition| config.validate().unwrap_err().to_string();
+        assert!(
+            refused(Definition { display: DisplayAdapter::Vga, ..config.clone() }).contains("VirtIO display adapter")
+        );
+        for display in [DisplayAdapter::Auto, DisplayAdapter::Virtio] {
+            let legacy = Definition { architecture: Architecture::X86, display, ..config.clone() };
+            assert!(refused(legacy).contains("64-bit guests only"));
+        }
+        for monitors in [0, 3] {
+            assert!(refused(Definition { monitors, ..config.clone() }).contains("1 or 2 monitors"));
+        }
     }
 
     #[test]

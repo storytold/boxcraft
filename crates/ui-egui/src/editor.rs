@@ -74,6 +74,7 @@ pub struct Editor {
     architecture: Architecture,
     firmware: Firmware,
     display: DisplayAdapter,
+    monitors: u8,
     clipboard: Clipboard,
     auto_snapshots: u8,
     tpm: bool,
@@ -148,6 +149,7 @@ impl Editor {
             architecture: config.architecture,
             firmware: config.firmware,
             display: config.display,
+            monitors: config.monitors,
             auto_snapshots: config.auto_snapshots,
             clipboard: config.clipboard,
             tpm: config.tpm,
@@ -228,6 +230,7 @@ impl Editor {
             architecture: self.architecture,
             firmware: self.firmware,
             display: self.display,
+            monitors: self.monitors,
             clipboard: self.clipboard,
             auto_snapshots: self.auto_snapshots,
             tpm: self.tpm,
@@ -547,6 +550,12 @@ impl Editor {
                 caption(
                     ui,
                     "Standard VGA is the compatible choice for guests without a VirtIO display driver. Resize guest to window needs VirtIO. Automatic gives 64-bit guests VirtIO and 32-bit guests Standard VGA. The setting applies at the next start.",
+                );
+                ui.add_space(14.);
+                choices(ui, "Monitors", &mut self.monitors, &[1, 2], |count| if count == 2 { "2" } else { "1" });
+                caption(
+                    ui,
+                    "A second monitor needs a 64-bit guest on the VirtIO adapter with a VirtIO display driver, such as a Linux desktop. It applies at the next start from disk. The console shows one monitor at a time: choose View → Monitor 2. The pointer lands correctly while the guest keeps monitor 2 to the right of monitor 1, which is where a Linux desktop puts it. Guided installs, starts from the installer disc and live ISO sessions have one monitor.",
                 );
             }
             SettingsPage::Storage => self.storage(ui, event),

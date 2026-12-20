@@ -529,7 +529,10 @@ impl Instance {
         stream.get_ref().set_read_timeout(None).map_err(text)?;
         let writer = stream.get_ref().try_clone().map_err(text)?;
         let display = socket(&self.dir, "display").map_err(text)?;
-        let console = qemu::attach(Writer(writer), stream, move || Ok(display), guard, Some(notice), self.clipboard);
+        // Only a guest started with two monitors listens here. A socket left by an earlier start refuses.
+        let second = socket(&self.dir, SECOND_DISPLAY).ok();
+        let console =
+            qemu::attach(Writer(writer), stream, move || Ok(display), second, guard, Some(notice), self.clipboard);
         Ok(LiveSession { process: Process::Managed(self), console: Some(console), disk: None })
     }
 }
@@ -1048,7 +1051,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             "-display",
             "none",
             "-device",
-            super::live::display_device(cfg),
+            if two_monitors(plan) { TWO_HEADS } else { super::live::display_device(cfg) },
             "-qmp",
             "unix:monitor,server=on,wait=off",
             "-qmp",
@@ -1118,6 +1121,9 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             if writable { "off" } else { "on" },
             floppy_image(path)?.replace(',', ",,")
         ));
+    }
+    if two_monitors(plan) {
+        cmd.args(["-vnc", "unix:display2,display=video0,head=1"]);
     }
     if !run.clipboard.is_off() {
         cmd.args(VDAGENT);
@@ -1259,6 +1265,57 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
     run.attach().map_err(|err| format!("Guest launched. Reconnect to the console. {err}"))
 }
 
+/// The private socket of the second monitor, beside `display` in the machine folder.
+const SECOND_DISPLAY: &str = "display2";
+const TWO_HEADS: &str = "virtio-vga,id=video0,max_outputs=2";
+
+/// A second monitor is for a disk boot on the VirtIO adapter. Guided setup and a start from the installer
+/// disc keep one: an installer mirrors its picture, and the pointer mapping assumes an extended desktop.
+fn two_monitors(plan: &Boot<'_>) -> bool {
+    plan.config.monitors == 2
+        && super::live::display_device(plan.config) == "virtio-vga"
+        && plan.setup.is_none()
+        && !(plan.installer && plan.optical.is_some())
+}
+
+#[test]
+fn a_second_monitor_gets_its_own_private_socket_on_a_disk_boot_only() {
+    let (dir, devices) = (Path::new("/nonexistent"), Passthrough::default());
+    let two = Definition { monitors: 2, ..Default::default() };
+    let boot = |config, setup| Boot {
+        id: MachineId::nil(),
+        config,
+        dir,
+        image: dir,
+        data: &[],
+        forwards: &[],
+        shares: &[],
+        efi: None,
+        devices: &devices,
+        optical: None,
+        installer: false,
+        setup,
+        key: None,
+        floppy: None,
+    };
+    let args = preview(&boot(&two, None)).unwrap();
+    let has = |a: &str, b: &str| args.windows(2).any(|pair| pair[0] == a && pair[1] == b);
+    assert!(has("-device", TWO_HEADS) && has("-vnc", "unix:display"), "{args:?}");
+    assert!(has("-vnc", "unix:display2,display=video0,head=1") && !args.iter().any(|arg| arg.contains("tcp")));
+    // An untouched machine starts with the arguments it always had.
+    let plain = Definition::default();
+    let one = preview(&boot(&plain, None)).unwrap();
+    assert!(!one.iter().any(|arg| arg.contains("display2") || arg.contains("max_outputs")), "{one:?}");
+    let disc = Some(Path::new("/nonexistent.iso"));
+    assert!(two_monitors(&Boot { optical: disc, ..boot(&two, None) }));
+    assert!(!two_monitors(&Boot { optical: disc, installer: true, ..boot(&two, None) }));
+    let setup = Setup { kernel: None, initrd: None, restarts: true, append: "", seed: None, online: false };
+    assert!(!two_monitors(&boot(&two, Some(setup))));
+    let vga = Definition { display: boxcraft_model::DisplayAdapter::Vga, ..two.clone() };
+    assert!(!two_monitors(&boot(&vga, None)));
+    assert!(checked_path(dir, SECOND_DISPLAY, true).is_ok());
+}
+
 // QEMU relays clipboard text between its display server and a spice-vdagent in the guest over
 // one more port on the guest agent's controller. Without that agent the port stays closed.
 const VDAGENT: [&str; 4] = [
@@ -1364,7 +1421,7 @@ fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
 /// Take the startup lease, check the session entries QEMU will replace and record the new identity.
 fn register(run: &Instance) -> Result<File, String> {
     let guard = lock(&run.dir, "startup.lock")?;
-    for name in ["display", "commands", "monitor", "agent", TPM_SOCKET, serial::SOCKET] {
+    for name in ["display", SECOND_DISPLAY, "commands", "monitor", "agent", TPM_SOCKET, serial::SOCKET] {
         checked_path(&run.dir, name, true).map_err(text)?;
     }
     checked_path(&run.dir, "qemu.pid", false).map_err(text)?;

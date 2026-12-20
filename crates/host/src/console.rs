@@ -21,6 +21,8 @@ pub enum Control {
     Resize(u16, u16),
     /// Offer the text queued by [`Console::send_clipboard`] to the guest.
     Paste,
+    /// Show this guest monitor, counted from 0. Frames, pointer positions and size requests follow it.
+    Monitor(usize),
 }
 #[derive(Debug)]
 pub enum Notice {
@@ -32,6 +34,9 @@ pub enum Notice {
     Clipboard(String),
     /// What the guest reports about itself, when it changed.
     Guest(crate::GuestInfo),
+    /// The guest has more than one monitor and the console now shows this one, counted from 0.
+    /// Frames taken after this notice belong to it.
+    Monitor(usize),
 }
 #[derive(Default, Clone)]
 pub struct Frame {

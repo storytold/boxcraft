@@ -49,7 +49,7 @@ fn line(control: Control) -> Option<String> {
         Control::Reset => "reset".into(),
         Control::PowerOff => "off".into(),
         Control::Resize(width, height) => format!("resize {width} {height}"),
-        Control::Eject | Control::Link(_) | Control::Paste => return None,
+        Control::Eject | Control::Link(_) | Control::Paste | Control::Monitor(_) => return None,
     })
 }
 

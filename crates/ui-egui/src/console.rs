@@ -48,6 +48,8 @@ pub(super) struct Running {
     /// A resume was seen and the guest clock has not been set from the host yet.
     sync_time: bool,
     typing: Option<Typing>,
+    /// The guest monitor being shown, counted from 0, once the session reports more than one.
+    monitor: Option<usize>,
 }
 
 /// Host clipboard text on its way to the guest as key presses.
@@ -146,6 +148,7 @@ impl Running {
             typing: None,
             guest_text: None,
             sync_time: false,
+            monitor: None,
         }
     }
     /// Apply a Devices menu request, then refresh what the header says about a traffic capture.
@@ -195,6 +198,13 @@ impl Running {
             self.pointer.2 = 0;
         }
     }
+    /// Ask for another guest monitor. Held keys and buttons are released first. The session answers with a notice.
+    fn show_monitor(&mut self, head: usize) {
+        self.release();
+        if self.monitor.is_some() {
+            self.dispatch(Control::Monitor(head));
+        }
+    }
     fn toggle_fullscreen(&mut self, ctx: &Context) {
         self.release();
         self.fullscreen = !self.fullscreen;
@@ -223,6 +233,12 @@ impl Running {
                 }
                 Notice::Message(m) | Notice::Error(m) => self.info = m,
                 Notice::Guest(info) => self.guest = Some(info),
+                Notice::Monitor(head) => {
+                    // The picture and size held so far belong to the monitor shown until now.
+                    if self.monitor.replace(head).is_some_and(|shown| shown != head) {
+                        (self.texture, self.frame, self.resize) = (None, None, None);
+                    }
+                }
                 Notice::Clipboard(text) => {
                     self.info = format!(
                         "The guest copied {} characters. Devices → Copy guest clipboard text to host.",
@@ -337,6 +353,7 @@ impl Running {
             Command::SecureAttention => self.send(Control::CtrlAltDel),
             Command::Screenshot => self.snapshot(dir),
             Command::FullScreen => self.toggle_fullscreen(ctx),
+            Command::Monitor => self.show_monitor(usize::from(self.monitor == Some(0))),
             Command::Shutdown => {
                 if self.dispatch(Control::Shutdown) {
                     self.info = "Shutdown requested. Guest support is required.".into();
@@ -445,6 +462,7 @@ impl Running {
             Choice::Fit => view.set_size(false),
             Choice::Actual | Choice::Center => view.set_size(true),
             Choice::Follow => view.set_follow(),
+            Choice::Monitor(head) => self.show_monitor(head),
             Choice::Eject => self.send(Control::Eject),
             Choice::Floppy(change) => self.floppy_request = Some(change),
             Choice::Network(on) => self.send(Control::Link(on)),
@@ -553,6 +571,7 @@ impl Running {
             copied: self.guest_text.is_some(),
             // Keys reach any guest that reads its keyboard. Checked in real guests on Hyper-V only.
             type_text: cfg!(target_os = "windows") && self.session.console().is_some() && !self.session.installing(),
+            monitor: self.monitor,
         };
         let mut block_input = self.menu_open;
         let mut command = None;
@@ -719,13 +738,14 @@ impl Running {
                         } else {
                             "F10 menus   ·   F11 full screen"
                         };
+                        let shown = self.monitor.map_or(String::new(), |head| format!("Monitor {}   ·   ", head + 1));
                         let description = if width >= 865. {
                             format!(
-                                "{} × {}    ·    {scale}    ·    {engine}    ·    {mode}    ·    {network}    ·    {keys}",
+                                "{shown}{} × {}    ·    {scale}    ·    {engine}    ·    {mode}    ·    {network}    ·    {keys}",
                                 frame.width, frame.height
                             )
                         } else if width >= 660. {
-                            format!("{} × {}   ·   {scale}   ·   {network}   ·   {keys}", frame.width, frame.height)
+                            format!("{shown}{} × {}   ·   {scale}   ·   {network}   ·   {keys}", frame.width, frame.height)
                         } else {
                             keys.to_string()
                         };

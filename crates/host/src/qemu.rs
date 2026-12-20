@@ -8,7 +8,11 @@ use std::{
     os::unix::net::UnixStream,
     path::Path,
     process::{Command, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
@@ -27,8 +31,92 @@ pub(crate) fn launch(mut cmd: Command) -> io::Result<LiveSession> {
         .spawn()?;
     let input = child.stdin.take().expect("piped");
     let output = child.stdout.take().expect("piped");
-    let console = attach(input, output, move || connect(&socket), dir, None, Clipboard::default());
+    let console = attach(input, output, move || connect(&socket), None, dir, None, Clipboard::default());
     Ok(LiveSession::local(child, Some(console)))
+}
+
+/// Which guest monitor the console shows, each monitor's size as width << 16 | height, and whether the
+/// guest is drawing on the second one.
+#[derive(Default)]
+struct Heads {
+    shown: AtomicUsize,
+    sizes: [AtomicU32; 2],
+    second_drawn: AtomicBool,
+}
+impl Heads {
+    fn size(&self, head: usize) -> (u32, u32) {
+        let packed = self.sizes[head].load(Ordering::Relaxed);
+        (packed >> 16, packed & 0xffff)
+    }
+    fn set_size(&self, head: usize, width: usize, height: usize) {
+        self.sizes[head].store((width << 16 | height) as u32, Ordering::Relaxed);
+    }
+}
+
+/// QEMU's picture for an output the guest is not drawing on: one line of grey text in the middle of black.
+/// It keeps the size of the last picture, so the size says nothing.
+fn placeholder(frame: &Frame) -> bool {
+    let mut text = false;
+    for (index, pixel) in frame.pixels.as_chunks::<4>().0.iter().enumerate() {
+        match pixel[..3] {
+            [0, 0, 0] => {}
+            [170, 170, 170] if (index / frame.width).abs_diff(frame.height / 2) <= 24 => text = true,
+            _ => return false,
+        }
+    }
+    text
+}
+
+#[test]
+fn only_the_unused_output_picture_counts_as_a_placeholder() {
+    let picture = |text: &[usize], rgb: [u8; 3]| {
+        let mut frame = canvas(4, 100).unwrap();
+        for &row in text {
+            frame.pixels[row * 16..row * 16 + 3].copy_from_slice(&rgb);
+        }
+        frame
+    };
+    assert!(placeholder(&picture(&[44, 50], [170; 3])));
+    // A blank screen, text away from the middle and any other colour are the guest's own picture.
+    assert!(!placeholder(&picture(&[], [170; 3])));
+    assert!(!placeholder(&picture(&[3, 50], [170; 3])));
+    assert!(!placeholder(&picture(&[50], [170, 170, 171])));
+}
+
+/// The guest has one absolute pointer, and its desktop stretches that pointer across every monitor in use.
+/// Place a position on the shown monitor for the usual layout, monitor 2 right of monitor 1 with tops aligned,
+/// in the coordinates of monitor 1's connection. A second size of zero means the guest is not drawing on monitor 2.
+/// QEMU scales a position by the width of its own copy of the picture, which it rounds up to 16 pixels, so
+/// a width that is not a multiple of 16 needs the same stretch with one monitor too.
+// shortcut: lands within about two guest pixels on a two-monitor desktop, since RFB carries whole pixels of one monitor; send QMP input-send-event if exact positions matter.
+fn spanned((x, y): (u16, u16), shown: usize, [first, second]: [(u32, u32); 2]) -> (u16, u16) {
+    if first.0 == 0 || first.1 == 0 {
+        return (x, y);
+    }
+    let across = u32::from(x) + if shown == 1 { first.0 } else { 0 };
+    let scale = |at: u32, own: u32, all: u32| ((at * own + all / 2) / all).min(own - 1) as u16;
+    (scale(across, first.0.next_multiple_of(16), first.0 + second.0), scale(y.into(), first.1, first.1.max(second.1)))
+}
+
+#[test]
+fn a_pointer_on_either_monitor_lands_on_the_same_spot_of_a_side_by_side_desktop() {
+    let sizes = [(1280, 800), (1024, 768)];
+    // What the guest does with a position sent in monitor 1's coordinates: stretch it over the whole desktop.
+    let lands = |(x, y): (u16, u16)| (f64::from(x) * 2304. / 1280., f64::from(y));
+    for (shown, at, desktop) in
+        [(0, (0, 0), (0., 0.)), (0, (640, 15), (640., 15.)), (1, (0, 0), (1280., 0.)), (1, (512, 384), (1792., 384.))]
+    {
+        let (x, y) = lands(spanned(at, shown, sizes));
+        assert!((x - desktop.0).abs() <= 1. && (y - desktop.1).abs() <= 1., "{shown} {at:?} {x} {y}");
+    }
+    assert_eq!(spanned((1023, 767), 1, sizes), (1279, 767));
+    // A shorter first monitor: the desktop is as tall as the taller one.
+    assert_eq!(spanned((0, 384), 0, [(1024, 768), (1280, 800)]), (0, 369));
+    // One monitor, or a second one the guest is not drawing on, leaves positions alone.
+    assert_eq!(spanned((640, 15), 0, [(1280, 800), (0, 0)]), (640, 15));
+    // Unless the width is not a multiple of 16: QEMU divides by 1088 here, so the position is stretched to match.
+    assert_eq!(spanned((1000, 500), 0, [(1083, 561), (0, 0)]), (1005, 500));
+    assert_eq!(spanned((500, 300), 1, [(1083, 561), (1280, 800)]), (729, 210));
 }
 
 /// Both ephemeral stdio and reconnectable QMP use the same display and control loop.
@@ -37,6 +125,7 @@ pub(crate) fn attach(
     mut input: impl Write + Send + 'static,
     output: impl Read + Send + 'static,
     open: impl FnOnce() -> io::Result<UnixStream> + Send + 'static,
+    second: Option<UnixStream>,
     guard: impl Send + 'static,
     initial: Option<Notice>,
     clipboard: Clipboard,
@@ -81,17 +170,53 @@ pub(crate) fn attach(
                 writeln!(input, "{}", json!({"execute":"qmp_capabilities"}))?;
             }
             let mut display = open()?;
-            let (width, height) = handshake(&mut display, clipboard.to_host)?;
-            let reader = display.try_clone()?;
-            let feedback = events.clone();
-            // Both threads write to the display. A long clipboard message must not interleave.
-            let gate = Arc::new(Mutex::new(()));
-            let turn = gate.clone();
-            thread::spawn(move || {
-                if let Err(e) = receive(reader, width, height, Some(frame), Some(&feedback), &turn, clipboard.to_host) {
-                    let _ = feedback.send(Notice::Error(format!("Display closed ({e})")));
+            let heads = Arc::new(Heads::default());
+            // One reader per monitor. Only the shown monitor's frames reach the console.
+            let watch = |head: usize, stream: &mut UnixStream, guest_text: bool| -> io::Result<Arc<Mutex<()>>> {
+                let (width, height) = handshake(stream, guest_text)?;
+                heads.set_size(head, width, height);
+                // QEMU reports a second output to the guest as unplugged until a viewer asks it for a size.
+                // An output nobody has asked yet still has the size QEMU starts every output with.
+                if head > 0 && (width, height) == (640, 480) {
+                    stream.write_all(&resize_request(1280, 800).expect("within the display limits"))?;
                 }
-            });
+                let (reader, feedback, frame, heads) =
+                    (stream.try_clone()?, events.clone(), frame.clone(), heads.clone());
+                // Both threads write to the display. A long clipboard message must not interleave.
+                let gate = Arc::new(Mutex::new(()));
+                let turn = gate.clone();
+                thread::spawn(move || {
+                    let publish = |latest: &Frame| {
+                        heads.set_size(head, latest.width, latest.height);
+                        if head > 0 {
+                            heads.second_drawn.store(!placeholder(latest), Ordering::Relaxed);
+                        }
+                        // Checked under the lock, so a switch never leaves a frame of the other monitor behind.
+                        if let Ok(mut slot) = frame.lock()
+                            && heads.shown.load(Ordering::Relaxed) == head
+                        {
+                            *slot = Some(latest.clone());
+                        }
+                    };
+                    if let Err(e) = receive(reader, width, height, Some(&publish), Some(&feedback), &turn, guest_text) {
+                        let _ = feedback.send(Notice::Error(format!("Display {} closed ({e})", head + 1)));
+                    }
+                });
+                Ok(gate)
+            };
+            let gate = watch(0, &mut display, clipboard.to_host)?;
+            let mut extra = None;
+            if let Some(mut stream) = second {
+                match watch(1, &mut stream, false) {
+                    Ok(gate) => {
+                        extra = Some((stream, gate));
+                        let _ = events.send(Notice::Monitor(0));
+                    }
+                    Err(e) => {
+                        let _ = events.send(Notice::Error(format!("The second monitor is unavailable ({e})")));
+                    }
+                }
+            }
             if let Some(status) = initial {
                 let _ = events.send(status);
             } else {
@@ -107,12 +232,40 @@ pub(crate) fn attach(
                         continue;
                     }
                     Pointer(x, y, buttons) => {
+                        let shown = heads.shown.load(Ordering::Relaxed);
+                        let drawn = heads.second_drawn.load(Ordering::Relaxed);
+                        let second = if drawn { heads.size(1) } else { (0, 0) };
+                        let (x, y) = spanned((x, y), shown, [heads.size(0), second]);
                         let [a, b] = x.to_be_bytes();
                         let [c, d] = y.to_be_bytes();
                         display.write_all(&[5, buttons, a, b, c, d])?;
                         continue;
                     }
+                    Monitor(head) => {
+                        let stream = match (head, &mut extra) {
+                            (0, _) => Some((&mut display, &gate)),
+                            (1, Some((stream, gate))) => Some((stream, &*gate)),
+                            _ => None,
+                        };
+                        if let Some((stream, gate)) = stream {
+                            if let Ok(mut slot) = frame.lock() {
+                                heads.shown.store(head, Ordering::Relaxed);
+                                *slot = None;
+                                let _ = events.send(Notice::Monitor(head));
+                            }
+                            // Frames of a hidden monitor are read and dropped. Ask for the whole picture again.
+                            let (w, h) = heads.size(head);
+                            let ([a, b], [c, d]) = ((w as u16).to_be_bytes(), (h as u16).to_be_bytes());
+                            let _turn = gate.lock();
+                            stream.write_all(&[3, 0, 0, 0, 0, 0, a, b, c, d])?;
+                        }
+                        continue;
+                    }
                     Resize(w, h) => {
+                        let display = match &mut extra {
+                            Some((stream, _)) if heads.shown.load(Ordering::Relaxed) == 1 => stream,
+                            _ => &mut display,
+                        };
                         match resize_request(w, h) {
                             Some(msg) => display.write_all(&msg)?,
                             None => {
@@ -295,7 +448,7 @@ fn receive(
     mut s: UnixStream,
     w: usize,
     h: usize,
-    latest: Option<Arc<Mutex<Option<Frame>>>>,
+    latest: Option<&dyn Fn(&Frame)>,
     notes: Option<&mpsc::Sender<Notice>>,
     gate: &Mutex<()>,
     guest_text: bool,
@@ -381,10 +534,8 @@ fn receive(
             }
         }
         if count > 0 && incremental {
-            let Some(ref latest) = latest else { return Ok(frame) };
-            if let Ok(mut slot) = latest.lock() {
-                *slot = Some(frame.clone());
-            }
+            let Some(publish) = latest else { return Ok(frame) };
+            publish(&frame);
         }
         thread::sleep(Duration::from_millis(16));
     }
@@ -405,7 +556,8 @@ fn guest_resize_requests_a_full_frame_at_the_new_size() {
     peer.set_read_timeout(timeout).unwrap();
     let latest = Arc::new(Mutex::new(None));
     let screen = latest.clone();
-    let reader = thread::spawn(move || receive(viewer, 2, 1, Some(screen), None, &Mutex::new(()), false));
+    let publish = move |frame: &Frame| *screen.lock().unwrap() = Some(frame.clone());
+    let reader = thread::spawn(move || receive(viewer, 2, 1, Some(&publish), None, &Mutex::new(()), false));
 
     assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 0, 0, 0, 0, 0, 0, 2, 0, 1]);
     // One DesktopSize pseudo-rectangle of 3 × 2, with no pixel payload.
@@ -428,6 +580,84 @@ fn guest_resize_requests_a_full_frame_at_the_new_size() {
 }
 
 #[test]
+fn a_two_monitor_console_shows_one_monitor_at_a_time_and_places_the_pointer_on_it() {
+    // A display server for one monitor: every frame is one shade, and pointer messages are passed on.
+    let serve = |w: u16, h: u16, shade: u8| {
+        let (viewer, mut peer) = UnixStream::pair().unwrap();
+        let (heard, pointer) = mpsc::channel();
+        thread::spawn(move || -> io::Result<()> {
+            let size = [w.to_be_bytes(), h.to_be_bytes()].concat();
+            peer.write_all(b"RFB 003.008\n")?;
+            bytes::<12>(&mut peer)?;
+            peer.write_all(&[1, 1])?;
+            bytes::<1>(&mut peer)?;
+            peer.write_all(&[0; 4])?;
+            bytes::<1>(&mut peer)?;
+            // The size, a pixel format and an empty name. Then the viewer's pixel format and encodings.
+            peer.write_all(&[size.as_slice(), &[0; 20]].concat())?;
+            bytes::<36>(&mut peer)?;
+            loop {
+                match bytes::<1>(&mut peer)?[0] {
+                    3 => {
+                        bytes::<9>(&mut peer)?;
+                        let pixels = [shade, shade, shade, 0].repeat(usize::from(w * h));
+                        peer.write_all(&[&[0, 0, 0, 1, 0, 0, 0, 0], size.as_slice(), &[0; 4], &pixels].concat())?;
+                    }
+                    5 => drop(heard.send(bytes::<5>(&mut peer)?)),
+                    _ => return Ok(()),
+                }
+            }
+        });
+        (viewer, pointer)
+    };
+    let ((first, pointer), (second, _)) = (serve(4, 2, 10), serve(2, 2, 20));
+    let console = attach(
+        io::sink(),
+        io::empty(),
+        move || Ok(first),
+        Some(second),
+        (),
+        Some(Notice::Running),
+        Clipboard::default(),
+    );
+    let wait = Duration::from_secs(5);
+    let shows = |head| loop {
+        match console.events.recv_timeout(wait).unwrap() {
+            Notice::Monitor(shown) => break assert_eq!(shown, head),
+            Notice::Error(e) => panic!("{e}"),
+            _ => {}
+        }
+    };
+    let frame = || {
+        let until = std::time::Instant::now() + wait;
+        loop {
+            if let Some(frame) = console.frame() {
+                break (frame.width, frame.pixels[0]);
+            }
+            assert!(std::time::Instant::now() < until, "no frame");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    shows(0);
+    assert_eq!(frame(), (4, 10));
+    // After the notice, every frame belongs to the second monitor.
+    console.send(Control::Monitor(1)).unwrap();
+    shows(1);
+    for _ in 0..3 {
+        assert_eq!(frame(), (2, 20));
+    }
+    // (1, 1) on monitor 2 is (5, 1) of the 6 × 2 desktop, sent on monitor 1's connection, which QEMU
+    // treats as 16 pixels wide.
+    console.send(Control::Pointer(1, 1, 1)).unwrap();
+    assert_eq!(pointer.recv_timeout(wait).unwrap(), [1, 0, 13, 0, 1]);
+    // A monitor the session does not have changes nothing.
+    console.send(Control::Monitor(2)).unwrap();
+    console.send(Control::Monitor(0)).unwrap();
+    shows(0);
+    assert_eq!(frame(), (4, 10));
+}
+
+#[test]
 fn size_requests_stay_within_the_canvas_and_refusals_are_reported() {
     let msg = resize_request(1024, 768).unwrap();
     assert_eq!(msg, [251, 0, 4, 0, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 3, 0, 0, 0, 0, 0]);
@@ -440,7 +670,7 @@ fn size_requests_stay_within_the_canvas_and_refusals_are_reported() {
     peer.set_read_timeout(timeout).unwrap();
     let (notes, heard) = mpsc::channel();
     let reader =
-        thread::spawn(move || receive(viewer, 2, 1, Some(Default::default()), Some(&notes), &Mutex::new(()), false));
+        thread::spawn(move || receive(viewer, 2, 1, Some(&|_: &Frame| ()), Some(&notes), &Mutex::new(()), false));
     assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 0, 0, 0, 0, 0, 0, 2, 0, 1]);
     let reply =
         |x, y, w| [vec![0, 0, 0, 1, 0, x, 0, y, 0, w, 0, 1, 255, 255, 254, 204, 1, 0, 0, 0], vec![0; 16]].concat();
@@ -517,7 +747,7 @@ fn clipboard_text_crosses_qemu_only_in_the_allowed_direction() {
     let viewer = |to_guest| {
         let path = socket.clone();
         let allow = Clipboard { to_guest, to_host: !to_guest };
-        attach(io::sink(), io::empty(), move || connect(&path), (), Some(Notice::Running), allow)
+        attach(io::sink(), io::empty(), move || connect(&path), None, (), Some(Notice::Running), allow)
     };
     let (sender, receiver) = (viewer(true), viewer(false));
     let copied = |console: &Console| loop {
