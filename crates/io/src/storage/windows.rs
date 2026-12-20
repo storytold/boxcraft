@@ -75,7 +75,9 @@ fn new_vhdx(image: &Path, bytes: u64) -> Result<(), Error> {
         // Hyper-V gives no reason for a path it finds too long, the one cause seen so far.
         let length = image.as_os_str().len();
         let hint = if length >= 260 {
-            format!(" The disk path has {length} characters and Hyper-V takes fewer than 260. Keep the library in a folder with a shorter path.")
+            format!(
+                " The disk path has {length} characters and Hyper-V takes fewer than 260. Keep the library in a folder with a shorter path."
+            )
         } else {
             String::new()
         };
