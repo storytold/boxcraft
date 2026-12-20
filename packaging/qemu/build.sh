@@ -95,7 +95,8 @@ OPTIONS=(
 case "$OS" in
   # Modules keep libpulse and libusb out of the main binaries: only sound and USB passthrough load them.
   linux) OPTIONS+=(--libdir=lib --enable-kvm --enable-tpm --enable-virtfs --enable-attr --enable-modules --enable-pa --audio-drv-list=pa --enable-libusb) ;;
-  macos) OPTIONS+=(--enable-hvf --enable-coreaudio --audio-drv-list=coreaudio) ;;
+  # Homebrew's libfdt has no pkg-config file, and its prefix is not on the compiler's default paths.
+  macos) OPTIONS+=(--enable-hvf --enable-coreaudio --audio-drv-list=coreaudio "--extra-cflags=-I$(brew --prefix)/include" "--extra-ldflags=-L$(brew --prefix)/lib") ;;
   windows) OPTIONS+=(--enable-whpx --bindir=bin --datadir=share --with-suffix=qemu) ;;
 esac
 # QEMU's configure needs setuptools and wheel beside its Python. Homebrew's Python has neither, so
@@ -109,8 +110,10 @@ mkdir -p "$SRC/build"
 (cd "$SRC/build" && ../configure "${OPTIONS[@]}")
 make -C "$SRC/build" -j"$(ncpu)"
 make -C "$SRC/build" install DESTDIR="$WORK/stage"
+# MSYS2 turns the prefix into a Windows path, which DESTDIR keeps below the drive letter.
+INSTALLED=$(find "$WORK/stage" -type d -name boxcraft-qemu -prune | head -n1)
 mkdir -p "$BUNDLE"
-cp -R "$WORK/stage/boxcraft-qemu/." "$BUNDLE/"
+cp -R "$INSTALLED/." "$BUNDLE/"
 
 # ---- keep only what BoxCraft runs and the firmware its machines load ---------------------------
 KEEP_BIN=(qemu-system-x86_64 qemu-system-i386 qemu-system-aarch64 qemu-img)
