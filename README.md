@@ -185,7 +185,7 @@ hypervisor, and the manager itself needs no hypervisor. To boot a guest, the hos
 
 | Host | To boot a guest |
 | --- | --- |
-| Linux x86-64 | An account that can access `/dev/kvm`, and `qemu-system-x86_64` with VNC support and SeaBIOS. Install `qemu-img` for disk operations and OVMF for UEFI. Guided setup also needs xorriso, OpenSSL and temporary space for a verified copy of the installer. |
+| Linux x86-64 | An account that can access `/dev/kvm`, and `qemu-system-x86_64` with VNC support and SeaBIOS. Install `qemu-img` for disk operations and, for UEFI, OVMF when QEMU did not bring [its own firmware](docs/HOSTS.md#uefi-firmware). Guided setup also needs xorriso, OpenSSL and temporary space for a verified copy of the installer. |
 | Windows x64 | Hyper-V turned on, with its management tools, and an account allowed to manage local Hyper-V VMs. BoxCraft never enables the feature or elevates itself. |
 | macOS 13 or newer | Xcode command line tools. Run `scripts/build-apple.sh` after the build to make and sign the virtualization helper. |
 
