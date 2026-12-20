@@ -181,7 +181,9 @@ mod tests {
             ("Lab \"VM\" #1", "Lab Disk.vmdk", 2, 2048, Firmware::Uefi)
         );
         // Defaults, unquoted values, key case, a byte order mark and Windows line endings.
+        // A Windows checkout may already hold the fixture with CRLF, so start from LF.
         let plain = SAMPLE
+            .replace("\r\n", "\n")
             .replace("firmware = \"efi\"\n", "")
             .replace("numvcpus = \"2\"\n", "")
             .replace("memsize = \"2048\"", "MemSize = 1024")
