@@ -114,7 +114,7 @@ host; the [Status](#status) table says what Windows and macOS can do.
   out. The toolbar stays within reach. Pause and resume, send Ctrl+Alt+Del, save a full-resolution
   PNG or request a shutdown. Reset and power-off ask for confirmation. Open **Keys** to send
   shortcuts the host would intercept. Choose **View** to fit the window, pan at actual size or, on
-  Linux, ask the guest to resize its display to the window. With input released, F11 toggles full
+  Linux and macOS 14 or later, ask the guest to resize its display to the window. With input released, F11 toggles full
   screen. See the [console guide](docs/CONSOLE.md).
 - **Guests that keep running.** **Manager** leaves your guest running and shows a live preview.
   Choose **Show console** to return. On Linux, with a disk guest you can also choose **Keep
@@ -124,8 +124,9 @@ host; the [Status](#status) table says what Windows and macOS can do.
   client view and control a running disk guest. It is weakly protected, so read
   [its limits](docs/CONSOLE.md#remote-display) first.
 - **Managed disks** keep changes between boots. On Linux x86-64, BoxCraft uses sparse QCOW2,
-  supports BIOS snapshots, with memory when the guest is running, and full clones, can grow a disk
-  and add data disks, and can take an opt-in automatic snapshot before each start. On Windows a
+  supports BIOS snapshots, with memory when the guest is running, and full clones, can grow a disk,
+  add data disks and encrypt the system disk with LUKS, and can take an opt-in automatic snapshot
+  before each start. On Windows a
   machine has one VHDX, and snapshots and clones are full copies of a powered-off disk. On Apple
   silicon a machine has a private sparse disk, without snapshots or clones. See
   [storage and networking](docs/STORAGE.md).
@@ -237,8 +238,9 @@ Replace `UUID` with the ID returned by `create`. Use `--library PATH` in either 
 with a separate inventory. Commands emit JSON on stdout, and `"$cli" --help` lists them all. On
 Linux the live command starts the guest with no window and waits for it to stop. While it waits,
 open the same library in the desktop and choose **Reconnect**, or use `capture`, `send-key` and
-`power` with the same UUID. Ctrl+C stops the guest. On Windows and macOS it still opens the
-provider's console. See [architecture and protocol details](docs/ARCHITECTURE.md), and
+`power` with the same UUID. Ctrl+C stops the guest. On Windows and macOS a live ISO that QEMU runs
+has no window either; without QEMU the command opens VMConnect on Windows and a native window for
+an Arm64 ISO on macOS. See [architecture and protocol details](docs/ARCHITECTURE.md), and
 [install manually and boot from disk](docs/STORAGE.md#install-manually-and-boot-from-disk) for a
 whole install, snapshot and support bundle session from the CLI.
 
@@ -265,17 +267,20 @@ BoxCraft is an experiment. Milestone M1, a first installed guest on Linux x86-64
 | Host | Provider and display | Works today | Not there |
 | --- | --- | --- | --- |
 | **Linux x86-64** | KVM through QEMU, drawn in BoxCraft's console | Everything under [What works today](#what-works-today). We installed Ubuntu Server unattended and 32-bit Alpine manually, then signed in again after a cold boot. We also booted Debian 13.8 with BIOS and UEFI and reached the FreeDOS 1.4 shell. | USB and spare VFIO GPU assignment need physical hardware tests. Secure Boot, suspend to disk and UEFI snapshots are pending. |
-| **Windows x64** | Hyper-V, drawn in BoxCraft's own console in the desktop. The CLI shows the guest in VMConnect. | Experimental. Live ISO boot, managed VHDX disks with BIOS or UEFI, snapshots and clones of a powered-off disk, and NAT through the Default Switch. | Guided setup, port forwarding, appliance and disk import and export, device passthrough and background running. The guest runs only while its console is open. No Secure Boot or TPM. |
-| **macOS, Apple silicon** | Apple's Virtualization framework, drawn in BoxCraft's own console in the desktop. The CLI starts a disk guest in the background with no window. | Arm64 EFI guests from an ISO or a persistent disk, with optional NAT and shared folders. | Guided setup, snapshots, clones, port forwarding and background running from the desktop. Native architecture only. |
+| **Windows x64** | QEMU with the Windows Hypervisor Platform for live ISOs when both are present, otherwise and for every disk Hyper-V. The desktop draws the guest in BoxCraft's own console. The CLI runs a QEMU guest with no window and shows a Hyper-V guest in VMConnect. | Experimental. Live ISO boot, managed VHDX disks with BIOS or UEFI, snapshots and clones of a powered-off disk, and NAT through the Default Switch. | Guided setup, port forwarding, appliance and disk import and export, device passthrough and background running. The guest runs only while its console is open. No Secure Boot or TPM. |
+| **macOS, Apple silicon** | Apple's Virtualization framework, drawn in BoxCraft's own console in the desktop. With QEMU installed, live ISOs of x86 machines run under software emulation and Arm64 live ISOs on Apple's hypervisor, in the same console. The CLI starts a disk guest in the background with no window. | Arm64 EFI guests from an ISO or a persistent disk, with optional NAT and shared folders. x86 live ISOs under slow software emulation. | Guided setup, snapshots, clones, port forwarding and background running from the desktop. Disks and networking for x86 guests. |
 | **Linux Arm64** | KVM | Host probe only. | Booting a guest. |
 
 **What's missing everywhere:**
 
-- a complete Windows 11 installation as a guest, on any host;
+- a Windows 11 installation that passes Setup's own TPM and Secure Boot checks, on any host
+  (guided setup on Linux skips them);
 - releases, installers, signed updates and guest tools of BoxCraft's own;
-- suspend to disk, linked clones, snapshot trees and disk encryption;
+- suspend to disk, linked clones and snapshot trees;
 - bridged networking, multiple network adapters and a network editor;
-- multiple displays, 3D acceleration and seamless windows.
+- more than two displays, 3D acceleration and seamless windows.
+
+Disk encryption and a second monitor exist on Linux only.
 
 The [product spec](docs/SPEC.md), [feature matrix](docs/FEATURES.md),
 [hands-on reference audit](docs/REFERENCE-AUDIT.md) and [roadmap](ROADMAP.md) track the full scope

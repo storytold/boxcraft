@@ -75,7 +75,7 @@ regardless of operating system. When the engine has no managed-session backend,
 the status response reports `state: null`, not a guess that the guest is off. Disk-start availability also checks the
 server account’s KVM probe; per-machine and QEMU preflight still apply.
 Apple silicon can report its engine’s disk-lease-based running state, but it
-does not start its native-window guests from SSH. Windows currently reports
+does not start its guests from SSH. Windows currently reports
 definitions only, without Hyper-V managed start or power control. On Linux x86-64, the administrator can opt in with server
 `--allow-power` (desktop counterpart: `--allow-provider-power`); normal guest,
 disk and device checks still apply. Use `remote boxcraft-lab start ID` for
