@@ -15,6 +15,7 @@ mod setup;
 mod shares;
 mod storage;
 mod support;
+pub mod third_party;
 pub use boxcraft_io::storage::{DiskLease, SnapshotAction, is_automatic as is_automatic_snapshot};
 pub use boxcraft_model::{DataDisk, Disk, Forward, Share, Transport};
 pub use persistent::AUTOSTART_DELAY;
@@ -27,7 +28,8 @@ use thiserror::Error;
 pub use boxcraft_host::{
     Activity, Console, Control, Device, Frame, GpuReadiness, GuestExec, GuestInfo, GuestKey, Host, LiveSession,
     NO_GUEST_AGENT, Notice, Passthrough, Status, boot_desktop, boot_emulated, boot_with_devices, check_vm_creation,
-    compatibility, devices, gpu_readiness, nested_virtualization, open_hypervisor_setup, tpm_available, typed_keys,
+    compatibility, devices, emulates, find_qemu, gpu_readiness, hypervisor_qemu, live_compatibility,
+    nested_virtualization, open_hypervisor_setup, tpm_available, typed_keys,
 };
 pub use boxcraft_host::{CAPTURE_LIMIT, TrafficCapture};
 pub use boxcraft_io::catalog;

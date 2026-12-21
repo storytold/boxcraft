@@ -10,6 +10,10 @@ pub struct LiveSession {
     pub(crate) console: Option<super::Console>,
     /// A writable Apple or Hyper-V disk, and whether it has NAT. The session still ends with its console.
     pub(crate) disk: Option<bool>,
+    /// A QEMU child under software emulation, drawn in the desktop's console.
+    pub(crate) emulated: bool,
+    /// A QEMU child on the host's hypervisor where BoxCraft would otherwise use a native provider.
+    pub(crate) hypervisor: bool,
     /// The exclusive lease on a managed Hyper-V disk, held for as long as this session.
     #[cfg(target_os = "windows")]
     pub(crate) _disk_lock: Option<std::fs::File>,
@@ -17,7 +21,7 @@ pub struct LiveSession {
 
 pub(crate) enum Process {
     Local(Child),
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(qemu_host)]
     Managed(super::managed::Instance),
 }
 
@@ -36,7 +40,7 @@ impl Drop for LiveSession {
                 }
                 // The Apple helper does the same and removes its temporary files, within seconds.
                 #[cfg(target_os = "macos")]
-                {
+                if !self.emulated && !self.hypervisor {
                     self.console = None;
                     for _ in 0..60 {
                         if !matches!(child.try_wait(), Ok(None)) {
@@ -62,6 +66,8 @@ impl LiveSession {
             process: Process::Local(child),
             console,
             disk: None,
+            emulated: false,
+            hypervisor: false,
             #[cfg(target_os = "windows")]
             _disk_lock: None,
         }
@@ -81,22 +87,26 @@ impl LiveSession {
     fn live(&self) -> bool {
         match &self.process {
             Process::Local(_) => false,
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(qemu_host)]
             Process::Managed(runtime) => runtime.live,
         }
     }
     /// Software CPU emulation instead of the host's hypervisor.
     pub fn emulated(&self) -> bool {
         match &self.process {
-            Process::Local(_) => false,
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Process::Local(_) => self.emulated,
+            #[cfg(qemu_host)]
             Process::Managed(runtime) => runtime.emulated,
         }
+    }
+    /// QEMU on Apple's hypervisor, in place of Virtualization.framework.
+    pub fn hypervisor_qemu(&self) -> bool {
+        self.hypervisor
     }
     pub fn installing(&self) -> bool {
         match &self.process {
             Process::Local(_) => false,
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(qemu_host)]
             Process::Managed(runtime) => runtime.guided,
         }
     }
@@ -104,7 +114,7 @@ impl LiveSession {
     pub fn has_floppy(&self) -> bool {
         match &self.process {
             Process::Local(_) => false,
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(qemu_host)]
             Process::Managed(r) => r.floppy && !r.guided,
         }
     }
@@ -112,7 +122,7 @@ impl LiveSession {
         match &self.process {
             // The Hyper-V console can pull the cable of its NAT adapter. The Apple helper cannot.
             Process::Local(_) => cfg!(target_os = "windows") && self.disk == Some(true) && self.console.is_some(),
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(qemu_host)]
             Process::Managed(r) => r.network,
         }
     }
@@ -120,7 +130,7 @@ impl LiveSession {
     pub fn has_balloon(&self) -> bool {
         match &self.process {
             Process::Local(_) => false,
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(qemu_host)]
             Process::Managed(r) => r.balloon,
         }
     }
@@ -128,14 +138,14 @@ impl LiveSession {
     pub fn clipboard(&self) -> boxcraft_model::Clipboard {
         match &self.process {
             Process::Local(_) => Default::default(),
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(qemu_host)]
             Process::Managed(r) => r.clipboard,
         }
     }
     pub fn can_eject(&self) -> bool {
         match &self.process {
             Process::Local(_) => false,
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(qemu_host)]
             Process::Managed(r) => r.optical && !r.guided,
         }
     }
@@ -151,14 +161,14 @@ impl LiveSession {
                 }
                 child.kill()
             }
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(qemu_host)]
             Process::Managed(runtime) => runtime.quit(),
         }
     }
     pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
         match &mut self.process {
             Process::Local(child) => child.try_wait(),
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(qemu_host)]
             Process::Managed(runtime) => runtime.try_wait(),
         }
     }
@@ -173,7 +183,7 @@ impl LiveSession {
 }
 
 /// The NAT adapter's address: a locally administered prefix and the last three bytes of the machine ID.
-#[cfg(any(test, target_os = "windows", all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(test, target_os = "windows", qemu_host))]
 pub(crate) fn mac(id: boxcraft_model::MachineId) -> String {
     let b = id.as_bytes();
     format!("52:54:00:{:02x}:{:02x}:{:02x}", b[13], b[14], b[15])
@@ -226,6 +236,13 @@ pub fn boot_desktop(config: &Definition, iso: &Path, devices: &Passthrough) -> R
     boot(config, iso, devices, true)
 }
 fn boot(config: &Definition, iso: &Path, devices: &Passthrough, embedded: bool) -> Result<LiveSession, String> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if embedded && (super::emulates(config) || super::hypervisor_qemu(config)) {
+        if !devices.is_empty() {
+            return Err("Software emulation has no device passthrough".into());
+        }
+        return super::emulation::console(config, iso);
+    }
     let (iso, firmware) = checked(config, iso, devices)?;
     launch(config, &iso, firmware, devices, embedded)
 }
@@ -245,7 +262,7 @@ fn checked(config: &Definition, iso: &Path, devices: &Passthrough) -> Result<(st
 /// A live boot for a client with no window. QEMU runs headless as a child of this process and
 /// keeps a disk guest's private display and control sockets in `dir`, so capture, named keys,
 /// power requests and the desktop console all reach it. `emulator` selects software emulation.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(qemu_host)]
 pub fn boot_headless(
     config: &Definition,
     iso: &Path,
@@ -257,12 +274,19 @@ pub fn boot_headless(
     let cmd = match emulator {
         Some(_) if !devices.is_empty() => return Err("Software emulation has no device passthrough".into()),
         Some(qemu) => super::emulation::prepare(config, iso, qemu, true)?,
+        #[cfg(target_os = "macos")]
+        None => return Err("On a Mac only QEMU runs headless. Apple guests use their own helper.".into()),
+        #[cfg(target_os = "linux")]
         None => {
             let (iso, firmware) = checked(config, iso, devices)?;
             prepare(config, &iso, firmware, devices)?
         }
     };
-    super::managed::headless(cmd, dir, id, emulator.is_some())
+    // An Arm64 guest under QEMU on a Mac runs on the hypervisor and is not emulated.
+    let emulated = emulator.is_some() && config.architecture.resolved() != Architecture::Aarch64;
+    let mut session = super::managed::headless(cmd, dir, id, emulated)?;
+    session.hypervisor = emulator.is_some() && !emulated;
+    Ok(session)
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -368,6 +392,8 @@ pub fn boot_hyperv_disk(
             process: Process::Local(child),
             console: Some(console),
             disk: Some(nat),
+            emulated: false,
+            hypervisor: false,
             _disk_lock: Some(lock),
         });
     }
@@ -376,7 +402,14 @@ pub fn boot_hyperv_disk(
         .stdout(Stdio::null())
         .spawn()
         .map_err(|e| format!("Cannot open the Hyper-V console ({e})"))?;
-    Ok(LiveSession { process: Process::Local(child), console: None, disk: Some(nat), _disk_lock: Some(lock) })
+    Ok(LiveSession {
+        process: Process::Local(child),
+        console: None,
+        disk: Some(nat),
+        emulated: false,
+        hypervisor: false,
+        _disk_lock: Some(lock),
+    })
 }
 
 /// Each saved folder as the helper reads it: `tag=/folder`, or `tag:rw=/folder` when writable.
@@ -441,6 +474,8 @@ pub fn boot_apple_disk(
         .env("BOXCRAFT_MIB", config.memory_mib.to_string())
         .env("BOXCRAFT_EFI", efi)
         .env("BOXCRAFT_NAT", if nat { "1" } else { "0" })
+        // The helper shares the Mac clipboard both ways or not at all, and only in BoxCraft's console.
+        .env("BOXCRAFT_CLIPBOARD", if config.clipboard.both() { "1" } else { "0" })
         .env_remove("BOXCRAFT_ISO")
         .stdin(Stdio::from(lock))
         .stdout(Stdio::null());
@@ -561,7 +596,7 @@ fn command(config: &Definition, path: &str) -> std::process::Command {
 }
 
 /// A start that asks for nested virtualization is refused with the host's reason when the kernel forbids it.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(qemu_host)]
 pub(crate) fn nested_allowed(config: &Definition) -> Result<(), String> {
     if config.processor.nested == Some(true) {
         crate::nested_virtualization()?;
@@ -571,7 +606,7 @@ pub(crate) fn nested_allowed(config: &Definition) -> Result<(), String> {
 
 /// QEMU's -cpu and -smp values. `extension` is the host's vmx or svm flag when guests may use it.
 /// Untouched processor settings give the arguments used before the settings existed.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(qemu_host)]
 pub(crate) fn processor_args(config: &Definition, extension: Option<&str>) -> (String, String) {
     let processor = config.processor;
     let mut cpu = String::from(match processor.model {
@@ -613,7 +648,7 @@ fn processor_settings_pick_the_qemu_cpu_and_topology() {
 }
 
 /// QEMU's device for the machine's display setting. Only virtio-vga takes a display size from the console.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(qemu_host)]
 pub(crate) fn display_device(config: &Definition) -> &'static str {
     match config.display.resolved(config.architecture) {
         boxcraft_model::DisplayAdapter::Vga => "VGA",
@@ -675,12 +710,12 @@ fn firmware_and_architecture_match_the_linux_guest() {
     assert!(compatibility(&config).is_err());
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(qemu_host)]
 pub(crate) fn add_devices(cmd: &mut std::process::Command, devices: &Passthrough) -> Result<(), String> {
     add_devices_at(Path::new("/"), cmd, devices)
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(qemu_host)]
 pub(crate) fn add_devices_at(
     root: &Path,
     cmd: &mut std::process::Command,

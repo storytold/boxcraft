@@ -1,0 +1,22 @@
+BoxCraft
+Copyright (c) 2026 BoxCraft contributors.
+Licensed under the MIT License or the Apache License, Version 2.0, at your option
+(LICENSE-MIT, LICENSE-APACHE). Bundled icons, catalog data and other assets keep their own
+terms; see ATTRIBUTION.md.
+
+Bundled QEMU
+
+A BoxCraft package may include QEMU, its firmware and the libraries it needs, in a folder
+named qemu: lib/boxcraft/qemu on Linux, BoxCraft.app/Contents/Resources/qemu on macOS and the
+qemu folder beside boxcraft.exe on Windows. They are separate programs, distributed unmodified
+beside BoxCraft and not linked with it. Each keeps its own licence: QEMU is under the GNU
+General Public License, version 2, and the firmware and libraries are under the licences that
+qemu/share/doc/boxcraft-qemu/COMPONENTS names, with every licence text in
+qemu/share/doc/boxcraft-qemu/licenses.
+
+The complete corresponding source of that folder is published as a source archive on the same
+release page as the package, https://github.com/storytold/boxcraft/releases, and is offered in
+writing in qemu/share/doc/boxcraft-qemu/SOURCE-OFFER. In BoxCraft, About BoxCraft > Third-party
+software, or boxcraft-cli licenses, shows the same information and says when no QEMU is bundled.
+
+QEMU is a trademark of Fabrice Bellard. BoxCraft is not affiliated with the QEMU project.

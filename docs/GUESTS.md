@@ -44,7 +44,7 @@ Not tested on this host:
 | macOS guests | Need Apple's restore image and Virtualization.framework's separate macOS guest mode, which BoxCraft does not use. Media the owner supplies. |
 | Windows 11 on Arm | Media the owner supplies. See [Windows 11 as a guest](HOSTS.md#windows-11-as-a-guest). |
 | OS/2 Warp, classic Mac OS, old Windows | Proprietary media the owner supplies, and none of them is an Arm64 UEFI system. |
-| ReactOS, FreeDOS, Haiku x86 and other x86 systems | Need [software emulation](HOSTS.md#cross-architecture-software-emulation) with a QEMU the user installs. None was installed on the test Mac, and none was installed for the test. On macOS that path also opens QEMU's own window. |
+| ReactOS, FreeDOS, Haiku x86 and other x86 systems | Not Arm64 systems. See [x86 guests under software emulation](#x86-guests-under-software-emulation-on-macos). |
 
 ### What stops the guests that fail
 
@@ -109,3 +109,29 @@ Ordered by how many of the systems above each one touches.
 4. **The guest agent channel is always present.** ReactOS asks for a driver for it at first start. Old Windows would too.
 5. **Shut down.** The request was ignored by KolibriOS, AROS, Redox, 9front, Tiny Core, Debian 3.1 and every installer environment. That is the guest's choice, and the console's Power off still works.
 6. **Floppy speed.** The drive runs at the speed of a real one: about a minute for each full disk.
+
+## Arm64 guests through QEMU on macOS
+
+Tested on 2026-12-20 on macOS 27.4, Apple silicon (M5 Max), with Homebrew's QEMU 11.1.4 on Apple's hypervisor ([how](HOSTS.md#arm64-live-isos-through-qemu-on-a-mac)), with the changes of the same pull request as this section. Live ISOs only, 2 CPUs, 1 or 2 GiB, UEFI, VirtIO graphics, no disk and no network. Frames came from `boxcraft-cli capture` and keys from `send-key`, except where the notes name the desktop's console in an [offscreen walk](SCREENSHOTS.md#look-at-the-desktop-without-a-screen). Every download matched its published SHA-256 or SHA-512. Every guest was ended with **Power off**. Haiku and Redox for Arm64 ship only as disk images, and QEMU disks on a Mac are not done yet, so they were not tried again.
+
+| Guest | Media | Result | Display | Keys | Pointer | Disk | NAT address | Shutdown | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| FreeBSD 15.2 | `FreeBSD-15.2-RELEASE-arm64-aarch64-bootonly.iso` | Works | yes | yes | – | – | – | – | Installer welcome in about 25 s with VirtIO graphics, and with the plain framebuffer in a manual QEMU run. Enter chose Install and reached the keymap list. Did not boot under Virtualization.framework. |
+| NetBSD 11.1 | `NetBSD-11.1-evbarm-aarch64.iso` | Works | yes | yes | – | – | – | – | Boot menu in under 30 s, then the installer's language menu. Enter reached the install menu. VirtIO graphics. Under Virtualization.framework it stopped at "GOP: PixelBltOnly pixel format not supported". |
+| Alpine Linux 3.25.1 | `alpine-virt-3.25.1-aarch64.iso` | Works | yes | yes | – | – | – | – | Started from the desktop with **Start from ISO**. Login prompt in under 25 s. `root` and `uname -m` typed in the console answered `aarch64`. Power off ended the session. |
+
+## x86 guests under software emulation on macOS
+
+Tested on 2026-12-20 on top of commit 48b11a2 with the emulation changes of the same pull request as this section, on macOS 27.4, Apple silicon (M5 Max), with Homebrew's QEMU 11.1.4 under TCG. An Apple silicon Mac has no x86 hardware virtualization, so these guests run with every x86 instruction emulated. Each guest was a live ISO with BIOS firmware unless the notes say otherwise, with no disk and no network, which is all BoxCraft offers for an emulated machine so far. Frames were read with `boxcraft-cli capture` and keys sent with `send-key`, and the pointer and typed text went through the desktop's own console in an [offscreen walk](SCREENSHOTS.md#look-at-the-desktop-without-a-screen). No QEMU window opened. Times run from **Start from ISO** or `live`, or from the key that left the boot menu, to the screen named. Alpine and Haiku matched their published SHA-256. The ReactOS, KolibriOS and Tiny Core downloads were not checked against a checksum, and FreeDOS was a copy already on hand. The Shutdown column is about the guest's own shutdown: every guest here was ended with **Power off**.
+
+| Guest | Media | Result | Display | Keys | Pointer | Disk | NAT address | Shutdown | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| FreeDOS 1.4 | `FD14LIVE.iso` | Works | yes | yes | – | – | – | – | Live environment shell about a minute after Enter. `ver` typed in the desktop's console answered. Pause, reset and power off worked. 1 CPU, 2 GiB. |
+| ReactOS 0.4.16 (x86) | `ReactOS-0.4.16-i386.iso` | Partial | yes | yes | no | – | – | – | The live CD's language page in about 40 s. Tab and Enter moved the focus and opened the quit question. A click in the console moved the guest pointer away but did not press Next: a 32-bit machine has only a PS/2 mouse. 1 CPU, 1 GiB. |
+| Haiku R1/beta6 (x86-64) | `haiku-r1beta6-x86_64-anyboot.iso` | Works | yes | – | yes | – | – | – | The Welcome window in about 25 s. A click on Try Haiku in the desktop's console opened the desktop. 2 CPUs, 2 GiB, BIOS. |
+| KolibriOS (nightly, September 2025) | `kolibri.iso` from `latest-iso.7z` | Works | yes | – | – | – | – | – | Desktop in about 15 s with no key needed. 1 CPU, 512 MiB. |
+| Alpine Linux 3.25.1 (x86-64) | `alpine-standard-3.25.1-x86_64.iso` | Works | yes | – | – | – | – | – | Login prompt in about 18 s under BIOS and about 20 s under UEFI. Text console, so no pointer test. 2 CPUs, 1 GiB. |
+| Tiny Core Linux 17 (x86, 32-bit) | `TinyCore-current.iso` | Partial | yes | yes | no | – | – | – | Boot menu, then the desktop in under 25 s after Enter. A click in the console did not move the guest pointer: a 32-bit machine has only a PS/2 mouse. 1 CPU, 512 MiB. |
+
+- **The pointer in 32-bit guests.** A 32-bit x86 machine is QEMU's `pc` model with a PS/2 mouse only, as on Linux. The console sends absolute positions, which a relative PS/2 mouse cannot follow, so clicks land in the wrong place. 64-bit machines get a USB tablet and their clicks land where they are drawn.
+- **Speed.** These boot times are far shorter than the minutes TCG usually needs: the guests are small, and a recent Apple silicon CPU emulates one x86 core quickly. A full graphical desktop or an installer will be slower.

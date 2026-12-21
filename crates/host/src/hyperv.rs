@@ -11,6 +11,8 @@ pub(crate) fn attach(child: &mut Child) -> Result<Console, String> {
     let (notices, events) = mpsc::channel();
     let frame = Arc::new(Mutex::new(None));
     let slot = Arc::clone(&frame);
+    let paste: Arc<Mutex<Option<String>>> = Default::default();
+    let queued = Arc::clone(&paste);
     std::thread::spawn(move || read(stdout, &slot, &notices));
     std::thread::spawn(move || {
         // Dropping the console ends this loop and closes stdin. The script then powers off
@@ -31,6 +33,11 @@ pub(crate) fn attach(child: &mut Child) -> Result<Console, String> {
                 Control::Pointer(x, y, buttons) => pointer(&mut held, x, y, buttons),
                 // The script ignores this unless the VM has the NAT adapter.
                 Control::Link(up) => format!("link {}", u8::from(up)),
+                // The line Console::send_file prepared: copy, the host file and the guest folder.
+                Control::SendFile => match queued.lock().ok().and_then(|mut line| line.take()) {
+                    Some(line) => line,
+                    None => continue,
+                },
                 Control::Eject | Control::Resize(..) | Control::Paste | Control::Monitor(_) => continue,
             };
             if writeln!(stdin, "{line}").and_then(|()| stdin.flush()).is_err() {
@@ -38,7 +45,7 @@ pub(crate) fn attach(child: &mut Child) -> Result<Console, String> {
             }
         }
     });
-    Ok(Console { tx, events, frame, paste: Default::default() })
+    Ok(Console { tx, events, frame, paste })
 }
 
 /// The console's mask is left 1, middle 2, right 4, wheel up 8 and wheel down 16. Hyper-V

@@ -66,8 +66,14 @@ enum Command {
         #[arg(long, requires = "machine")]
         allow_input: bool,
     },
-    /// Report the native virtualization backend and its availability.
+    /// Report the native virtualization backend and its availability, and which QEMU is in use.
     Host,
+    /// List the third-party software bundled with BoxCraft, its licences and where its source is.
+    Licenses {
+        /// Print one licence file the list names.
+        #[arg(long, value_name = "FILE")]
+        show: Option<String>,
+    },
     /// Create and immediately release an empty VM. No guest code is run.
     Check,
     /// Suggest editable hardware and guest settings from a local ISO.
@@ -136,7 +142,8 @@ enum Command {
         usb: Option<String>,
         #[arg(long)]
         gpu: Option<String>,
-        /// Use a trusted qemu-system-x86_64 executable for x86 BIOS software emulation.
+        /// Use a trusted qemu-system-x86_64 executable for x86 BIOS software emulation. On an Apple silicon
+        /// Mac an x86 machine is emulated without this, with QEMU from PATH, Homebrew or MacPorts.
         #[arg(long, conflicts_with_all = ["usb", "gpu"])]
         emulate_with: Option<PathBuf>,
     },
@@ -508,6 +515,7 @@ struct Options {
     #[arg(long)]
     serial: Option<Serial>,
     /// true or false. Let the desktop console send host clipboard text to a guest running spice-vdagent.
+    /// A macOS host shares the clipboard automatically, and only when both directions are true.
     #[arg(long)]
     clipboard_to_guest: Option<bool>,
     /// true or false. Let the desktop console copy clipboard text from a guest running spice-vdagent.
@@ -609,6 +617,13 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             return Ok(None);
         }
         Command::Host => json!(Host::probe()),
+        Command::Licenses { show: None } => json!(boxcraft_engine::third_party::third_party()),
+        Command::Licenses { show: Some(name) } => {
+            let notices = boxcraft_engine::third_party::third_party();
+            let bundle = notices.bundle.ok_or(boxcraft_engine::third_party::NO_BUNDLE)?;
+            print!("{}", boxcraft_engine::third_party::license_text(&bundle, &name)?);
+            return Ok(None);
+        }
         Command::Check => {
             check_vm_creation()?;
             json!({"empty_vm_created_and_released": true})
@@ -970,7 +985,14 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let manager = open()?;
             let session =
                 manager.live(id, &iso, &boxcraft_engine::Passthrough { usb, gpu }, emulate_with.as_deref())?;
-            if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            if (session.emulated() || session.hypervisor_qemu()) && cfg!(target_os = "macos") {
+                let how = if session.emulated() { "under software emulation" } else { "in QEMU on Apple's hypervisor" };
+                eprintln!(
+                    "Live guest running {how} with no window of its own. To see and use it, run \
+                     `boxcraft-cli capture {id} FILE.png` and `boxcraft-cli send-key {id} KEY`. Stop it with \
+                     `boxcraft-cli power {id} off --confirm` or Ctrl+C."
+                );
+            } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
                 eprintln!(
                     "Live guest running with no window of its own. To see and use it, open BoxCraft on this library, \
                      select the machine and choose Reconnect, or run `boxcraft-cli capture {id} FILE.png` and \

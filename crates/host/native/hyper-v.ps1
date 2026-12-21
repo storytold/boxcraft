@@ -116,6 +116,8 @@ try {
         while ($true) {
             $more = $queue.TryDequeue([ref]$line)
             $part = @(if ($more) { $line -split ' ' })
+            # A file copy carries two paths, which may hold spaces, between tabs.
+            if ($more -and $line.StartsWith("copy`t")) { $part = @($line -split "`t") }
             if ($part[0] -in 'move','button','wheel' -and -not $ready) {
                 # shortcut: synthetic mouse only, so a guest without Hyper-V's mouse driver gets no
                 # pointer. Add relative moves through Msvm_Ps2Mouse if Generation 1 guests need one.
@@ -155,6 +157,18 @@ try {
                         elseif ($part[1] -eq '1') { Connect-VMNetworkAdapter -VMNetworkAdapter $nic -SwitchName $uplink.Name; Say 'M Network connected' }
                         else { Disconnect-VMNetworkAdapter -VMNetworkAdapter $nic; Say 'M Network disconnected' }
                     }
+                    'copy' {
+                        # The Guest Service Interface stays off until a file is first sent. Its name is localized, its ID is not.
+                        $channel = Get-VMIntegrationService -VM $machine | Where-Object Id -like '*\6C09BB55-D683-4DA0-8931-C9BF705F6480'
+                        if (-not $channel.Enabled) { Enable-VMIntegrationService -VMIntegrationService $channel }
+                        $wait = 0
+                        while ((Get-VMIntegrationService -VM $machine | Where-Object Id -eq $channel.Id).PrimaryOperationalStatus -ne 'Ok' -and $wait++ -lt 20) {
+                            Start-Sleep -Milliseconds 250
+                        }
+                        if ($wait -gt 20) { throw 'no file copy daemon' }
+                        Copy-VMFile -VM $machine -SourcePath $part[1] -DestinationPath $part[2] -FileSource Host -ErrorAction Stop
+                        Say "M Sent $((Get-Item -LiteralPath $part[1]).Length) bytes to $($part[2]) in the guest"
+                    }
                     'reset' { Restart-VM -VM $machine -Force -Confirm:$false }
                     'shutdown' {
                         # A forced stop cuts the power of a guest without the shutdown service. Ask the service itself.
@@ -166,7 +180,11 @@ try {
                     { $_ -in 'off','quit' } { break session }
                 }
             } catch {
-                $message = if ($part[0] -eq 'shutdown') { 'This guest has no shutdown service. Use Power off.' } else { "$_" }
+                $message = if ($part[0] -eq 'shutdown') { 'This guest has no shutdown service. Use Power off.' }
+                    elseif ($part[0] -ne 'copy') { "$_" }
+                    elseif ("$_" -eq 'no file copy daemon') { "The guest is not running Hyper-V's file copy daemon. Nothing was sent. Start the daemon and send again." }
+                    elseif ("$_" -match 'in the guest: (.+?) \(0x') { 'The guest did not take the file: ' + $Matches[1].TrimEnd('.') + '. An existing file is never replaced, and the folder must exist.' }
+                    else { "$_" }
                 Say ('E ' + ($message -replace '\s+', ' '))
             }
             # Typed text queues keys for many seconds. Draw a frame between bursts.

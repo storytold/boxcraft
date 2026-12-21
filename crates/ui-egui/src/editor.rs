@@ -1,7 +1,7 @@
 use super::{action, caption, heading};
 use boxcraft_engine::{
     Architecture, Clipboard, Clock, CpuModel, DataDisk, Definition, DisplayAdapter, Firmware, MachineId, Network,
-    Processor, Serial, SetupPlan, Status, compatibility,
+    Processor, Serial, SetupPlan, Status, live_compatibility,
 };
 use craft_theme::Variant;
 use craft_ui::buttons::Button;
@@ -275,7 +275,7 @@ impl Editor {
             return Err("The native macOS provider does not support Windows guests yet.".into());
         }
         let config = self.definition()?;
-        let firmware = compatibility(&config)?;
+        let firmware = live_compatibility(&config)?;
         if let Some((bios, uefi)) = self.iso_boot_modes
             && ((firmware == Firmware::Bios && !bios) || (firmware == Firmware::Uefi && !uefi))
         {
@@ -289,15 +289,15 @@ impl Editor {
         {
             return Err(format!("This host allows up to {max_vcpus} virtual CPUs."));
         }
-        Ok(
-            if (super::PERSISTENT_HOST && matches!(status, Status::Available { .. }))
-                || ((super::APPLE_MANAGED_HOST || super::HYPERV_MANAGED_HOST) && matches!(status, Status::NativeReady))
-            {
-                BootOffer::LiveAndInstall
-            } else {
-                BootOffer::Live
-            },
-        )
+        Ok(if boxcraft_engine::emulates(&config) {
+            BootOffer::Live
+        } else if (super::PERSISTENT_HOST && matches!(status, Status::Available { .. }))
+            || ((super::APPLE_MANAGED_HOST || super::HYPERV_MANAGED_HOST) && matches!(status, Status::NativeReady))
+        {
+            BootOffer::LiveAndInstall
+        } else {
+            BootOffer::Live
+        })
     }
 
     pub fn show(&mut self, ui: &mut Ui, status: &Status, session_open: bool) -> Option<Event> {
@@ -488,6 +488,20 @@ impl Editor {
                     caption(
                         ui,
                         "What the guest's hardware clock reads at the next start from disk. UTC suits Linux guests. Windows guests expect host local time. When a paused guest is resumed, BoxCraft sets its clock from this computer if the guest runs qemu-guest-agent, and says so when it does not. A host sleep is not detected: run boxcraft-cli sync-time afterwards.",
+                    );
+                } else if super::APPLE_MANAGED_HOST {
+                    ui.add_space(14.);
+                    super::section(ui, "Clipboard");
+                    // A one-way choice saved on another host stays as it is until this box changes.
+                    let was = self.clipboard.both();
+                    let mut both = was;
+                    Checkbox::new(Bind::bound(&mut both)).label("Share the clipboard with the guest").show(ui);
+                    if both != was {
+                        self.clipboard = Clipboard { to_guest: both, to_host: both };
+                    }
+                    caption(
+                        ui,
+                        "Off by default. While the guest runs in BoxCraft's console after the next disk boot, macOS keeps this Mac's clipboard and the guest's in step by itself, in both directions. Everything you copy on this Mac is offered to the guest, and what the guest copies replaces your clipboard. macOS cannot limit this to one direction or to a size. The guest must run spice-vdagent, otherwise nothing is shared.",
                     );
                 }
             }

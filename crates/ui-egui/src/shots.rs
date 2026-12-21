@@ -111,6 +111,13 @@ fn walk_the_desktop_offscreen() {
                 }
                 fixture.settle();
             }
+            "iso" => {
+                if let Some(desktop) = &mut app.borrow_mut().0 {
+                    let selected = desktop.selection;
+                    desktop.attach(selected, PathBuf::from(rest));
+                }
+                fixture.settle();
+            }
             "host" => {
                 let reason = match rest {
                     "disabled" => {

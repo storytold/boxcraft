@@ -65,16 +65,13 @@ pub struct Found {
 }
 
 /// Where a package keeps its own copy, for BoxCraft running from `exe`: `bin/` and `share/qemu/`
-/// under `Contents/Resources/qemu` on macOS, under `/app` in a Flatpak, and under a `qemu`
-/// folder beside the executable otherwise (the Windows install folder, or the private
-/// `lib/boxcraft` folder of a tarball, AppImage or Linux package).
+/// under `Contents/Resources/qemu` on macOS, and under a `qemu` folder beside the executable
+/// otherwise: the Windows install folder, or the private `lib/boxcraft` folder of a tarball,
+/// AppImage, Linux package or Flatpak.
 pub fn bundle_dir_for(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
     if cfg!(target_os = "macos") {
         return Some(dir.parent()?.join("Resources/qemu"));
-    }
-    if cfg!(target_os = "linux") && exe.starts_with("/app/") {
-        return Some(PathBuf::from("/app"));
     }
     Some(dir.join("qemu"))
 }
@@ -240,9 +237,6 @@ mod tests {
             "/opt/BoxCraft/lib/boxcraft/qemu"
         };
         assert_eq!(bundle_dir_for(exe).unwrap(), Path::new(expected));
-        if cfg!(target_os = "linux") {
-            assert_eq!(bundle_dir_for(Path::new("/app/bin/boxcraft")).unwrap(), Path::new("/app"));
-        }
         if cfg!(target_os = "macos") {
             let app = Path::new("/Applications/BoxCraft.app/Contents/MacOS/boxcraft");
             assert_eq!(bundle_dir_for(app).unwrap(), Path::new("/Applications/BoxCraft.app/Contents/Resources/qemu"));

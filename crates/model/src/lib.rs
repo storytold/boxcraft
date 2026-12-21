@@ -181,6 +181,18 @@ impl Clipboard {
     pub fn is_off(&self) -> bool {
         !(self.to_guest || self.to_host)
     }
+
+    /// Apple's framework shares in both directions or not at all, so a Mac shares only when both are allowed.
+    pub fn both(&self) -> bool {
+        self.to_guest && self.to_host
+    }
+}
+
+#[test]
+fn a_host_that_cannot_limit_a_direction_shares_only_when_both_are_allowed() {
+    for (to_guest, to_host) in [(false, false), (true, false), (false, true), (true, true)] {
+        assert_eq!(Clipboard { to_guest, to_host }.both(), to_guest && to_host);
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

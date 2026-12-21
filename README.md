@@ -68,8 +68,10 @@ lab between hosts.
   with its controls in the same window. BoxCraft is an independent clean-room project that works
   from public behavior and published formats; the rules are in [AGENTS.md](AGENTS.md).
 - **Native virtualization.** BoxCraft drives the hypervisor your computer already has and reports
-  the backend's actual state instead of guessing from the operating system. It does not bundle
-  QEMU, system firmware, guest tools or OS installers.
+  the backend's actual state instead of guessing from the operating system. A package can carry an
+  unmodified QEMU as a separate program, with its source published beside the release
+  ([bundled software](docs/BUNDLED-SOFTWARE.md)); otherwise BoxCraft uses the one installed. It
+  bundles no guest tools or OS installers.
 - **Yours.** No BoxCraft account. No cloud service between you and the Start button. The installer
   catalog contacts the network only when you ask it to.
 - **Careful with your data.** Inspecting an ISO or an appliance never launches, mounts, extracts
@@ -133,7 +135,9 @@ host; the [Status](#status) table says what Windows and macOS can do.
   dropped on its console, play sound through the host, write its serial port to a log or a private
   socket, and have a TPM 2.0 device. Clipboard text needs spice-vdagent in the guest and file
   transfer needs qemu-guest-agent, which BoxCraft names but does not install. On Windows the
-  console can type the host clipboard's text into any guest as key presses.
+  console can type the host clipboard's text into any guest as key presses. On Apple silicon a
+  disk guest can mount the same folders over virtiofs, follow the console's size, and share the
+  Mac's clipboard in both directions at once.
 - **Bring machines in, take disks out.** Every desktop host can preview OVF and descriptor-first
   OVA metadata. On Linux x86-64, BoxCraft can also import a trusted appliance with one raw or
   stream-optimized VMDK disk. From the CLI it can import a standalone VDI, VHD or sparse VMDK, or
@@ -320,8 +324,9 @@ Bundled icons, catalog data and other assets keep their own terms; each one is l
 source in [ATTRIBUTION.md](ATTRIBUTION.md), along with the project references.
 
 Oracle VirtualBox and VMware Workstation Pro are independent reference products. BoxCraft is
-independent of Oracle and Broadcom, and bundles no QEMU, system firmware, guest tools or OS
-installers.
+independent of Oracle and Broadcom, and bundles no guest tools or OS installers. A bundled QEMU,
+its firmware and libraries keep their own licences, listed in [NOTICE](NOTICE),
+[bundled software](docs/BUNDLED-SOFTWARE.md) and the app's **Third-party software** page.
 
 <p align="center">
   <sub>BoxCraft is built with the <a href="https://github.com/storytold/craft-libs">Craft libraries</a>.</sub>

@@ -9,12 +9,12 @@ mod keys;
 mod live;
 pub use console::{Console, Control, Frame, Notice};
 pub use devices::{Device, Gpu, GpuReadiness, GroupMember, Passthrough, devices, gpu_readiness};
-pub use emulation::boot_emulated;
+pub use emulation::{NO_QEMU, boot_emulated, emulates, find_qemu, find_qemu_for, hypervisor_qemu, live_compatibility};
 pub use keys::{GuestKey, TYPE_LIMIT, typed_keys};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use live::boot_apple_disk;
 pub use live::boot_desktop;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(qemu_host)]
 pub use live::boot_headless;
 #[cfg(target_os = "windows")]
 pub use live::boot_hyperv_disk;
@@ -78,6 +78,55 @@ pub struct Host {
     pub backend: &'static str,
     pub parallelism: Option<usize>,
     pub status: Status,
+    /// The QEMU system emulator for this host's architecture that BoxCraft would start. Absent when none is found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qemu: Option<Qemu>,
+}
+
+/// Which QEMU is in use and where it came from.
+#[derive(Clone, Debug, Serialize)]
+pub struct Qemu {
+    pub path: std::path::PathBuf,
+    /// The first line QEMU prints for `--version`, or why it printed none.
+    pub version: String,
+    pub origin: boxcraft_model::tools::Origin,
+}
+
+impl Qemu {
+    pub fn probe() -> Option<Self> {
+        let found = boxcraft_model::tools::find(boxcraft_model::tools::Tool::native_qemu())?;
+        let version = std::process::Command::new(&found.path)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map(|out| version_line(&String::from_utf8_lossy(&out.stdout)))
+            .unwrap_or_else(|e| format!("could not run ({e})"));
+        Some(Self { path: found.path, version, origin: found.origin })
+    }
+
+    /// "11.1.4, bundled" for display.
+    pub fn summary(&self) -> String {
+        let origin = match self.origin {
+            boxcraft_model::tools::Origin::Bundled => "bundled with BoxCraft",
+            boxcraft_model::tools::Origin::System => "installed on this computer",
+        };
+        format!("QEMU {}, {origin}", self.version)
+    }
+}
+
+fn version_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    let line = line.strip_prefix("QEMU emulator version ").unwrap_or(line);
+    if line.is_empty() { "no version printed".into() } else { line.chars().take(120).collect() }
+}
+
+#[test]
+fn the_qemu_version_is_read_from_its_first_line() {
+    assert_eq!(
+        version_line("QEMU emulator version 11.1.4 (BoxCraft bundle r1)\nCopyright"),
+        "11.1.4 (BoxCraft bundle r1)"
+    );
+    assert_eq!(version_line(""), "no version printed");
 }
 
 #[derive(Debug, Serialize)]
@@ -99,6 +148,7 @@ impl Host {
             backend,
             parallelism: std::thread::available_parallelism().ok().map(usize::from),
             status,
+            qemu: Qemu::probe(),
         }
     }
 }
@@ -201,11 +251,11 @@ mod platform {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(qemu_host)]
 pub mod managed;
 
 /// A flash drive argument for a firmware file the host owner installed, in that file's own format.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(qemu_host)]
 fn pflash(unit: u8, file: &std::path::Path, mode: &str) -> Result<String, String> {
     let (format, _) = boxcraft_model::firmware::image(file)
         .map_err(|e| format!("Cannot read UEFI firmware {} ({e})", file.display()))?;

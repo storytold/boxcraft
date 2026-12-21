@@ -60,6 +60,7 @@ Always name a scratch library. The steps file has one step per line:
 | `click LABEL` | Click the widget with that accessible name, such as `click New` or `click Alpine, Linux   ·   Powered off`. A name that is not on screen is listed in log.txt. |
 | `at X Y`, `type TEXT`, `key NAME` | Click a point, type into the focused field, press a key such as `Escape`. |
 | `size W H`, `wait MS` | Resize the window, or let a running guest draw. |
+| `iso PATH` | Attach an ISO to the selected machine, as **Choose ISO…** would. |
 | `menu ID` | macOS only, where the main menu is the system menu bar and cannot be clicked: run a menu item by its ID, such as `menu boxcraft.support`, `menu boxcraft.help` or `menu boxcraft.raw-config`. An item that is disabled is listed in log.txt. |
 | `host disabled`, `host denied`, `host ready` | Show the Hyper-V setup steps for a feature that is off or an account without permission, or probe the host again. |
 

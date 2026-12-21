@@ -147,7 +147,7 @@ pub fn gpu_readiness() -> GpuReadiness {
 }
 
 /// The functions QEMU must receive for one GPU, or why the group is refused.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(qemu_host)]
 pub(crate) fn gpu_functions(root: &std::path::Path, address: &str) -> Result<Vec<String>, String> {
     let gpu = gpu_readiness_at(root)
         .gpus
