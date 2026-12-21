@@ -151,9 +151,21 @@ pub fn fits(iso: &Path) -> bool {
 /// The file's SHA-256, for the user to compare with the value Microsoft publishes.
 pub fn sha256(iso: &Path) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(iso)?;
     let mut hash = Sha256::new();
-    std::io::copy(&mut std::fs::File::open(iso)?, &mut hash)?;
-    Ok(format!("{:x}", hash.finalize()))
+    let mut buf = vec![0; 256 * 1024];
+    loop {
+        // read() may return Interrupted, which io::copy used to retry.
+        let count = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hash.update(&buf[..count]);
+    }
+    Ok(crate::catalog::hex(&hash.finalize()))
 }
 
 /// Windows media has no pinned digest, so nothing here calls it verified. The label and boot
