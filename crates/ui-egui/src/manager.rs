@@ -54,16 +54,60 @@ impl Command {
         }
     }
 
-    /// Ctrl plus this key, as in the VirtualBox manager.
-    fn shortcut(self) -> Option<(egui::Key, &'static str)> {
-        match self {
-            Self::New => Some((egui::Key::N, "Ctrl+N")),
-            Self::Settings => Some((egui::Key::S, "Ctrl+S")),
-            Self::Download => Some((egui::Key::D, "Ctrl+D")),
-            Self::Inspect => Some((egui::Key::I, "Ctrl+I")),
-            _ => None,
-        }
+    /// The command key plus this key: Ctrl as in the VirtualBox manager, and Command on a Mac, where
+    /// the native menu item carries it.
+    fn shortcut(self) -> Option<craft_keymap::Chord> {
+        use craft_keymap::{Chord, Key, Mods};
+        let key = match self {
+            Self::New => Key::N,
+            Self::Settings => Key::S,
+            Self::Download => Key::D,
+            Self::Inspect => Key::I,
+            _ => return None,
+        };
+        Some(Chord::new(Mods::CMD, key))
     }
+
+    /// The shortcut in words: Ctrl+N, or Cmd+N on a Mac. The native menu draws ⌘ itself, and
+    /// BoxCraft's own font has no such glyph.
+    fn shortcut_text(self) -> Option<String> {
+        self.shortcut().map(|chord| chord.spoken(craft_keymap::Platform::current()))
+    }
+}
+
+/// The About page's line on the manager's shortcuts, in this system's notation.
+pub(super) fn shortcut_help() -> String {
+    let key = |command: Command| command.shortcut_text().unwrap_or_default();
+    format!(
+        "In the manager, {} creates a machine, {} opens settings, {} downloads an ISO and {} inspects an appliance.",
+        key(Command::New),
+        key(Command::Settings),
+        key(Command::Download),
+        key(Command::Inspect)
+    )
+}
+
+#[test]
+fn manager_shortcuts_use_the_command_key_of_each_system() {
+    use craft_keymap::Platform;
+    let new = Command::New.shortcut().unwrap();
+    assert_eq!(new.display(Platform::Mac), "⌘N");
+    assert_eq!(new.spoken(Platform::Mac), "Cmd+N");
+    assert_eq!(new.spoken(Platform::Linux), "Ctrl+N");
+    assert_eq!(new.spoken(Platform::Windows), "Ctrl+N");
+    // egui's command modifier is Ctrl on Linux and Windows and Command on a Mac.
+    assert_eq!(new.to_egui_shortcut(), egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::N));
+    // The modifiers egui reports for that key on this system reach the shortcut.
+    let held = if cfg!(target_os = "macos") { egui::Modifiers::MAC_CMD } else { egui::Modifiers::CTRL };
+    assert!((held | egui::Modifiers::COMMAND).matches_logically(new.to_egui_shortcut().modifiers));
+    let keys: Vec<_> = [Command::New, Command::Settings, Command::Download, Command::Inspect]
+        .into_iter()
+        .map(|command| command.shortcut().unwrap().key)
+        .collect();
+    assert_eq!(keys, [craft_keymap::Key::N, craft_keymap::Key::S, craft_keymap::Key::D, craft_keymap::Key::I]);
+    assert_eq!(Command::Remove.shortcut(), None);
+    let expected = if cfg!(target_os = "macos") { "Cmd+N creates" } else { "Ctrl+N creates" };
+    assert!(shortcut_help().contains(expected), "{}", shortcut_help());
 }
 
 pub(super) struct MachineMenuRequest {
@@ -479,7 +523,7 @@ impl Desktop {
         if show_window_menu {
             let item = |ui: &mut Ui, label: &'static str, cmd: Command, enabled: bool| {
                 let mut item = MenuItem::new(label).enabled(enabled);
-                if let Some((_, chord)) = cmd.shortcut() {
+                if let Some(chord) = cmd.shortcut_text() {
                     item = item.shortcut(chord);
                 }
                 if item.show(ui).ran {
@@ -556,7 +600,7 @@ impl Desktop {
                     && !craft_ui::menu::bar::is_open(ui.ctx())
                     && cmd
                         .shortcut()
-                        .is_some_and(|(key, _)| ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, key)));
+                        .is_some_and(|chord| ui.input_mut(|i| i.consume_shortcut(&chord.to_egui_shortcut())));
                 if clicked || pressed {
                     pick.set(Some(cmd))
                 }
@@ -1195,16 +1239,21 @@ fn native_command(id: &str, blocked: bool, state: ToolbarState) -> Option<Comman
 #[cfg(target_os = "macos")]
 fn native_layout(state: ToolbarState) -> craft_menu::Layout {
     use craft_menu::{Item, ItemRole, LayoutOptions, Menu, MenuBar, MenuRole, Node, mac_layout};
+    let keyed = |item: Item, command: Command| match command.shortcut() {
+        Some(chord) => item.shortcut(chord),
+        None => item,
+    };
     let item = |id, title| Item::new(id, title).enabled(state.available).into();
+    let file = |id, title, command| keyed(Item::new(id, title).enabled(state.available), command).into();
     let bar = MenuBar::new(vec![
         Menu::new("BoxCraft", vec![Item::new("boxcraft.about", "About BoxCraft").role(ItemRole::About).into()])
             .role(MenuRole::App),
         Menu::new(
             "File",
             vec![
-                item("boxcraft.new", "New Machine…"),
-                item("boxcraft.download", "Download ISO…"),
-                item("boxcraft.inspect", "Inspect Appliance…"),
+                file("boxcraft.new", "New Machine…", Command::New),
+                file("boxcraft.download", "Download ISO…", Command::Download),
+                file("boxcraft.inspect", "Inspect Appliance…", Command::Inspect),
                 item("boxcraft.home", "Get Started"),
                 Node::Separator,
                 item("boxcraft.reload", "Reload Library"),
@@ -1222,7 +1271,7 @@ fn native_layout(state: ToolbarState) -> craft_menu::Layout {
                     nodes.push(Node::Separator);
                 }
                 last = Some(command.group());
-                nodes.push(Item::new(id, label).enabled(enabled).into());
+                nodes.push(keyed(Item::new(id, label).enabled(enabled), command).into());
             }
             nodes
         }),
@@ -1267,6 +1316,18 @@ fn native_menu_keeps_system_items_and_disables_unavailable_actions() {
     assert!(items.iter().any(|item| item.label == "About BoxCraft" && item.enabled));
     assert!(items.iter().any(|item| matches!(Builtin::of(&item.command), Some(Builtin::Quit))));
     assert!(items.iter().any(|item| item.command.id == "boxcraft.download" && item.enabled));
+    // The Command shortcuts sit on the native items, so the menu shows them and AppKit delivers them.
+    for (id, command) in [
+        ("boxcraft.new", Command::New),
+        ("boxcraft.download", Command::Download),
+        ("boxcraft.inspect", Command::Inspect),
+        ("boxcraft.settings", Command::Settings),
+    ] {
+        let item = items.iter().find(|item| item.command.id == id).expect(id);
+        assert_eq!(item.shortcut, command.shortcut(), "{id}");
+        assert!(item.shortcut.is_some_and(|chord| chord.mods == craft_keymap::Mods::CMD), "{id}");
+    }
+    assert!(items.iter().any(|item| item.command.id == "boxcraft.remove" && item.shortcut.is_none()));
     assert!(items.iter().any(|item| item.command.id == "boxcraft.console" && !item.enabled));
 
     assert!(idle.bar.menus.iter().any(|menu| menu.title == "Machine"));

@@ -16,6 +16,7 @@ craft-ui.workspace = true
 craft-png.workspace = true
 egui.workspace = true
 craft-behavior.workspace = true
+craft-keymap.workspace = true
 craft-theme.workspace = true
 craft-dialogs.workspace = true
 craft-platform = { workspace = true, features = ["clipboard-system"] }

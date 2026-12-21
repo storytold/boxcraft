@@ -27,6 +27,7 @@ craft-behavior = { git = "https://github.com/storytold/craft-libs", rev = "5229d
 craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "5229d7074a090aac5980eeae887acf87f9ce93b4" }
 craft-platform = { git = "https://github.com/storytold/craft-libs", rev = "5229d7074a090aac5980eeae887acf87f9ce93b4", default-features = false }
 craft-menu = { git = "https://github.com/storytold/craft-libs", rev = "5229d7074a090aac5980eeae887acf87f9ce93b4" }
+craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "5229d7074a090aac5980eeae887acf87f9ce93b4", features = ["egui"] }
 craft-tar = { git = "https://github.com/storytold/craft-libs", rev = "5229d7074a090aac5980eeae887acf87f9ce93b4" }
 craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "5229d7074a090aac5980eeae887acf87f9ce93b4" }
 craft-png = { git = "https://github.com/storytold/craft-libs", rev = "5229d7074a090aac5980eeae887acf87f9ce93b4" }

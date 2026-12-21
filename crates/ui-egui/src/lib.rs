@@ -710,10 +710,7 @@ impl Desktop {
                 ui,
                 "Click the display or press Ctrl+G to send input. Ctrl+Alt releases it. Press F10 for console shortcuts or F11 for full screen.",
             );
-            caption(
-                ui,
-                "In the manager, Ctrl+N creates a machine, Ctrl+S opens settings, Ctrl+D downloads an ISO and Ctrl+I inspects an appliance.",
-            );
+            caption(ui, &manager::shortcut_help());
             if let Some(qemu) = &self.host.qemu {
                 caption(ui, &qemu.summary());
             }

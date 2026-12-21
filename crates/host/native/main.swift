@@ -605,7 +605,6 @@ private func networkDevice(_ efi: URL) throws -> VZVirtioNetworkDeviceConfigurat
 
 func run(_ action: String, machineName: String?) throws -> Bool {
     guard VZVirtualMachine.isSupported else { fail("Virtualization is unavailable on this Mac.") }
-    if action == "probe" { return true }
     let persistent = action.hasPrefix("disk")
     let embedded = action.hasSuffix("console")
     let env = ProcessInfo.processInfo.environment
@@ -622,7 +621,9 @@ func run(_ action: String, machineName: String?) throws -> Bool {
     }
     config.bootLoader = loader
     config.platform = VZGenericPlatformConfiguration()
-    if action == "check" {
+    // The probe makes the same empty machine as the check: a helper that lacks the virtualization
+    // entitlement, or a Mac that refuses the configuration, is not ready whatever the OS says.
+    if action == "probe" || action == "check" {
         try config.validate()
         _ = VZVirtualMachine(configuration: config)
         return true

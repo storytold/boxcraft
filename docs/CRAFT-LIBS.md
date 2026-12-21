@@ -17,6 +17,7 @@ Use [storytold/craft-libs at the workspace revision](https://github.com/storytol
 | craft-zip | Read the named ISO from the verified FreeDOS archive with an output size limit. Write the support bundle |
 | craft-png | Save a guest framebuffer as a full-resolution RGBA screenshot |
 | craft-xtask | Workspace metadata, layer checks and shared tooling conventions |
+| craft-menu, craft-keymap | The macOS system menu bar. The manager's shortcuts are craft-keymap chords: Ctrl on Linux and Windows, Command on a Mac, where the menu items carry them |
 
 ## Integrate when a consumer exists
 
@@ -24,7 +25,7 @@ These entries are candidates at the pin. Confirm each feature, direction, resour
 
 | Matrix area | Reuse | First check |
 | --- | --- | --- |
-| LIB, HOST | craft-settings, craft-keymap, craft-i18n, craft-platform, craft-window, craft-update, craft-nightly | Migrate settings in a copy, resolve translations, restore a window, check updates offline |
+| LIB, HOST | craft-settings, craft-i18n, craft-platform, craft-window, craft-update, craft-nightly | Migrate settings in a copy, resolve translations, restore a window, check updates offline |
 | VM, DISK | craft-file-formats, craft-sniff, craft-mime, craft-browse, craft-docpath | Identify supported content, mark unknown media honestly, reject imported references outside the approved source root |
 | VM, OPS | craft-xml, craft-gzip, craft-zip, craft-tar, craft-codepage | Preserve foreign XML names, decode metadata and enforce cumulative extraction limits. Add a dedicated writer if the archive crate only reads. |
 | API | craft-ipc, craft-control-protocol, craft-control, craft-automation, craft-mcp | Authenticate a local client and restrict tools to allowed actions, paths and machines. Keep guest commands separate from UI automation. |

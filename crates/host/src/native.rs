@@ -57,9 +57,30 @@ fn run(action: &str) -> Result<(), String> {
     if output.status.success() {
         return Ok(());
     }
-    let detail = String::from_utf8_lossy(&output.stderr);
+    Err(reason(&output.stderr))
+}
+
+/// What the helper said on its first line, such as a missing virtualization entitlement.
+fn reason(stderr: &[u8]) -> String {
+    let detail = String::from_utf8_lossy(stderr);
     let reason = detail.lines().find(|s| !s.trim().is_empty()).unwrap_or("Host check failed");
-    Err(format!("{BACKEND} · {}", reason.chars().take(220).collect::<String>()))
+    format!("{BACKEND} · {}", reason.chars().take(220).collect::<String>())
+}
+
+#[test]
+fn a_failed_probe_reports_the_helpers_first_line_and_is_never_ready() {
+    let entitlement = "\nInvalid virtual machine configuration. The process doesn’t have the entitlement.\nmore";
+    assert_eq!(
+        reason(entitlement.as_bytes()),
+        format!("{BACKEND} · Invalid virtual machine configuration. The process doesn’t have the entitlement.")
+    );
+    assert_eq!(reason(b""), format!("{BACKEND} · Host check failed"));
+    assert_eq!(reason("é".repeat(300).as_bytes()).chars().count(), BACKEND.len() + 3 + 220);
+    // Without the helper beside this test binary the probe must say so, not report a ready engine.
+    #[cfg(target_os = "macos")]
+    if command("probe").is_err() {
+        assert!(matches!(probe().1, Status::Unavailable { .. }));
+    }
 }
 
 pub fn probe() -> (&'static str, Status) {

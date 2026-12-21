@@ -725,6 +725,7 @@ dependencies = [
  "boxcraft-provider",
  "craft-behavior",
  "craft-dialogs",
+ "craft-keymap",
  "craft-menu",
  "craft-platform",
  "craft-png",
