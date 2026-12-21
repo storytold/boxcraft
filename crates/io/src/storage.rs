@@ -1032,7 +1032,8 @@ mod platform {
         let pair = if let Source::Clone(source) = &source {
             source.efi.clone()
         } else if disk.firmware == Firmware::Uefi {
-            let pair = firmware::pick().map_err(Error::Disk)?;
+            let pairs = firmware::pairs_for(disk.architecture).map_err(Error::Disk)?;
+            let pair = pairs.into_iter().next().ok_or_else(|| Error::Disk(firmware::missing()))?;
             Some((pair.code, pair.vars))
         } else {
             None
@@ -1169,7 +1170,7 @@ mod platform {
             (Firmware::Bios, None) => None,
             (Firmware::Uefi, Some(code)) => {
                 let vars = dir.join(VARS);
-                let pair = firmware::pairs()
+                let pair = firmware::pairs_for(spec.disk.architecture)
                     .map_err(Error::Disk)?
                     .into_iter()
                     .find(|pair| pair.code == Path::new(&code))

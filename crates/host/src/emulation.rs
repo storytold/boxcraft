@@ -149,6 +149,15 @@ pub(crate) fn prepare(config: &Definition, iso: &Path, qemu: &Path, headless: bo
     Ok(cmd)
 }
 
+/// The display device of an Arm64 guest: a plain framebuffer (ramfb) that early kernels can keep, or VirtIO graphics.
+#[cfg(any(test, qemu_host))]
+pub(crate) fn arm_display(config: &Definition) -> &'static str {
+    match config.display.resolved(config.architecture) {
+        boxcraft_model::DisplayAdapter::Vga => "ramfb",
+        _ => "virtio-gpu-pci",
+    }
+}
+
 /// An Arm64 live ISO on Apple's hypervisor, with the UEFI build that ships with that QEMU. The display
 /// setting picks a plain framebuffer (ramfb) that early kernels can keep, or VirtIO graphics.
 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
@@ -158,10 +167,7 @@ fn arm(config: &Definition, qemu: &Path, iso: &str, display: &str) -> Result<Com
     if let Some(missing) = [&code, &vars].into_iter().find(|file| !file.is_file()) {
         return Err(format!("QEMU's Arm UEFI firmware {} is missing. Reinstall QEMU.", missing.display()));
     }
-    let adapter = match config.display.resolved(config.architecture) {
-        boxcraft_model::DisplayAdapter::Vga => "ramfb",
-        _ => "virtio-gpu-pci",
-    };
+    let adapter = arm_display(config);
     let media = format!("if=none,id=cd,media=cdrom,readonly=on,format=raw,file={}", iso.replace(',', ",,"));
     let flash = |unit: u8, file: &Path, mode: &str| {
         Ok::<_, String>(format!(

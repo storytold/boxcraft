@@ -168,3 +168,22 @@ fn an_online_recipe_needs_explicit_consent_before_anything_is_read_or_created() 
         fs::remove_file(iso).unwrap();
     }
 }
+
+/// Opt-in tool for hosts without a screen: types the text of the file BOXCRAFT_TYPE_FILE into the running guest
+/// BOXCRAFT_TYPE_ID of the library BOXCRAFT_TYPE_LIBRARY, through the console and the key mapping the desktop's paste uses.
+#[cfg(qemu_host)]
+#[test]
+#[ignore = "types into a running guest named by BOXCRAFT_TYPE_LIBRARY, BOXCRAFT_TYPE_ID and BOXCRAFT_TYPE_FILE"]
+fn type_text_into_a_running_guest() {
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+    let manager = Manager::open(Some(var("BOXCRAFT_TYPE_LIBRARY").into())).unwrap();
+    let session = manager.reconnect(var("BOXCRAFT_TYPE_ID").parse().unwrap()).unwrap();
+    let console = session.console().expect("a console");
+    let text = fs::read_to_string(var("BOXCRAFT_TYPE_FILE")).unwrap();
+    for (key, down) in boxcraft_engine::typed_keys(&text).unwrap() {
+        console.send(boxcraft_engine::Control::Key(key, down)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    // The console sends keys from its own thread. Give it time before the session closes.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+}

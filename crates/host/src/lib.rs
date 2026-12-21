@@ -281,6 +281,37 @@ mod platform {
 #[cfg(qemu_host)]
 pub mod managed;
 
+/// Whether QEMU can run this machine from a disk on this host, with the firmware the disk gets. Linux
+/// always can. A Mac needs QEMU's system emulator for the machine's architecture, and Windows QEMU
+/// with the Windows Hypervisor Platform. Every host needs qemu-img, and UEFI its firmware pair.
+#[cfg(qemu_host)]
+pub fn qemu_disk(config: &boxcraft_model::Definition) -> Result<boxcraft_model::Firmware, String> {
+    use boxcraft_model::{Architecture, Firmware, firmware, tools};
+    if cfg!(target_os = "linux") {
+        return compatibility(config);
+    }
+    // QEMU disks on Windows wait for their own checks: QEMU there cannot detach and does not lock its images.
+    if cfg!(target_os = "windows") {
+        return Err("QEMU does not run disks on Windows yet".into());
+    }
+    #[cfg(target_os = "windows")]
+    windows::ready()?;
+    #[cfg(target_os = "macos")]
+    find_qemu_for(config)?;
+    tools::find(tools::Tool::QemuImg).ok_or("QEMU's qemu-img was not found beside its system emulator")?;
+    let uefi =
+        || firmware::pairs_for(config.architecture)?.first().map(|_| Firmware::Uefi).ok_or_else(firmware::missing);
+    match (config.architecture.resolved(), config.firmware) {
+        (Architecture::Aarch64, Firmware::Auto | Firmware::Uefi) if cfg!(target_os = "macos") => uefi(),
+        (Architecture::Aarch64, _) => Err("Arm64 guests start with UEFI firmware, on an Apple silicon Mac".into()),
+        (Architecture::X86, Firmware::Uefi) => Err("32-bit guests currently need BIOS".into()),
+        // QEMU for Windows installs UEFI code without its variables template, so Automatic is UEFI only where a pair exists.
+        (Architecture::X86_64, Firmware::Auto) if cfg!(target_os = "windows") => Ok(uefi().unwrap_or(Firmware::Bios)),
+        (_, Firmware::Auto | Firmware::Bios) => Ok(Firmware::Bios),
+        (_, Firmware::Uefi) => uefi(),
+    }
+}
+
 /// A flash drive argument for a firmware file the host owner installed, in that file's own format.
 #[cfg(qemu_host)]
 fn pflash(unit: u8, file: &std::path::Path, mode: &str) -> Result<String, String> {

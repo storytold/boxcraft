@@ -12,20 +12,24 @@ impl Manager {
         devices: &Passthrough,
     ) -> Result<LiveSession, String> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        return self.apple_start(id, iso, devices, true);
+        if self.native_disk(id) {
+            return self.apple_start(id, iso, devices, true);
+        }
         #[cfg(target_os = "windows")]
-        return self.start_hyperv(id, iso, devices, true);
-        #[cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))]
+        if self.native_disk(id) {
+            return self.start_hyperv(id, iso, devices, true);
+        }
         self.start(id, iso, devices)
+    }
+
+    /// The disk belongs to the host's own engine, Apple's framework or Hyper-V, and not to QEMU.
+    pub(crate) fn native_disk(&self, id: MachineId) -> bool {
+        self.disk_engine(id).is_some_and(|engine| engine != crate::DiskEngine::Qemu)
     }
 }
 
 /// Live ISO sessions that QEMU runs headless, for the CLI and for Reconnect in the desktop.
-#[cfg(any(
-    all(target_os = "linux", target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "windows", target_arch = "x86_64")
-))]
+#[cfg(qemu_host)]
 mod headless {
     use super::{LiveSession, MachineId, Manager, Passthrough, Path};
     use boxcraft_host::managed::Instance;
@@ -96,74 +100,46 @@ mod headless {
     }
 }
 
-/// On a Mac only a live session runs in QEMU, and on Windows only a live session does, so these reach that
-/// session, or on a Mac the disk guest that runs detached in Apple's helper.
-#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "windows", target_arch = "x86_64")))]
-mod mac_live {
-    use super::{Control, LiveSession, MachineId, Manager};
-    use boxcraft_host::managed::Instance;
-
-    impl Manager {
-        fn live_session(&self, id: MachineId) -> Result<Instance, String> {
-            self.live_instance(id).ok_or_else(|| "No live QEMU session is running for this machine. Start one with boxcraft-cli live, or use the guest's console in the desktop.".into())
-        }
-        pub fn activity(&self, id: MachineId) -> Result<crate::Activity, String> {
-            self.live_session(id)?.activity()
-        }
-        /// The machine folder of a running Apple disk guest, where a detached one keeps its control socket.
-        #[cfg(target_os = "macos")]
-        pub(super) fn apple_guest(&self, id: MachineId) -> Option<std::path::PathBuf> {
-            let busy = self.get(id).ok()?.disk.is_some()
-                && self.live_instance(id).is_none()
-                && boxcraft_io::storage::apple_disk_busy(&self.path, id).ok()?;
-            self.disk_dir(id).ok().filter(|_| busy)
-        }
-        pub fn capture(&self, id: MachineId) -> Result<super::Frame, String> {
-            #[cfg(target_os = "macos")]
-            if let Some(dir) = self.apple_guest(id) {
-                return boxcraft_host::vz::capture(&dir);
-            }
-            self.live_session(id)?.capture()
-        }
-        pub fn reconnect(&self, id: MachineId) -> Result<LiveSession, String> {
-            self.live_session(id)?.attach()
-        }
-        pub fn send_key(&self, id: MachineId, key: crate::GuestKey, confirm: bool) -> Result<(), String> {
-            if key.needs_confirmation() && !confirm {
-                return Err("Ctrl+Alt+Del can restart a guest. Get approval and confirm before sending.".into());
-            }
-            #[cfg(target_os = "macos")]
-            if let Some(dir) = self.apple_guest(id) {
-                return boxcraft_host::vz::send_key(&dir, key);
-            }
-            self.live_session(id)?.send_key(key)
-        }
-        pub fn control(&self, id: MachineId, action: Control) -> Result<(), String> {
-            #[cfg(target_os = "macos")]
-            if let Some(dir) = self.apple_guest(id) {
-                return boxcraft_host::vz::control(&dir, action);
-            }
-            self.live_session(id)?.control(action)
-        }
-    }
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod linux {
+/// QEMU guests: disk machines, and live sessions another client can reach. On a Mac and on Windows
+/// a disk of the host's own engine is started by that engine and has no QEMU session.
+#[cfg(qemu_host)]
+mod qemu {
     use super::{Control, LiveSession, MachineId, Manager, Passthrough, Path};
-    use crate::{Architecture, Firmware, SnapshotAction, guided};
+    use crate::{Architecture, Firmware, guided};
     use boxcraft_host::managed::{self, Boot, Instance, Setup};
     use boxcraft_io::storage;
+
+    #[cfg(not(target_os = "linux"))]
+    const NO_CAPTURE: &str = "Capturing guest traffic requires a Linux x86-64 host.";
+    const LINUX_ONLY: &str = "BoxCraft offers this on Linux x86-64 hosts only. On Windows and macOS, use the console of a running guest in the desktop.";
 
     impl Manager {
         pub(crate) fn instance(&self, id: MachineId) -> Result<Instance, String> {
             if let Some(live) = self.live_instance(id) {
                 return Ok(live);
             }
+            if self.native_disk(id) {
+                return Err("No live QEMU session is running for this machine. Start one with boxcraft-cli live, or use the guest's console in the desktop.".into());
+            }
             if self.get(id).map_err(|err| err.to_string())?.disk.is_none() {
                 return Err("No disk attached".into());
             }
             Instance::load(&self.disk_dir(id)?, id)
+        }
+        /// An Apple or Hyper-V disk is in use while its guest holds the lock on its identity file.
+        fn native_running(&self, id: MachineId) -> Result<bool, String> {
+            #[cfg(target_os = "macos")]
+            return storage::apple_disk_busy(&self.path, id).map_err(|e| e.to_string());
+            #[cfg(target_os = "windows")]
+            return storage::disk_busy(&self.path, id).map_err(|e| e.to_string());
+            #[cfg(target_os = "linux")]
+            Err(format!("Machine {id} has no native disk"))
+        }
+        /// The machine folder of a running Apple disk guest, where a detached one keeps its control socket.
+        #[cfg(target_os = "macos")]
+        fn apple_guest(&self, id: MachineId) -> Option<std::path::PathBuf> {
+            let busy = self.native_disk(id) && self.live_instance(id).is_none() && self.native_running(id).ok()?;
+            self.disk_dir(id).ok().filter(|_| busy)
         }
         pub fn activity(&self, id: MachineId) -> Result<crate::Activity, String> {
             self.instance(id)?.activity()
@@ -174,6 +150,10 @@ mod linux {
         }
         /// A read-only display connection leaves the interactive console in place.
         pub fn capture(&self, id: MachineId) -> Result<super::Frame, String> {
+            #[cfg(target_os = "macos")]
+            if let Some(dir) = self.apple_guest(id) {
+                return boxcraft_host::vz::capture(&dir);
+            }
             self.instance(id)?.capture()
         }
         /// Recent start, stop and failure lines with QEMU's startup messages. No host paths outside the machine folder.
@@ -207,6 +187,7 @@ mod linux {
             Ok(managed::serial::socket(&self.disk_dir(id)?))
         }
         /// The machine folder of a disk guest and its session, which may have ended.
+        #[cfg(target_os = "linux")]
         fn capture_home(&self, id: MachineId) -> Result<(std::path::PathBuf, Option<Instance>), String> {
             if self.get(id).map_err(|err| err.to_string())?.disk.is_none() {
                 return Err("No disk attached".into());
@@ -215,18 +196,37 @@ mod linux {
             let run = Instance::load(&dir, id).ok().filter(Instance::running);
             Ok((dir, run))
         }
+        #[cfg(not(target_os = "linux"))]
+        pub fn captures_dir(&self, _: MachineId) -> Result<std::path::PathBuf, String> {
+            Err(NO_CAPTURE.into())
+        }
+        #[cfg(not(target_os = "linux"))]
+        pub fn captures(&self, _: MachineId) -> Result<Vec<crate::TrafficCapture>, String> {
+            Err(NO_CAPTURE.into())
+        }
+        #[cfg(not(target_os = "linux"))]
+        pub fn capture_traffic(&self, _: MachineId, _: bool) -> Result<Vec<crate::TrafficCapture>, String> {
+            Err(NO_CAPTURE.into())
+        }
+        #[cfg(not(target_os = "linux"))]
+        pub fn delete_capture(&self, _: MachineId, _: &str) -> Result<(), String> {
+            Err(NO_CAPTURE.into())
+        }
         /// Where this machine's captures are kept. The folder exists once a capture has started.
+        #[cfg(target_os = "linux")]
         pub fn captures_dir(&self, id: MachineId) -> Result<std::path::PathBuf, String> {
             Ok(self.capture_home(id)?.0.join(managed::capture::DIR))
         }
         /// Recorded network traffic of this machine, oldest first. The files can hold passwords,
         /// cookies and personal data the guest sent or received without encryption.
+        #[cfg(target_os = "linux")]
         pub fn captures(&self, id: MachineId) -> Result<Vec<crate::TrafficCapture>, String> {
             let (dir, run) = self.capture_home(id)?;
             managed::capture::list(&dir, run.is_some())
         }
         /// Start or stop recording a running disk guest's network traffic into a new pcap file in
         /// its private folder. A capture ends by itself at `CAPTURE_LIMIT` or when the guest stops.
+        #[cfg(target_os = "linux")]
         pub fn capture_traffic(&self, id: MachineId, start: bool) -> Result<Vec<crate::TrafficCapture>, String> {
             let (dir, run) = self.capture_home(id)?;
             let run = run.ok_or("Start this machine from disk before capturing its traffic")?;
@@ -238,16 +238,27 @@ mod linux {
             }
             self.captures(id)
         }
+        #[cfg(target_os = "linux")]
         pub fn delete_capture(&self, id: MachineId, name: &str) -> Result<(), String> {
             let (dir, run) = self.capture_home(id)?;
             managed::capture::delete(&dir, name, run.is_some())
         }
         pub fn is_running(&self, id: MachineId) -> bool {
             self.instance(id).is_ok_and(|r| r.running())
+                || (self.native_disk(id) && self.native_running(id) == Ok(true))
         }
         pub fn machine_state(&self, id: MachineId) -> Result<String, String> {
             if let Some(live) = self.live_instance(id) {
                 return live.state();
+            }
+            if self.native_disk(id) {
+                let running = self.native_running(id)?;
+                // Only a detached Apple guest says whether it is paused. One in the desktop's console counts as running.
+                #[cfg(target_os = "macos")]
+                if running && self.disk_dir(id).is_ok_and(|dir| boxcraft_host::vz::paused(&dir) == Ok(true)) {
+                    return Ok("paused".into());
+                }
+                return Ok(if running { "running" } else { "off" }.into());
             }
             if !self.disk_dir(id)?.join("runtime.json").try_exists().map_err(|e| e.to_string())? {
                 return Ok("off".into());
@@ -261,9 +272,17 @@ mod linux {
             if key.needs_confirmation() && !confirm {
                 return Err("Ctrl+Alt+Del can restart a guest. Get approval and confirm before sending.".into());
             }
+            #[cfg(target_os = "macos")]
+            if let Some(dir) = self.apple_guest(id) {
+                return boxcraft_host::vz::send_key(&dir, key);
+            }
             self.instance(id)?.send_key(key)
         }
         pub fn control(&self, id: MachineId, action: Control) -> Result<(), String> {
+            #[cfg(target_os = "macos")]
+            if let Some(dir) = self.apple_guest(id) {
+                return boxcraft_host::vz::control(&dir, action);
+            }
             self.instance(id)?.control(action)
         }
         /// Change the packet delay of a running disk guest for this session. 0 removes it.
@@ -285,6 +304,7 @@ mod linux {
                 _ => Ok(false),
             }
         }
+        #[cfg(target_os = "linux")]
         pub(crate) fn live_snapshots(&self, id: MachineId) -> Result<Vec<(String, bool)>, String> {
             let run = self.instance(id)?;
             // Only the system disk is captured. EFI variables and an unfinished install are not.
@@ -298,8 +318,14 @@ mod linux {
             }
             run.snapshots()
         }
-        pub(crate) fn live_snapshot(&self, id: MachineId, name: &str, action: SnapshotAction) -> Result<(), String> {
-            use SnapshotAction::{Create, Delete, Restore};
+        #[cfg(target_os = "linux")]
+        pub(crate) fn live_snapshot(
+            &self,
+            id: MachineId,
+            name: &str,
+            action: crate::SnapshotAction,
+        ) -> Result<(), String> {
+            use crate::SnapshotAction::{Create, Delete, Restore};
             storage::validate_name(name).map_err(|e| e.to_string())?;
             let existing = self.live_snapshots(id)?;
             let command = match (action, existing.iter().find(|(n, _)| n == name)) {
@@ -368,6 +394,15 @@ mod linux {
             )
         }
         pub fn start(&self, id: MachineId, iso: Option<&Path>, devices: &Passthrough) -> Result<LiveSession, String> {
+            #[cfg(target_os = "macos")]
+            if self.native_disk(id) {
+                return self.apple_start(id, iso, devices, false);
+            }
+            // A Hyper-V guest lives inside its session, so nothing can start one and walk away.
+            #[cfg(target_os = "windows")]
+            if self.native_disk(id) {
+                return Err("On Windows a Hyper-V disk guest runs only while its console is open. Start it from the desktop, or with boxcraft-cli start, which waits for it.".into());
+            }
             self.launch(id, iso, devices, None, None)
         }
         /// Start an encrypted disk. The passphrase reaches QEMU on its standard input only, and
@@ -440,8 +475,12 @@ mod linux {
                 floppy: floppy.as_ref().map(|floppy| (floppy.image.as_path(), floppy.writable)),
                 setup,
             });
-            // QEMU has opened all files and acquired its own exclusive image locks.
-            drop(lease);
+            // QEMU has opened all files and acquired its own exclusive image locks. QEMU for Windows has no
+            // such locks, so there this process keeps the lease until that QEMU, its child, has stopped.
+            #[cfg(windows)]
+            if result.is_ok() {
+                super::HELD.lock().unwrap_or_else(|e| e.into_inner()).push((id, lease));
+            }
             if result.is_ok() {
                 self.note_start(id);
             }
@@ -455,6 +494,9 @@ mod linux {
             online: bool,
             progress: &mut dyn FnMut(&str) -> bool,
         ) -> Result<LiveSession, String> {
+            if !cfg!(target_os = "linux") {
+                return Err(LINUX_ONLY.into());
+            }
             let machine = self.get(id).map_err(|e| e.to_string())?;
             if machine.disk.is_some() {
                 return Err("Guided installation requires a new disk. Existing disks cannot be selected.".into());
@@ -500,6 +542,9 @@ mod linux {
             answers: &guided::windows::Answers,
         ) -> Result<LiveSession, String> {
             use guided::windows::{CPUS, DISK_GIB, MEMORY_MIB};
+            if !cfg!(target_os = "linux") {
+                return Err(LINUX_ONLY.into());
+            }
             let machine = self.get(id).map_err(|e| e.to_string())?;
             if machine.disk.is_some() {
                 return Err("Guided installation requires a new disk. Existing disks cannot be selected.".into());
@@ -529,7 +574,7 @@ mod linux {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(qemu_host))]
 mod unsupported {
     use super::{LiveSession, MachineId, Manager, Passthrough, Path};
     const NO_CAPTURE: &str = "Capturing guest traffic requires a Linux x86-64 host.";
@@ -702,7 +747,7 @@ mod unsupported {
         ) -> Result<LiveSession, String> {
             Err("Disk encryption requires a Linux x86-64 host".into())
         }
-        #[cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))]
+        #[cfg(not(target_os = "windows"))]
         pub fn start(&self, _: MachineId, _: Option<&Path>, _: &Passthrough) -> Result<LiveSession, String> {
             unavailable()
         }
@@ -713,51 +758,6 @@ mod unsupported {
             Err("On Windows a disk guest runs only while its console is open. Start it from the desktop, or with boxcraft-cli start, which waits for it.".into())
         }
 
-        #[cfg(target_os = "windows")]
-        pub(super) fn start_hyperv(
-            &self,
-            id: MachineId,
-            iso: Option<&Path>,
-            devices: &Passthrough,
-            console: bool,
-        ) -> Result<LiveSession, String> {
-            if !devices.is_empty() {
-                return Err("Device passthrough is unavailable for Hyper-V disks".into());
-            }
-            let lease = self.lease(id)?;
-            let lock = lease.hyperv_lock().map_err(|e| e.to_string())?;
-            let machine = self.get(id).map_err(|e| e.to_string())?;
-            if machine.config.tpm {
-                boxcraft_host::tpm_available()?;
-            }
-            boxcraft_host::boot_hyperv_disk(id, &machine.config, iso, &lease.image, lock, console)
-                .inspect(|_| self.note_start(id))
-        }
-
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        pub fn start(&self, id: MachineId, iso: Option<&Path>, devices: &Passthrough) -> Result<LiveSession, String> {
-            self.apple_start(id, iso, devices, false)
-        }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        pub(super) fn apple_start(
-            &self,
-            id: MachineId,
-            iso: Option<&Path>,
-            devices: &Passthrough,
-            embedded: bool,
-        ) -> Result<LiveSession, String> {
-            if !devices.is_empty() {
-                return Err("Device passthrough is unavailable for Apple VM disks".into());
-            }
-            let lease = self.lease(id)?;
-            let (efi, lock) = lease.apple_boot_files().map_err(|e| e.to_string())?;
-            let machine = self.get(id).map_err(|e| e.to_string())?;
-            if machine.config.tpm {
-                boxcraft_host::tpm_available()?;
-            }
-            boxcraft_host::boot_apple_disk(&machine.config, &machine.shares, iso, &efi, lock, embedded)
-                .inspect(|_| self.note_start(id))
-        }
         pub fn install(
             &mut self,
             _: MachineId,
@@ -776,6 +776,67 @@ mod unsupported {
         ) -> Result<LiveSession, String> {
             unavailable()
         }
+    }
+}
+
+/// The host's own engines start a disk inside a session that ends with its console.
+#[cfg(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64")))]
+impl Manager {
+    #[cfg(target_os = "windows")]
+    pub(crate) fn start_hyperv(
+        &self,
+        id: MachineId,
+        iso: Option<&Path>,
+        devices: &Passthrough,
+        console: bool,
+    ) -> Result<LiveSession, String> {
+        if !devices.is_empty() {
+            return Err("Device passthrough is unavailable for Hyper-V disks".into());
+        }
+        let lease = self.lease(id)?;
+        let lock = lease.hyperv_lock().map_err(|e| e.to_string())?;
+        let machine = self.get(id).map_err(|e| e.to_string())?;
+        if machine.config.tpm {
+            boxcraft_host::tpm_available()?;
+        }
+        boxcraft_host::boot_hyperv_disk(id, &machine.config, iso, &lease.image, lock, console)
+            .inspect(|_| self.note_start(id))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn apple_start(
+        &self,
+        id: MachineId,
+        iso: Option<&Path>,
+        devices: &Passthrough,
+        embedded: bool,
+    ) -> Result<LiveSession, String> {
+        if !devices.is_empty() {
+            return Err("Device passthrough is unavailable for Apple VM disks".into());
+        }
+        let lease = self.lease(id)?;
+        let (efi, lock) = lease.apple_boot_files().map_err(|e| e.to_string())?;
+        let machine = self.get(id).map_err(|e| e.to_string())?;
+        if machine.config.tpm {
+            boxcraft_host::tpm_available()?;
+        }
+        boxcraft_host::boot_apple_disk(&machine.config, &machine.shares, iso, &efi, lock, embedded)
+            .inspect(|_| self.note_start(id))
+    }
+}
+
+/// The leases of the QCOW2 disks whose QEMU this process started. QEMU for Windows does not lock its
+/// images and ends with this process, so the lease stays here until that QEMU has stopped.
+#[cfg(all(windows, qemu_host))]
+static HELD: std::sync::Mutex<Vec<(MachineId, crate::DiskLease)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(windows, qemu_host))]
+impl Manager {
+    /// Give back the leases of guests that have stopped.
+    pub(crate) fn release_stopped(&self) {
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, lease)| {
+            boxcraft_host::managed::Instance::load(&lease.dir, *id).is_ok_and(|run| run.running())
+        });
     }
 }
 
@@ -835,8 +896,9 @@ impl Manager {
         devices: &Passthrough,
     ) -> Result<LiveSession, String> {
         #[cfg(target_os = "windows")]
-        return self.start_hyperv(id, iso, devices, false);
-        #[cfg(not(target_os = "windows"))]
+        if self.native_disk(id) {
+            return self.start_hyperv(id, iso, devices, false);
+        }
         self.start(id, iso, devices)
     }
 }

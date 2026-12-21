@@ -199,6 +199,8 @@ impl Desktop {
             preview: None,
             autostart: None,
         };
+        // Off Linux the desktop cannot yet reconnect to a QEMU disk guest, so its new disks stay the host's own.
+        boxcraft_engine::keep_native_disks();
         // Only a QEMU guest on Linux keeps running without a console. No console opens and the selection stays.
         if PERSISTENT_HOST && desktop.manager.machines().iter().any(|m| m.config.autostart) {
             let (sender, results) = std::sync::mpsc::channel();

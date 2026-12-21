@@ -124,7 +124,14 @@ fn descriptor(root: &Path, share: Option<&Path>, file: &Path) -> Option<Pair> {
         let named = mapping[key]["filename"].as_str()?;
         let path = match share {
             Some(share) => share.join(Path::new(named).file_name()?),
-            None => under(root, named),
+            None => {
+                let stated = under(root, named);
+                // A package manager's linked folder outlives the versioned one its descriptor names
+                // (Homebrew's Cellar), and a disk remembers this path. Take the same file from beside the descriptors.
+                let beside = file.parent()?.parent()?.join(Path::new(named).file_name()?);
+                let same = beside.canonicalize().is_ok_and(|real| stated.canonicalize().is_ok_and(|s| s == real));
+                if same { beside } else { stated }
+            }
         };
         // A descriptor that misstates the format is not trusted for anything else.
         (image(&path).ok()?.0.name() == mapping[key]["format"].as_str()?).then_some(path)
@@ -200,6 +207,26 @@ pub fn pairs() -> Result<Vec<Pair>, String> {
 /// The pair a new UEFI guest uses, or where BoxCraft looked and how to point it elsewhere.
 pub fn pick() -> Result<Pair, String> {
     pairs()?.into_iter().next().ok_or_else(missing)
+}
+
+/// The UEFI build for Arm64 guests that ships with the QEMU that runs them: in the data folder of a bundled
+/// QEMU, or in `share/qemu` beside the `bin` folder of the system's. Each file is a whole flash image.
+pub fn arm_pair() -> Result<Pair, String> {
+    let beside =
+        || Some(crate::tools::find(crate::tools::Tool::QemuAarch64)?.path.parent()?.parent()?.join("share/qemu"));
+    let share = crate::tools::bundle_share().or_else(beside).ok_or("QEMU's Arm system emulator was not found")?;
+    let code = share.join("edk2-aarch64-code.fd");
+    // QEMU names the template after the 32-bit Arm build it shares it with.
+    let vars = share.join("edk2-arm-vars.fd");
+    if let Some(missing) = [&code, &vars].into_iter().find(|file| !file.is_file()) {
+        return Err(format!("QEMU's Arm UEFI firmware {} is missing. Reinstall QEMU.", missing.display()));
+    }
+    Ok(Pair { code, vars })
+}
+
+/// Every pair a UEFI disk of this architecture can use here, best first.
+pub fn pairs_for(architecture: crate::Architecture) -> Result<Vec<Pair>, String> {
+    if architecture.resolved() == crate::Architecture::Aarch64 { Ok(vec![arm_pair()?]) } else { pairs() }
 }
 
 pub fn missing() -> String {
