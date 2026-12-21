@@ -89,6 +89,8 @@ A whole session on Linux, from a new machine to a first snapshot, with the comma
 
 With a BIOS guest powered off, a snapshot records the system disk's contents only. A machine with [data disks](#add-data-disks) cannot create or restore one. Memory, guest devices, host settings and network preferences stay outside it. A running guest can be snapshotted with its memory, as described below. UEFI snapshots are unavailable because restoring a disk without its corresponding firmware variables could leave an inconsistent guest.
 
+![The Snapshots page on Linux with a name field, the automatic snapshot choices and one disk snapshot offering Restore, Rename and Delete](snapshots.png)
+
 ```sh
 "$cli" snapshot "$id" create "Before upgrade"
 "$cli" snapshot "$id" list
@@ -166,6 +168,8 @@ BoxCraft records the new capacity in `spec.json`, replaces the image and then up
 
 On Linux x86-64, a powered-off machine with a system disk can get extra empty disks. A 64-bit machine takes up to 3, and a 32-bit machine or a 64-bit one with its disk controller set to IDE takes 1, because they use the drive slots the system disk and the optical drives leave free. They appear in the guest as further IDE or SATA disks after the system disk, in the order shown.
 
+![The Storage tab of Machine settings on Linux with one 4 GiB data disk, an ISO in the optical drive and an image in the floppy drive](settings-storage.png)
+
 ```sh
 "$cli" data-disk "$id" --add 20
 "$cli" data-disk "$id"
@@ -237,6 +241,8 @@ On QEMU 11.1, MS-DOS 6.22 was installed this way from its three setup disks with
 
 Power off the machine before changing its network mode or rules. This example forwards TCP port 2222 on the host to port 22 in the guest, then displays the saved rules.
 
+![The Port forwarding page on Linux with two TCP rules from 127.0.0.1 ports 2222 and 8080 to guest ports 22 and 80](port-forwarding.png)
+
 ```sh
 "$cli" edit "$id" --network nat
 "$cli" forward "$id" --rule tcp:2222:22
@@ -250,6 +256,8 @@ Each edit replaces the entire list. Repeat `--rule` in one command to save up to
 ## Isolate a guest with Host-only or Internal
 
 Both modes are for Linux x86-64 disk guests and take effect at the next start.
+
+![The Network tab of Machine settings on Linux with Disconnected, NAT, Host-only and Internal, Bridged unavailable, and the packet hold field](settings-network.png)
 
 ```sh
 "$cli" edit "$id" --network host-only
@@ -267,6 +275,8 @@ Both modes are for Linux x86-64 disk guests and take effect at the next start.
 ## Share a host folder with a Linux guest
 
 On Linux x86-64 and on Apple silicon, a disk guest can be offered up to 8 host folders. Power off the machine first. Each folder gets a tag of 1 to 31 letters, digits, hyphens or underscores, and is read-only unless you add `:rw`.
+
+![The Shared folders page on Linux with one read-only host folder, its tag and the mount command to run in the guest](shared-folders.png)
 
 ```sh
 "$cli" share "$id" --folder docs=/home/me/Documents --folder scratch:rw=/home/me/scratch
@@ -312,6 +322,8 @@ Back up the `tpm` folder together with the disk. There is no reset command, no e
 ## Encrypt a disk
 
 On Linux x86-64 a machine's system disk can be encrypted at rest with LUKS inside its QCOW2 file. BoxCraft never saves the passphrase. It asks at every start, and a lost passphrase cannot be recovered.
+
+![The Disk encryption page on Linux for a disk that is not encrypted, listing what encryption does not cover above the passphrase fields](disk-encryption.png)
 
 - **Create a disk encrypted.** Choose **Disk encryption…** from the machine menu before the machine has a disk, or pipe one line: `printf '%s\n' "$passphrase" | "$cli" disk "$id" --encrypt-stdin`.
 - **Encrypt, decrypt or change the passphrase** of a powered-off disk on the same page, or with `"$cli" disk-encryption "$id" --encrypt`, `--decrypt` or `--change`. Each reads the passphrase as one line from a pipe. `--change` reads the current one and then the new one. Without a flag the command prints whether the disk is encrypted. Delete the disk's snapshots and remove its data disks first.

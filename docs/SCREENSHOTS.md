@@ -4,48 +4,61 @@ Refresh the affected images in the same change as a visible update to the manage
 
 ## Capture a candidate set
 
-On a Linux x86-64 development host, use KVM, QEMU with SeaBIOS and VNC, Xvfb, xvfb-run, xauth and Python 3 with python-xlib and Pillow built with XCB support. Run from the repository root.
+On a Linux x86-64 development host, use KVM, QEMU with SeaBIOS, qemu-img, xorriso and Python 3. No display, X server or window is needed. Run from the repository root.
 
 ```sh
-# First run downloads the catalog versions of Debian and FreeDOS, about 1 GiB.
-scripts/capture-screenshots.sh --download
-# Reuse the cached media on subsequent runs.
-scripts/capture-screenshots.sh
-# Also capture the Ubuntu Server account and disk review. Adds about 3.8 GiB.
-scripts/capture-screenshots.sh --download --ubuntu
-# Use the cached media for all three.
-scripts/capture-screenshots.sh --ubuntu
+# First run downloads the catalog versions of Debian, FreeDOS and Alpine Extended, about 2.6 GiB.
+scripts/capture-screenshots.sh --download /var/tmp/demo
+# Reuse the cached media on subsequent runs. The directory must not exist yet.
+scripts/capture-screenshots.sh /var/tmp/demo
+# Also install Ubuntu Server and capture its review and the installed guest. Adds about 3.8 GiB and ten minutes.
+scripts/capture-screenshots.sh --download --ubuntu /var/tmp/demo
+# Also capture the Windows 11 review from your own copy of Microsoft's x64 English (United States) ISO. Nothing is installed.
+scripts/capture-screenshots.sh --ubuntu --windows /path/to/Win11.iso /var/tmp/demo
 ```
 
-The command boots both live images. It uses a private X display, temporary machine definitions, read-only media, no virtual network and no physical device assignments. Catalog files live in the ignored target/screenshot-media directory. The desktop verifies them when opening setup. The application windows run sequentially. With `--ubuntu`, a third window verifies the approved installer and opens the account and disk review. It leaves the fields empty, never submits the install and checks that no disk was allocated. Both live guests end before the script exits.
+The command runs [the offscreen walk](#look-at-the-desktop-without-a-screen) once for each file in [scripts/shots](../scripts/shots), in order. Each file is a list of steps that click widgets by their accessible name, so a new row, menu item or tab does not move a click. Between walks the script uses `boxcraft-cli` on the same library to add what a page needs to be worth showing: port rules, a shared folder, a snapshot, a data disk, an optical disc and a floppy image.
 
-The driver waits for visible states at 1000 × 700 and 1× scale. It navigates the catalog, creates machines, enters the guests, pauses, resumes, takes guest screenshots and returns through the manager. It publishes a new candidate directory under target only after all requested captures succeed. The tracked images stay untouched.
+Every picture is the real desktop drawing real state. The guests are real: Debian and FreeDOS boot as live sessions with no disk or network, Alpine is installed by guided setup and then started with NAT for the traffic capture, and with `--ubuntu` Ubuntu Server is installed and started twice. The walk gets a home directory, configuration and library of its own inside the directory you name, with no display and no session bus. Catalog files live in the ignored target/screenshot-media directory and are copied into the directory's Media folder, which the desktop verifies when opening setup. The script powers off every guest when it ends.
+
+The directory's path is visible in a few pictures (storage location, shared folder). Use a short neutral one such as `/var/tmp/demo`, never a path under your home directory. Delete the directory when you are done: it holds the guests' disks.
+
+A step that cannot find its widget stops the run and names the widget. Fix [the steps](../scripts/shots) and run again. When a layout change moves what a scrolled picture shows, adjust the `scroll` step of that picture.
+
+The pictures are 1000 × 700 at 1× scale in the dark theme, with no window frame, which is what a window without decorations shows. File dialogs are not drawn, so no picture shows one. Windows and macOS windows cannot be captured this way from Linux: capture those on their own hosts, and never caption a Linux picture as another platform.
 
 ## Installed Ubuntu guest
 
-The live driver does not create an installed OS. For `guest-ubuntu.png`, use a disposable test library and [Guided setup](GUIDED-SETUP.md) with the approved Ubuntu Server image. Use synthetic credentials, and choose a short neutral name such as Server. Boot from disk, create a marker with `touch ~/persistent`, power down, then boot from disk again. For the network example use NAT with no port forwards. Avoid any machine with private files, credentials or personal account details on screen.
-
-Sign in, clear the terminal, and show the OS, login, virtualization type, root disk and saved file. Useful commands include `head -n 4 /etc/os-release`, `whoami`, `systemd-detect-virt`, `lsblk /dev/sda`, `df -h /`, `free -h`, `ip -4 -color -brief address` and `ls -l ~`. Release guest input, open the Console menu and capture the complete 1000 × 700 application window on the isolated display. Verify the actions and shortcuts do not obscure the guest results. Review the saved image and shut down before removing the disposable library.
+With `--ubuntu` the script installs Ubuntu Server 24.04.5 with [Guided setup](GUIDED-SETUP.md) through the CLI, with the synthetic account `demo` on the host `boxcraft`. The first start from disk signs in, runs `touch ~/persistent` and shuts down. The second start signs in and shows the OS, login, virtualization type, root disk, address and the saved file, then opens the Console menu for `guest-ubuntu.png`. Check that the menu does not cover the guest results. It then installs qemu-guest-agent from Ubuntu's servers over NAT for `guest-info.png`, so that picture needs internet access.
 
 ## Review before copying
 
 | File in docs | Review |
 | --- | --- |
-| catalog.png | Image sources, architecture filter, file sizes and buttons fit. |
+| get-started.png | The empty library with its four first steps. |
+| catalog.png | Image sources, file sizes and buttons fit. A verified local image offers Launch. |
 | guided-setup.png | The verified Debian label, hardware and creation actions are readable. |
-| ubuntu-setup.png | With `--ubuntu`, the account fields, offline mode, destination and final confirmation are visible. |
+| guided-install.png | The Alpine installer or its first boot in the console, with **Guided install** and **Offline** in the status line. |
+| ubuntu-setup.png, windows-setup.png | The account fields, offline mode, destination and final confirmation are visible. The Windows review shows the licence and the unverified-media confirmations unticked. |
 | guest-debian.png, guest-freedos.png | Real boot menus, captured input hint and entire power toolbar are visible. |
+| guest-ubuntu.png | The Console menu with its shortcuts beside the guest's answers. |
 | paused.png | The installer stays visible under a dim overlay. Resume remains reachable. |
 | manager.png | The active row, hardware, live preview and Show console agree. |
+| machine-menu.png | The whole context menu of a powered-off disk machine fits. |
+| settings-general.png, settings-hardware.png, settings-display.png, settings-storage.png, settings-network.png | The tab named is selected or its sections are in view, and no row is cut at the right edge. |
+| snapshots.png, port-forwarding.png, shared-folders.png, disk-encryption.png, remote-display.png | The page shows its populated state: one snapshot, two rules, one folder. Encryption and remote display show their warnings and stay off. |
+| traffic-capture.png, traffic-captures.png | The header shows **Capturing traffic** with a size, and the page lists the file. |
+| guest-info.png | **Guest agent Detected** with the reported OS, hostname and addresses. |
+| third-party.png | The page for a build without a bundled QEMU. A packaged build lists the bundle instead. |
 | debian-installer.png, freedos-shell.png | The app's Screenshot action captured only guest pixels. Check the installer language picker and the output of ver and dir. |
 
-Check all images for personal information, paths, host notifications and stray dialogs. Copy only reviewed images from the printed directory to docs. Skip churn from timers, cursor position and other incidental changes. For example, after a manager change use `cp "$candidate/manager.png" docs/manager.png` with `candidate` set to the path printed by the command. Review the Markdown and staged diff together.
+Look at every image. Check for personal information, paths, clipped text and stray messages. Copy only reviewed images from the printed directory to docs. Skip churn from timers, cursor position and other incidental changes. For example, after a manager change use `cp /var/tmp/demo/shots/manager.png docs/manager.png`. Review the Markdown and staged diff together.
 
-If a layout or media revision changes the interaction, update [the driver](../scripts/capture_screenshots.py) and rerun. A timed-out visual check saves target/capture-failure.png for local diagnosis. Keep that file, installers and reference product captures out of Git. When hardware is unavailable, document which screenshots still need recapture.
+Keep installers and reference product captures out of Git. When hardware is unavailable, document which screenshots still need recapture.
 
 ## Look at the desktop without a screen
 
-An opt-in test draws the real desktop offscreen and saves PNGs, on Linux, Windows and macOS. It needs no display, window or session: wgpu picks a software adapter, so it also runs over SSH. Use it to check a page, a host state or a theme where no window can be shown. It is not a replacement for the captures above, which show real windows.
+An opt-in test draws the real desktop offscreen and saves PNGs, on Linux, Windows and macOS. It needs no display, window or session: wgpu picks a software adapter, so it also runs over SSH. The capture command above is built on it. Use it directly to check a page, a host state or a theme where no window can be shown.
 
 ```sh
 BOXCRAFT_SHOTS=/tmp/shots BOXCRAFT_SHOTS_LIBRARY=/tmp/scratch/library.json BOXCRAFT_SHOTS_SCRIPT=/tmp/steps.txt \
@@ -57,10 +70,12 @@ Always name a scratch library. The steps file has one step per line:
 | Step | Effect |
 | --- | --- |
 | `shot NAME` | Save NAME.png at 1000 × 700, and NAME.txt with the accessible role and name of every widget. |
-| `click LABEL` | Click the widget with that accessible name, such as `click New` or `click Alpine, Linux   ·   Powered off`. A name that is not on screen is listed in log.txt. |
+| `click LABEL`, `rclick LABEL` | Click or right-click the widget with that accessible name, such as `click New` or `rclick Alpine, Alpine Linux   ·   Powered off`. An open menu's item wins over a button of the same name. A name that is not on screen is listed in log.txt. |
 | `double LABEL` | Double-click that widget. On a machine row this starts the machine or opens its console, so it starts a real guest where `click Start VM` would. |
-| `at X Y`, `type TEXT`, `key NAME` | Click a point, type into the focused field, press a key such as `Escape`. |
+| `at X Y`, `move X Y`, `scroll X Y DY` | Click a point, move the pointer there, or turn the wheel there by DY points (negative scrolls down). |
+| `type TEXT`, `key NAME`, `keys TEXT` | Type into the focused host field, press a key such as `Escape`, or press the keys of a US keyboard one by one, which is what a guest with input reads. |
 | `size W H`, `wait MS` | Resize the window, or let a running guest draw. |
+| `until MS LABEL` | Wait until that widget can be clicked, such as the end of a verification or a guest powering off. Past MS milliseconds the step is listed in log.txt. |
 | `iso PATH` | Attach an ISO to the selected machine, as **Choose ISO…** would. |
 | `menu ID` | macOS only, where the main menu is the system menu bar and cannot be clicked: run a menu item by its ID, such as `menu boxcraft.support`, `menu boxcraft.help` or `menu boxcraft.raw-config`. An item that is disabled is listed in log.txt. |
 | `host disabled`, `host denied`, `host no-whpx`, `host ready` | Show the Hyper-V setup steps for a feature that is off or an account without permission, the Windows Hypervisor Platform steps shown while Hyper-V runs the guests, or probe the host again. |

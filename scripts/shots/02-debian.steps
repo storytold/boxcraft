@@ -1,0 +1,35 @@
+click Download ISO
+until 60000 Find an OS
+until 60000 Launch
+wait 1000
+move 990 690
+shot catalog
+click Find an OS
+type debian
+until 60000 Launch
+click Launch
+until 300000 Create and Preview
+move 990 690
+shot guided-setup
+click Create and Preview
+wait 6000
+at 500 300
+key ArrowDown
+key ArrowUp
+move 990 400
+wait 500
+shot guest-debian
+key Enter
+wait 30000
+click Pause
+wait 1000
+move 990 480
+shot paused
+click Resume guest
+wait 1500
+click Screenshot
+wait 2000
+click Manager
+wait 1500
+move 990 690
+shot manager

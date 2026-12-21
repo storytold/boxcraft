@@ -32,6 +32,23 @@ impl ShellApp for Late {
     }
 }
 
+/// The widget a step names. An open menu's item wins over a button of the same name behind it, and a
+/// widget inside the window over one scrolled out of it. `enabled` asks only whether one can be
+/// clicked yet, wherever the page has it.
+fn find(fixture: &craft_ui::testing::Fixture, label: &str, enabled: bool) -> Option<craft_ui::testing::Target> {
+    let tree = fixture.tree();
+    let window = fixture.ctx().content_rect();
+    let mut named: Vec<_> = tree
+        .keys()
+        .into_iter()
+        .filter(|key| tree.name_of(*key) == Some(label) && !tree.is_disabled_key(*key))
+        .filter_map(|key| Some((format!("{:?}", tree.role_of(key)?), fixture.target(key)?)))
+        .filter(|(role, target)| !role.contains("Label") && (enabled || window.contains(target.center())))
+        .collect();
+    named.sort_by_key(|(role, _)| !role.contains("MenuItem"));
+    named.first().map(|(_, target)| *target).or_else(|| fixture.by_label(label).filter(|_| !enabled))
+}
+
 #[test]
 #[ignore = "writes screenshots: set BOXCRAFT_SHOTS, BOXCRAFT_SHOTS_LIBRARY and BOXCRAFT_SHOTS_SCRIPT"]
 fn walk_the_desktop_offscreen() {
@@ -73,9 +90,16 @@ fn walk_the_desktop_offscreen() {
                 names.dedup();
                 std::fs::write(out.join(format!("{rest}.txt")), names.join("\n")).expect("labels");
             }
-            "click" => match fixture.by_label(rest) {
-                Some(target) => {
+            "click" | "rclick" => match find(&fixture, rest, false) {
+                Some(target) if step == "click" => {
                     fixture.click(&target);
+                    fixture.settle();
+                }
+                Some(target) => {
+                    let at = target.center();
+                    fixture.frame(vec![egui::Event::PointerMoved(at)]);
+                    fixture.frame(vec![craft_ui::testing::pointer::secondary(at, true)]);
+                    fixture.frame(vec![craft_ui::testing::pointer::secondary(at, false)]);
                     fixture.settle();
                 }
                 None => log += &format!("NOT FOUND {rest}\n"),
@@ -99,6 +123,19 @@ fn walk_the_desktop_offscreen() {
                 }
                 None => log += &format!("NOT FOUND {rest}\n"),
             },
+            "move" => {
+                let mut xy = rest.split(' ').map(|n| n.parse::<f32>().expect("number"));
+                fixture
+                    .frame(vec![egui::Event::PointerMoved(egui::pos2(xy.next().expect("x"), xy.next().expect("y")))]);
+                fixture.settle();
+            }
+            "scroll" => {
+                let mut n = rest.split(' ').map(|n| n.parse::<f32>().expect("number"));
+                let at = egui::pos2(n.next().expect("x"), n.next().expect("y"));
+                fixture.frame(vec![egui::Event::PointerMoved(at)]);
+                fixture.frame(vec![craft_ui::testing::pointer::wheel(n.next().expect("dy"))]);
+                fixture.settle();
+            }
             "at" => {
                 let mut xy = rest.split(' ').map(|n| n.parse::<f32>().expect("number"));
                 fixture.click_at(egui::pos2(xy.next().expect("x"), xy.next().expect("y")));
@@ -106,6 +143,35 @@ fn walk_the_desktop_offscreen() {
             }
             "type" => {
                 fixture.type_text(rest);
+                fixture.settle();
+            }
+            // Key presses, as a guest reads them. `type` sends text, which only host fields read.
+            "keys" => {
+                for letter in rest.chars() {
+                    let plain = "`1234567890-=[]\\;',./";
+                    let shifted = "~!@#$%^&*()_+{}|:\"<>?";
+                    let (base, shift) = match shifted.find(letter) {
+                        Some(at) => (plain[at..].chars().next().expect("same length"), true),
+                        None => (letter.to_ascii_lowercase(), letter.is_ascii_uppercase()),
+                    };
+                    let name = match base {
+                        ' ' => "Space".into(),
+                        '`' => "Backtick".into(),
+                        '-' => "Minus".into(),
+                        '=' => "Equals".into(),
+                        '[' => "OpenBracket".into(),
+                        ']' => "CloseBracket".into(),
+                        '\\' => "Backslash".into(),
+                        ';' => "Semicolon".into(),
+                        '\'' => "Quote".into(),
+                        ',' => "Comma".into(),
+                        '.' => "Period".into(),
+                        '/' => "Slash".into(),
+                        other => other.to_ascii_uppercase().to_string(),
+                    };
+                    let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+                    fixture.key(egui::Key::from_name(&name).expect("key on a US keyboard"), modifiers);
+                }
                 fixture.settle();
             }
             "key" => {
@@ -117,6 +183,19 @@ fn walk_the_desktop_offscreen() {
                 let mut xy = rest.split(' ').map(|n| n.parse::<f32>().expect("number"));
                 fixture.window(egui::vec2(xy.next().expect("w"), xy.next().expect("h")));
                 fixture.settle();
+            }
+            // A verification, an installation or a boot ends when its button can be clicked.
+            "until" => {
+                let (ms, label) = rest.split_once(' ').expect("until MS LABEL");
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(ms.parse().expect("ms"));
+                while find(&fixture, label, true).is_none() {
+                    if std::time::Instant::now() > end {
+                        log += &format!("TIMED OUT {label}\n");
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    fixture.idle(3);
+                }
             }
             "wait" => {
                 std::thread::sleep(std::time::Duration::from_millis(rest.parse().expect("ms")));

@@ -1,0 +1,15 @@
+click Ubuntu Server, Ubuntu Server   ·   Powered off
+click Start VM
+wait 60000
+at 500 350
+keys demo
+key Enter
+wait 2000
+keys correct-horse-battery
+key Enter
+wait 6000
+keys touch persistent
+key Enter
+wait 1000
+click Shut down
+until 120000 Start VM

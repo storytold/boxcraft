@@ -41,6 +41,14 @@ The test for a good console is whether someone can get into a guest, operate it 
 - **Hardware clock** in the same section, or `--clock utc|local`, sets what a Linux-hosted disk guest's hardware clock reads at its next start. UTC is the default and suits Linux guests. Windows guests expect **Host local time**. A paused guest's clock stands still. When you resume one from the console, the manager or `boxcraft-cli power ID resume`, BoxCraft sets the guest clock from this computer through qemu-guest-agent and reports it. A guest without the agent keeps its late clock, and the status line says that time sync needs the agent. BoxCraft does not notice the host sleeping: run `boxcraft-cli sync-time ID` afterwards. Hyper-V and Apple guests have none of these settings, and they are not shown there.
 - The manager samples disk reads and writes for the attached persistent guest while its details are visible. Totals come from QEMU, update about every three seconds and cover the current run. An unavailable reading is hidden.
 
+![The Display tab of Machine settings on Linux with the adapter choices Automatic, Standard VGA and VirtIO and one or two monitors](settings-display.png)
+
+![The console of a running Alpine guest on Linux while its traffic is recorded: the header shows Capturing traffic with the size and the status line warns that the file can hold passwords](traffic-capture.png)
+
+![The Traffic captures page on Linux listing one pcap file with its size, a Delete action and Show folder](traffic-captures.png)
+
+![The Guest tools section of a running Ubuntu Server guest on Linux showing Guest agent Detected with the reported OS, hostname and IP addresses](guest-info.png)
+
 ### Host shortcuts
 
 Hold **Ctrl+Alt** to release guest input first. The guest has priority while captured, including for Alt, F10 and F11. Close an open menu before using a host shortcut. These keys apply while the console shows. In the manager, Ctrl+P also pauses a background guest, but reset is Ctrl+T there and Ctrl+R asks to remove the selected machine.
@@ -82,6 +90,8 @@ On Windows the desktop console sends the pointer to Hyper-V's synthetic mouse: a
 On Linux, **Machine → Remote display…** lets another VNC client see and control a disk guest while it runs. It is off for every machine until you turn it on, and the menu item is not shown on Windows or macOS.
 
 The protection is weak. VNC's password check uses 8 characters at most, a recorded sign-in can be cracked offline, nothing slows down guessing and the connection is not encrypted. Keep the address `127.0.0.1`, which only programs on this computer can reach, and connect from another computer through an SSH tunnel such as `ssh -L 5901:127.0.0.1:5901 you@this-computer`. Any other address needs a tick box on the page, or `--expose-to-network`, every time the listener is opened.
+
+![The Remote display page on Linux for a powered-off machine: a warning that VNC is weakly protected, then the port and the address 127.0.0.1](remote-display.png)
 
 - Choose a port from 1024 to 65535 and a password of exactly 8 letters, digits or symbols. **Turn on** opens the listener on a running guest at once. For a machine that is off, **Save** keeps the port and address, and after the next start from disk BoxCraft asks for the password before showing the console. **Continue without it** leaves the listener closed for that session.
 - The password is never saved. BoxCraft asks again after each start.

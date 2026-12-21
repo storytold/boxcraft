@@ -2,7 +2,7 @@
 
 **Download ISO** is available from the manager and new machine form. Verified downloads default to the host architecture and include legacy x86 options on x86 PCs. The Windows 11 Arm64 and x86-64 rows open their respective Microsoft download pages; other displayed installers download inside BoxCraft. Switch to all architectures to prepare media for another computer. Popular installers appear first; earlier releases remain available. Search, inspect source and size, then download or use a cached file. SHA-256 verification completes before BoxCraft opens guided setup. The user reviews settings and starts the VM separately.
 
-![The ISO browser filtered to x86 images on a Linux PC. Previously downloaded files have a Verify action.](catalog.png)
+![The ISO browser on a Linux PC listing popular installers for this computer with their sizes and sources. The Debian image already downloaded and verified offers Launch.](catalog.png)
 
 The CLI can perform the same steps without a GUI.
 
