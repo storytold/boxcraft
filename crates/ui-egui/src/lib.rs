@@ -3,6 +3,7 @@ mod activity;
 mod appliance;
 mod commands;
 mod console;
+mod credits;
 mod download;
 mod drives;
 mod editor;
@@ -109,6 +110,8 @@ pub struct Desktop {
     devices: Option<Vec<Device>>,
     selected_devices: Passthrough,
     about: bool,
+    /// How the About page lists the contributors.
+    credits: credits::View,
     /// Shown in place of About: the scope, the gathered bundle and its preview or the error.
     support: Option<(Option<MachineId>, Option<boxcraft_engine::SupportBundle>, String)>,
     /// Shown in place of About: the bundled third-party software and the licence text being read.
@@ -190,6 +193,7 @@ impl Desktop {
             devices: None,
             selected_devices: Passthrough::default(),
             about: false,
+            credits: Default::default(),
             support: None,
             notices: None,
             page: None,
@@ -736,6 +740,8 @@ impl Desktop {
                     self.notices = Some((boxcraft_engine::third_party::third_party(), None));
                 }
             });
+            ui.add_space(10.);
+            self.credits.show(ui);
         } else if let Some(preview) = &mut self.preview {
             if preview.show(ui, self.manager.path(), self.session.is_none()) {
                 self.preview = None;

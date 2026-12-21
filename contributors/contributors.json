@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "repo": "storytold/boxcraft",
+  "branch": "about-contributors",
+  "head": "ad27bdade0fb0255d9e3def90b3354aec6277ab3",
+  "head_date": "2026-12-21T23:20:29Z",
+  "commits": 189,
+  "unattributed_commits": 0,
+  "contributors": [
+    {
+      "login": "dylanmtaylor",
+      "people_entry": false,
+      "github_name": null,
+      "prs": 162,
+      "commits": 189,
+      "lines_added": 63474,
+      "lines_deleted": 7640,
+      "binary_added": 38,
+      "binary_deleted": 0,
+      "first_commit": "2026-12-19T03:37:00Z",
+      "last_commit": "2026-12-21T23:18:12Z"
+    }
+  ],
+  "models": [
+    {
+      "id": "anthropic/claude-fable/5.2",
+      "company": "Anthropic",
+      "model": "Claude Fable",
+      "version": "5.2",
+      "commits": 1,
+      "lines_added": 16,
+      "lines_deleted": 0
+    }
+  ]
+}

@@ -4,6 +4,7 @@ mod guest_tools;
 pub use export::{ApplianceExport, DiskExport};
 pub use guest_tools::{GuestTools, PACKAGES as GUEST_PACKAGES, SCOPE as GUEST_TOOLS_SCOPE, guest_tools};
 mod autosnap;
+pub mod credits;
 mod network;
 mod organize;
 pub(crate) use organize::now;

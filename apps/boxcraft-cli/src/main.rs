@@ -74,6 +74,8 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         show: Option<String>,
     },
+    /// List the contributors and AI models credited in this copy. Built in, nothing is fetched.
+    Credits,
     /// Create and immediately release an empty VM. No guest code is run.
     Check,
     /// Suggest editable hardware and guest settings from a local ISO.
@@ -661,6 +663,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             print!("{}", boxcraft_engine::third_party::license_text(&bundle, &name)?);
             return Ok(None);
         }
+        Command::Credits => json!(boxcraft_engine::credits::credits()),
         Command::Check => {
             check_vm_creation()?;
             json!({"empty_vm_created_and_released": true})
