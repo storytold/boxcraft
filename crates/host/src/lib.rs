@@ -293,6 +293,17 @@ fn pflash(unit: u8, file: &std::path::Path, mode: &str) -> Result<String, String
     ))
 }
 
+/// The pointer the console places exactly: a USB tablet. A legacy PC carries it on a UHCI controller, which
+/// systems from before xHCI can drive. A guest with no USB driver keeps using the PS/2 mouse.
+pub(crate) fn tablet(legacy: bool) -> [&'static str; 4] {
+    [
+        "-device",
+        if legacy { "piix3-usb-uhci,id=pointer" } else { "qemu-xhci,id=pointer" },
+        "-device",
+        "usb-tablet,bus=pointer.0",
+    ]
+}
+
 const NO_SWTPM: &str = "The TPM needs swtpm, which was not found with BoxCraft or on PATH. Install the swtpm package, or turn the TPM off in Settings.";
 
 /// Whether this host can give a disk guest a TPM 2.0 device, with the reason when it cannot.

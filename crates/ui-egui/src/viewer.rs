@@ -31,6 +31,8 @@ pub(super) enum Choice {
     Copy,
     TypeText,
     Monitor(usize),
+    /// Turn sending pointer movement instead of positions on or off.
+    HoldPointer,
 }
 
 impl View {
@@ -70,6 +72,17 @@ impl View {
                 }
                 if MenuItem::new("Center display").enabled(self.actual).show(ui).ran {
                     pick.set(Some(Choice::Center));
+                }
+                // A guest that reads its pointer as a mouse follows movement, not positions. One on a PS/2
+                // mouse alone has no choice, and the mark says so.
+                if let Some((held, choice)) = options.hold_pointer
+                    && MenuItem::new("Hold pointer in guest")
+                        .check(held)
+                        .enabled(choice && !options.blocked)
+                        .show(ui)
+                        .ran
+                {
+                    pick.set(Some(Choice::HoldPointer));
                 }
                 if let Some(shown) = options.monitor {
                     for (head, label) in ["Monitor 1", "Monitor 2"].into_iter().enumerate() {

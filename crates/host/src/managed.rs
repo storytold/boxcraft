@@ -1167,9 +1167,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             .arg("-device")
             .arg(format!("ide-hd,bus=ide.{bus},unit={unit},drive=data{index}"));
     }
-    if !legacy {
-        cmd.args(["-device", "qemu-xhci,id=pointer", "-device", "usb-tablet,bus=pointer.0"]);
-    }
+    cmd.args(crate::tablet(legacy));
     if let Some((code, vars)) = plan.efi {
         cmd.arg("-drive").arg(crate::pflash(0, code, "readonly=on")?);
         // The private variables file is always raw. A guest can write it, so its format is never probed.
@@ -2022,6 +2020,9 @@ fn data_disks_fill_the_free_drive_slots_and_a_saved_disc_is_inserted_without_boo
     assert!(has(&args(Architecture::X86_64, &data, true).unwrap(), "order=c,once=d"));
     let legacy = args(Architecture::X86, &data[..1], false).unwrap();
     assert!(has(&legacy, "ide-hd,bus=ide.0,unit=1,drive=data0"));
+    // Both profiles get a tablet the console can place: on UHCI for a legacy PC, on xHCI otherwise.
+    assert!(has(&legacy, "piix3-usb-uhci,id=pointer") && has(&legacy, "usb-tablet,bus=pointer.0"));
+    assert!(has(&modern, "qemu-xhci,id=pointer") && has(&modern, "usb-tablet,bus=pointer.0"));
     assert!(args(Architecture::X86, &data[..2], false).unwrap_err().contains("free drive slots"));
 }
 

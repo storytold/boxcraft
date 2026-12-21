@@ -38,7 +38,9 @@ pub(crate) fn attach(child: &mut Child) -> Result<Console, String> {
                     Some(line) => line,
                     None => continue,
                 },
-                Control::Eject | Control::Resize(..) | Control::Paste | Control::Monitor(_) => continue,
+                Control::Motion(..) | Control::Eject | Control::Resize(..) | Control::Paste | Control::Monitor(_) => {
+                    continue;
+                }
             };
             if writeln!(stdin, "{line}").and_then(|()| stdin.flush()).is_err() {
                 break;

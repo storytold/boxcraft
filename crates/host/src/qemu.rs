@@ -80,6 +80,8 @@ struct Heads {
     shown: AtomicUsize,
     sizes: [AtomicU32; 2],
     second_drawn: AtomicBool,
+    /// The guest's pointer takes movement only (a PS/2 mouse), as QEMU last told this viewer.
+    relative: AtomicBool,
 }
 impl Heads {
     fn size(&self, head: usize) -> (u32, u32) {
@@ -236,7 +238,13 @@ pub(crate) fn attach(
                             *slot = Some(latest.clone());
                         }
                     };
-                    if let Err(e) = receive(reader, width, height, Some(&publish), Some(&feedback), &turn, guest_text) {
+                    let note = |notice: Notice| {
+                        if let Notice::Relative(relative) = notice {
+                            heads.relative.store(relative, Ordering::Relaxed);
+                        }
+                        let _ = feedback.send(notice);
+                    };
+                    if let Err(e) = receive(reader, width, height, Some(&publish), Some(&note), &turn, guest_text) {
                         let _ = feedback.send(Notice::Error(format!("Display {} closed ({e})", head + 1)));
                     }
                 });
@@ -260,6 +268,8 @@ pub(crate) fn attach(
             } else {
                 writeln!(input, "{}", json!({"execute":"cont"}))?;
             }
+            // The buttons last sent with movement, which QMP takes as presses and releases.
+            let mut held = 0;
             while let Ok(cmd) = rx.recv() {
                 use Control::*;
                 let request = match cmd {
@@ -276,8 +286,17 @@ pub(crate) fn attach(
                         let (x, y) = spanned((x, y), shown, [heads.size(0), second]);
                         let [a, b] = x.to_be_bytes();
                         let [c, d] = y.to_be_bytes();
+                        // A position would read as a jump to a guest on a PS/2 mouse. Send the buttons only.
+                        let [a, b, c, d] = if heads.relative.load(Ordering::Relaxed) { STILL } else { [a, b, c, d] };
                         display.write_all(&[5, buttons, a, b, c, d])?;
                         continue;
+                    }
+                    Motion(dx, dy, buttons) => {
+                        let changed = std::mem::replace(&mut held, buttons) ^ buttons;
+                        match movement(dx, dy, buttons, changed) {
+                            Some(request) => request,
+                            None => continue,
+                        }
                     }
                     Monitor(head) => {
                         let stream = match (head, &mut extra) {
@@ -393,6 +412,22 @@ fn skip_string(s: &mut impl Read) -> io::Result<()> {
     check(len <= 1024 * 1024)?;
     s.read_exact(&mut vec![0; len])
 }
+/// QEMU's pointer type change extension (-257): while the guest's pointer is relative, a pointer message
+/// carries movement as an offset from 0x7fff on each axis instead of a position. This is no movement.
+const STILL: [u8; 4] = [0x7f, 0xff, 0x7f, 0xff];
+
+/// Movement for the guest's mouse with the buttons that changed, as one QMP request so that a click cannot
+/// overtake the move before it. QEMU hands movement to the PS/2 mouse even while a tablet takes positions.
+fn movement(dx: i16, dy: i16, buttons: u8, changed: u8) -> Option<Value> {
+    let moves = [("x", dx), ("y", dy)].into_iter().filter(|&(_, by)| by != 0);
+    let moves = moves.map(|(axis, by)| json!({"type":"rel","data":{"axis":axis,"value":by}}));
+    let names = [(1, "left"), (2, "middle"), (4, "right"), (8, "wheel-up"), (16, "wheel-down")];
+    let presses = names.into_iter().filter(|&(bit, _)| changed & bit != 0);
+    let presses = presses.map(|(bit, button)| json!({"type":"btn","data":{"down":buttons & bit != 0,"button":button}}));
+    let events: Vec<_> = moves.chain(presses).collect();
+    (!events.is_empty()).then(|| json!({"execute":"input-send-event","arguments":{"events":events}}))
+}
+
 fn handshake(s: &mut UnixStream, clipboard: bool) -> io::Result<(usize, usize)> {
     let version = b"RFB 003.008\n";
     check(bytes::<12>(s)? == *version)?;
@@ -408,11 +443,12 @@ fn handshake(s: &mut UnixStream, clipboard: bool) -> io::Result<(usize, usize)> 
     bytes::<16>(s)?;
     skip_string(s)?;
     s.write_all(&[0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0])?;
-    // Raw, DesktopSize (-223) and ExtendedDesktopSize (-308). No compressed or cursor extensions. QEMU only
-    // reports guest clipboard text to a viewer that asks for its extended clipboard (0xC0A1E5CE).
-    let mut encodings = vec![2, 0, 0, 3, 0, 0, 0, 0, 255, 255, 255, 33, 255, 255, 254, 204];
+    // Raw, DesktopSize (-223), ExtendedDesktopSize (-308) and QEMU's pointer type change (-257). No compressed
+    // or cursor extensions. QEMU only reports guest clipboard text to a viewer that asks for its extended
+    // clipboard (0xC0A1E5CE).
+    let mut encodings = vec![2, 0, 0, 4, 0, 0, 0, 0, 255, 255, 255, 33, 255, 255, 254, 204, 255, 255, 254, 255];
     if clipboard {
-        encodings[3] = 4;
+        encodings[3] = 5;
         encodings.extend([0xc0, 0xa1, 0xe5, 0xce]);
     }
     s.write_all(&encodings)?;
@@ -489,7 +525,7 @@ fn receive(
     w: usize,
     h: usize,
     latest: Option<&dyn Fn(&Frame)>,
-    notes: Option<&mpsc::Sender<Notice>>,
+    notes: Option<&dyn Fn(Notice)>,
     gate: &Mutex<()>,
     guest_text: bool,
 ) -> io::Result<Frame> {
@@ -520,9 +556,7 @@ fn receive(
                             let _turn = gate.lock();
                             s.write_all(&[6, 0, 0, 0, 255, 255, 255, 252, 2, 0, 0, 1])?;
                         }
-                        (Cut::Tell(notice), Some(events)) => {
-                            let _ = events.send(notice);
-                        }
+                        (Cut::Tell(notice), Some(tell)) => tell(notice),
                         _ => {}
                     }
                 }
@@ -531,12 +565,21 @@ fn receive(
         }
         bytes::<1>(&mut s)?;
         let count = word(&mut s)?;
+        // An update that only carries a note about the pointer has no picture to publish.
+        let mut pictures = count;
         for _ in 0..count {
             let x = word(&mut s)?;
             let y = word(&mut s)?;
             let w = word(&mut s)?;
             let h = word(&mut s)?;
             match i32::from_be_bytes(bytes(&mut s)?) {
+                // x is 1 while the guest's pointer takes positions and 0 while it takes movement only.
+                -257 => {
+                    pictures -= 1;
+                    if let Some(tell) = notes {
+                        tell(Notice::Relative(x == 0));
+                    }
+                }
                 -223 => {
                     frame = canvas(w, h)?;
                     incremental = false;
@@ -551,9 +594,9 @@ fn receive(
                         incremental = false;
                     } else if x == 1
                         && y != 4
-                        && let Some(notes) = notes
+                        && let Some(tell) = notes
                     {
-                        let _ = notes.send(Notice::Error(
+                        tell(Notice::Error(
                             "Standard VGA cannot follow the console size. Power the guest off and choose VirtIO under Settings → Display."
                                 .into(),
                         ));
@@ -573,7 +616,7 @@ fn receive(
                 _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Unexpected RFB message")),
             }
         }
-        if count > 0 && incremental {
+        if pictures > 0 && incremental {
             let Some(publish) = latest else { return Ok(frame) };
             publish(&frame);
         }
@@ -635,7 +678,7 @@ fn a_two_monitor_console_shows_one_monitor_at_a_time_and_places_the_pointer_on_i
             bytes::<1>(&mut peer)?;
             // The size, a pixel format and an empty name. Then the viewer's pixel format and encodings.
             peer.write_all(&[size.as_slice(), &[0; 20]].concat())?;
-            bytes::<36>(&mut peer)?;
+            bytes::<40>(&mut peer)?;
             loop {
                 match bytes::<1>(&mut peer)?[0] {
                     3 => {
@@ -709,8 +752,9 @@ fn size_requests_stay_within_the_canvas_and_refusals_are_reported() {
     viewer.set_read_timeout(timeout).unwrap();
     peer.set_read_timeout(timeout).unwrap();
     let (notes, heard) = mpsc::channel();
+    let tell = move |notice| drop(notes.send(notice));
     let reader =
-        thread::spawn(move || receive(viewer, 2, 1, Some(&|_: &Frame| ()), Some(&notes), &Mutex::new(()), false));
+        thread::spawn(move || receive(viewer, 2, 1, Some(&|_: &Frame| ()), Some(&tell), &Mutex::new(()), false));
     assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 0, 0, 0, 0, 0, 0, 2, 0, 1]);
     let reply =
         |x, y, w| [vec![0, 0, 0, 1, 0, x, 0, y, 0, w, 0, 1, 255, 255, 254, 204, 1, 0, 0, 0], vec![0; 16]].concat();
@@ -721,6 +765,22 @@ fn size_requests_stay_within_the_canvas_and_refusals_are_reported() {
     peer.write_all(&reply(1, 3, 2)).unwrap();
     assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 1, 0, 0, 0, 0, 0, 2, 0, 1]);
     assert!(matches!(heard.recv_timeout(Duration::from_secs(2)), Ok(Notice::Error(_))));
+    // QEMU says the guest's pointer takes movement only, then positions again.
+    for (absolute, relative) in [(0, true), (1, false)] {
+        peer.write_all(&[0, 0, 0, 1, 0, absolute, 0, 0, 0, 0, 0, 0, 255, 255, 254, 255]).unwrap();
+        assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 1, 0, 0, 0, 0, 0, 2, 0, 1]);
+        assert!(matches!(heard.recv_timeout(Duration::from_secs(2)), Ok(Notice::Relative(r)) if r == relative));
+    }
+    // Movement and the one button that changed, in that order. Nothing to say is no request.
+    assert_eq!(
+        movement(-3, 0, 1, 1).unwrap().to_string(),
+        r#"{"arguments":{"events":[{"data":{"axis":"x","value":-3},"type":"rel"},{"data":{"button":"left","down":true},"type":"btn"}]},"execute":"input-send-event"}"#
+    );
+    assert_eq!(
+        movement(0, 0, 0, 5).unwrap()["arguments"]["events"].to_string(),
+        r#"[{"data":{"button":"left","down":false},"type":"btn"},{"data":{"button":"right","down":false},"type":"btn"}]"#
+    );
+    assert!(movement(0, 0, 1, 0).is_none());
     // The guest followed: a full frame is requested at the new size.
     peer.write_all(&reply(0, 0, 5)).unwrap();
     assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 0, 0, 0, 0, 0, 0, 5, 0, 1]);
@@ -761,7 +821,8 @@ fn only_a_viewer_allowed_guest_text_asks_for_it() {
         let (viewer, mut peer) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let (events, feed) = mpsc::channel();
-        let reader = thread::spawn(move || receive(viewer, 2, 1, None, Some(&events), &Mutex::new(()), allowed));
+        let tell = move |notice| drop(events.send(notice));
+        let reader = thread::spawn(move || receive(viewer, 2, 1, None, Some(&tell), &Mutex::new(()), allowed));
         bytes::<10>(&mut peer).unwrap();
         // Text is available in the guest, then one bell so the next read is observable.
         peer.write_all(&[3, 0, 0, 0, 255, 255, 255, 252, 8, 0, 0, 1, 2]).unwrap();

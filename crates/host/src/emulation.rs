@@ -143,8 +143,8 @@ pub(crate) fn prepare(config: &Definition, iso: &Path, qemu: &Path, headless: bo
             cmd.arg("-drive").arg(crate::pflash(unit, file, mode)?);
         }
     }
-    if headless && machine == "q35" {
-        cmd.args(["-device", "qemu-xhci,id=pointer", "-device", "usb-tablet,bus=pointer.0"]);
+    if headless {
+        cmd.args(crate::tablet(machine == "pc"));
     }
     Ok(cmd)
 }

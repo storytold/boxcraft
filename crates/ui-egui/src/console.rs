@@ -25,6 +25,12 @@ pub(super) struct Running {
     pressed: BTreeSet<u32>,
     pointer: (u16, u16, u8),
     captured: bool,
+    /// Whether the guest's pointer takes movement only, once a QEMU console has said, and whether
+    /// View → Hold pointer in guest sends movement anyway.
+    guest_relative: Option<bool>,
+    hold: bool,
+    /// Where the host pointer was when movement was last sent.
+    moved_from: Option<egui::Pos2>,
     menu_open: bool,
     wait_for_ctrl_release: bool,
     fullscreen: bool,
@@ -131,6 +137,9 @@ impl Running {
             pressed: BTreeSet::new(),
             pointer: (0, 0, 0),
             captured: false,
+            guest_relative: None,
+            hold: false,
+            moved_from: None,
             menu_open: false,
             wait_for_ctrl_release: false,
             fullscreen: false,
@@ -190,11 +199,12 @@ impl Running {
     }
     fn release(&mut self) {
         self.captured = false;
+        self.moved_from = None;
         self.wait_for_ctrl_release = false;
         for key in self.pressed.clone() {
             self.key(key, false);
         }
-        if self.pointer.2 != 0 && self.dispatch(Control::Pointer(self.pointer.0, self.pointer.1, 0)) {
+        if self.pointer.2 != 0 && self.dispatch(self.buttons(0)) {
             self.pointer.2 = 0;
         }
     }
@@ -233,6 +243,13 @@ impl Running {
                 }
                 Notice::Message(m) | Notice::Error(m) => self.info = m,
                 Notice::Guest(info) => self.guest = Some(info),
+                Notice::Relative(relative) => {
+                    // Held buttons are let go the way they were pressed.
+                    if self.pointer.2 != 0 && console.send(self.buttons(0)).is_ok() {
+                        self.pointer.2 = 0;
+                    }
+                    (self.guest_relative, self.moved_from) = (Some(relative), None);
+                }
                 Notice::Monitor(head) => {
                     // The picture and size held so far belong to the monitor shown until now.
                     if self.monitor.replace(head).is_some_and(|shown| shown != head) {
@@ -317,6 +334,19 @@ impl Running {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
         }
     }
+    /// A button change where the guest's pointer is.
+    fn buttons(&self, buttons: u8) -> Control {
+        if self.relative() {
+            Control::Motion(0, 0, buttons)
+        } else {
+            Control::Pointer(self.pointer.0, self.pointer.1, buttons)
+        }
+    }
+    /// The console holds the pointer and sends its movement, not its position.
+    fn relative(&self) -> bool {
+        self.hold || self.guest_relative == Some(true)
+    }
+
     fn snapshot(&mut self, dir: PathBuf) {
         let Some(frame) = self.frame.as_ref() else { return };
         let result = (|| -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -475,6 +505,11 @@ impl Running {
             Choice::Actual | Choice::Center => view.set_size(true),
             Choice::Follow => view.set_follow(),
             Choice::Monitor(head) => self.show_monitor(head),
+            Choice::HoldPointer => {
+                // Held buttons are let go the way they were pressed.
+                self.release();
+                self.hold = !self.hold;
+            }
             Choice::Eject => self.send(Control::Eject),
             Choice::Floppy(change) => self.floppy_request = Some(change),
             Choice::Network(on) => self.send(Control::Link(on)),
@@ -586,6 +621,7 @@ impl Running {
             copy: self.session.clipboard().to_host,
             copied: self.guest_text.is_some(),
             // Keys reach any guest that reads its keyboard. Checked in real guests on Hyper-V only.
+            hold_pointer: self.guest_relative.map(|guest| (self.relative(), !guest)),
             type_text: cfg!(target_os = "windows") && self.session.console().is_some() && !self.session.installing(),
             monitor: self.monitor,
         };
@@ -720,6 +756,8 @@ impl Running {
                         "Esc to cancel"
                     } else if paused {
                         "Paused  ·  Ctrl+P to resume"
+                    } else if self.captured && self.relative() {
+                        "Guest has input and the pointer  ·  Ctrl+Alt to release"
                     } else if self.captured {
                         "Guest has input  ·  Ctrl+Alt to release"
                     } else if view.actual() {
@@ -823,6 +861,10 @@ impl Running {
             // Tab can arm a host toolbar button and the guest's next Enter activates it.
             let target = egui::Id::unique(("guest keyboard", self.id));
             if self.captured {
+                if self.relative() {
+                    // Hidden and endless, as a PS/2 mouse needs: the guest draws the only pointer.
+                    craft_ui::runtime::pointer_hold::hold_pointer(ui.ctx());
+                }
                 let display = ui.interact(rect.intersect(area), target, egui::Sense::focusable_noninteractive());
                 if !display.has_focus() {
                     display.request_focus();
@@ -886,7 +928,8 @@ impl Running {
         }
         for (_, event) in events {
             if let Input::PointerButton { pos, pressed: true, .. } = event {
-                if !visible.contains(pos) {
+                // A held pointer has no place on the host: only a free one can click outside the display.
+                if !visible.contains(pos) && self.moved_from.is_none() {
                     self.release();
                     return;
                 }
@@ -909,6 +952,11 @@ impl Running {
                         return;
                     }
                 }
+                Input::PointerMoved(p) if self.relative() => self.motion(p, size / rect.size()),
+                // The click that takes the pointer is not for the guest, whose own pointer is somewhere else.
+                Input::PointerButton { pos, .. } if self.relative() && self.moved_from.is_none() => {
+                    self.moved_from = Some(pos)
+                }
                 Input::PointerMoved(p) => self.point(visible.clamp(p), rect, size, self.pointer.2),
                 Input::PointerButton { pos, button, pressed, .. } => {
                     let mask = match button {
@@ -918,7 +966,11 @@ impl Running {
                         _ => 0,
                     };
                     let buttons = if pressed { self.pointer.2 | mask } else { self.pointer.2 & !mask };
-                    self.point(visible.clamp(pos), rect, size, buttons);
+                    if !self.relative() {
+                        self.point(visible.clamp(pos), rect, size, buttons);
+                    } else if self.dispatch(Control::Motion(0, 0, buttons)) {
+                        self.pointer.2 = buttons;
+                    }
                 }
                 _ => {}
             }
@@ -930,9 +982,9 @@ impl Running {
             if let Input::MouseWheel { delta, .. } = event
                 && delta.y != 0.
             {
-                let (x, y, b) = self.pointer;
-                self.send(Control::Pointer(x, y, b | if delta.y > 0. { 8 } else { 16 }));
-                self.send(Control::Pointer(x, y, b));
+                let b = self.pointer.2;
+                self.send(self.buttons(b | if delta.y > 0. { 8 } else { 16 }));
+                self.send(self.buttons(b));
             }
         }
     }
@@ -963,6 +1015,14 @@ impl Running {
         }
         true
     }
+    /// Send the host pointer's movement since the last call, in guest pixels. A part of a pixel waits for the next move.
+    fn motion(&mut self, to: egui::Pos2, scale: egui::Vec2) {
+        let from = *self.moved_from.get_or_insert(to);
+        let (delta, rest) = guest_motion(to - from, scale);
+        if delta != (0, 0) && self.dispatch(Control::Motion(delta.0, delta.1, self.pointer.2)) {
+            self.moved_from = Some(to - rest);
+        }
+    }
     fn point(&mut self, p: egui::Pos2, rect: egui::Rect, size: egui::Vec2, buttons: u8) {
         let (x, y) = guest_position(p, rect, size);
         if self.dispatch(Control::Pointer(x, y, buttons)) {
@@ -979,6 +1039,24 @@ fn host_clipboard() -> craft_platform::clipboard::Clipboard {
 fn guest_position(p: egui::Pos2, rect: egui::Rect, size: egui::Vec2) -> (u16, u16) {
     let relative = (p - rect.min) / rect.size() * size;
     (relative.x.clamp(0., size.x - 1.) as u16, relative.y.clamp(0., size.y - 1.) as u16)
+}
+
+// Whole guest pixels for a host movement in points, and the host movement left over.
+fn guest_motion(moved: egui::Vec2, scale: egui::Vec2) -> ((i16, i16), egui::Vec2) {
+    let pixels = (moved * scale).clamp(egui::Vec2::splat(-8192.), egui::Vec2::splat(8192.));
+    let whole = egui::vec2(pixels.x.trunc(), pixels.y.trunc());
+    ((whole.x as i16, whole.y as i16), (pixels - whole) / scale)
+}
+
+#[test]
+fn movement_for_a_ps2_guest_is_scaled_to_guest_pixels_and_keeps_the_remainder() {
+    // A 1280 × 800 guest drawn 640 points wide: one point is two guest pixels.
+    let scale = egui::vec2(2., 2.);
+    assert_eq!(guest_motion(egui::vec2(10., -4.), scale), ((20, -8), egui::Vec2::ZERO));
+    let (sent, rest) = guest_motion(egui::vec2(0.75, -0.25), scale);
+    assert_eq!((sent, rest), ((1, 0), egui::vec2(0.25, -0.25)));
+    // What was held back is sent with the next move.
+    assert_eq!(guest_motion(rest + egui::vec2(0.25, -0.25), scale).0, (1, -1));
 }
 
 #[test]

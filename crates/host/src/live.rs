@@ -576,9 +576,7 @@ fn prepare(
         }
     }
     add_devices(&mut cmd, devices)?;
-    if config.architecture.resolved() != Architecture::X86 {
-        cmd.args(["-device", "qemu-xhci,id=pointer", "-device", "usb-tablet,bus=pointer.0"]);
-    }
+    cmd.args(crate::tablet(config.architecture.resolved() == Architecture::X86));
     Ok(cmd)
 }
 
@@ -603,9 +601,7 @@ fn prepare(
     if firmware == Firmware::Uefi {
         cmd.arg("-drive").arg(crate::pflash(0, &super::windows::uefi_code(&qemu)?, "readonly=on")?);
     }
-    if config.architecture.resolved() != Architecture::X86 {
-        cmd.args(["-device", "qemu-xhci,id=pointer", "-device", "usb-tablet,bus=pointer.0"]);
-    }
+    cmd.args(crate::tablet(config.architecture.resolved() == Architecture::X86));
     Ok(cmd)
 }
 

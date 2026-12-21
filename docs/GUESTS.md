@@ -14,7 +14,7 @@ In the columns, **yes** means seen working, **no** means seen failing and **–*
 
 ## Windows host, QEMU
 
-Tested on 2026-12-20 on Windows 11 Pro with an Intel Xeon E3-1245 v5, QEMU 11.2.0 from the 2026-12-18 installer for Windows and the Windows Hypervisor Platform (`-accel whpx`), as [live ISOs](HOSTS.md#windows): read-only media, no disk and no network. Each guest ran through the same code the desktop's embedded console uses, driven by a test harness that sent keys and pointer events and saved the frames, which were then read. FreeDOS and Alpine also ran from `boxcraft-cli live` and were checked with `capture`, `send-key`, `power`, `status` and `activity`. 64-bit guests got 2 CPUs on Q35 with a USB tablet. 32-bit guests got 1 CPU on the legacy PC, whose only pointer is a PS/2 mouse. Downloads came from each project's own site and matched the published SHA-256 unless the notes say otherwise.
+Tested on 2026-12-20 on Windows 11 Pro with an Intel Xeon E3-1245 v5, QEMU 11.2.0 from the 2026-12-18 installer for Windows and the Windows Hypervisor Platform (`-accel whpx`), as [live ISOs](HOSTS.md#windows): read-only media, no disk and no network. Each guest ran through the same code the desktop's embedded console uses, driven by a test harness that sent keys and pointer events and saved the frames, which were then read. FreeDOS and Alpine also ran from `boxcraft-cli live` and were checked with `capture`, `send-key`, `power`, `status` and `activity`. 64-bit guests got 2 CPUs on Q35 with a USB tablet. 32-bit guests got 1 CPU on the legacy PC, whose only pointer was a PS/2 mouse then. The legacy PC has since gained a USB tablet and the console a held pointer, see [the pointer on the 32-bit profile](#the-pointer-on-the-32-bit-profile). The Pointer column of the 32-bit rows has not been rechecked on Windows. Downloads came from each project's own site and matched the published SHA-256 unless the notes say otherwise.
 
 | Guest | Media | Firmware | Result | Display | Keys | Pointer | Shutdown | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -75,7 +75,7 @@ Not tested on this host:
 
 In this section *Works with settings* means a setting other than the profile's default was needed, and it is named in the Settings column. Mainstream Linux and FreeDOS LiveCD runs are in [host setup](HOSTS.md#linux).
 
-**Profiles.** *32-bit* is the legacy PC: i440FX chipset, IDE disk and CD, PS/2 keyboard and mouse, Standard VGA, a 32-bit processor. *64-bit* is Q35: SATA disk and CD, a USB tablet for the pointer, the VirtIO display. Both have an Intel e1000 network card when the machine is set to NAT. See [the gaps](#hardware-gaps-on-linux) for what that fixed set costs.
+**Profiles.** *32-bit* is the legacy PC: i440FX chipset, IDE disk and CD, PS/2 keyboard and mouse, a USB tablet on a UHCI controller, Standard VGA, a 32-bit processor. The tablet was added after these runs. *64-bit* is Q35: SATA disk and CD, a USB tablet for the pointer, the VirtIO display. Both have an Intel e1000 network card when the machine is set to NAT. See [the gaps](#hardware-gaps-on-linux) for what that fixed set costs.
 
 Tested 2026-12-20 with BoxCraft 0.1.0 (commit `c7ffc69`, or `dc611fa` for the runs without a floppy), QEMU 11.1.1 with KVM, SeaBIOS 1.17.0 and QEMU's bundled edk2 firmware. Guests were created and driven from the CLI and watched through `capture`. "Disk" and "network" mean the guest listed the virtual disk or got an address from NAT. "Shut down" is the ACPI request from `power ID shutdown`. A dash means not checked.
 
@@ -121,12 +121,25 @@ None of the old Windows systems, OS/2, DOS or NetWare ship a driver for the e100
 
 Ordered by how many of the systems above each one touches.
 
-1. **The pointer on the 32-bit profile.** That profile has a PS/2 mouse only, and the console sends the host pointer's position, which a PS/2 mouse can only take as movement. Under Windows 3.1 the guest's pointer ended far from the host's and left the screen on a jump. Every graphical guest on the 32-bit profile is exposed: ReactOS, Haiku 32-bit, KolibriOS, AROS, Tiny Core, SliTaz, Windows 3.1 and, untested, OS/2 and old Windows. The 64-bit profile's USB tablet was exact in 9front, Haiku, Redox and Puppy. A tablet on the 32-bit profile would help the guests that have a USB tablet driver. The others need the console to hold the pointer and send movement.
+1. **The pointer on the 32-bit profile.** At the time of these runs that profile had a PS/2 mouse only, and the console sent the host pointer's position, which a PS/2 mouse can only take as movement. Under Windows 3.1 the guest's pointer ended far from the host's and left the screen on a jump. This is addressed, see [the pointer on the 32-bit profile](#the-pointer-on-the-32-bit-profile) below. Haiku 32-bit, AROS, SliTaz, Windows 3.1, OS/2 and old Windows have not been tried since.
 2. **One network card.** The e1000 got an address in ReactOS, OpenBSD, DragonFly BSD, 9front and Debian 3.1. Systems older than about 2001 have no driver for it. A choice of older cards is the setting most likely to matter for old Windows, OS/2 and DOS, and was not added because no such guest was installed here to prove it.
 3. **Legacy disk controller tied to a 32-bit processor.** TempleOS cannot start on either profile. Minix 3.3.0 wants IDE as well.
 4. **The guest agent channel is always present.** ReactOS asks for a driver for it at first start. Old Windows would too.
 5. **Shut down.** The request was ignored by KolibriOS, AROS, Redox, 9front, Tiny Core, Debian 3.1 and every installer environment. That is the guest's choice, and the console's Power off still works.
 6. **Floppy speed.** The drive runs at the speed of a real one: about a minute for each full disk.
+
+### The pointer on the 32-bit profile
+
+Retested on 2026-12-20 on Linux with QEMU 11.1.1 and KVM, as live ISOs on the 32-bit profile, in the real desktop on a private X display with pointer input injected through XTest. The profile now has a USB tablet on a UHCI controller beside the PS/2 mouse, and the console [holds the pointer](CONSOLE.md#operating-the-embedded-console) for a guest that takes movement only. ReactOS matched the SHA-256 GitHub publishes for the release, FreeDOS the catalog's pin and Tiny Core its published MD5. KolibriOS came from its own build server, which publishes no checksum.
+
+| Guest | Media | Pointer | How it was measured |
+| --- | --- | --- | --- |
+| ReactOS 0.4.16 | `ReactOS-0.4.16-i386.iso` | Exact, through the tablet | One click on **Next** advanced the LiveCD page and one on **Start** opened the menu. The guest's pointer was drawn within a pixel of the clicked spot, at (506, 447) and (31, 588) of 800 × 600. |
+| KolibriOS 0.7.7.0+8930 | `kolibri.iso` from `latest-iso.7z` | Exact, through the tablet | A click on **Menu** opened it and a double click on the SHELL icon opened the shell, with the guest's pointer on the clicked spot. The click that also took the keyboard into the guest moved the pointer there but did not press the button. |
+| FreeDOS 1.4 with CuteMouse | `FD14LIVE.iso` | Held by the console, chosen by itself | The guest uses the PS/2 mouse only. The first click hid the host pointer and the status line named Ctrl+Alt. Moving the mouse steered FreeDOS Edit's pointer to **File**, and a click opened that menu. The host pointer was back where it had been after Ctrl+Alt. |
+| Tiny Core 17.1 | `TinyCore-current.iso` | Wrong until **View → Hold pointer in guest** is ticked | Its kernel drives the tablet but its X server reads every pointer as a mouse, so positions arrive as movement: a click at (512, 284) put the guest's pointer at (827, 0). With the pointer held, the mouse steered the guest's pointer onto the Terminal icon and a click opened a terminal. |
+
+Windows 3.1 was not retried. It has no USB driver, so it is in FreeDOS's position. A guest that speeds the pointer up, as Tiny Core's X server does, moves its pointer further than the hand: that is the guest's setting.
 
 ## Arm64 guests through QEMU on macOS
 
@@ -145,11 +158,11 @@ Tested on 2026-12-20 on top of commit 48b11a2 with the emulation changes of the 
 | Guest | Media | Result | Display | Keys | Pointer | Disk | NAT address | Shutdown | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | FreeDOS 1.4 | `FD14LIVE.iso` | Works | yes | yes | – | – | – | – | Live environment shell about a minute after Enter. `ver` typed in the desktop's console answered. Pause, reset and power off worked. 1 CPU, 2 GiB. |
-| ReactOS 0.4.16 (x86) | `ReactOS-0.4.16-i386.iso` | Partial | yes | yes | no | – | – | – | The live CD's language page in about 40 s. Tab and Enter moved the focus and opened the quit question. A click in the console moved the guest pointer away but did not press Next: a 32-bit machine has only a PS/2 mouse. 1 CPU, 1 GiB. |
+| ReactOS 0.4.16 (x86) | `ReactOS-0.4.16-i386.iso` | Partial | yes | yes | no | – | – | – | The live CD's language page in about 40 s. Tab and Enter moved the focus and opened the quit question. A click in the console moved the guest pointer away but did not press Next: a 32-bit machine had only a PS/2 mouse. With the tablet added since, clicks land, see the note below. 1 CPU, 1 GiB. |
 | Haiku R1/beta6 (x86-64) | `haiku-r1beta6-x86_64-anyboot.iso` | Works | yes | – | yes | – | – | – | The Welcome window in about 25 s. A click on Try Haiku in the desktop's console opened the desktop. 2 CPUs, 2 GiB, BIOS. |
 | KolibriOS (nightly, September 2025) | `kolibri.iso` from `latest-iso.7z` | Works | yes | – | – | – | – | – | Desktop in about 15 s with no key needed. 1 CPU, 512 MiB. |
 | Alpine Linux 3.25.1 (x86-64) | `alpine-standard-3.25.1-x86_64.iso` | Works | yes | – | – | – | – | – | Login prompt in about 18 s under BIOS and about 20 s under UEFI. Text console, so no pointer test. 2 CPUs, 1 GiB. |
 | Tiny Core Linux 17 (x86, 32-bit) | `TinyCore-current.iso` | Partial | yes | yes | no | – | – | – | Boot menu, then the desktop in under 25 s after Enter. A click in the console did not move the guest pointer: a 32-bit machine has only a PS/2 mouse. 1 CPU, 512 MiB. |
 
-- **The pointer in 32-bit guests.** A 32-bit x86 machine is QEMU's `pc` model with a PS/2 mouse only, as on Linux. The console sends absolute positions, which a relative PS/2 mouse cannot follow, so clicks land in the wrong place. 64-bit machines get a USB tablet and their clicks land where they are drawn.
+- **The pointer in 32-bit guests.** In these runs a 32-bit x86 machine was QEMU's `pc` model with a PS/2 mouse only. The console sent absolute positions, which a relative PS/2 mouse cannot follow, so clicks landed in the wrong place. 64-bit machines get a USB tablet and their clicks land where they are drawn. The `pc` model now has a tablet too and the console holds the pointer for a guest on the PS/2 mouse, as [measured on Linux](#the-pointer-on-the-32-bit-profile). On this Mac, with the same QEMU under emulation and the desktop's console in an offscreen walk, ReactOS 0.4.16 then took a click on **Next**, one on **Run ReactOS Live CD** and one on **Start**, each where it was drawn. Tiny Core was not tried again here, and a hand has not tried the held pointer in a Mac window.
 - **Speed.** These boot times are far shorter than the minutes TCG usually needs: the guests are small, and a recent Apple silicon CPU emulates one x86 core quickly. A full graphical desktop or an installer will be slower.

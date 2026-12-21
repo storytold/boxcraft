@@ -17,6 +17,9 @@ pub enum Control {
     Link(bool),
     Key(u32, bool),
     Pointer(u16, u16, u8),
+    /// Pointer movement in guest pixels with the buttons held, for a guest that takes no positions
+    /// (see [`Notice::Relative`]).
+    Motion(i16, i16, u8),
     /// Ask the guest for a display of this many pixels. The guest decides whether to follow.
     Resize(u16, u16),
     /// Offer the text queued by [`Console::send_clipboard`] to the guest.
@@ -39,6 +42,9 @@ pub enum Notice {
     /// The guest has more than one monitor and the console now shows this one, counted from 0.
     /// Frames taken after this notice belong to it.
     Monitor(usize),
+    /// Whether the guest's pointer takes movement only, as a PS/2 mouse does, or positions, as a tablet
+    /// does. A QEMU guest changes this when its USB tablet driver starts or stops.
+    Relative(bool),
 }
 #[derive(Default, Clone)]
 pub struct Frame {

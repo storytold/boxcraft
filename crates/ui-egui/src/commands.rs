@@ -26,6 +26,9 @@ pub(super) struct Options {
     pub copied: bool,
     /// This console can type host clipboard text into the guest as key presses.
     pub type_text: bool,
+    /// Whether the console holds the pointer and sends movement, and whether that is a choice. Only a
+    /// QEMU console says which the guest takes.
+    pub hold_pointer: Option<(bool, bool)>,
     /// The guest monitor being shown, counted from 0, when the session has more than one.
     pub monitor: Option<usize>,
 }
