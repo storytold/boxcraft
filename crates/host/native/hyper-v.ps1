@@ -66,7 +66,8 @@ try {
     if (-not $live) { return }
     Set-VM -VM $machine -AutomaticStartAction Nothing -AutomaticStopAction TurnOff -AutomaticCheckpointsEnabled $false -CheckpointType Disabled
     $machine | Get-VMNetworkAdapter | Remove-VMNetworkAdapter
-    $nic = if ($nat) { Add-VMNetworkAdapter -VM $machine -SwitchName $uplink.Name -StaticMacAddress $env:BOXCRAFT_MAC -Passthru }
+    # The 32-bit profile gets the emulated DEC 21140 adapter, which old systems have a driver for.
+    $nic = if ($nat) { Add-VMNetworkAdapter -VM $machine -IsLegacy ($legacy -and $env:BOXCRAFT_NIC -eq 'legacy') -SwitchName $uplink.Name -StaticMacAddress $env:BOXCRAFT_MAC -Passthru }
     Set-VMProcessor -VM $machine -Count ([int]$env:BOXCRAFT_CPUS)
     if ($legacy) {
         if ($disk) { Add-VMHardDiskDrive -VM $machine -ControllerType IDE -Path $disk }
@@ -120,7 +121,8 @@ try {
             if ($more -and $line.StartsWith("copy`t")) { $part = @($line -split "`t") }
             if ($part[0] -in 'move','button','wheel' -and -not $ready) {
                 # shortcut: synthetic mouse only, so a guest without Hyper-V's mouse driver gets no
-                # pointer. Add relative moves through Msvm_Ps2Mouse if Generation 1 guests need one.
+                # pointer. Msvm_Ps2Mouse is not the way out: it hands a guest about one report a second
+                # (see docs/GUESTS.md). A pointer for those guests needs another input channel.
                 if ($part[0] -ne 'move' -and -not $warned) {
                     $warned = $true
                     Say 'M No pointer: this guest has not started a Hyper-V mouse driver. Use the keyboard.'

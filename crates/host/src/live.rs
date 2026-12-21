@@ -198,6 +198,8 @@ fn nat_adapter_address_is_stable_per_machine_and_the_hyperv_script_leaves_the_ho
     assert!(script.contains("c08cb7b8-9b3c-408e-8e30-5e16a3aeb444"));
     // Stop-VM -Force cuts the power of a guest without the shutdown service, so only the cleanup may call it.
     assert_eq!(script.matches("stop-vm").count(), script.matches("-turnoff").count());
+    // The emulated adapter is only for a BIOS machine that asks for it.
+    assert!(script.contains("-islegacy ($legacy -and $env:boxcraft_nic -eq 'legacy')"));
     for verb in ["new-", "set-", "remove-", "add-", "enable-", "disable-", "rename-"] {
         for noun in ["vmswitch", "netnat", "netfirewall", "netipaddress", "netadapter ", "netipinterface", "netroute"] {
             assert!(!script.contains(&format!("{verb}{noun}")), "{verb}{noun}");
@@ -375,6 +377,8 @@ pub fn boot_hyperv_disk(
         .env("BOXCRAFT_FIRMWARE", firmware.label())
         .env("BOXCRAFT_NAT", if nat { "1" } else { "0" })
         .env("BOXCRAFT_MAC", mac(id).replace(':', ""))
+        // Systems old enough for the 32-bit profile rarely have a driver for Hyper-V's own adapter.
+        .env("BOXCRAFT_NIC", if config.architecture.resolved() == Architecture::X86 { "legacy" } else { "synthetic" })
         .env("BOXCRAFT_DISK", local(image)?)
         .env("BOXCRAFT_GIB", config.disk_gib.to_string())
         .env("BOXCRAFT_CPUS", config.cpus.to_string())

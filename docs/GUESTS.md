@@ -27,8 +27,59 @@ Tested on 2026-12-20 on Windows 11 Pro with an Intel Xeon E3-1245 v5, QEMU 11.2.
 | Haiku R1/beta6 | `haiku-r1beta6-x86_64-anyboot.iso` | BIOS | Works | yes | – | yes | – | **Welcome to Haiku!** after about 90 seconds. A click on **Try Haiku** opened the desktop. |
 | KolibriOS 0.7.7.0-9282 | `kolibrios-0.7.7.0-9282-g2a21165b-en_US.iso` | BIOS, 32-bit | Works | yes | yes | – | – | Boot settings screen, then Enter reached the desktop. No checksum is published for these builds. A click without pointer motion does not move a PS/2 mouse, and motion was not tried. |
 | Windows 11 Setup | `Windows11_Client_x64_en-us_26300_9457.iso` | UEFI, 4 GiB | Partial | yes | yes | yes | – | Enter at "Press any key to boot from CD or DVD", then **Select language settings** after about two minutes. A click on **Next** opened the keyboard page. Not taken further: the machine has no TPM or Secure Boot, which Setup checks later. |
+| Tiny Core Linux 16.2 (x86) | `TinyCore-16.2.iso` | BIOS, 32-bit | Works | yes | yes | – | – | Desktop about 45 seconds after Enter at the boot menu, from `boxcraft-cli live` in the [Hyper-V pass](#windows-host-hyper-v), where this ISO does not boot. |
+| Visopsys 0.9 | `visopsys-0.9.iso` from `visopsys-0.9-iso.zip` | BIOS, 32-bit | Works | yes | yes | – | – | Welcome screen in under 30 seconds, and Enter went on to the read-only notice. Same pass. No checksum is published. Hyper-V stops in its loader. |
+| Redox OS 0.9.0 demo | `redox_demo_x86_64_2024-09-07_1225_livedisk.iso` | UEFI, 2 GiB | Works | yes | yes | – | – | Enter chose the display mode, then Enter at the login screen opened the desktop. Same pass. Under Hyper-V it takes no keys. |
 
 Not tested on this host: installing to a disk, which QEMU on Windows does not offer yet, networking, sound and Arm guests.
+
+## Windows host, Hyper-V
+
+Tested on 2026-12-20 on Windows 11 Pro with an Intel Xeon E3-1245 v5 through [Hyper-V](HOSTS.md#windows): a temporary Generation 1 VM for BIOS and Generation 2 for UEFI, 2 CPUs, 1 or 2 GiB (4 GiB for Redox and Windows 11, 512 MiB or less for the old systems), an empty 8 GiB managed VHDX and the installer or live ISO. Each guest ran through the helper's `console` mode, which the desktop's embedded console uses: a test harness sent keys and pointer events over the same pipe and saved the frames, which were then read. The desktop window itself was not looked at. A first pass at commit `2d117cd` covered the free systems and Windows XP. All but Windows XP were run again, and Windows 2000 and 98 for the first time, at `4e5cfc5` with the adapter change of the same pull request as this section, and the rows describe that second run unless they name the first. Downloads came from each project's own site. FreeBSD, NetBSD, OpenBSD, DragonFly BSD, Haiku, Redox and Tiny Core matched their published checksums. The KolibriOS archive did not match the SHA-256 listed beside it on the build server. For the others no checksum of the file used was found, or it was not checked.
+
+**Disk** means the guest listed or used the VHDX. **NAT address** means it got an address from the Default Switch, and *emulated* there means the machine was on the 32-bit profile, which gets the emulated DEC 21140 adapter in place of Hyper-V's synthetic one. A 64-bit system runs on that profile too: on Hyper-V it only selects BIOS and that adapter. **Shutdown** is the guest's own command. No run hung the helper or left a VM behind: every session ended with the guest's power-off or the console's **Power off**.
+
+| Guest | Media | Generation | Result | Display | Keys | Pointer | Disk | NAT address | Shutdown | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| FreeDOS 1.4 | `FD14LIVE.iso` | 1 | Works | yes | yes | no | – | – | yes, `fdapm poweroff` | Live shell, `ver` answered. CuteMouse finds the PS/2 mouse, which the console does not drive. |
+| ReactOS 0.4.16 | `ReactOS-0.4.16-i386.iso` | 1 | Works | yes | yes | no | yes | yes, emulated | no | Live desktop at 800 × 600 with Alt+N and Enter. `ipconfig` showed the address and `ping` reached the internet. With the synthetic adapter `ipconfig` lists no adapter. DiskPart listed the disk in the first pass. Shutting down stops at "It is now safe to turn off your computer", so use **Power off**. |
+| Haiku R1/beta5 (x86-64) | `haiku-r1beta5-x86_64-anyboot.iso` | 1 | Partial | yes | yes | no | – | – | – | Enter on **Try Haiku** opened the desktop at 1024 × 768. Without a pointer nothing further was opened, so disk and network were not checked. |
+| KolibriOS 0.7.7.0+8930 | `kolibri.iso` from `latest-iso.7z` | 1 | Partial | yes | – | no | – | yes, emulated | – | Desktop at 1024 × 768 with no key needed. The desktop is pointer driven. Its "You are now connected to the network" notice appeared in the first pass. |
+| TempleOS 5.03 | `TempleOS.ISO` | 1 | Works | yes | yes | no | – | – | – | Command line at 640 × 480 after answering its two questions, and `DrvRep;` ran. Generation 1 has what it needs: a 64-bit processor with the CD on IDE. It has no network. |
+| Minix 3.3.0 | `minix_R3.3.0-588a35b.iso` | 1 | Works | yes | yes | – | yes | – | yes, `poweroff` | Root login. `/dev/c0d0` exists. In the first pass `netconf` marked the emulated adapter (DEC Tulip 21140A) as detected. No address was configured. |
+| 9front 11952 (amd64) | `9front-11952.amd64.iso` | 1 | Works | yes | yes | no | yes | yes, emulated | yes, `fshalt` | Text console: `ip/ipconfig` got an address and `ip/ping` reached the internet. With `vesa` the rio desktop came up at 1024 × 768, where the PS/2 mouse gets nothing. |
+| Debian 3.1r8 "sarge" (2005, kernel 2.4.27) | `debian-31r8-i386-netinst.iso` | 1 | Works | yes | yes | – | yes | yes, emulated | no | Installer to the hostname question, which comes after DHCP, then its shell: `eth0` had the address and `/proc/partitions` listed the disk. Not installed. `halt` in the installer shell does not power off. |
+| OpenBSD 8.0 | `cd80.iso` | 1 | Works | yes | yes | – | yes | yes | no | Installer shell. `sd0` and `hvn0` attach, `ifconfig hvn0 inet autoconf` got an address and `ping` reached the internet. The installer kernel halts and waits for a key after `halt -p`. The machine details name the guest as OpenBSD. |
+| NetBSD 11.1 | `NetBSD-11.1-amd64.iso` | 1 | Works | yes | yes | – | yes | yes | yes, `shutdown -p now` | Installer and its shell. `dhcpcd` on `hvn0` got an address and `ping` reached the internet. |
+| FreeBSD 15.2 | `FreeBSD-15.2-RELEASE-amd64-bootonly.iso` | 2 | Works | yes | yes | – | yes | yes | yes, `poweroff` | Installer shell at 1024 × 768. `da0` and `hn0` attach, `dhclient` got an address and `ping` reached the internet. The machine details show FreeBSD and the address. |
+| DragonFly BSD 6.4.2 | `dfly-x86_64-6.4.2_REL.iso` | 1 | Partial | yes | yes | – | no | no | yes, `shutdown -p now` | Root shell from the live disc. The IDE disk attaches as `ad0` and every read times out. It has no driver for the synthetic adapter. The emulated one appears as `de0`, and `dhclient` got no address in 15 seconds. |
+| Debian GNU/Hurd, ports netinst | `netinst.iso` | 1 | Partial | yes | yes | – | yes | no | – | Text installer and its shell. `/dev/hd0` reads. The installer reports "No network interfaces detected" with the emulated adapter too. |
+| Redox OS 0.9.0 demo | `redox_demo_x86_64_2024-09-07_1225_livedisk.iso` | 2 | Partial | yes | no | no | – | – | – | The boot loader takes Enter and the login screen shows at 1024 × 768. Redox then takes no keys: Generation 2 has only Hyper-V's own keyboard and mouse. Under Generation 1, in the first pass, the firmware found nothing to boot on this disc. [Works in QEMU](#windows-host-qemu). |
+| Tiny Core Linux 16.2 (x86) | `TinyCore-16.2.iso` | 1 | Does not boot | yes | – | – | – | – | – | The boot menu takes Enter. The 32-bit kernel then prints fault after fault with the Hyper-V drivers loaded and never reaches the desktop or a prompt. [Works in QEMU](#windows-host-qemu). |
+| Visopsys 0.9 | `visopsys-0.9.iso` | 1 | Does not boot | yes | – | – | – | – | – | Stops at "Loading Visopsys" with an empty progress bar. [Works in QEMU](#windows-host-qemu). |
+| Windows 11 Setup | `Windows11_Client_x64_en-us_26300_9457.iso` | 2 | Partial | yes | yes | yes | yes | – | yes, `wpeutil shutdown` | A key at "Press any key to boot from CD or DVD", then a click on **Next** opened the keyboard page. Shift+F10 opened a prompt where DiskPart listed the disk. Network off. Setup stops later at its TPM check. |
+| Windows XP Professional SP3 (user-supplied media) | – | 1 | Works | yes | yes | no | yes | – | – | First pass only. Installed to the disk with the keyboard alone and booted from it to the desktop. Network off. A pointer needs Hyper-V's integration services for XP, which were not installed. |
+| Windows 2000 Professional (user-supplied media) | – | 1 | Partial | yes | yes | – | yes | – | – | Text-mode Setup: Enter, F8 at the licence, and the partition list showed the 8190 MB disk. Not installed. Network off. |
+| Windows 98 Second Edition (user-supplied media) | – | 1 | Partial | yes | yes | – | yes | – | – | 256 MiB. Choose **Boot from CD-ROM** within ten seconds. Setup partitioned the disk and asked to restart. Not taken further. Network off. |
+
+Not tested on this host:
+
+| Guest | Why |
+| --- | --- |
+| OS/2 Warp 4 (user-supplied media) | Its CD does not boot by itself and BoxCraft attaches no floppy image on Windows. |
+| OpenIndiana, Slackware, AROS, MS-DOS | Not tried in this pass. |
+| Installing any of the free systems | Only live systems and installers' first screens were run, as the notes say. |
+
+### Hardware gaps on Hyper-V
+
+Ordered by how many of the systems above each one touches.
+
+1. **No pointer without a Hyper-V mouse driver.** The console drives only Hyper-V's synthetic mouse. ReactOS, Haiku, KolibriOS, 9front's rio, TempleOS, Redox, FreeDOS and Windows XP never open it, and Windows 2000 and 98 have no driver for it either. The PS/2 mouse of a Generation 1 VM was tried through `Msvm_Ps2Mouse` in ReactOS, Haiku and KolibriOS: Hyper-V passes on at most 255 counts per axis about once a second however the moves are sent, and two changes of a button inside the same second cancel out, so a move across the screen takes several seconds and a click more than one. That is not worth shipping. In [QEMU on the same host](#windows-host-qemu) a 64-bit guest gets a USB tablet and clicks land. 32-bit guests have a PS/2 mouse there too.
+2. **The network adapter.** Hyper-V's synthetic adapter is seen by Linux, FreeBSD, NetBSD, OpenBSD and current Windows. Nothing older has a driver, so a machine on the 32-bit profile now gets the emulated DEC 21140 adapter: ReactOS, 9front, Debian 3.1 and KolibriOS got an address through it and Minix detects it. DragonFly BSD and GNU/Hurd got none either way. It was not tried under the old Windows systems, which ran with the network off.
+3. **Guests that do not start or cannot be typed into.** Tiny Core 16.2 (32-bit), Visopsys and Redox. All three run in QEMU on the same host, which is the answer for them as live systems. QEMU on Windows has no disks or network yet.
+4. **Shutdown that only halts.** ReactOS, the OpenBSD installer and the Debian 3.1 installer stop without powering off. The session stays open until **Power off**.
+5. **The IDE disk in DragonFly BSD** times out on every read.
+6. **No floppy drive.** OS/2 Warp 4 cannot start, and Windows 98 Setup's request for a boot disk cannot be met.
 
 ## macOS on Apple silicon
 
