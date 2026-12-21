@@ -224,13 +224,40 @@ pub fn arm_pair() -> Result<Pair, String> {
     let beside =
         || Some(crate::tools::find(crate::tools::Tool::QemuAarch64)?.path.parent()?.parent()?.join("share/qemu"));
     let share = crate::tools::bundle_share().or_else(beside).ok_or("QEMU's Arm system emulator was not found")?;
+    arm_pair_in(&share)
+}
+
+/// QEMU up to 11.1 names the variables template after the 32-bit Arm build it shares it with. QEMU 11.2
+/// ships one named for Arm64 instead. The newer name wins where both exist.
+const ARM_VARS: [&str; 2] = ["edk2-aarch64-vars.fd", "edk2-arm-vars.fd"];
+
+/// The Arm UEFI code and variables template in one QEMU `share/qemu` folder.
+pub fn arm_pair_in(share: &Path) -> Result<Pair, String> {
     let code = share.join("edk2-aarch64-code.fd");
-    // QEMU names the template after the 32-bit Arm build it shares it with.
-    let vars = share.join("edk2-arm-vars.fd");
-    if let Some(missing) = [&code, &vars].into_iter().find(|file| !file.is_file()) {
-        return Err(format!("QEMU's Arm UEFI firmware {} is missing. Reinstall QEMU.", missing.display()));
+    if !code.is_file() {
+        return Err(format!("QEMU's Arm UEFI firmware {} is missing. Reinstall QEMU.", code.display()));
     }
+    let vars = ARM_VARS.iter().map(|name| share.join(name)).find(|file| file.is_file()).ok_or_else(|| {
+        format!(
+            "QEMU's Arm UEFI variables template is missing: neither {} nor {} is in {}. Reinstall QEMU.",
+            ARM_VARS[0],
+            ARM_VARS[1],
+            share.display()
+        )
+    })?;
     Ok(Pair { code, vars, ..Pair::default() })
+}
+
+#[test]
+fn the_arm_variables_template_is_found_under_either_name_qemu_gives_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| std::fs::write(dir.path().join(name), b"x").unwrap();
+    file("edk2-aarch64-code.fd");
+    assert!(arm_pair_in(dir.path()).unwrap_err().contains("variables template is missing"));
+    file("edk2-arm-vars.fd");
+    assert!(arm_pair_in(dir.path()).unwrap().vars.ends_with("edk2-arm-vars.fd"));
+    file("edk2-aarch64-vars.fd");
+    assert!(arm_pair_in(dir.path()).unwrap().vars.ends_with("edk2-aarch64-vars.fd"));
 }
 
 /// Every pair a UEFI disk of this architecture can use here, best first.
