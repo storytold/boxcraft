@@ -40,8 +40,8 @@ pub use boxcraft_io::osinfo;
 pub use boxcraft_io::{Appliance, inspect};
 use boxcraft_model::Library;
 pub use boxcraft_model::{
-    Architecture, Clipboard, Clock, CpuModel, Definition, DisplayAdapter, Firmware, Machine, MachineId, Network,
-    Processor, Serial, Sort, balloon_floor_mib, utc_label,
+    Architecture, Clipboard, Clock, CpuModel, Definition, DiskController, DisplayAdapter, Firmware, Machine, MachineId,
+    Network, NetworkCard, Processor, Serial, Sort, agent_by_default, balloon_floor_mib, utc_label,
 };
 
 #[derive(Debug, Error)]

@@ -1,7 +1,7 @@
 use super::{action, caption, heading};
 use boxcraft_engine::{
-    Architecture, Clipboard, Clock, CpuModel, DataDisk, Definition, DisplayAdapter, Firmware, MachineId, Network,
-    Processor, Serial, SetupPlan, Status, live_compatibility,
+    Architecture, Clipboard, Clock, CpuModel, DataDisk, Definition, DiskController, DisplayAdapter, Firmware,
+    MachineId, Network, NetworkCard, Processor, Serial, SetupPlan, Status, agent_by_default, live_compatibility,
 };
 use craft_theme::Variant;
 use craft_ui::buttons::Button;
@@ -95,6 +95,10 @@ pub struct Editor {
     autostart: bool,
     clock: Clock,
     keep_running_on_close: bool,
+    network_card: NetworkCard,
+    disk_controller: DiskController,
+    /// None follows the guest label, as the saved definition does.
+    guest_agent: Option<bool>,
 }
 
 pub enum Event {
@@ -167,6 +171,9 @@ impl Editor {
             favorite: config.favorite,
             autostart: config.autostart,
             clock: config.clock,
+            network_card: config.network_card,
+            disk_controller: config.disk_controller,
+            guest_agent: config.guest_agent,
             keep_running_on_close: config.keep_running_on_close,
         }
     }
@@ -254,6 +261,10 @@ impl Editor {
             autostart: self.autostart,
             clock: self.clock,
             keep_running_on_close: self.keep_running_on_close,
+            network_card: self.network_card,
+            disk_controller: self.disk_controller,
+            // A choice that matches the label's default is not saved, so it follows a later change of label.
+            guest_agent: self.guest_agent.filter(|&on| on != agent_by_default(self.guest.trim())),
         };
         definition.validate().map_err(|err| err.to_string())?;
         Ok(definition)
@@ -469,6 +480,19 @@ impl Editor {
                         ui,
                         "Off by default. The guest must run spice-vdagent, otherwise nothing is shared. Text only, up to 64 KiB, from the console's Devices menu after the next disk boot.",
                     );
+                    // Only a QEMU disk guest has the channel.
+                    ui.add_space(14.);
+                    super::section(ui, "Guest agent");
+                    let before = self.guest_agent.unwrap_or_else(|| agent_by_default(self.guest.trim()));
+                    let mut on = before;
+                    Checkbox::new(Bind::bound(&mut on)).label("Add the guest agent channel").show(ui);
+                    if on != before {
+                        self.guest_agent = Some(on);
+                    }
+                    caption(
+                        ui,
+                        "On by default, except for guests labelled DOS, OS/2, ReactOS or a Windows before 10: they have no agent and ask for a driver for the channel's device. Guest details, sending and fetching files, time sync and guest commands need the channel and qemu-guest-agent running in the guest. It applies at the next start from disk and moves the machine's other devices by one slot, which an installed system notices. A machine that shares its clipboard keeps the channel's controller.",
+                    );
                     // Only a QEMU disk guest on Linux keeps running without its window, and only QEMU reads the clock.
                     ui.add_space(14.);
                     super::section(ui, "Power and clock");
@@ -507,6 +531,20 @@ impl Editor {
             }
             SettingsPage::Hardware => {
                 self.hardware(ui);
+                // Only QEMU has the choice, and a 32-bit guest is on the legacy PC already.
+                if super::PERSISTENT_HOST && self.architecture.resolved() != Architecture::X86 {
+                    choices(
+                        ui,
+                        "Disk controller",
+                        &mut self.disk_controller,
+                        DiskController::ALL,
+                        DiskController::label,
+                    );
+                    caption(
+                        ui,
+                        "SATA by default. IDE gives a 64-bit guest the legacy PC that 32-bit guests always have, for systems that look for their disk and CD on IDE ports only, such as TempleOS. It applies at the next start and leaves room for 1 data disk. A system installed on one controller may not start on the other.",
+                    );
+                }
                 // Only a QEMU disk boot has the balloon and the host memory check.
                 if super::PERSISTENT_HOST {
                     ui.add_space(14.);
@@ -624,7 +662,7 @@ impl Editor {
         }
         caption(
             ui,
-            "An empty disk the guest partitions and formats itself. Adding or removing one happens at once, while the machine is powered off. Removing a disk deletes its file for good. A 64-bit machine takes 3 data disks and a 32-bit machine 1. A machine with data disks cannot create or restore snapshots, be cloned or be exported as an appliance.",
+            "An empty disk the guest partitions and formats itself. Adding or removing one happens at once, while the machine is powered off. Removing a disk deletes its file for good. A 64-bit machine takes 3 data disks, and a 32-bit machine or one with an IDE disk controller takes 1. A machine with data disks cannot create or restore snapshots, be cloned or be exported as an appliance.",
         );
     }
 
@@ -806,6 +844,13 @@ impl Editor {
         if super::PERSISTENT_HOST {
             caption(ui, network_note(self.network));
             // Only where QEMU builds the adapter. Hidden while Disconnected or Bridged, which have none.
+            if matches!(self.network, Network::Nat | Network::HostOnly | Network::Internal) {
+                choices(ui, "Network card", &mut self.network_card, NetworkCard::ALL, NetworkCard::label);
+                caption(
+                    ui,
+                    "Intel e1000 by default. AMD PCnet is for DOS and other systems from before about 2001, which have no e1000 driver. It applies at the next start from disk. Guided Ubuntu setup prepares the network for the e1000 only.",
+                );
+            }
             if self.id.is_some() && matches!(self.network, Network::Nat | Network::HostOnly | Network::Internal) {
                 field(ui, "Hold packets (ms)", &mut self.network_delay, "ms");
                 caption(

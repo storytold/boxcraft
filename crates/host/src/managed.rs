@@ -540,7 +540,7 @@ impl Instance {
             return Err("Machine is not running".into());
         }
         let stream = socket(&self.dir, "agent")
-            .map_err(|_| "This session has no guest agent channel. Power the machine off and start it again.")?;
+            .map_err(|_| "This session has no guest agent channel. Turn on the guest agent channel in Settings → General (edit --guest-agent true), then start the machine from disk again.")?;
         Ok((lock, BufReader::new(stream)))
     }
     /// Asks the guest agent for the guest's OS, hostname and addresses. An answer also proves the agent runs.
@@ -1171,6 +1171,8 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         cmd.args(remote::ARGS);
     }
     let legacy = cfg.architecture.resolved() == Architecture::X86;
+    // The legacy PC has the IDE ports. A 64-bit guest that asks for IDE gets it with its own processor and pointer.
+    let ide = cfg.legacy_pc();
     cmd.current_dir(plan.dir).args(["-no-user-config", "-nodefaults"]);
     // QEMU for Windows cannot detach. There it stays a child of the client that started it.
     #[cfg(unix)]
@@ -1183,7 +1185,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         "-accel",
         accel,
         "-machine",
-        match (arm, legacy) {
+        match (arm, ide) {
             (true, _) => "virt",
             (false, true) => "pc",
             (false, false) => "q35",
@@ -1208,14 +1210,11 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         "unix:commands,server=on,wait=off",
         "-vnc",
         "unix:display",
-        // The guest agent answers only when the guest runs qemu-guest-agent.
-        "-device",
-        "virtio-serial-pci",
-        "-chardev",
-        "socket,id=agent,path=agent,server=on,wait=off",
-        "-device",
-        "virtserialport,chardev=agent,name=org.qemu.guest_agent.0",
     ]);
+    // The clipboard port sits on the agent's controller, so a guest that shares the clipboard keeps the channel.
+    if cfg.agent_channel() || !run.clipboard.is_off() {
+        cmd.args(AGENT);
+    }
     // The Arm board has no boot order: its firmware follows each drive's boot index instead.
     if !arm {
         cmd.args([
@@ -1250,7 +1249,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     ]);
     // Q35 has six one-drive ports and the optical drives use ports 2 and 3. A legacy PC has two
     // two-drive channels, and the optical drives fill the second.
-    let slots: &[(u8, u8)] = if legacy { &[(0, 1)] } else { &[(1, 0), (4, 0), (5, 0)] };
+    let slots: &[(u8, u8)] = if ide { &[(0, 1)] } else { &[(1, 0), (4, 0), (5, 0)] };
     if plan.data.len() > slots.len() {
         return Err("This machine has more data disks than free drive slots".into());
     }
@@ -1319,7 +1318,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             (false, _) => return Err(BRIDGED.into()),
         };
         // The Arm board's guests bring a VirtIO network driver, not always one for the PC's e1000.
-        let model = if arm { "virtio-net-pci" } else { "e1000" };
+        let model = if arm { "virtio-net-pci" } else { cfg.network_card.device() };
         cmd.args(["-netdev", &netdev, "-device"])
             .arg(format!("{model},id=nic0,netdev=nat0,mac={}", super::live::mac(run.id)));
         if plan.setup.is_none() && cfg.network_delay_ms > 0 {
@@ -1545,6 +1544,17 @@ fn a_second_monitor_gets_its_own_private_socket_on_a_disk_boot_only() {
 
 // QEMU relays clipboard text between its display server and a spice-vdagent in the guest over
 // one more port on the guest agent's controller. Without that agent the port stays closed.
+// The guest agent answers only when the guest runs qemu-guest-agent. A system with no driver for the
+// controller asks for one, so a machine can leave the channel out.
+const AGENT: [&str; 6] = [
+    "-device",
+    "virtio-serial-pci",
+    "-chardev",
+    "socket,id=agent,path=agent,server=on,wait=off",
+    "-device",
+    "virtserialport,chardev=agent,name=org.qemu.guest_agent.0",
+];
+
 const VDAGENT: [&str; 4] = [
     "-chardev",
     "qemu-vdagent,id=vdagent,name=vdagent,clipboard=on,mouse=off",
@@ -2142,8 +2152,7 @@ fn data_disks_fill_the_free_drive_slots_and_a_saved_disc_is_inserted_without_boo
     let run: Instance =
         serde_json::from_value(json!({"id":MachineId::nil(),"token":MachineId::nil(),"guided":false,"optical":true}))
             .unwrap();
-    let args = |architecture, data: &[PathBuf], installer| {
-        let config = Definition { architecture, ..Default::default() };
+    let with = |config: Definition, data: &[PathBuf], installer| {
         let plan = Boot {
             id: run.id,
             config: &config,
@@ -2161,6 +2170,9 @@ fn data_disks_fill_the_free_drive_slots_and_a_saved_disc_is_inserted_without_boo
             setup: None,
         };
         command(&plan, &run).map(|cmd| cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>())
+    };
+    let args = |architecture, data: &[PathBuf], installer| {
+        with(Definition { architecture, ..Default::default() }, data, installer)
     };
     let has = |args: &[String], part: &str| args.iter().any(|arg| arg.contains(part));
     let modern = args(Architecture::X86_64, &data, false).unwrap();
@@ -2185,6 +2197,29 @@ fn data_disks_fill_the_free_drive_slots_and_a_saved_disc_is_inserted_without_boo
     assert!(has(&legacy, "piix3-usb-uhci,id=pointer") && has(&legacy, "usb-tablet,bus=pointer.0"));
     assert!(has(&modern, "qemu-xhci,id=pointer") && has(&modern, "usb-tablet,bus=pointer.0"));
     assert!(args(Architecture::X86, &data[..2], false).unwrap_err().contains("free drive slots"));
+    // A 64-bit guest set to IDE is on the legacy PC with its one free slot, and keeps its processor and pointer.
+    let machine = |args: &[String], name: &str| args.windows(2).any(|pair| pair[0] == "-machine" && pair[1] == name);
+    let ide = Definition {
+        architecture: Architecture::X86_64,
+        disk_controller: boxcraft_model::DiskController::Ide,
+        ..Default::default()
+    };
+    let old = with(ide.clone(), &data[..1], false).unwrap();
+    assert!(machine(&old, "pc") && machine(&modern, "q35") && machine(&legacy, "pc"));
+    assert!(has(&old, "ide-hd,bus=ide.0,unit=1,drive=data0") && has(&old, "qemu-xhci,id=pointer"));
+    assert!(!has(&old, "-lm") && has(&legacy, "-lm"));
+    assert!(with(ide, &data[..2], false).unwrap_err().contains("free drive slots"));
+    // The guest agent channel follows the guest label unless the machine says otherwise.
+    let labelled = |guest: &str, guest_agent| {
+        let config = Definition { guest: guest.into(), guest_agent, ..Default::default() };
+        has(&with(config, &[], false).unwrap(), "org.qemu.guest_agent.0")
+    };
+    assert!(has(&modern, "virtio-serial-pci") && labelled("Debian", None) && !labelled("Debian", Some(false)));
+    assert!(!labelled("ReactOS", None) && labelled("ReactOS", Some(true)));
+    assert!(!has(
+        &with(Definition { guest: "FreeDOS".into(), ..Default::default() }, &[], false).unwrap(),
+        "virtio-serial"
+    ));
 }
 
 // The definitions here take this computer's architecture and check the PC's devices.
@@ -2193,9 +2228,11 @@ fn data_disks_fill_the_free_drive_slots_and_a_saved_disc_is_inserted_without_boo
 fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards_ports() {
     let devices = Passthrough::default();
     let forwards = [Forward { protocol: boxcraft_model::Transport::Tcp, host_port: 2222, guest_port: 22 }];
+    let card = std::cell::Cell::new(boxcraft_model::NetworkCard::E1000);
     let argv = |network: Network, setup: Option<bool>| {
         let cfg = Definition {
             network,
+            network_card: card.get(),
             serial: boxcraft_model::Serial::Log,
             sound: true,
             network_delay_ms: 50,
@@ -2247,6 +2284,11 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     let has = |args: &[String], a: &str, b: &str| args.windows(2).any(|pair| pair[0] == a && pair[1] == b);
     // The saved NAT setting and its forwards apply to a disk boot only.
     assert!(has(&argv(Network::Nat, None), "-netdev", "user,id=nat0,hostfwd=tcp:127.0.0.1:2222-:22"));
+    // The card is the e1000 until the machine names another.
+    card.set(boxcraft_model::NetworkCard::Pcnet);
+    assert!(argv(Network::Nat, None).iter().any(|arg| arg.starts_with("pcnet,id=nic0,netdev=nat0,mac=")));
+    card.set(boxcraft_model::NetworkCard::E1000);
+    assert!(argv(Network::Nat, None).iter().any(|arg| arg.starts_with("e1000,id=nic0,netdev=nat0,mac=")));
     // So does the saved serial port.
     let disk = argv(Network::Nat, None);
     assert!(has(&disk, "-chardev", "file,id=serial0,path=serial.fifo") && has(&disk, "-serial", "chardev:serial0"));

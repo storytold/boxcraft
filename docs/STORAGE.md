@@ -164,7 +164,7 @@ BoxCraft records the new capacity in `spec.json`, replaces the image and then up
 
 ## Add data disks
 
-On Linux x86-64, a powered-off machine with a system disk can get extra empty disks. A 64-bit machine takes up to 3 and a 32-bit machine 1, because they use the drive slots the system disk and the optical drives leave free. They appear in the guest as further IDE or SATA disks after the system disk, in the order shown.
+On Linux x86-64, a powered-off machine with a system disk can get extra empty disks. A 64-bit machine takes up to 3, and a 32-bit machine or a 64-bit one with its disk controller set to IDE takes 1, because they use the drive slots the system disk and the optical drives leave free. They appear in the guest as further IDE or SATA disks after the system disk, in the order shown.
 
 ```sh
 "$cli" data-disk "$id" --add 20

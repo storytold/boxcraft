@@ -556,6 +556,18 @@ struct Options {
     /// true or false. Closing the desktop window leaves this Linux disk guest running without asking.
     #[arg(long)]
     keep_running_on_close: Option<bool>,
+    /// Network card of a QEMU disk guest on Linux: e1000 (the default) or pcnet (AMD PCnet, for DOS and other
+    /// systems with no e1000 driver).
+    #[arg(long)]
+    network_card: Option<boxcraft_engine::NetworkCard>,
+    /// Where a 64-bit QEMU guest on Linux finds its disk and CD: sata (the default) or ide, the legacy PC that
+    /// 32-bit guests always get. IDE leaves room for 1 data disk.
+    #[arg(long)]
+    disk_controller: Option<boxcraft_engine::DiskController>,
+    /// true or false. Give a Linux disk guest the QEMU guest agent channel. Unset, every guest has it except
+    /// those labelled DOS, OS/2, ReactOS or a Windows before 10, which would ask for a driver for it.
+    #[arg(long)]
+    guest_agent: Option<bool>,
     /// Free-text description of up to 2000 characters. Pass an empty string to clear it.
     #[arg(long)]
     notes: Option<String>,
@@ -603,6 +615,9 @@ impl Options {
             autostart: self.autostart.unwrap_or(current.autostart),
             clock: self.clock.unwrap_or(current.clock),
             keep_running_on_close: self.keep_running_on_close.unwrap_or(current.keep_running_on_close),
+            network_card: self.network_card.unwrap_or(current.network_card),
+            disk_controller: self.disk_controller.unwrap_or(current.disk_controller),
+            guest_agent: self.guest_agent.or(current.guest_agent),
         }
     }
 }
