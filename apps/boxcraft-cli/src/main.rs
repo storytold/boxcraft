@@ -207,7 +207,7 @@ enum Command {
         #[arg(long)]
         passphrase_stdin: bool,
     },
-    /// Install a catalog image that has a guided recipe unattended onto a new disk. Read one password line from a pipe.
+    /// Install a catalog image that has a guided recipe, or stock English (United States) Windows 11 x64 media, unattended onto a new disk. Read one password line from a pipe.
     Install {
         id: MachineId,
         iso: PathBuf,
@@ -220,6 +220,18 @@ enum Command {
         /// Agree that this recipe downloads packages from its distribution's servers during setup. Needed only by online recipes.
         #[arg(long)]
         online: bool,
+        /// Windows media: the edition as Setup names it, such as "Windows 11 Pro". Without it Setup asks in the console.
+        #[arg(long)]
+        edition: Option<String>,
+        /// Windows media: read a product key from a second line of the pipe. Without it Windows is installed without a key and is not activated.
+        #[arg(long)]
+        product_key_stdin: bool,
+        /// Windows media: you accept the Microsoft Software License Terms. Without it Setup shows them in the console.
+        #[arg(long)]
+        accept_license: bool,
+        /// Windows media: you compared the SHA-256 this command reports with the value Microsoft publishes, and you trust the file.
+        #[arg(long)]
+        unverified_media: bool,
     },
     /// Start every powered-off machine marked with --autostart true, in the background, one after another (Linux
     /// x86-64 disk guests). BoxCraft has no service that runs before login: call this from your own login script.
@@ -735,23 +747,67 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             }
             json!({"id":id,"state":manager.machine_state(id)?,"boot":if installer.is_some(){"installer"}else{"disk"}})
         }
-        Command::Install { id, iso, user, hostname, password_stdin, online } => {
+        Command::Install {
+            id,
+            iso,
+            user,
+            hostname,
+            password_stdin,
+            online,
+            edition,
+            product_key_stdin,
+            accept_license,
+            unverified_media,
+        } => {
+            use boxcraft_engine::guided::windows;
             let mut manager = open()?;
             if !password_stdin || std::io::stdin().is_terminal() {
                 return Err("Supply one password line through a pipe with --password-stdin".into());
             }
             let mut password = Zeroizing::new(String::new());
-            std::io::stdin().lock().take(131).read_to_string(&mut password)?;
-            let line = password.strip_suffix("\r\n").or_else(|| password.strip_suffix('\n')).unwrap_or(&password);
-            if line.contains(['\r', '\n']) || line.len() > 128 {
-                return Err("Supply exactly one password line of at most 128 characters".into());
+            std::io::stdin().lock().take(if product_key_stdin { 163 } else { 131 }).read_to_string(&mut password)?;
+            let mut lines = password.lines();
+            let line = lines.next().unwrap_or_default();
+            let key = lines.next();
+            if key.is_some() != product_key_stdin || lines.next().is_some() || line.contains('\r') || line.len() > 128 {
+                return Err(if product_key_stdin {
+                    "Supply the password line and then the product key line"
+                } else {
+                    "Supply exactly one password line of at most 128 characters"
+                }
+                .into());
             }
             let recipe = boxcraft_engine::guided::recipe_for(&iso);
+            let account = boxcraft_engine::guided::Account { user: &user, hostname: &hostname, password: line };
+            if recipe.is_none() && windows::fits(&iso) {
+                if !unverified_media {
+                    return Err(format!(
+                        "{} SHA-256 of this file: {}. Then pass --unverified-media.",
+                        windows::UNVERIFIED,
+                        windows::sha256(&iso)?
+                    )
+                    .into());
+                }
+                let answers = windows::Answers {
+                    account,
+                    edition: edition.as_deref(),
+                    product_key: key,
+                    accept_license,
+                    unverified_media,
+                };
+                eprintln!("{}", windows::NOTICE);
+                let _session = manager.install_windows(id, &iso, &answers)?;
+                return Ok(Some(
+                    json!({"id":id,"state":manager.machine_state(id)?,"install":manager.install_state(id),"recipe":"Windows 11, unverified media"}),
+                ));
+            }
+            if edition.is_some() || product_key_stdin || accept_license || unverified_media {
+                return Err("--edition, --product-key-stdin, --accept-license and --unverified-media apply to Windows media only".into());
+            }
             if let Some(notice) = recipe.and_then(|recipe| recipe.online_notice()).filter(|_| !online) {
                 return Err(format!("{notice} Pass --online to agree.").into());
             }
             let mut last = String::new();
-            let account = boxcraft_engine::guided::Account { user: &user, hostname: &hostname, password: line };
             let _session = manager.install(id, &iso, &account, online, &mut |phase| {
                 if phase != last {
                     eprintln!("{phase}");

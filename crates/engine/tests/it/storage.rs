@@ -641,8 +641,8 @@ fn resize_grows_a_disk_refuses_snapshots_and_finishes_after_an_interruption() {
     io("read -P 0x33 2147483136 512");
 }
 
-/// The whole unattended Windows install. Nobody has run this yet. A pass, followed by a manual
-/// sign-in from disk, is what allows offering Windows in guided setup.
+/// The whole unattended Windows install, passed with Windows 11 build 26300.9457. The disk goes
+/// with the test, so sign-in from disk is checked by hand: see docs/GUIDED-SETUP.md.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 #[ignore = "requires KVM, xorriso, 70 GiB in /var/tmp and stock en-US x64 Windows media in BOXCRAFT_WINDOWS_ISO"]

@@ -39,7 +39,7 @@ recipes!(
     freebsd,
     freebsd151
 );
-// Unverified, so not a recipe and not offered. See docs/GUIDED-SETUP.md.
+// Not a recipe: its media has no pinned digest. See docs/GUIDED-SETUP.md.
 pub mod windows;
 
 /// Every answer file writes this line to the first serial port and then powers

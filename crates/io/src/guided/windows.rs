@@ -1,7 +1,7 @@
 //! Windows Setup answer file on a second disc.
 //!
-//! UNVERIFIED: no Windows install has run with this file. It is not in RECIPES and
-//! neither the desktop nor the CLI offers it. See docs/GUIDED-SETUP.md before wiring it up.
+//! Installed Windows 11 build 26300.9457; nothing else was tried. It is not in RECIPES: the
+//! media has no pinned digest, so the user confirms the file. See docs/GUIDED-SETUP.md.
 use super::{Account, MARKER, boot_modes, private_dir, seed_iso, validate};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -12,17 +12,26 @@ pub const CPUS: u16 = 2;
 pub const MEMORY_MIB: u32 = 4096;
 pub const DISK_GIB: u32 = 64;
 
+pub fn requirements() -> String {
+    format!(
+        "Windows guided setup needs x86-64, BIOS, {CPUS} CPUs, {MEMORY_MIB} MiB memory and a {DISK_GIB} GiB disk or larger."
+    )
+}
+
 pub struct Answers<'a> {
     pub account: Account<'a>,
     /// Image name inside the installer, such as "Windows 11 Pro". None lets Setup ask.
     pub edition: Option<&'a str>,
-    /// Written only when the user typed one. None lets Setup ask where the media needs a key.
+    /// Written only when the user typed one. None leaves the key empty, as "I don't have a product key" does.
     pub product_key: Option<&'a str>,
     /// The user accepted the Microsoft licence terms. Without it Setup shows them.
     pub accept_license: bool,
     /// The user confirmed media that BoxCraft cannot check against a pinned digest.
     pub unverified_media: bool,
 }
+
+/// What guided Windows setup does that the user must read before it starts.
+pub const NOTICE: &str = "This machine has no Secure Boot, and guided setup runs without a TPM, so the answer file tells Windows Setup to skip its TPM 2.0 and Secure Boot checks. Windows Setup accepts no password hash: the password is written as typed to an answer disc held in memory, which is removed once the installer has opened it. Without a product key Windows is installed without one and is not activated. Setup runs offline and powers the machine off when the new account has signed in.";
 
 pub const UNVERIFIED: &str = "BoxCraft cannot verify a Windows image. Compare its SHA-256 with the value Microsoft publishes, then confirm that you trust this file.";
 
@@ -66,7 +75,9 @@ pub fn autounattend(answers: &Answers) -> Result<String, String> {
             format!("<ProductKey><Key>{key}</Key><WillShowUI>OnError</WillShowUI></ProductKey>")
         }
         Some(_) => return Err("A product key has five groups of five letters or digits.".into()),
-        None => String::new(),
+        // With no ProductKey element, build 26300 media stops at Setup's Product key page. An empty
+        // one is the answer "I don't have a product key": Setup goes on and Windows is not activated.
+        None => "<ProductKey><Key></Key><WillShowUI>OnError</WillShowUI></ProductKey>".into(),
     };
     let (eula, hide_eula) = if answers.accept_license {
         ("<AcceptEula>true</AcceptEula>", "<HideEULAPage>true</HideEULAPage>")
@@ -75,7 +86,7 @@ pub fn autounattend(answers: &Answers) -> Result<String, String> {
     };
     let password = Zeroizing::new(craft_xml::esc(password).to_string());
     let password = password.as_str();
-    // BoxCraft has no vTPM or Secure Boot yet, so Windows 11 Setup would refuse the guest.
+    // Guided setup has no TPM or Secure Boot, so Windows 11 Setup would refuse the guest.
     // LabConfig is the setup switch for that; Windows 10 and Server ignore it.
     let bypass: String = ["TPM", "SecureBoot"]
         .iter()
@@ -116,7 +127,7 @@ pub fn autounattend(answers: &Answers) -> Result<String, String> {
 <OOBE>{hide_eula}<HideOnlineAccountScreens>true</HideOnlineAccountScreens><HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE><ProtectYourPC>3</ProtectYourPC></OOBE>
 <UserAccounts><LocalAccounts><LocalAccount wcm:action="add"><Name>{user}</Name><Group>Administrators</Group><Password><Value>{password}</Value><PlainText>true</PlainText></Password></LocalAccount></LocalAccounts></UserAccounts>
 <AutoLogon><Enabled>true</Enabled><LogonCount>1</LogonCount><Username>{user}</Username><Password><Value>{password}</Value><PlainText>true</PlainText></Password></AutoLogon>
-<FirstLogonCommands><SynchronousCommand wcm:action="add"><Order>1</Order><CommandLine>cmd /c "echo {MARKER}&gt;COM1 &amp; shutdown /s /t 0"</CommandLine></SynchronousCommand></FirstLogonCommands>
+<FirstLogonCommands><SynchronousCommand wcm:action="add"><Order>1</Order><CommandLine>reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v AutoAdminLogon /t REG_SZ /d 0 /f</CommandLine></SynchronousCommand><SynchronousCommand wcm:action="add"><Order>2</Order><CommandLine>cmd /c "echo {MARKER}&gt;COM1 &amp; shutdown /s /t 0"</CommandLine></SynchronousCommand></FirstLogonCommands>
 </component>
 </settings>
 </unattend>
@@ -130,12 +141,26 @@ pub struct Prepared {
     _answers: TempDir,
 }
 
+/// The label and boot catalog say this is 64-bit English (United States) Microsoft media that
+/// boots with BIOS, which is all the answer file fits. Evidence of fit, never of authenticity.
+pub fn fits(iso: &Path) -> bool {
+    let label = crate::volume_id(iso).ok().flatten().unwrap_or_default().to_ascii_uppercase();
+    label.contains("X64FRE") && label.contains("EN-US") && boot_modes(iso).is_some_and(|modes| modes.bios)
+}
+
+/// The file's SHA-256, for the user to compare with the value Microsoft publishes.
+pub fn sha256(iso: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(iso)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 /// Windows media has no pinned digest, so nothing here calls it verified. The label and boot
 /// catalog are read as evidence that the answer file fits, and the user must confirm the file.
 pub fn prepare(iso: &Path, answers: &Answers) -> Result<Prepared, String> {
     let text = Zeroizing::new(autounattend(answers)?);
-    let label = crate::volume_id(iso).map_err(|e| e.to_string())?.unwrap_or_default().to_ascii_uppercase();
-    if !label.contains("X64FRE") || !label.contains("EN-US") || !boot_modes(iso).is_some_and(|modes| modes.bios) {
+    if !fits(iso) {
         return Err("Guided Windows setup needs stock 64-bit English (United States) Microsoft media that boots with BIOS. Choose manual install for other media.".into());
     }
     if !answers.unverified_media {
@@ -180,6 +205,8 @@ mod tests {
             "<Value>a&lt;b&gt;&amp;\"c' test</Value><PlainText>true</PlainText>",
             "<LogonCount>1</LogonCount>",
             "echo BOXCRAFT_INSTALLED&gt;COM1 &amp; shutdown /s /t 0",
+            // Without this the first start from disk signed in with no password, seen on build 26300.
+            r#"<Order>1</Order><CommandLine>reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v AutoAdminLogon /t REG_SZ /d 0 /f</CommandLine>"#,
             "<InstallTo><DiskID>0</DiskID><PartitionID>1</PartitionID></InstallTo>",
             "BypassTPMCheck",
         ] {
@@ -188,9 +215,13 @@ mod tests {
         // Exactly one disk is touched, and nothing the user did not supply is answered for them.
         assert_eq!(text.matches("<DiskID>").count(), 2);
         assert_eq!(text.matches("<DiskID>0</DiskID>").count(), 2);
-        for absent in ["ProductKey", "AcceptEula", "HideEULAPage", "InstallFrom", PASSWORD] {
+        for absent in ["AcceptEula", "HideEULAPage", "InstallFrom", PASSWORD] {
             assert!(!text.contains(absent), "{absent}");
         }
+        // No key is ever supplied for the user: the element is there and empty.
+        assert!(
+            text.contains("<UserData><ProductKey><Key></Key><WillShowUI>OnError</WillShowUI></ProductKey></UserData>")
+        );
     }
 
     #[test]
@@ -247,7 +278,10 @@ mod tests {
         }
         image(b"CCCOMA_X64FRE_EN-US_DV9", true);
         // A recognizable label is evidence only. Without the user's confirmation nothing is staged.
+        assert!(fits(&path));
         assert!(matches!(prepare(&path, &answers()), Err(e) if e == UNVERIFIED));
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(sha256(&path).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         assert!(super::super::recipe_for(&path).is_none());
     }
 }

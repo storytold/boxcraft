@@ -472,7 +472,6 @@ mod linux {
             };
             self.launch(id, Some(&prepared.iso), &Passthrough::default(), Some(setup), None)
         }
-        /// Unverified against real Windows media, so neither the desktop nor the CLI calls this.
         /// Boots the installer disc on BIOS with an answer disc and lets Setup restart the guest.
         pub fn install_windows(
             &mut self,
@@ -492,9 +491,7 @@ mod linux {
                 || cfg.memory_mib < MEMORY_MIB
                 || cfg.disk_gib < DISK_GIB
             {
-                return Err(format!(
-                    "Windows guided setup needs x86-64, BIOS, {CPUS} CPUs, {MEMORY_MIB} MiB memory and a {DISK_GIB} GiB disk or larger."
-                ));
+                return Err(guided::windows::requirements());
             }
             managed::preflight(cfg, true)?;
             let prepared = guided::windows::prepare(iso, answers)?;

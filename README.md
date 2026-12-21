@@ -101,7 +101,11 @@ host; the [Status](#status) table says what Windows and macOS can do.
     amd64 disc1 image offline. Arch Linux 2026.12.01 has no offline installer, so its recipe asks
     first and then downloads packages during setup. Enter a username, hostname and password. When
     setup powers off, choose **Start from disk** and sign in. Guided setup needs a Linux x86-64
-    host. See [guided setup](docs/GUIDED-SETUP.md).
+    host. It also installs Windows 11 from Microsoft's English (United States) x64 image, which
+    BoxCraft cannot verify: the review shows the file's SHA-256 for you to compare with Microsoft's
+    value and asks you to confirm it. That install skips Windows Setup's TPM and Secure Boot
+    checks, and without a product key Windows is not activated. See
+    [guided setup](docs/GUIDED-SETUP.md).
   - **Install OS → Manual install** boots the installer with a writable disk. The guest installer
     controls partitioning. Choose this for other media, including older systems.
   - **Create machine → Start live ISO** tries the ISO with no disk or network. Powering off

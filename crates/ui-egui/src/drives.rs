@@ -39,6 +39,11 @@ pub(super) enum Request {
         account: Account,
         online: bool,
     },
+    InstallWindows {
+        iso: PathBuf,
+        account: Account,
+        answers: crate::install::Windows,
+    },
     Connect,
     List,
     Snapshot(SnapshotAction, String),
@@ -95,7 +100,7 @@ impl Job {
             Request::Recover => "Checking the disk before recovery…",
             Request::Clone(_) => "Copying the virtual disk. Large disks may take a few minutes.",
             Request::Start { .. } | Request::Unlock { .. } => "Starting the machine…",
-            Request::Install { .. } => "Preparing guided setup…",
+            Request::Install { .. } | Request::InstallWindows { .. } => "Preparing guided setup…",
             Request::Connect => "Connecting to the running machine…",
             Request::List => "Reading disk snapshots…",
             Request::Snapshot(..) | Request::Rename(..) => "Updating disk snapshots…",
@@ -198,6 +203,9 @@ fn run(
                 password: &account.password,
             };
             manager.install(id, &iso, &account, online, progress).map(Outcome::Console)
+        }
+        Request::InstallWindows { iso, account, answers } => {
+            manager.install_windows(id, &iso, &answers.answers(&account)).map(Outcome::Console)
         }
         Request::Connect => manager.reconnect(id).map(Outcome::Console),
         Request::Power(action) => manager.control(id, action).map(|()| {

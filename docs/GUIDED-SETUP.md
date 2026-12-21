@@ -189,29 +189,45 @@ Limits of the current shape, to extend when a recipe needs them:
 - `disc_with` can add files to the disc but not to an image inside it. OpenBSD reads `auto_install.conf` only from the RAM disk built into its `bsd.rd` kernel or over the network, so it has no recipe.
 - Seed media is an ISO. A floppy needs a drive added in `managed::start`.
 - A recipe guest runs with `-no-reboot`, so an installer that restarts midway stops there. `Setup { restarts: true }` in `crates/host/src/managed.rs` lets a disc-booted guest restart: the disc is tried once and later boots use the disk. `Recipe` cannot ask for that yet.
-- All recipes ask for the same username, hostname and password, checked by `guided::validate`. Windows keeps its extra answers in `guided::windows::Answers`; the review has no fields for them.
+- All recipes ask for the same username, hostname and password, checked by `guided::validate`. Windows keeps its extra answers in `guided::windows::Answers`, with their own fields in the review and flags in the CLI.
 
-## Windows: built, not verified, not offered
+## Windows 11 from unverified media
 
-No Windows install has run with this code. **Guided setup** stays disabled for Windows media, the CLI has no command for it, and Windows is not a recipe. What exists is `crates/io/src/guided/windows.rs`, `Manager::install_windows` and the disc boot above, with unit tests and one opt-in test that is the missing proof.
+On Linux x86-64, **Guided setup** and `boxcraft-cli install` can install Windows 11 from stock 64-bit English (United States) Microsoft media. Windows is not a recipe, because its image has no pinned digest. It follows the media rule below instead. The code is `crates/io/src/guided/windows.rs` and `Manager::install_windows`.
 
-**What it is built to do.** On Linux x86-64 KVM with BIOS, 2 CPUs, 4096 MiB and a new 64 GiB disk, boot the installer disc's own loader with a second read-only disc holding `autounattend.xml`. The [answer file](https://learn.microsoft.com/en-us/windows-hardware/customize/desktop/unattend/) wipes disk 0, makes one NTFS partition and installs there. It sets the computer name, US English and UTC, and creates one local administrator from the name and password entered. That account signs in once automatically; its first command writes `BOXCRAFT_INSTALLED` to COM1 and shuts down. Completion is therefore detected the same way as for Linux, and the line only appears if the new account could sign in.
+**What it does.** On KVM with BIOS, at least 2 CPUs, 4096 MiB and a new disk of 64 GiB or more, the guest boots the installer disc's own loader with a second read-only disc holding `autounattend.xml`. The [answer file](https://learn.microsoft.com/en-us/windows-hardware/customize/desktop/unattend/) wipes disk 0, makes one NTFS partition and installs there. It sets the computer name, US English and UTC, and creates one local administrator from the name and password entered. That account signs in once automatically. Its first commands turn automatic sign-in off again, write `BOXCRAFT_INSTALLED` to COM1 and shut down. Completion is therefore detected the same way as for Linux, and the line only appears if the new account could sign in. The guest has no network adapter during setup.
 
 **What it never answers for the user.**
 
-- Edition: written only when typed, as the image name Setup shows (`Windows 11 Pro`). Otherwise Setup asks in the console. BoxCraft cannot list editions because it does not read the UDF file system on the disc.
-- Product key: written only when typed. No generic or placeholder key is ever embedded. Media that insists on a key stops at Setup's own page.
-- Licence terms: accepted in the file only when the user accepted them. Otherwise Setup shows them.
+- Edition: written only when typed, as the image name Setup shows (`Windows 11 Pro`). Otherwise Setup shows its **Select Image** list in the console. BoxCraft cannot list editions because it does not read the UDF file system on the disc.
+- Product key: written only when typed. No generic or placeholder key is ever embedded. With none, the file carries an empty key element, which is the answer file's form of **I don't have a product key**: Setup goes on and Windows is installed without a key and is not activated. BoxCraft never activates Windows.
+- Licence terms: accepted in the file only when the user accepted them. Otherwise Setup shows them in the console and waits.
 
-**What it does that the user must be told in the review.** BoxCraft has no vTPM or Secure Boot, so the file sets the Setup `LabConfig` values that skip those two Windows 11 checks. Windows Setup accepts no password hash, so the answer disc holds the password itself. It lives in a private `/dev/shm` directory that is removed once QEMU has opened it.
+**What the review tells the user.** BoxCraft has no Secure Boot and guided setup runs without the TPM, so the file sets the Setup `LabConfig` values that skip those two Windows 11 checks. Windows Setup accepts no password hash, so the answer disc holds the password itself. It lives in a private `/dev/shm` directory that is removed once QEMU has opened it. The desktop review shows this text beside the fields, and the CLI prints it before it starts.
 
-**Media rule.** Microsoft's download links expire and differ by edition and language, so a Windows image cannot be pinned the way catalog images are, and BoxCraft never calls one verified. `windows::prepare` reads the volume label and boot catalog and refuses anything that is not stock 64-bit `EN-US` media with a BIOS boot entry, because the answer file fits nothing else. That is evidence of fit, not of authenticity. It then refuses unless the caller passes the user's explicit confirmation of an unverified file. The review must show the file's SHA-256 beside a link to the value Microsoft publishes and take that confirmation as its own checkbox. A label or filename never selects this path on its own, and it never matches a pinned recipe.
+**Media rule.** Microsoft's download links expire and differ by edition and language, so a Windows image cannot be pinned the way catalog images are, and BoxCraft never calls one verified. `windows::fits` reads the volume label and boot catalog and refuses anything that is not stock 64-bit `EN-US` media with a BIOS boot entry, because the answer file fits nothing else. That is evidence of fit, not of authenticity. The label does not tell Windows 11 from Windows 10, and only Windows 11 has been installed. `windows::prepare` then refuses unless the caller passes the user's explicit confirmation of an unverified file. The desktop review shows the file's SHA-256 with a button that opens Microsoft's download page, where the published values are, and takes the confirmation as its own checkbox, which appears only once the digest is on screen. Leaving guided setup clears that checkbox and the licence acceptance. The CLI refuses without `--unverified-media` and prints the SHA-256 in that refusal. A label or filename never selects this path on its own, and it never matches a pinned recipe.
 
-**Why BIOS.** Microsoft's disc loader for UEFI waits for a key press before starting Setup, which would need keystrokes sent blind. On BIOS with a blank disk the disc starts without one. This is the known behavior of stock discs, not something observed here.
+```sh
+printf '%s\n' "$PASSWORD" | boxcraft-cli install UUID Win11_English_x64.iso --user tester --hostname lab \
+  --password-stdin --edition "Windows 11 Pro" --accept-license --unverified-media
+```
 
-**Observed.** With an Alpine ISO relabelled as a stand-in, the engine path started a KVM guest that booted the disc's loader with the answer disc as the second optical drive, kept running across a reset, and left no staging directory in `/dev/shm`. Nothing about Windows itself was observed: whether Setup finds the file on a second optical drive here, whether retail media asks for a key regardless, whether first-run setup completes offline, or whether the COM1 line arrives.
+`--product-key-stdin` reads a key from a second line of the pipe. `--accept-license` is your own acceptance of the Microsoft terms. The planner proposes BIOS for 64-bit Windows 11 media on a Linux host, since that is the only firmware this path runs on.
 
-**To finish.** Get stock Windows 11 x64 English (United States) media from Microsoft, then run:
+**Why BIOS.** Microsoft's disc loader for UEFI waits for a key press before starting Setup: under UEFI the disc started only after Enter was sent. On BIOS with a blank disk it starts without one.
+
+**Observed on 2026-12-20.** Media: Windows 11 build 26300.9457, `CCCOMA_X64FRE_EN-US_DV9`, whose SHA-256 matched the value on Microsoft's download page. Host: QEMU 11.1.1 with KVM, shared with many other jobs. Edition `Windows 11 Pro`, no product key, licence accepted, synthetic account.
+
+1. The opt-in engine test, with 2 CPUs, 4096 MiB and 64 GiB. Setup found the answer file on the second optical drive and skipped its language pages, then stopped at **Product key** although the edition was named. After one click on **I don't have a product key** the rest ran alone: the `LabConfig` values were honoured, the named edition was installed, first-run setup finished with no network, the COM1 line arrived and the guest powered off. It took 51 minutes. The test passed, but only with that click.
+2. With the empty key element, `boxcraft-cli install` ran with no input at all and finished in 30 minutes, using 18 GiB on the host. No staging directory was left in `/dev/shm` or `/var/tmp`. The first start from disk, with no disc attached, signed the account in without asking for the password: automatic sign-in ran once more than asked. The second start showed the lock screen, the typed password signed in, and the desktop appeared at 1024 × 768.
+3. The desktop review, with 4 CPUs, 8192 MiB and 80 GiB and an answer file that turns automatic sign-in off again. It started once the SHA-256 was on screen and the confirmation ticked, ran with no input and finished in 17 minutes. The first start from disk, with no disc attached, showed the lock screen. The typed password signed in and the desktop appeared.
+4. The opt-in engine test again, with the final answer file: it passed with no input in 16 minutes.
+
+Not tried: a typed product key, an empty edition or unticked licence in a guided run, Windows 10, Windows Server, other languages or builds, and activation. No Windows guest was given a network.
+
+**Windows 11's own checks.** A manual install does not pass them. With no answer file, Setup on a BIOS guest without the TPM said the PC must support TPM 2.0 and Secure Boot. With **Add a TPM 2.0 device** it accepted the TPM on BIOS and on UEFI and said only that the PC must support Secure Boot. The UEFI firmware BoxCraft selects is deliberately not a Secure Boot build. As an experiment outside BoxCraft, the same guest started by hand with QEMU's Secure Boot build (`edk2-x86_64-secure-code.fd`, `smm=on`, secure flash) and the TPM passed the check and reached the licence page, although no keys were enrolled, so nothing was enforced. A guest that passes honestly therefore needs BoxCraft to offer that firmware with SMM and a variable store with Microsoft's keys enrolled, the TPM during setup, an answer file that partitions for UEFI, and a key press for the disc loader.
+
+**Repeat the engine test.**
 
 ```sh
 BOXCRAFT_WINDOWS_ISO=/path/to/Win11_English_x64.iso BOXCRAFT_WINDOWS_ACCEPT_LICENSE=yes \
@@ -219,7 +235,7 @@ BOXCRAFT_WINDOWS_ISO=/path/to/Win11_English_x64.iso BOXCRAFT_WINDOWS_ACCEPT_LICE
   cargo test -p boxcraft-engine --test it windows_installs -- --ignored --nocapture
 ```
 
-Setting `BOXCRAFT_WINDOWS_ACCEPT_LICENSE` is your own acceptance of the Microsoft terms; leave it out to accept in the console instead. `BOXCRAFT_WINDOWS_KEY` is optional. The test needs KVM, xorriso and about 70 GiB in `/var/tmp`, waits up to two hours and passes only if the completion line arrives. Then install once more by hand, start from disk with the ISO detached and sign in. Only after both pass: add the edition, key, licence and unverified-media fields to the review and the CLI, and record the result here and in [the feature matrix](FEATURES.md).
+Setting `BOXCRAFT_WINDOWS_ACCEPT_LICENSE` is your own acceptance of the Microsoft terms. `BOXCRAFT_WINDOWS_KEY` is optional. The test needs KVM, xorriso and about 70 GiB in `/var/tmp`, waits up to two hours, passes only if the completion line arrives and deletes its disk. To check sign-in, install with the CLI into a scratch `--library` instead, start from disk twice and type the password.
 
 ## Target workflow across guest families
 

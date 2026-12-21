@@ -111,9 +111,12 @@ fn windows_arm_and_tiny11_keep_windows_installation_guidance() {
         let plan = plan_install(&path).unwrap();
         assert_eq!(plan.config.guest, "Windows 11");
         assert_eq!(plan.config.architecture, architecture);
-        assert_eq!(plan.config.firmware, Firmware::Uefi);
+        // Only a Linux x86-64 host has the guided BIOS install, and only for 64-bit x86 media.
+        let guided = cfg!(all(target_os = "linux", target_arch = "x86_64")) && architecture == Architecture::X86_64;
+        assert_eq!(plan.config.firmware, if guided { Firmware::Bios } else { Firmware::Uefi });
         assert!(plan.guidance.contains("Secure Boot and TPM 2.0"));
-        assert!(plan.guidance.contains("cannot install Windows 11"));
+        assert_eq!(plan.guidance.contains("cannot install Windows 11"), !guided);
+        assert_eq!(plan.guidance.contains("guided setup can install"), guided);
     }
     let path = dir.path().join("Win11_English_x64.iso");
     let mut image = vec![0; 18 * 2048];

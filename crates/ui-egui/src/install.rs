@@ -1,7 +1,7 @@
 //! Review the exact machine and target before giving an installer write access.
 use super::*;
 use crate::drives::{Request, Response};
-use boxcraft_engine::{Architecture, Firmware, Machine, Network, compatibility, guided};
+use boxcraft_engine::{Architecture, Firmware, Machine, Network, compatibility, guided, guided::windows};
 use craft_ui::choice::Checkbox;
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
@@ -20,9 +20,26 @@ enum Mode {
     Blank,
 }
 
+/// Where Microsoft publishes the SHA-256 of its Windows 11 x64 images.
+const MICROSOFT: &str = "https://www.microsoft.com/en-us/software-download/windows11";
+
+/// Answers only Windows Setup takes, and the confirmation of a file BoxCraft cannot verify.
+#[derive(Default)]
+pub(super) struct Windows {
+    pub edition: String,
+    pub key: Zeroizing<String>,
+    pub license: bool,
+    trusted: bool,
+    /// The file's SHA-256, read off the frame loop. None until it arrives.
+    digest: Option<Result<String, String>>,
+    pending: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+}
+
 pub(super) struct Review {
     iso: Option<PathBuf>,
     recipe: Option<&'static guided::Recipe>,
+    /// Stock Windows media with no pinned recipe. Guided setup then asks for these as well.
+    windows: Option<Windows>,
     mode: Mode,
     account: Account,
     repeat: Zeroizing<String>,
@@ -31,26 +48,61 @@ pub(super) struct Review {
     error: String,
 }
 
-fn guided_eligibility(config: &Definition, recipe: Option<&guided::Recipe>) -> Result<(), String> {
-    let recipe = recipe.ok_or_else(guided::media_error)?;
+fn guided_eligibility(config: &Definition, recipe: Option<&guided::Recipe>, windows: bool) -> Result<(), String> {
+    let (cpus, memory_mib, disk_gib, requirements) = match recipe {
+        Some(recipe) => (recipe.cpus, recipe.memory_mib, recipe.disk_gib, recipe.requirements()),
+        None if windows => (windows::CPUS, windows::MEMORY_MIB, windows::DISK_GIB, windows::requirements()),
+        None => return Err(guided::media_error()),
+    };
     if config.architecture.resolved() != Architecture::X86_64 || config.firmware == Firmware::Uefi {
         return Err("Guided setup requires x86-64 with BIOS firmware.".into());
     }
-    if config.memory_mib < recipe.memory_mib || config.cpus < recipe.cpus || config.disk_gib < recipe.disk_gib {
-        return Err(format!("{} Change them in Settings.", recipe.requirements()));
+    if config.memory_mib < memory_mib || config.cpus < cpus || config.disk_gib < disk_gib {
+        return Err(format!("{requirements} Change them in Settings."));
     }
     Ok(())
+}
+
+impl Windows {
+    /// What the engine renders. Empty fields stay unanswered, and only a ticked review reaches here.
+    pub fn answers<'a>(&'a self, account: &'a Account) -> windows::Answers<'a> {
+        windows::Answers {
+            account: guided::Account { user: &account.user, hostname: &account.host, password: &account.password },
+            edition: Some(self.edition.trim()).filter(|edition| !edition.is_empty()),
+            product_key: Some(self.key.trim()).filter(|key| !key.is_empty()),
+            accept_license: self.license,
+            unverified_media: self.trusted,
+        }
+    }
 }
 
 impl Review {
     pub fn new(machine: &Machine, iso: Option<PathBuf>) -> Self {
         // Size alone names the candidate recipe. The engine verifies the digest before any disk exists.
         let recipe = iso.as_deref().and_then(guided::recipe_for);
-        Self::with_recipe(machine, iso, recipe)
+        // A label and boot record that fit the Windows answer file. The file itself is never verified.
+        let windows =
+            iso.as_ref().filter(|iso| super::PERSISTENT_HOST && recipe.is_none() && windows::fits(iso)).map(|iso| {
+                let (sender, pending) = std::sync::mpsc::channel();
+                let iso = iso.clone();
+                std::thread::spawn(move || sender.send(windows::sha256(&iso).map_err(|e| e.to_string())));
+                Windows { pending: Some(pending), ..Default::default() }
+            });
+        Self::with_media(machine, iso, recipe, windows)
     }
 
+    #[cfg(test)]
     fn with_recipe(machine: &Machine, iso: Option<PathBuf>, recipe: Option<&'static guided::Recipe>) -> Self {
-        let suggest = machine.disk.is_none() && guided_eligibility(&machine.config, recipe).is_ok();
+        Self::with_media(machine, iso, recipe, None)
+    }
+
+    fn with_media(
+        machine: &Machine,
+        iso: Option<PathBuf>,
+        recipe: Option<&'static guided::Recipe>,
+        windows: Option<Windows>,
+    ) -> Self {
+        let suggest = machine.disk.is_none() && guided_eligibility(&machine.config, recipe, windows.is_some()).is_ok();
         let mode = match (&iso, suggest) {
             (None, _) => Mode::Blank,
             (Some(_), true) => Mode::Guided,
@@ -59,6 +111,7 @@ impl Review {
         Self {
             iso,
             recipe,
+            windows,
             mode,
             account: Account { host: "boxcraft".into(), ..Default::default() },
             repeat: Default::default(),
@@ -72,6 +125,12 @@ impl Review {
             self.account.password.zeroize();
             self.repeat.zeroize();
             self.online = false;
+            // Leaving guided setup withdraws the licence acceptance and the trust in the file.
+            if let Some(windows) = &mut self.windows {
+                windows.key.zeroize();
+                windows.license = false;
+                windows.trusted = false;
+            }
             self.error.clear();
             self.mode = mode;
         }
@@ -89,7 +148,7 @@ impl Review {
             if machine.disk.is_some() {
                 return Err("Guided setup can only use a new virtual disk.".into());
             }
-            guided_eligibility(&machine.config, self.recipe)?;
+            guided_eligibility(&machine.config, self.recipe, self.windows.is_some())?;
             let account = &self.account;
             if account.user.is_empty() {
                 return Err("Enter a username.".into());
@@ -100,6 +159,19 @@ impl Review {
             }
             if self.recipe.is_some_and(|recipe| recipe.online.is_some()) && !self.online {
                 return Err("Agree to the network download above, or choose Manual install.".into());
+            }
+            if let Some(answers) = self.windows.as_mut().filter(|_| self.recipe.is_none()) {
+                if !answers.trusted {
+                    return Err("Compare the SHA-256 above with Microsoft's value and confirm that you trust this file, or choose Manual install.".into());
+                }
+                // Rendering the answer file is the check of every Windows rule. The text is discarded.
+                Zeroizing::new(windows::autounattend(&answers.answers(account))?);
+                self.repeat.zeroize();
+                return Ok(Request::InstallWindows {
+                    iso,
+                    account: std::mem::take(&mut self.account),
+                    answers: std::mem::take(answers),
+                });
             }
             self.repeat.zeroize();
             return Ok(Request::Install { iso, account: std::mem::take(&mut self.account), online: self.online });
@@ -126,7 +198,7 @@ impl Review {
         }
         ui.add_space(5.);
         if !existing && self.iso.is_some() {
-            let eligibility = guided_eligibility(cfg, self.recipe);
+            let eligibility = guided_eligibility(cfg, self.recipe, self.windows.is_some());
             ui.horizontal_wrapped(|ui| {
                 for (mode, name) in
                     [(Mode::Guided, "Guided setup"), (Mode::Manual, "Manual install"), (Mode::Blank, "Blank disk")]
@@ -162,6 +234,51 @@ impl Review {
                 Text::new(notice).show(ui);
                 Checkbox::new(Bind::bound(&mut self.online))
                     .label(format!("Download packages from {server} during setup"))
+                    .show(ui);
+            }
+        } else if let Some(answers) = self.windows.as_mut().filter(|_| self.mode == Mode::Guided) {
+            caption(
+                ui,
+                "Windows from a file BoxCraft cannot verify. English (United States), one local administrator, the whole new disk.",
+            );
+            section(ui, "Guest account");
+            field(ui, "Username", &mut self.account.user, "Lowercase username", false);
+            field(ui, "Computer name", &mut self.account.host, "At most 15 characters", false);
+            field(ui, "Password", &mut self.account.password, "8–127 printable ASCII characters", true);
+            field(ui, "Confirm", &mut self.repeat, "Repeat password", true);
+            section(ui, "Windows");
+            field(ui, "Edition", &mut answers.edition, "Such as Windows 11 Pro. Empty lets Setup ask", false);
+            field(ui, "Product key", &mut answers.key, "Optional. Empty installs without activation", false);
+            Checkbox::new(Bind::bound(&mut answers.license))
+                .label("I accept the Microsoft Software License Terms")
+                .show(ui);
+            caption(ui, "Left unticked, Setup shows the terms in the console and waits for you.");
+            Text::new(windows::NOTICE).show(ui);
+            section(ui, "Installer file");
+            if answers.digest.is_none() {
+                match answers.pending.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
+                    Some(Ok(digest)) => answers.digest = Some(digest),
+                    Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                    }
+                    _ => answers.digest = Some(Err("The file could not be read.".into())),
+                }
+            }
+            Text::new(windows::UNVERIFIED).show(ui);
+            match &answers.digest {
+                None => caption(ui, "SHA-256   ·   Reading the file…"),
+                Some(Ok(digest)) => {
+                    Text::new(format!("SHA-256   ·   {digest}")).show(ui);
+                }
+                Some(Err(why)) => caption(ui, &format!("SHA-256   ·   {why}")),
+            }
+            if Button::new("Open Microsoft's download page").show(ui).clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(MICROSOFT));
+            }
+            // Nothing to compare until the digest is on screen.
+            if matches!(answers.digest, Some(Ok(_))) {
+                Checkbox::new(Bind::bound(&mut answers.trusted))
+                    .label("I compared this SHA-256 with the value Microsoft publishes and I trust this file")
                     .show(ui);
             }
         } else if existing {
@@ -241,6 +358,7 @@ impl Review {
         let verb = match (self.mode, recipe) {
             (Mode::Blank, _) => "Create disk".into(),
             (Mode::Guided, Some(recipe)) => format!("Install {}", recipe.os),
+            (Mode::Guided, None) if self.windows.is_some() => "Install Windows".into(),
             (Mode::Guided, None) => "Install".into(),
             (Mode::Manual, _) if existing => "Boot ISO with disk".into(),
             (Mode::Manual, _) => "Create disk and boot ISO".into(),
@@ -371,6 +489,45 @@ mod tests {
     }
 
     #[test]
+    fn windows_media_is_not_requested_until_the_file_is_trusted_and_asks_for_nothing_unanswered() {
+        let mut machine = ubuntu();
+        machine.config.disk_gib = windows::DISK_GIB - 1;
+        let digest = || Windows { digest: Some(Ok("00".into())), ..Default::default() };
+        // Smaller than Microsoft's minimum: guided setup is not suggested.
+        assert_eq!(Review::with_media(&machine, Some("win.iso".into()), None, Some(digest())).mode, Mode::Manual);
+        machine.config.disk_gib = windows::DISK_GIB;
+        let mut review = Review::with_media(&machine, Some("win.iso".into()), None, Some(digest()));
+        assert_eq!(review.mode, Mode::Guided);
+        let fill = |review: &mut Review| {
+            review.account.user = "student".into();
+            review.account.password.push_str("only-a-fixture");
+            review.repeat.push_str("only-a-fixture");
+        };
+        fill(&mut review);
+        assert!(review.submit(&machine).err().unwrap().contains("SHA-256"));
+        let answers = review.windows.as_mut().unwrap();
+        (answers.trusted, answers.license) = (true, true);
+        // Leaving guided setup withdraws both confirmations along with the passwords.
+        review.choose(Mode::Manual);
+        review.choose(Mode::Guided);
+        fill(&mut review);
+        assert!(review.submit(&machine).is_err());
+        review.windows.as_mut().unwrap().trusted = true;
+        // The Windows rules are checked before a disk exists: a host name of 17 characters is refused.
+        review.account.host = "sixteen-letters-x".into();
+        assert!(review.submit(&machine).err().unwrap().contains("15 characters"));
+        review.account.host = "lab".into();
+        let Ok(Request::InstallWindows { account, answers, .. }) = review.submit(&machine) else {
+            panic!("expected a guided Windows install");
+        };
+        let rendered = answers.answers(&account);
+        // No edition, key or licence acceptance is ever supplied for the user.
+        assert!(rendered.unverified_media && !rendered.accept_license);
+        assert!(rendered.edition.is_none() && rendered.product_key.is_none());
+        assert!(review.account.password.is_empty() && review.repeat.is_empty());
+    }
+
+    #[test]
     fn no_media_and_incompatible_guests_have_safe_defaults() {
         let mut machine = ubuntu();
         let mut review = Review::new(&machine, None);
@@ -386,6 +543,6 @@ mod tests {
         assert_eq!(review.mode, Mode::Manual);
         machine.config.firmware = Firmware::Bios;
         machine.config.memory_mib = 256;
-        assert!(guided_eligibility(&machine.config, guided::RECIPES.first().copied()).is_err());
+        assert!(guided_eligibility(&machine.config, guided::RECIPES.first().copied(), false).is_err());
     }
 }
