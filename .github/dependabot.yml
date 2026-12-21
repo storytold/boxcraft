@@ -12,6 +12,16 @@ updates:
       cargo-dependencies:
         patterns:
           - "*"
+    # craft-libs and the egui fork it selects are on egui 0.37, and a newer egui, eframe or
+    # egui_kittest from crates.io puts a second, unpatched egui in the graph, which does not build
+    # (#145). Remove this once the craft-libs pin in Cargo.toml moves to egui 0.38.
+    ignore:
+      - dependency-name: "egui"
+        versions: [">=0.38"]
+      - dependency-name: "eframe"
+        versions: [">=0.38"]
+      - dependency-name: "egui_kittest"
+        versions: [">=0.38"]
     commit-message:
       prefix: "chore(deps)"
 
