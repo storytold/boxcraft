@@ -419,7 +419,10 @@ impl Desktop {
             caption(ui, detail);
         }
         if let Some(qemu) = &self.host.qemu {
-            caption(ui, &qemu.summary());
+            ui.horizontal(|ui| {
+                Icon::new(IconId::new("check").into()).tone(Tone::Good).show(ui);
+                Text::new(qemu.status_line()).show(ui);
+            });
         }
         // Why guests run in Hyper-V rather than QEMU. Its steps come first: QEMU needs only that feature.
         let fallback = self.host.fallback.clone();

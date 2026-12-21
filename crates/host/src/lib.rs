@@ -128,6 +128,15 @@ impl Qemu {
         };
         format!("QEMU {}, {origin}", self.version)
     }
+
+    /// The short line for the host panel: "QEMU 11.2.0 installed", or "bundled" for BoxCraft's own copy.
+    pub fn status_line(&self) -> String {
+        let origin = match self.origin {
+            boxcraft_model::tools::Origin::Bundled => "bundled",
+            boxcraft_model::tools::Origin::System => "installed",
+        };
+        format!("QEMU {} {origin}", self.version)
+    }
 }
 
 fn version_line(text: &str) -> String {
