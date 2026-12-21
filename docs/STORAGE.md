@@ -419,7 +419,7 @@ Choose the source VM's architecture and firmware; an imported machine gets the s
 
 `--trust-source` is required because BoxCraft does not authenticate manifests or signatures during import. Do not import untrusted appliances. Split or parent-backed VMDK, QCOW2-container appliances, links, external URLs, multi-VM appliances and hardware/network import are not supported in this workflow. The preview remains read-only until you explicitly choose Import. macOS and Windows builds can preview OVF/OVA; managed appliance import is Linux x86-64 only.
 
-BoxCraft decodes the VMDK in process with the MIT-licensed [rust-img-vmdk](https://docs.rs/crate/rust-img-vmdk/0.6.0) block-device API. The reader receives only the selected member’s byte range, has no filesystem names to follow, and checks both stored and decoded sizes before staging. QEMU receives only the private staged raw bytes.
+BoxCraft decodes the VMDK in process with the MIT-licensed [rust-img-vmdk](https://docs.rs/crate/rust-img-vmdk/0.7.0) block-device API. The reader receives only the selected member’s byte range, has no filesystem names to follow, and checks both stored and decoded sizes before staging. QEMU receives only the private staged raw bytes.
 
 To run the synthetic, no-boot smoke on Linux with qemu-img installed, build the CLI and run `python3 scripts/smoke-appliance.py target/debug/boxcraft-cli`.
 
