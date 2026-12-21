@@ -155,8 +155,20 @@ impl ToolbarState {
 
     fn machine_items(self) -> Vec<(&'static str, &'static str, Command, bool)> {
         use Command::*;
-        let Self { available, idle, disk, media, console, start, manage, snapshots, connect, paused, running, .. } =
-            self;
+        let Self {
+            available,
+            idle,
+            background,
+            disk,
+            media,
+            console,
+            start,
+            manage,
+            snapshots,
+            connect,
+            paused,
+            running,
+        } = self;
         [
             ("boxcraft.new", "New…", New, available),
             ("boxcraft.start-live", "Start from ISO", Start, start && media && !disk),
@@ -194,8 +206,8 @@ impl ToolbarState {
             ("boxcraft.reveal", "Show disk folder", Reveal, available && disk),
             ("boxcraft.captures", "Traffic captures…", Captures, available && disk && PERSISTENT_HOST),
             ("boxcraft.log", "Troubleshooting log…", Log, available && disk && PERSISTENT_HOST),
-            // A guest in this window is powered off first, after the same question.
-            ("boxcraft.remove", "Remove…", Remove, idle || running),
+            // In every state. A running guest is powered off first, after its own question.
+            ("boxcraft.remove", "Remove…", Remove, idle || running || (available && background)),
         ]
         .into_iter()
         .filter(|item| PERSISTENT_HOST || !matches!(item.2, RemoteDisplay | Captures))
@@ -755,7 +767,7 @@ impl Desktop {
                         self.confirm_disk_trash = None;
                     }
                 });
-            } else if running.is_some() {
+            } else if running.is_some() || background {
                 Text::new("Power off and remove this machine?").show(ui);
                 caption(
                     ui,
@@ -768,10 +780,13 @@ impl Desktop {
                         self.confirm_remove = false;
                     }
                 });
-                if stop && let Some(running) = self.session.as_mut().filter(|r| r.id == id) {
-                    running.power_off_now();
-                    self.remove_when_off = Some(id);
+                if stop {
                     self.confirm_remove = false;
+                    match self.session.as_mut().filter(|r| r.id == id) {
+                        Some(running) => running.power_off_now(),
+                        None => self.begin(id, Request::Power(Control::PowerOff)),
+                    }
+                    self.remove_when_off = Some(id);
                     self.message = "Powering off. The machine is removed once it has stopped.".into();
                 }
             } else {
@@ -1435,6 +1450,7 @@ fn row_context_lists_only_the_available_machine_actions() {
         assert!(running.contains(&command), "{command:?}");
     }
     assert!(!running.contains(&Command::Settings));
+    assert!(commands(ToolbarState { background: true, ..background }).contains(&Command::Remove));
     assert!(commands(ToolbarState::default()).is_empty());
 
     // Each group is one contiguous run, so menus need a single separator between groups.

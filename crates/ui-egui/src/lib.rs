@@ -230,6 +230,20 @@ impl Desktop {
         desktop
     }
 
+    /// Finish a "Power off and remove" once the guest has stopped.
+    fn remove_stopped(&mut self) {
+        let Some(id) = self.remove_when_off.take() else { return };
+        match self.manager.remove(id) {
+            Ok(()) => {
+                self.media.remove(&id);
+                self.views.remove(&id);
+                self.select(self.manager.machines().first().map(|m| m.id));
+                self.message = "Machine powered off and its definition removed. Files were kept.".into();
+            }
+            Err(error) => self.message = format!("Machine powered off, but it was not removed. {error}"),
+        }
+    }
+
     fn select(&mut self, id: Option<MachineId>) {
         if let Some(r) = &mut self.session {
             r.meter = Default::default();
@@ -912,16 +926,8 @@ impl ShellApp for Desktop {
             let ended = active.id;
             self.session = None;
             self.next_probe = None;
-            if self.remove_when_off.take() == Some(ended) {
-                match self.manager.remove(ended) {
-                    Ok(()) => {
-                        self.media.remove(&ended);
-                        self.views.remove(&ended);
-                        self.select(self.manager.machines().first().map(|m| m.id));
-                        self.message = "Machine powered off and its definition removed. Files were kept.".into();
-                    }
-                    Err(error) => self.message = format!("Machine powered off, but it was not removed. {error}"),
-                }
+            if self.remove_when_off == Some(ended) {
+                self.remove_stopped();
             }
         }
     }
