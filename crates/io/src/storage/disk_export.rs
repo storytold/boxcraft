@@ -1,9 +1,7 @@
 //! Export a verified, standalone managed disk through QEMU's image drivers.
-use super::{ApplianceExport, DiskExport, DiskLease, Error, platform};
-use rustix::fs::{CWD, RenameFlags, renameat_with};
-use std::fs::{self, File, Permissions};
+use super::{ApplianceExport, DiskExport, DiskLease, Error, os, platform};
+use std::fs;
 use std::io::{self, Seek, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -96,10 +94,11 @@ pub(super) fn export(lease: &DiskLease, destination: &Path) -> Result<DiskExport
             .arg(&image),
     )?;
     platform::recheck(lease)?;
-    file.set_permissions(Permissions::from_mode(0o600))?;
-    file.sync_all()?;
-    renameat_with(CWD, &image, CWD, &destination, RenameFlags::NOREPLACE).map_err(io::Error::from)?;
-    File::open(destination.parent().expect("canonical export parent"))?.sync_all()?;
+    os::restrict(&image)?;
+    // Windows does not rename a file that is open.
+    drop(file);
+    os::rename_new(&image, &destination)?;
+    os::sync_dir(destination.parent().expect("canonical export parent"))?;
     Ok(DiskExport { image: destination, format: format.label() })
 }
 
@@ -109,8 +108,8 @@ fn prepare(lease: &DiskLease, destination: &Path) -> Result<(PathBuf, tempfile::
     }
     let file_name = destination.file_name().ok_or_else(|| Error::Disk("Choose an export filename".into()))?;
     let parent = destination.parent().filter(|part| !part.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let parent = parent.canonicalize()?;
-    let managed_root = lease.dir.parent().expect("managed disk parent").canonicalize()?;
+    let parent = os::plain(parent.canonicalize()?);
+    let managed_root = os::plain(lease.dir.parent().expect("managed disk parent").canonicalize()?);
     if parent.starts_with(managed_root) {
         return Err(Error::Disk("Export outside the private managed-disk directory".into()));
     }
@@ -127,10 +126,7 @@ fn prepare(lease: &DiskLease, destination: &Path) -> Result<(PathBuf, tempfile::
     let virtual_bytes = u64::from(lease.disk.gib) * GIB;
     // Conservatively reserve the full logical disk plus conversion overhead.
     platform::free_space(&parent, virtual_bytes + GIB)?;
-    let stage = tempfile::Builder::new()
-        .prefix(".boxcraft-export-")
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir_in(&parent)?;
+    let stage = os::stage_dir(&parent, ".boxcraft-export-")?;
     Ok((destination, stage, virtual_bytes))
 }
 
@@ -154,7 +150,7 @@ pub(super) fn export_appliance(
     let (destination, stage, virtual_bytes) = prepare(lease, destination)?;
     let output = if mode == ApplianceExport::LooseOvf {
         let bundle = stage.path().join("bundle");
-        fs::DirBuilder::new().mode(0o700).create(&bundle)?;
+        os::create_dir(&bundle)?;
         bundle
     } else {
         stage.path().to_owned()
@@ -189,19 +185,16 @@ pub(super) fn export_appliance(
     )?;
     let ovf = appliance::descriptor(config, lease.disk.architecture, virtual_bytes, length)?;
     if mode == ApplianceExport::LooseOvf {
-        file.set_permissions(Permissions::from_mode(0o600))?;
-        file.sync_all()?;
-        let mut descriptor = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(output.join(appliance::DESCRIPTOR_NAME))?;
+        os::restrict(&image)?;
+        let mut descriptor = os::create_new(&output.join(appliance::DESCRIPTOR_NAME))?;
         descriptor.write_all(ovf.as_bytes())?;
         descriptor.sync_all()?;
-        File::open(&output)?.sync_all()?;
+        // Windows does not rename a folder while a file in it is open.
+        drop((descriptor, file));
+        os::sync_dir(&output)?;
         platform::recheck(lease)?;
-        renameat_with(CWD, &output, CWD, &destination, RenameFlags::NOREPLACE).map_err(io::Error::from)?;
-        File::open(destination.parent().expect("canonical export parent"))?.sync_all()?;
+        os::rename_new(&output, &destination)?;
+        os::sync_dir(destination.parent().expect("canonical export parent"))?;
         return Ok(destination);
     }
     file.rewind()?;
@@ -210,7 +203,10 @@ pub(super) fn export_appliance(
     appliance::write_archive(archive.as_file(), ovf.as_bytes(), file, length)?;
     archive.as_file().sync_all()?;
     platform::recheck(lease)?;
-    renameat_with(CWD, archive.path(), CWD, &destination, RenameFlags::NOREPLACE).map_err(io::Error::from)?;
-    File::open(destination.parent().expect("canonical export parent"))?.sync_all()?;
+    let archive = archive.into_temp_path();
+    os::rename_new(&archive, &destination)?;
+    // The name is gone, so there is nothing left to delete.
+    let _ = archive.keep();
+    os::sync_dir(destination.parent().expect("canonical export parent"))?;
     Ok(destination)
 }

@@ -1,5 +1,5 @@
 //! Native macOS storage uses an owned sparse raw image and its EFI variable file.
-use super::{Disk, DiskLease, Error, Library, Machine, MachineId, Path, PathBuf, RawAppliance, SnapshotAction};
+use super::{Disk, DiskLease, Error, Library, Machine, MachineId, Path, PathBuf, SnapshotAction};
 use boxcraft_model::{Architecture, Firmware};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -17,6 +17,13 @@ struct Spec {
     version: u8,
     machine: MachineId,
     disk: Disk,
+}
+
+pub(super) const ENGINE: super::Engine = super::Engine::Apple;
+
+/// Whether the disk in this machine folder is this engine's: its identity file is there.
+pub(super) fn owns(dir: &Path) -> bool {
+    dir.join(SPEC).symlink_metadata().is_ok()
 }
 
 fn disk_error(message: &str) -> Error {
@@ -139,50 +146,23 @@ pub fn lease(path: &Path, machine: &Machine) -> Result<DiskLease, Error> {
         Err(Error::File(e)) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    Ok(DiskLease { dir, image, efi: None, disk: spec.disk, apple_lock, snapshots: Vec::new() })
+    Ok(DiskLease::native(dir, image, spec.disk, apple_lock, Vec::new()))
 }
 
 impl DiskLease {
-    pub fn registered(&self) -> Result<(), Error> {
-        Ok(())
-    }
-
     /// Duplicate the open file description. The native helper keeps it as stdin
     /// so the exclusive lease survives the app exiting first.
     pub fn apple_boot_files(&self) -> Result<(PathBuf, File), Error> {
-        Ok((self.dir.join(EFI), self.apple_lock.try_clone()?))
+        let lock = self.native.as_ref().ok_or_else(|| disk_error("This is not an Apple disk"))?;
+        Ok((self.dir.join(EFI), lock.try_clone()?))
     }
 }
 
 fn unsupported<T>() -> Result<T, Error> {
-    Err(disk_error("Cloning, importing and snapshots are not available for Apple disks"))
+    Err(disk_error("Cloning and snapshots are not available for Apple disks"))
 }
 
 pub fn copy_disk(_: &Path, _: &Library, _: &Library, _: MachineId, _: &DiskLease) -> Result<(), Error> {
-    unsupported()
-}
-
-pub fn open_virtualbox(_: &Path) -> Result<(RawAppliance, super::VirtualBoxMetadata), Error> {
-    Err(Error::Disk("VirtualBox machine import currently requires a Linux x86-64 host".into()))
-}
-
-pub fn open_vmware(_: &Path) -> Result<(RawAppliance, super::VirtualBoxMetadata), Error> {
-    Err(Error::Disk("VMware machine import currently requires a Linux x86-64 host".into()))
-}
-
-pub fn open_standalone_disk(_: &Path) -> Result<RawAppliance, Error> {
-    Err(Error::Disk("Standalone disk import currently requires a Linux x86-64 host".into()))
-}
-
-pub fn open_raw_appliance(_: &Path) -> Result<RawAppliance, Error> {
-    unsupported()
-}
-
-pub fn import_disk(_: &Path, _: &Library, _: &Library, _: MachineId, _: RawAppliance) -> Result<(), Error> {
-    unsupported()
-}
-
-pub fn pending_clone(_: &Path, _: MachineId) -> Result<(Machine, DiskLease), Error> {
     unsupported()
 }
 

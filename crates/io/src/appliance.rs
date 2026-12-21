@@ -5,20 +5,20 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(test, qcow_store))]
 pub(crate) mod raw;
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(test, qcow_store))]
 pub(crate) mod vbox;
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(test, qcow_store))]
 pub(crate) mod vdi;
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(test, qcow_store))]
 pub(crate) mod vhd;
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(test, qcow_store))]
 pub(crate) mod vmdk;
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(test, qcow_store))]
 pub(crate) mod vmx;
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(test, qcow_store))]
 pub(crate) mod export;
 
 const MAX_DESCRIPTOR: usize = 4 * 1024 * 1024;

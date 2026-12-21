@@ -854,6 +854,11 @@ impl Desktop {
                     system.push(("Engine", "Software emulation (slow)"));
                 } else if !attached && boxcraft_engine::hypervisor_qemu(&cfg) {
                     system.push(("Engine", "QEMU, Apple hypervisor"));
+                } else if !cfg!(target_os = "linux")
+                    && let Some(engine) = self.manager.disk_engine(id)
+                {
+                    // Linux has one engine. Elsewhere a disk stays with the engine that made it.
+                    system.push(("Engine", engine.label()));
                 }
                 // Only QEMU reads the processor model and display adapter settings.
                 if super::PERSISTENT_HOST {

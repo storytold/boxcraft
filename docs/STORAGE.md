@@ -362,6 +362,12 @@ For an inventory called `lab.json`, storage lives under `lab.json.machines/<mach
 
 Existing version 1 inventories remain readable. The next successful write upgrades the inventory to version 2. The disk records resolved architecture, firmware and logical capacity when allocated. Architecture and firmware become fixed while attached, and the capacity can only [grow](#grow-a-disk). Removing a machine from the library preserves its files. Keep backups of the inventory and corresponding powered-off machine directories together. Re-registering an arbitrarily removed disk is outside the current workflow.
 
+### Which engine a disk belongs to
+
+A disk stays with the engine that created it, and BoxCraft never converts one. The engine is not saved in the library. It is read from the identity file in the machine folder: `spec.json` beside `disk.qcow2` is a QEMU disk, `apple-disk.json` beside `disk.raw` is a disk of Apple's Virtualization.framework, and `hyperv-disk.json` beside `disk.vhdx` is a Hyper-V disk. The host's own identity file wins when a folder holds both. On a Mac and on Windows the machine overview shows this as **Engine**. Linux has only QEMU disks and shows no such row.
+
+The QCOW2 storage code now also builds on Apple silicon Macs and on Windows, and its file operations (create, snapshot, grow, data disk, clone, export and Trash) pass there against the real `qemu-img`. No command on those hosts creates or starts a QEMU disk yet: a new disk is still an Apple raw image or a Hyper-V VHDX, and imports are still refused. On Windows the machine folders have no owner or access check and the free-space check asks PowerShell, as the Hyper-V disks already do.
+
 A sparse image grows as the guest writes. BoxCraft checks for 1 GiB of free space before allocation or a snapshot edit. Cloning requires the estimated image size plus that reserve. The logical capacity remains unreserved.
 
 Snapshot edits try a filesystem reflink first. Without reflink support, BoxCraft measures the disk file’s data ranges and checks for enough space for those ranges plus the reserve. Copying a large disk can take time, even when deleting a snapshot. A filesystem that cannot report sparse ranges may prevent the operation. Monitor actual free space, especially when keeping multiple snapshots.

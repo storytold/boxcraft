@@ -6,6 +6,14 @@ use std::path::{Path, PathBuf};
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 const ENCRYPTION_HOST: &str = "Disk encryption requires a Linux x86-64 host";
 
+/// An import makes a QCOW2 disk for QEMU, which starts disks on Linux only so far.
+fn qemu_disks() -> Result<(), String> {
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Ok(());
+    }
+    Err("Importing a disk, machine or appliance currently requires a Linux x86-64 host".into())
+}
+
 /// The definition was removed. Disk bytes are either in the library's Trash
 /// or still at their original path if the final filesystem move failed.
 #[derive(Debug, serde::Serialize)]
@@ -16,6 +24,13 @@ pub enum DiskRemoval {
 }
 
 impl Manager {
+    /// Which engine this machine's disk belongs to: QEMU for a QCOW2 disk, or the host's own for an Apple
+    /// raw disk or a Hyper-V VHDX. It is read from the machine folder and never converted. None without a disk.
+    pub fn disk_engine(&self, id: MachineId) -> Option<storage::Engine> {
+        self.get(id).ok()?.disk.as_ref()?;
+        storage::engine(&self.path, id).ok().flatten()
+    }
+
     pub fn disk_dir(&self, id: MachineId) -> Result<PathBuf, String> {
         self.get(id).map_err(|e| e.to_string())?;
         storage::directory(&self.path, id).map_err(|e| e.to_string())
@@ -163,6 +178,7 @@ impl Manager {
         architecture: super::Architecture,
         firmware: super::Firmware,
     ) -> Result<MachineId, String> {
+        qemu_disks()?;
         let raw = storage::open_raw_appliance(path).map_err(|err| err.to_string())?;
         self.register_import(raw, name, architecture, firmware, None)
     }
@@ -175,6 +191,7 @@ impl Manager {
         architecture: super::Architecture,
         firmware: super::Firmware,
     ) -> Result<MachineId, String> {
+        qemu_disks()?;
         let raw = storage::open_standalone_disk(path).map_err(|err| err.to_string())?;
         self.register_import(raw, name, architecture, firmware, None)
     }
@@ -186,6 +203,7 @@ impl Manager {
         name: Option<String>,
         architecture: super::Architecture,
     ) -> Result<MachineId, String> {
+        qemu_disks()?;
         let (raw, settings) = storage::open_virtualbox(path).map_err(|err| err.to_string())?;
         self.register_import(
             raw,
@@ -203,6 +221,7 @@ impl Manager {
         name: Option<String>,
         architecture: super::Architecture,
     ) -> Result<MachineId, String> {
+        qemu_disks()?;
         let (raw, settings) = storage::open_vmware(path).map_err(|err| err.to_string())?;
         self.register_import(
             raw,
@@ -398,6 +417,10 @@ impl Manager {
                 Some(key) => storage::allocate_encrypted(&self.path, &self.library, &next, id, key),
                 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
                 Some(_) => return Err(ENCRYPTION_HOST.into()),
+                // These hosts still start disks with their own engine only, so a new disk is that engine's.
+                #[cfg(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64")))]
+                None => storage::allocate_native(&self.path, &self.library, &next, id),
+                #[cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))]
                 None => storage::allocate(&self.path, &self.library, &next, id),
             }
             .map_err(|e| e.to_string())?;

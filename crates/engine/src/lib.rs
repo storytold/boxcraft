@@ -16,7 +16,9 @@ mod shares;
 mod storage;
 mod support;
 pub mod third_party;
-pub use boxcraft_io::storage::{DiskLease, SnapshotAction, is_automatic as is_automatic_snapshot};
+pub use boxcraft_io::storage::{
+    DiskLease, Engine as DiskEngine, SnapshotAction, is_automatic as is_automatic_snapshot,
+};
 pub use boxcraft_model::{DataDisk, Disk, Forward, Share, Transport};
 pub use persistent::AUTOSTART_DELAY;
 pub use setup::{SetupPlan, plan_install};
