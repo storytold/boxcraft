@@ -16,7 +16,10 @@ def main(cli):
         root = Path(tmp)
         library = root / "library.json"
         cli = [cli, "--library", library]
-        definition = call(*cli, "create", "Export fixture", "--disk-gib", "1")
+        # Pinned, because a Mac's own architecture is Arm64 with UEFI, whose disks have no snapshots.
+        definition = call(
+            *cli, "create", "Export fixture", "--disk-gib", "1", "--architecture", "x86_64", "--firmware", "bios",
+        )
         id_ = definition["id"]
         disk = Path(call(*cli, "disk", id_)["directory"]) / "disk.qcow2"
         call(*cli, "snapshot", id_, "create", "Before")

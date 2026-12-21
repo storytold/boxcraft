@@ -35,12 +35,22 @@ pub fn keep_native_disks() {
     NATIVE_DISKS.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// An import makes a QCOW2 disk for QEMU, which starts disks on Linux only so far.
-fn qemu_disks() -> Result<(), String> {
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        return Ok(());
+/// An import makes a QCOW2 disk, so QEMU must be able to run this machine from a disk here with the
+/// firmware the source was set up for.
+fn qemu_import(config: &super::Definition) -> Result<(), String> {
+    #[cfg(qemu_host)]
+    {
+        if cfg!(not(target_os = "linux")) && NATIVE_DISKS.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("The desktop does not manage QEMU disks on this host yet. Import with boxcraft-cli.".into());
+        }
+        let firmware = boxcraft_host::qemu_disk(config)?;
+        if firmware != config.firmware {
+            return Err(format!("QEMU would start this machine with {} firmware here", firmware.label()));
+        }
+        Ok(())
     }
-    Err("Importing a disk, machine or appliance currently requires a Linux x86-64 host".into())
+    #[cfg(not(qemu_host))]
+    Err(format!("Importing {} needs QEMU on Linux x86-64, an Apple silicon Mac or Windows x64", config.name))
 }
 
 /// The definition was removed. Disk bytes are either in the library's Trash
@@ -207,7 +217,6 @@ impl Manager {
         architecture: super::Architecture,
         firmware: super::Firmware,
     ) -> Result<MachineId, String> {
-        qemu_disks()?;
         let raw = storage::open_raw_appliance(path).map_err(|err| err.to_string())?;
         self.register_import(raw, name, architecture, firmware, None)
     }
@@ -220,7 +229,6 @@ impl Manager {
         architecture: super::Architecture,
         firmware: super::Firmware,
     ) -> Result<MachineId, String> {
-        qemu_disks()?;
         let raw = storage::open_standalone_disk(path).map_err(|err| err.to_string())?;
         self.register_import(raw, name, architecture, firmware, None)
     }
@@ -232,7 +240,6 @@ impl Manager {
         name: Option<String>,
         architecture: super::Architecture,
     ) -> Result<MachineId, String> {
-        qemu_disks()?;
         let (raw, settings) = storage::open_virtualbox(path).map_err(|err| err.to_string())?;
         self.register_import(
             raw,
@@ -250,7 +257,6 @@ impl Manager {
         name: Option<String>,
         architecture: super::Architecture,
     ) -> Result<MachineId, String> {
-        qemu_disks()?;
         let (raw, settings) = storage::open_vmware(path).map_err(|err| err.to_string())?;
         self.register_import(
             raw,
@@ -288,7 +294,7 @@ impl Manager {
             config.cpus = cpus;
             config.memory_mib = memory_mib;
         }
-        compatibility(&config)?;
+        qemu_import(&config)?;
         let disk = Disk { id: MachineId::new_v4(), gib: config.disk_gib, architecture, firmware };
         let mut next = self.library.clone();
         next.machines.push(Machine {
@@ -307,7 +313,7 @@ impl Manager {
 
     /// Remove a stopped definition and move its own managed disk directory to
     /// the library's Trash. External media are not part of that directory.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(qemu_host)]
     pub fn remove_with_disk(&mut self, id: MachineId) -> Result<DiskRemoval, String> {
         let lease = self.lease(id)?;
         if self.machine_state(id)? != "off" {
@@ -327,9 +333,9 @@ impl Manager {
         }
     }
 
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(qemu_host))]
     pub fn remove_with_disk(&mut self, _: MachineId) -> Result<DiskRemoval, String> {
-        Err("Moving managed disks to BoxCraft Trash requires Linux x86-64".into())
+        Err("Moving managed disks to BoxCraft Trash requires a QEMU disk".into())
     }
 
     /// Grow a powered-off managed disk; it never shrinks. Snapshots must be
@@ -345,7 +351,7 @@ impl Manager {
         disk.gib = gib;
         machine.config.disk_gib = gib;
         let disk = disk.clone();
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(qemu_host)]
         {
             if self.machine_state(id)? != "off" {
                 return Err("Shut down the machine before resizing its disk".into());
@@ -354,8 +360,8 @@ impl Manager {
             self.library = next;
             Ok(disk)
         }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        Err(format!("Resizing a managed disk to {} GiB requires Linux x86-64", disk.gib))
+        #[cfg(not(qemu_host))]
+        Err(format!("Resizing a managed disk to {} GiB requires a QEMU disk", disk.gib))
     }
 
     pub fn allocate_disk(&mut self, id: MachineId) -> Result<Disk, String> {

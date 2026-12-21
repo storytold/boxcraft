@@ -295,8 +295,18 @@ pub fn qemu_disk(config: &boxcraft_model::Definition) -> Result<boxcraft_model::
     #[cfg(target_os = "macos")]
     find_qemu_for(config)?;
     tools::find(tools::Tool::QemuImg).ok_or("QEMU's qemu-img was not found beside its system emulator")?;
-    let uefi =
-        || firmware::pairs_for(config.architecture)?.first().map(|_| Firmware::Uefi).ok_or_else(firmware::missing);
+    let uefi = || {
+        let found = firmware::pairs_for(config.architecture)?.first().map(|_| Firmware::Uefi);
+        // The paths in the usual message are Linux's.
+        found.ok_or_else(|| match cfg!(target_os = "windows") {
+            true => format!(
+                "QEMU for Windows installs UEFI code without the variables template a disk needs. Set {} and {} to a matching code and variables file, or use BIOS.",
+                firmware::CODE_ENV,
+                firmware::VARS_ENV
+            ),
+            false => firmware::missing(),
+        })
+    };
     match (config.architecture.resolved(), config.firmware) {
         (Architecture::Aarch64, Firmware::Auto | Firmware::Uefi) if cfg!(target_os = "macos") => uefi(),
         (Architecture::Aarch64, _) => Err("Arm64 guests start with UEFI firmware, on an Apple silicon Mac".into()),

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 impl Manager {
     /// Export a standalone VirtualBox disk from an explicitly selected VM
     /// without changing its managed storage, inventory or power state.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(qemu_host)]
     pub fn export_disk(&self, id: MachineId, destination: &Path) -> Result<DiskExport, String> {
         self.without_tpm(id, "A disk export")?;
         self.without_encryption(id, "A disk export")?;
@@ -17,7 +17,7 @@ impl Manager {
     }
 
     /// Cold-export the current disk view and basic BIOS hardware as an appliance.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(qemu_host)]
     pub fn export_appliance(
         &self,
         id: MachineId,
@@ -37,13 +37,13 @@ impl Manager {
         lease.export_appliance(&machine.config, destination, mode).map_err(|e| e.to_string())
     }
 
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(qemu_host))]
     pub fn export_appliance(&self, _: MachineId, _: &Path, _: ApplianceExport) -> Result<PathBuf, String> {
-        Err("Appliance export currently requires a BoxCraft-managed BIOS disk on Linux x86-64".into())
+        Err("Appliance export requires a QEMU disk, on Linux x86-64, an Apple silicon Mac or Windows x64".into())
     }
 
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(qemu_host))]
     pub fn export_disk(&self, _: MachineId, _: &Path) -> Result<DiskExport, String> {
-        Err("Disk export currently requires a BoxCraft-managed disk on Linux x86-64".into())
+        Err("Disk export requires a QEMU disk, on Linux x86-64, an Apple silicon Mac or Windows x64".into())
     }
 }

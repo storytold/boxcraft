@@ -80,7 +80,7 @@ enum Command {
     Plan { iso: PathBuf },
     /// Preview an OVF or the first descriptor of an OVA without extraction.
     Inspect { path: PathBuf },
-    /// Import one local raw or stream-optimized VMDK appliance (Linux x86-64 only). Leaves it powered off.
+    /// Import one local raw or stream-optimized VMDK appliance as a QEMU disk machine. Leaves it powered off.
     ImportAppliance {
         path: PathBuf,
         #[arg(long)]
@@ -95,7 +95,7 @@ enum Command {
         #[arg(long, required = true)]
         trust_source: bool,
     },
-    /// Copy a standalone VDI, VHD or sparse VMDK (Linux x86-64 only). Leaves it powered off.
+    /// Copy a standalone VDI, VHD or sparse VMDK into a new QEMU disk machine. Leaves it powered off.
     ImportDisk {
         path: PathBuf,
         #[arg(long)]
@@ -107,7 +107,7 @@ enum Command {
         #[arg(long)]
         firmware: Firmware,
     },
-    /// Copy a trusted cold VirtualBox machine with one nearby disk (Linux x86-64 only).
+    /// Copy a trusted cold VirtualBox machine with one nearby disk into a new QEMU disk machine.
     ImportVirtualbox {
         path: PathBuf,
         /// Override the VM name stored in the source settings.
@@ -120,7 +120,7 @@ enum Command {
         #[arg(long, required = true)]
         trust_source: bool,
     },
-    /// Copy a trusted cold VMware machine with one nearby single-file growable disk (Linux x86-64 only).
+    /// Copy a trusted cold VMware machine with one nearby single-file growable disk into a new QEMU disk machine.
     ImportVmware {
         path: PathBuf,
         /// Override the VM name stored in the source settings.
@@ -171,7 +171,7 @@ enum Command {
         #[arg(long, conflicts_with = "encrypt")]
         change: bool,
     },
-    /// Grow a powered-off managed disk to a larger capacity (Linux x86-64). Never shrinks. Delete its snapshots first.
+    /// Grow a powered-off QEMU disk to a larger capacity. Never shrinks. Delete its snapshots first.
     Resize { id: MachineId, gib: u32 },
     /// List a machine's data disks. Add an empty one of a size in GiB, or delete one for good,
     /// while the machine is powered off (Linux x86-64). Snapshots and clones do not cover data disks.
@@ -340,7 +340,7 @@ enum Command {
     },
     /// Make an independent, powered-off copy of a disk guest without snapshot history.
     Clone { id: MachineId, name: String },
-    /// Export a stopped Linux managed disk as VDI, VHD or VMDK, selected by the filename extension.
+    /// Export a stopped QEMU disk as VDI, VHD or VMDK, selected by the filename extension.
     ExportDisk { id: MachineId, destination: PathBuf },
     /// Export a powered-off BIOS VM as OVA or loose OVF, without snapshots or network configuration.
     ExportAppliance {

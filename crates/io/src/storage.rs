@@ -112,6 +112,10 @@ impl DiskLease {
     /// Export only the currently visible disk sectors, not its snapshot tree.
     #[cfg(qcow_store)]
     pub fn export_disk(&self, destination: &Path) -> Result<DiskExport, Error> {
+        #[cfg(not(target_os = "linux"))]
+        if self.native.is_some() {
+            return qemu_only();
+        }
         disk_export::export(self, destination)
     }
 
@@ -122,6 +126,10 @@ impl DiskLease {
         destination: &Path,
         mode: ApplianceExport,
     ) -> Result<PathBuf, Error> {
+        #[cfg(not(target_os = "linux"))]
+        if self.native.is_some() {
+            return qemu_only();
+        }
         disk_export::export_appliance(self, config, destination, mode)
     }
 
@@ -943,7 +951,7 @@ mod platform {
                 let kind_ok = match entry.file_name().to_str() {
                     Some(
                         IMAGE | SPEC | PENDING_CLONE | "runtime.json" | "install.log" | "startup.lock" | "console.lock"
-                        | "command.lock" | "agent.lock" | "boxcraft.log" | "boxcraft.log.1" | "serial.log"
+                        | "command.lock" | "agent.lock" | "boxcraft.log" | "boxcraft.log.1" | "qemu.err" | "serial.log"
                         | "serial.log.1",
                     ) => meta.is_file(),
                     Some(VARS) if self.efi.is_some() => meta.is_file(),
