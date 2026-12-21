@@ -5,6 +5,35 @@ use std::path::{Path, PathBuf};
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 const ENCRYPTION_HOST: &str = "Disk encryption requires a Linux x86-64 host";
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+const SNAPSHOT_OFFLINE: &str =
+    "Power off this guest to list or change its snapshots. Only a Linux host snapshots a running guest.";
+
+/// The firmware of a new disk and whether QEMU runs it. QEMU comes first wherever it can run the
+/// machine. On a Mac and on Windows the host's own engine takes the machines QEMU cannot.
+fn new_disk(cfg: &super::Definition) -> Result<(super::Firmware, bool), String> {
+    #[cfg(qemu_host)]
+    let reason = match boxcraft_host::qemu_disk(cfg).and_then(|firmware| {
+        let native = cfg!(not(target_os = "linux")) && NATIVE_DISKS.load(std::sync::atomic::Ordering::Relaxed);
+        if native { Err("this client still creates the host's own disks".into()) } else { Ok(firmware) }
+    }) {
+        Ok(firmware) => return Ok((firmware, true)),
+        Err(reason) if cfg!(target_os = "linux") => return Err(reason),
+        Err(reason) => reason,
+    };
+    #[cfg(not(qemu_host))]
+    let reason = "QEMU does not run disks on this host.";
+    compatibility(cfg).map(|firmware| (firmware, false)).map_err(|native| format!("{native}. QEMU: {reason}"))
+}
+
+// shortcut: the desktop on a Mac and on Windows cannot yet reconnect to a QEMU disk guest or offer its
+// actions per machine, so it keeps creating the host's own disks. Remove this with that desktop work.
+static NATIVE_DISKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keep this process creating Apple and Hyper-V disks where it otherwise would create QEMU's. Linux ignores it.
+pub fn keep_native_disks() {
+    NATIVE_DISKS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// An import makes a QCOW2 disk for QEMU, which starts disks on Linux only so far.
 fn qemu_disks() -> Result<(), String> {
@@ -402,7 +431,9 @@ impl Manager {
             return Err("This machine already has a disk".into());
         }
         let cfg = &mut machine.config;
-        cfg.firmware = compatibility(cfg)?;
+        let (firmware, qemu) = new_disk(cfg)?;
+        debug_assert!(qemu || !cfg!(target_os = "linux"), "Linux has no other engine");
+        cfg.firmware = firmware;
         cfg.architecture = cfg.architecture.resolved();
         let planned =
             Disk { id: MachineId::new_v4(), gib: cfg.disk_gib, firmware: cfg.firmware, architecture: cfg.architecture };
@@ -417,10 +448,8 @@ impl Manager {
                 Some(key) => storage::allocate_encrypted(&self.path, &self.library, &next, id, key),
                 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
                 Some(_) => return Err(ENCRYPTION_HOST.into()),
-                // These hosts still start disks with their own engine only, so a new disk is that engine's.
                 #[cfg(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64")))]
-                None => storage::allocate_native(&self.path, &self.library, &next, id),
-                #[cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))]
+                None if !qemu => storage::allocate_native(&self.path, &self.library, &next, id),
                 None => storage::allocate(&self.path, &self.library, &next, id),
             }
             .map_err(|e| e.to_string())?;
@@ -438,6 +467,8 @@ impl Manager {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) && !machine.data_disks.is_empty() {
             return Err("This machine has data disks, which require a Linux x86-64 host".into());
         }
+        #[cfg(all(windows, qemu_host))]
+        self.release_stopped();
         let lease = storage::lease(&self.path, machine).map_err(|e| e.to_string())?;
         if boxcraft_io::load(&self.path).map_err(|e| e.to_string())? != self.library {
             return Err(boxcraft_io::Error::Conflict.to_string());
@@ -480,6 +511,10 @@ impl Manager {
         if self.is_running(id) {
             return Ok(self.live_snapshots(id)?.into_iter().map(|(name, _)| name).collect());
         }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        if self.is_running(id) {
+            return Err(SNAPSHOT_OFFLINE.into());
+        }
         self.lease(id)?.snapshots().map_err(|e| e.to_string())
     }
 
@@ -499,6 +534,10 @@ impl Manager {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if self.is_running(id) {
             return self.live_snapshot(id, name, action);
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        if self.is_running(id) {
+            return Err(SNAPSHOT_OFFLINE.into());
         }
         self.lease(id)?.snapshot(name, action).map_err(|e| e.to_string())
     }
