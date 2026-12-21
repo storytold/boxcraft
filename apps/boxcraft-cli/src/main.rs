@@ -733,6 +733,13 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             if cfg!(target_os = "windows") {
                 session.wait()?;
             }
+            if cfg!(target_os = "macos") {
+                eprintln!(
+                    "Guest running in the background with no window of its own. To see and use it, run \
+                     `boxcraft-cli capture {id} FILE.png` and `boxcraft-cli send-key {id} KEY`. Stop it with \
+                     `boxcraft-cli power {id} shutdown` or `boxcraft-cli power {id} off --confirm`."
+                );
+            }
             json!({"id":id,"state":manager.machine_state(id)?,"boot":if installer.is_some(){"installer"}else{"disk"}})
         }
         Command::Install { id, iso, user, hostname, password_stdin, online } => {

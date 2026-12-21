@@ -3,8 +3,8 @@ use super::{Control, Frame, LiveSession, MachineId, Manager, Passthrough};
 use std::path::Path;
 
 impl Manager {
-    /// Start from disk with the console the desktop draws. Other callers keep `start`, which
-    /// opens the separate Apple console window, or `start_foreground` on Windows.
+    /// Start from disk with the console the desktop draws. Other callers keep `start`, which on a Mac
+    /// leaves the guest running detached with no window, or `start_foreground` on Windows.
     pub fn start_desktop(
         &self,
         id: MachineId,
@@ -96,8 +96,8 @@ mod headless {
     }
 }
 
-/// On a Mac only an emulated live session runs in QEMU, and on Windows only a live session does, so these
-/// reach that session alone.
+/// On a Mac only a live session runs in QEMU, and on Windows only a live session does, so these reach that
+/// session, or on a Mac the disk guest that runs detached in Apple's helper.
 #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "windows", target_arch = "x86_64")))]
 mod mac_live {
     use super::{Control, LiveSession, MachineId, Manager};
@@ -110,7 +110,19 @@ mod mac_live {
         pub fn activity(&self, id: MachineId) -> Result<crate::Activity, String> {
             self.live_session(id)?.activity()
         }
+        /// The machine folder of a running Apple disk guest, where a detached one keeps its control socket.
+        #[cfg(target_os = "macos")]
+        pub(super) fn apple_guest(&self, id: MachineId) -> Option<std::path::PathBuf> {
+            let busy = self.get(id).ok()?.disk.is_some()
+                && self.live_instance(id).is_none()
+                && boxcraft_io::storage::apple_disk_busy(&self.path, id).ok()?;
+            self.disk_dir(id).ok().filter(|_| busy)
+        }
         pub fn capture(&self, id: MachineId) -> Result<super::Frame, String> {
+            #[cfg(target_os = "macos")]
+            if let Some(dir) = self.apple_guest(id) {
+                return boxcraft_host::vz::capture(&dir);
+            }
             self.live_session(id)?.capture()
         }
         pub fn reconnect(&self, id: MachineId) -> Result<LiveSession, String> {
@@ -120,9 +132,17 @@ mod mac_live {
             if key.needs_confirmation() && !confirm {
                 return Err("Ctrl+Alt+Del can restart a guest. Get approval and confirm before sending.".into());
             }
+            #[cfg(target_os = "macos")]
+            if let Some(dir) = self.apple_guest(id) {
+                return boxcraft_host::vz::send_key(&dir, key);
+            }
             self.live_session(id)?.send_key(key)
         }
         pub fn control(&self, id: MachineId, action: Control) -> Result<(), String> {
+            #[cfg(target_os = "macos")]
+            if let Some(dir) = self.apple_guest(id) {
+                return boxcraft_host::vz::control(&dir, action);
+            }
             self.live_session(id)?.control(action)
         }
     }
@@ -568,7 +588,8 @@ mod unsupported {
         }
         #[cfg(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64")))]
         pub fn is_running(&self, id: MachineId) -> bool {
-            self.machine_state(id).is_ok_and(|state| state == "running")
+            // A paused guest still holds its disk and its session.
+            self.machine_state(id).is_ok_and(|state| state != "off")
         }
         #[cfg(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64")))]
         pub fn machine_state(&self, id: MachineId) -> Result<String, String> {
@@ -585,6 +606,11 @@ mod unsupported {
             }
             let machine = self.get(id).map_err(|e| e.to_string())?;
             let running = machine.disk.is_some() && disk_busy(&self.path, id).map_err(|e| e.to_string())?;
+            // Only a detached guest says whether it is paused. One in the desktop's console counts as running.
+            #[cfg(target_os = "macos")]
+            if running && self.disk_dir(id).is_ok_and(|dir| boxcraft_host::vz::paused(&dir) == Ok(true)) {
+                return Ok("paused".into());
+            }
             Ok(if running { "running" } else { "off" }.into())
         }
         pub fn install_finished(&self, _: MachineId) -> bool {

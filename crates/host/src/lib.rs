@@ -28,7 +28,9 @@ pub use live::LiveSession;
 /// The QEMU that runs guests with the Windows Hypervisor Platform, or why Hyper-V runs them instead.
 #[cfg(target_os = "windows")]
 pub use windows::{private_dir, ready as qemu_engine};
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod vz;
+#[cfg(all(not(all(target_os = "macos", target_arch = "aarch64")), any(target_os = "macos", all(test, unix))))]
 mod vz;
 use std::env::consts::{ARCH, OS};
 

@@ -265,6 +265,40 @@ pub(crate) fn mac_key(sym: u32) -> Option<u16> {
     })
 }
 
+/// The macOS virtual key code for one QEMU key name of a [`GuestKey`].
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn mac_code(qcode: &str) -> Option<u16> {
+    mac_key(match qcode {
+        "ret" => 0xff0d,
+        "esc" => 0xff1b,
+        "tab" => 0xff09,
+        "backspace" => 0xff08,
+        "spc" => 0x20,
+        "home" => 0xff50,
+        "left" => 0xff51,
+        "up" => 0xff52,
+        "right" => 0xff53,
+        "down" => 0xff54,
+        "pgup" => 0xff55,
+        "pgdn" => 0xff56,
+        "end" => 0xff57,
+        "insert" => 0xff63,
+        "delete" => 0xffff,
+        "ctrl" => 0xffe3,
+        "alt" => 0xffe9,
+        _ => 0xffbd + qcode.strip_prefix('f')?.parse::<u32>().ok().filter(|n| (1..=12).contains(n))?,
+    })
+}
+
+#[test]
+fn every_named_guest_key_has_mac_key_codes() {
+    for (name, codes) in KEYS {
+        assert!(codes.iter().all(|code| mac_code(code).is_some()), "{name}");
+    }
+    assert_eq!(mac_code("f12"), Some(111));
+    assert_eq!(mac_code("f13"), None);
+}
+
 #[test]
 fn console_keysyms_map_to_mac_key_codes() {
     assert_eq!(mac_key(0x61), Some(0));

@@ -38,6 +38,64 @@ pub(crate) fn spawn(mut command: std::process::Command) -> Result<super::LiveSes
     Ok(super::LiveSession::local(child, Some(super::Console { tx, events, frame, paste: Default::default() })))
 }
 
+/// A disk guest that another process started runs detached, with no window and no console of its
+/// own. Its helper takes one request at a time on this private socket in the machine folder.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const SOCKET: &str = "apple-console";
+
+/// Send command lines to a detached guest and read what it answers until it hangs up.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn ask(dir: &std::path::Path, lines: &str) -> Result<(Option<Frame>, Option<Notice>), String> {
+    use std::io::Write;
+    let mut stream = crate::managed::socket(dir, SOCKET)
+        .map_err(|_| "This guest has no control channel. It runs in the BoxCraft desktop's console: use it there.")?;
+    stream.write_all(lines.as_bytes()).map_err(|e| e.to_string())?;
+    stream.shutdown(std::net::Shutdown::Write).map_err(|e| e.to_string())?;
+    let slot = Mutex::new(None);
+    let (notices, events) = mpsc::channel();
+    read(&stream, &slot, &notices);
+    match events.try_recv().ok() {
+        Some(Notice::Error(reason)) => Err(reason),
+        notice => Ok((slot.into_inner().map_err(|e| e.to_string())?, notice)),
+    }
+}
+
+/// Whether a detached guest is paused. An error means no detached guest answers in this folder.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn paused(dir: &std::path::Path) -> Result<bool, String> {
+    match ask(dir, "state\n")? {
+        (_, Some(notice)) => Ok(matches!(notice, Notice::Paused)),
+        _ => Err("The guest did not answer".into()),
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn capture(dir: &std::path::Path) -> Result<Frame, String> {
+    ask(dir, "frame\n")?.0.ok_or_else(|| "The guest did not answer".into())
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn control(dir: &std::path::Path, action: Control) -> Result<(), String> {
+    let line = line(action).ok_or("This device is not available in the current session")?;
+    ask(dir, &format!("{line}\n")).map(drop)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn send_key(dir: &std::path::Path, key: crate::GuestKey) -> Result<(), String> {
+    if paused(dir)? {
+        return Err("Guest input requires a running VM".into());
+    }
+    ask(dir, &key_lines(key)).map(drop)
+}
+
+/// Every key of a named combination goes down in order and comes up in reverse.
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+fn key_lines(key: crate::GuestKey) -> String {
+    let codes = key.codes().iter().filter_map(|code| crate::keys::mac_code(code));
+    let down = codes.clone().map(|code| format!("key {code} 1\n"));
+    down.chain(codes.rev().map(|code| format!("key {code} 0\n"))).collect()
+}
+
 fn line(control: Control) -> Option<String> {
     Some(match control {
         Control::Key(sym, down) => format!("key {} {}", crate::keys::mac_key(sym)?, u8::from(down)),
@@ -115,6 +173,15 @@ fn reads_frames_and_notices_and_stops_at_a_bad_header() {
     assert!(events.try_recv().is_err());
     read(&b"F 2 2 8\n12345678"[..], &slot, &notices);
     assert!(slot.lock().unwrap().is_none());
+}
+
+#[test]
+fn a_named_key_is_pressed_in_order_and_released_in_reverse() {
+    assert_eq!(key_lines("enter".parse().unwrap()), "key 36 1\nkey 36 0\n");
+    assert_eq!(
+        key_lines("ctrl-alt-del".parse().unwrap()),
+        "key 59 1\nkey 58 1\nkey 117 1\nkey 117 0\nkey 58 0\nkey 59 0\n"
+    );
 }
 
 #[test]

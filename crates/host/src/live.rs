@@ -473,8 +473,10 @@ pub fn boot_apple_disk(
         Network::Nat => true,
         _ => return Err("Apple VM disks support disconnected or NAT networking".into()),
     };
-    let mut cmd = super::platform::command(if embedded { "disk-console" } else { "disk" })?;
+    // The helper never opens a window. Without a console of ours it listens on a private socket instead.
+    let mut cmd = super::platform::command("disk-console")?;
     cmd.arg(&config.name)
+        .env("BOXCRAFT_DETACHED", if embedded { "0" } else { "1" })
         .env("BOXCRAFT_FIRMWARE", firmware.label())
         .env("BOXCRAFT_CPUS", config.cpus.to_string())
         .env("BOXCRAFT_MIB", config.memory_mib.to_string())
@@ -504,9 +506,29 @@ pub fn boot_apple_disk(
         session.disk = Some(nat);
         return Ok(session);
     }
-    cmd.spawn()
-        .map(|child| LiveSession::local(child, None))
-        .map_err(|e| format!("Cannot open the Apple VM disk console ({e})"))
+    let dir = efi.parent().ok_or("Unexpected Apple EFI storage")?;
+    // The guest outlives this process, so its messages go to a file and not to our terminal.
+    let log = dir.join("helper.log");
+    let errors = std::os::unix::fs::OpenOptionsExt::mode(std::fs::File::options().write(true).create(true), 0o600)
+        .truncate(true)
+        .open(&log)
+        .map_err(|e| format!("Cannot write {} ({e})", log.display()))?;
+    let mut child = cmd.stderr(errors).spawn().map_err(|e| format!("Cannot start the Apple VM helper ({e})"))?;
+    // The helper answers once the guest runs.
+    let started = std::time::Instant::now();
+    while started.elapsed().as_secs() < 20 {
+        if super::vz::paused(dir).is_ok() {
+            return Ok(LiveSession::local(child, None));
+        }
+        if !matches!(child.try_wait(), Ok(None)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let reason = std::fs::read_to_string(&log).unwrap_or_default();
+    Err(format!("The Apple VM helper did not start the guest. {}", reason.lines().next().unwrap_or_default()))
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))))]

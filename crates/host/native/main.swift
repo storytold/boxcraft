@@ -264,6 +264,9 @@ private func leaveLoop(_ error: Error?) -> Bool {
 /// Frames leave on the socket inherited as standard output: "F width height bytes" plus BGRA
 /// rows. Command lines arrive on the same socket, and its end of input powers the guest off.
 /// Standard input stays free for the disk lease.
+/// A guest the CLI started has no such socket and outlives its starter. It takes one client at a
+/// time on a private socket in its machine folder instead: the same command lines, plus "frame"
+/// and "state", which answer once. A client that leaves changes nothing.
 final class Embedded: NSObject, VZVirtualMachineDelegate {
     private let machine: VZVirtualMachine
     private let view = VZVirtualMachineView(frame: NSRect(x: 0, y: 0, width: 1024, height: 768))
@@ -276,10 +279,15 @@ final class Embedded: NSObject, VZVirtualMachineDelegate {
     private var modifiers: NSEvent.ModifierFlags = []
     private var buttons = 0
     private var ended = false
+    private var client = STDOUT_FILENO
+    private let listener: Int32?
+    private var detached: Bool { listener != nil }
     var failed = false
 
-    init(_ vm: VZVirtualMachine) {
+    init(_ vm: VZVirtualMachine, listener: Int32? = nil) {
         machine = vm
+        self.listener = listener
+        if listener != nil { client = -1 }
         super.init()
         signal(SIGPIPE, SIG_IGN)
         view.virtualMachine = vm
@@ -291,20 +299,50 @@ final class Embedded: NSObject, VZVirtualMachineDelegate {
             if vm.state == .paused { self?.say("N paused") }
         }
         Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.capture() }
-        Thread.detachNewThread { [weak self] in
-            var pending = [UInt8](), chunk = [UInt8](repeating: 0, count: 4096)
-            while true {
-                let count = read(STDOUT_FILENO, &chunk, chunk.count)
-                if count < 0 && errno == EINTR { continue }
-                if count <= 0 || pending.count > 4096 { break }
-                pending += chunk[..<count]
-                while let end = pending.firstIndex(of: 10) {
-                    let line = String(decoding: pending[..<end], as: UTF8.self)
-                    pending.removeSubrange(...end)
-                    DispatchQueue.main.async { self?.command(line) }
+        if !detached { serve() }
+    }
+
+    /// Read command lines: from the desktop's socket, or from one client after another of a detached guest.
+    private func serve() {
+        Thread.detachNewThread { [weak self, listener] in
+            let lines = { (input: Int32) in
+                var pending = [UInt8](), chunk = [UInt8](repeating: 0, count: 4096)
+                while true {
+                    let count = read(input, &chunk, chunk.count)
+                    if count < 0 && errno == EINTR { continue }
+                    if count <= 0 || pending.count > 4096 { break }
+                    pending += chunk[..<count]
+                    while let end = pending.firstIndex(of: 10) {
+                        let line = String(decoding: pending[..<end], as: UTF8.self)
+                        pending.removeSubrange(...end)
+                        DispatchQueue.main.async { self?.command(line) }
+                    }
                 }
             }
-            DispatchQueue.main.async { self?.command("off") }
+            guard let listener else {
+                lines(STDOUT_FILENO)
+                DispatchQueue.main.async { self?.command("off") }
+                return
+            }
+            while true {
+                let fd = accept(listener, nil, nil)
+                if fd < 0 {
+                    usleep(100_000)
+                    continue
+                }
+                // A client that stalls must not hold the guest's main thread or the next client.
+                var limit = timeval(tv_sec: 5, tv_usec: 0)
+                for option in [SO_RCVTIMEO, SO_SNDTIMEO] {
+                    setsockopt(fd, SOL_SOCKET, option, &limit, socklen_t(MemoryLayout<timeval>.size))
+                }
+                DispatchQueue.main.async { self?.client = fd }
+                lines(fd)
+                // Queued after this client's commands, so their answers still reach it.
+                DispatchQueue.main.async {
+                    self?.client = -1
+                    close(fd)
+                }
+            }
         }
     }
 
@@ -312,7 +350,7 @@ final class Embedded: NSObject, VZVirtualMachineDelegate {
         data.withUnsafeBytes { raw in
             var sent = 0
             while sent < raw.count {
-                let count = write(STDOUT_FILENO, raw.baseAddress! + sent, raw.count - sent)
+                let count = write(client, raw.baseAddress! + sent, raw.count - sent)
                 if count < 0 && errno == EINTR { continue }
                 // A closed socket also ends the reader, which powers the guest off.
                 if count <= 0 { return }
@@ -360,6 +398,7 @@ final class Embedded: NSObject, VZVirtualMachineDelegate {
         if frame == last && size == (width, height) { return }
         size = (width, height)
         last = frame
+        if detached { return }
         say("F \(width) \(height) \(frame.count)")
         send(frame)
     }
@@ -374,8 +413,14 @@ final class Embedded: NSObject, VZVirtualMachineDelegate {
                 key(UInt16(code), down)
             }
         case "pointer": pointer(number(1), number(2), number(3))
-        case "pause": if machine.canPause { machine.pause(completionHandler: report) }
-        case "resume": if machine.canResume { machine.resume(completionHandler: report) }
+        case "pause":
+            if machine.canPause { machine.pause(completionHandler: report) } else if detached {
+                say("E The guest cannot be paused right now.")
+            }
+        case "resume":
+            if machine.canResume { machine.resume(completionHandler: report) } else if detached {
+                say("E The guest is not paused.")
+            }
         case "shutdown":
             do { try machine.requestStop() } catch { say("E " + error.localizedDescription) }
         case "reset":
@@ -395,6 +440,12 @@ final class Embedded: NSObject, VZVirtualMachineDelegate {
                 try machine.graphicsDevices.first?.displays.first?.reconfigure(
                     sizeInPixels: CGSize(width: number(1), height: number(2)))
             } catch { say("M " + error.localizedDescription) }
+        case "frame":
+            if last.isEmpty { say("E The guest has not drawn a picture yet.") } else {
+                say("F \(size.0) \(size.1) \(last.count)")
+                send(last)
+            }
+        case "state": say(machine.state == .paused || machine.state == .pausing ? "N paused" : "N running")
         case "off":
             if machine.canStop { machine.stop { [weak self] _ in self?.end() } } else { end() }
         default: break
@@ -461,7 +512,9 @@ final class Embedded: NSObject, VZVirtualMachineDelegate {
     }
 
     func didStart(_ result: Result<Void, Error>) {
-        if case .failure(let error) = result { end(error) }
+        if case .failure(let error) = result { return end(error) }
+        // A detached guest answers once it runs, so its starter learns that it started.
+        if detached { serve() }
     }
 
     private func end(_ error: Error? = nil) {
@@ -515,6 +568,28 @@ private func persistentStorage(_ efi: URL, loader: VZEFIBootLoader) throws -> VZ
     return VZVirtioBlockDeviceConfiguration(attachment: attachment)
 }
 
+/// The control socket of a guest that runs detached. The caller holds the disk lease, so a socket
+/// left by a helper that was killed belongs to nobody.
+private func controlSocket(_ dir: URL) throws -> Int32 {
+    let name = "apple-console"
+    var address = sockaddr_un()
+    address.sun_family = sa_family_t(AF_UNIX)
+    withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: name.utf8) }
+    // sockaddr_un holds 104 bytes, less than a library under ~/Library/Application Support needs,
+    // so bind a relative name from inside the machine folder. Every other path here is absolute.
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0, chdir(dir.path) == 0 else { throw storageError("Cannot open the guest control socket.") }
+    unlink(name)
+    umask(0o077)
+    let bound = withUnsafePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    guard bound == 0, listen(fd, 4) == 0 else { throw storageError("Cannot open the guest control socket.") }
+    return fd
+}
+
 private func networkDevice(_ efi: URL) throws -> VZVirtioNetworkDeviceConfiguration {
     let text = efi.deletingLastPathComponent().lastPathComponent.replacingOccurrences(of: "-", with: "")
     let address = "02:" + stride(from: 0, to: 10, by: 2).map { offset in
@@ -541,6 +616,7 @@ func run(_ action: String, machineName: String?) throws -> Bool {
     config.cpuCount = 1
     config.memorySize = 1024 * 1024 * 1024
     let loader = VZEFIBootLoader()
+    var listener: Int32?
     if !persistent {
         loader.variableStore = try VZEFIVariableStore(creatingVariableStoreAt: dir.appendingPathComponent("efi"), options: [])
     }
@@ -565,6 +641,9 @@ func run(_ action: String, machineName: String?) throws -> Bool {
         guard let path = env["BOXCRAFT_EFI"] else { fail("Missing Apple EFI storage.") }
         let efi = URL(fileURLWithPath: path)
         config.storageDevices.append(try persistentStorage(efi, loader: loader))
+        if embedded, env["BOXCRAFT_DETACHED"] == "1" {
+            listener = try controlSocket(efi.deletingLastPathComponent())
+        }
         if env["BOXCRAFT_NAT"] == "1" { config.networkDevices = [try networkDevice(efi)] }
     }
     // Rust passes folders for a disk boot only. "tag=/folder" is read-only, "tag:rw=/folder" is writable.
@@ -607,9 +686,10 @@ func run(_ action: String, machineName: String?) throws -> Bool {
     if embedded {
         // No Dock icon, menu bar or window: the desktop that started this helper shows the guest.
         app.setActivationPolicy(.prohibited)
-        let console = Embedded(vm)
+        let console = Embedded(vm, listener: listener)
         DispatchQueue.main.async { vm.start(completionHandler: console.didStart) }
         app.run()
+        if listener != nil { unlink("apple-console") }
         return !console.failed
     }
     app.setActivationPolicy(.regular)
@@ -627,8 +707,8 @@ func run(_ action: String, machineName: String?) throws -> Bool {
 do {
     let arguments = CommandLine.arguments.dropFirst()
     guard let action = arguments.first,
-          ["probe", "check", "live", "disk", "console", "disk-console"].contains(action),
+          ["probe", "check", "live", "console", "disk-console"].contains(action),
           arguments.count == 1 || (!["probe", "check"].contains(action) && arguments.count == 2)
-    else { fail("Expected probe, check, live, disk, console or disk-console [machine name].") }
+    else { fail("Expected probe, check, live, console or disk-console [machine name].") }
     exit(try run(action, machineName: arguments.dropFirst().first) ? 0 : 1)
 } catch { fail(error.localizedDescription) }

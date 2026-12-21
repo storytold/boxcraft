@@ -175,7 +175,7 @@ fn connect(dir: &Path, name: &str) -> io::Result<UnixStream> {
     UnixStream::connect(dir.join(name))
 }
 
-fn socket(dir: &Path, name: &str) -> io::Result<UnixStream> {
+pub(crate) fn socket(dir: &Path, name: &str) -> io::Result<UnixStream> {
     checked_path(dir, name, true)?;
     let stream = connect(dir, name)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
