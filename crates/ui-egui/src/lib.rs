@@ -97,6 +97,8 @@ pub struct Desktop {
     confirm_remove: bool,
     confirm_disk_trash: Option<MachineId>,
     confirm_power: Option<Control>,
+    /// Remove this machine once its guest in this window has stopped.
+    remove_when_off: Option<MachineId>,
     /// Samples the selected background guest. Reset it whenever the selection changes.
     meter: activity::Meter,
     message: String,
@@ -180,6 +182,7 @@ impl Desktop {
             confirm_remove: false,
             confirm_disk_trash: None,
             confirm_power: None,
+            remove_when_off: None,
             meter: Default::default(),
             message: String::new(),
             media: HashMap::new(),
@@ -906,8 +909,20 @@ impl ShellApp for Desktop {
                 Err(err) => self.message = err.to_string(),
             }
             active.finished(ctx);
+            let ended = active.id;
             self.session = None;
             self.next_probe = None;
+            if self.remove_when_off.take() == Some(ended) {
+                match self.manager.remove(ended) {
+                    Ok(()) => {
+                        self.media.remove(&ended);
+                        self.views.remove(&ended);
+                        self.select(self.manager.machines().first().map(|m| m.id));
+                        self.message = "Machine powered off and its definition removed. Files were kept.".into();
+                    }
+                    Err(error) => self.message = format!("Machine powered off, but it was not removed. {error}"),
+                }
+            }
         }
     }
 

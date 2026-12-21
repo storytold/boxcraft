@@ -136,6 +136,8 @@ struct ToolbarState {
     snapshots: bool,
     connect: bool,
     paused: bool,
+    /// This machine's guest runs in this window's console.
+    running: bool,
 }
 
 impl ToolbarState {
@@ -153,7 +155,8 @@ impl ToolbarState {
 
     fn machine_items(self) -> Vec<(&'static str, &'static str, Command, bool)> {
         use Command::*;
-        let Self { available, idle, disk, media, console, start, manage, snapshots, connect, paused, .. } = self;
+        let Self { available, idle, disk, media, console, start, manage, snapshots, connect, paused, running, .. } =
+            self;
         [
             ("boxcraft.new", "New…", New, available),
             ("boxcraft.start-live", "Start from ISO", Start, start && media && !disk),
@@ -176,7 +179,7 @@ impl ToolbarState {
             // A paused guest cannot answer the ACPI button.
             ("boxcraft.shutdown", "Shut down", Shutdown, connect && !paused),
             ("boxcraft.reset", "Reset…", Reset, connect),
-            ("boxcraft.power-off", "Power off…", PowerOff, connect),
+            ("boxcraft.power-off", "Power off…", PowerOff, connect || running),
             ("boxcraft.settings", "Settings…", Settings, idle),
             ("boxcraft.media", "Choose ISO…", Media, idle),
             ("boxcraft.eject", "Clear ISO", Eject, idle && media),
@@ -191,7 +194,8 @@ impl ToolbarState {
             ("boxcraft.reveal", "Show disk folder", Reveal, available && disk),
             ("boxcraft.captures", "Traffic captures…", Captures, available && disk && PERSISTENT_HOST),
             ("boxcraft.log", "Troubleshooting log…", Log, available && disk && PERSISTENT_HOST),
-            ("boxcraft.remove", "Remove…", Remove, idle),
+            // A guest in this window is powered off first, after the same question.
+            ("boxcraft.remove", "Remove…", Remove, idle || running),
         ]
         .into_iter()
         .filter(|item| PERSISTENT_HOST || !matches!(item.2, RemoteDisplay | Captures))
@@ -277,7 +281,11 @@ impl Desktop {
                 self.begin(id, Request::Power(action));
             }
             Command::Reset => self.confirm_power = Some(Control::Reset),
-            Command::PowerOff => self.confirm_power = Some(Control::PowerOff),
+            Command::PowerOff => match self.session.as_mut().filter(|r| Some(r.id) == selected) {
+                // The console asks before it cuts power, so the question is the same from either place.
+                Some(running) => running.ask_power_off(),
+                None => self.confirm_power = Some(Control::PowerOff),
+            },
             Command::Forwarding => {
                 if let Some(id) = selected
                     && let Ok(m) = self.manager.get(id)
@@ -416,6 +424,7 @@ impl Desktop {
             manage,
             connect,
             paused: connect && selection == self.selection && self.meter.paused(),
+            running: selected && active && self.session.as_ref().is_some_and(|r| r.session.console().is_some()),
             snapshots: DISK_COPY_HOST && machine.is_some_and(snapshots_supported),
         }
     }
@@ -746,6 +755,25 @@ impl Desktop {
                         self.confirm_disk_trash = None;
                     }
                 });
+            } else if running.is_some() {
+                Text::new("Power off and remove this machine?").show(ui);
+                caption(
+                    ui,
+                    "This machine is running. Removing it cuts power first: unsaved work will be lost and the guest disk may be damaged. Files on disk and external ISOs will be kept.",
+                );
+                let mut stop = false;
+                ui.horizontal_wrapped(|ui| {
+                    stop = action(ui, "Power off and remove", "trash", Variant::DANGER);
+                    if Button::new("Cancel").show(ui).clicked() {
+                        self.confirm_remove = false;
+                    }
+                });
+                if stop && let Some(running) = self.session.as_mut().filter(|r| r.id == id) {
+                    running.power_off_now();
+                    self.remove_when_off = Some(id);
+                    self.confirm_remove = false;
+                    self.message = "Powering off. The machine is removed once it has stopped.".into();
+                }
             } else {
                 Text::new("Remove this machine definition?").show(ui);
                 if attached && let Ok(dir) = self.manager.disk_dir(id) {
@@ -1401,6 +1429,12 @@ fn row_context_lists_only_the_available_machine_actions() {
     for command in [Command::Pause, Command::Shutdown, Command::Reset, Command::PowerOff] {
         assert!(!idle.contains(&command));
     }
+    // A guest in this window's console can be powered off or removed from its row.
+    let running = commands(ToolbarState { available: true, console: true, running: true, ..Default::default() });
+    for command in [Command::Console, Command::PowerOff, Command::Remove] {
+        assert!(running.contains(&command), "{command:?}");
+    }
+    assert!(!running.contains(&Command::Settings));
     assert!(commands(ToolbarState::default()).is_empty());
 
     // Each group is one contiguous run, so menus need a single separator between groups.

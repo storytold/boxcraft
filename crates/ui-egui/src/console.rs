@@ -186,6 +186,19 @@ impl Running {
     pub fn keep_running(&mut self) {
         self.exit_after_stop = true;
     }
+    /// Show the console with its power-off question, as Console → Power off does.
+    pub fn ask_power_off(&mut self) {
+        self.release();
+        self.visible = true;
+        self.confirm = Some(Control::PowerOff);
+    }
+    /// Cut power after the manager has asked. A guest that ignores it is stopped two seconds later.
+    pub fn power_off_now(&mut self) {
+        self.release();
+        self.stopping = Some(Instant::now());
+        self.status = "Powering off";
+        self.send(Control::PowerOff);
+    }
     fn send(&mut self, action: Control) {
         self.dispatch(action);
     }
