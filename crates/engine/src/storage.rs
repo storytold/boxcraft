@@ -423,14 +423,17 @@ impl Manager {
     }
 
     pub(super) fn edit_guard(&self, id: MachineId) -> Result<Option<DiskLease>, Error> {
+        // A live guest started by the CLI holds no disk lease to protect its definition, with or without
+        // a disk. Asked before taking the lease, which on some hosts is itself what marks a disk as in use.
+        let running = self.is_running(id);
+        let refused = || Error::ManagedDisk("This machine is running. Power it off first.".into());
         if self.get(id)?.disk.is_none() {
-            // A live guest started by the CLI holds no disk lease to protect its definition.
-            if self.is_running(id) {
-                return Err(Error::ManagedDisk("This machine is running. Power it off first.".into()));
-            }
-            return Ok(None);
+            return if running { Err(refused()) } else { Ok(None) };
         }
         let lease = self.lease(id).map_err(Error::ManagedDisk)?;
+        if running {
+            return Err(refused());
+        }
         lease.registered()?;
         Ok(Some(lease))
     }

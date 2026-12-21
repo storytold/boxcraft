@@ -585,6 +585,15 @@ mod unsupported {
         }
         #[cfg(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64")))]
         pub fn is_running(&self, id: MachineId) -> bool {
+            // A session whose process runs counts even when it gives no status, as while another client
+            // holds its command channel.
+            #[cfg(any(
+                all(target_os = "macos", target_arch = "aarch64"),
+                all(target_os = "windows", target_arch = "x86_64")
+            ))]
+            if self.live_instance(id).is_some() {
+                return true;
+            }
             // A paused guest still holds its disk and its session.
             self.machine_state(id).is_ok_and(|state| state != "off")
         }

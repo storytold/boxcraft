@@ -41,6 +41,52 @@ fn disk_size_and_boot_profile_cannot_drift() {
     assert!(m.validate_disk().is_err());
 }
 
+/// A live session holds no disk lease, and its status request can fail while another client uses it.
+/// Neither may let a client forget or edit the machine. The session here is what QEMU leaves beside
+/// the machine folders: its identity, and the pid of a process that carries its name.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn a_machine_is_not_forgotten_while_its_live_session_runs_with_or_without_a_disk() {
+    use std::os::unix::fs::DirBuilderExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut manager = Manager::open(Some(tmp.path().join("lab.json"))).unwrap();
+    let config = |name: &str| Definition {
+        name: name.into(),
+        disk_gib: 1,
+        architecture: Architecture::Aarch64,
+        firmware: Firmware::Uefi,
+        ..Default::default()
+    };
+    let (plain, disk) = (manager.create(config("plain")).unwrap(), manager.create(config("disk")).unwrap());
+    manager.allocate_disk(disk).unwrap();
+    for id in [plain, disk] {
+        let live = manager.disk_dir(id).unwrap().with_file_name(format!("{id}.live"));
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&live).unwrap();
+        let mut session = std::process::Command::new("/bin/sh")
+            .args(["-c", "read line", &format!("BoxCraft-{id}")])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        fs::write(
+            live.join("runtime.json"),
+            format!(r#"{{"id":"{id}","token":"{id}","guided":false,"optical":false,"live":true}}"#),
+        )
+        .unwrap();
+        fs::write(live.join("qemu.pid"), session.id().to_string()).unwrap();
+        // No control socket answers, as while another client holds the channel.
+        assert!(manager.machine_state(id).is_err());
+        assert!(manager.is_running(id));
+        let refused = manager.remove(id).unwrap_err().to_string();
+        assert!(refused.contains("is running"), "{refused}");
+        assert!(manager.set_shares(id, Vec::new()).is_err());
+        session.kill().unwrap();
+        session.wait().unwrap();
+        assert!(!manager.is_running(id));
+        manager.remove(id).unwrap();
+    }
+    assert!(manager.machines().is_empty());
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 #[ignore = "requires qemu-img and qemu-io"]
