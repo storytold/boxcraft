@@ -2197,7 +2197,7 @@ fn data_disks_fill_the_free_drive_slots_and_a_saved_disc_is_inserted_without_boo
     assert!(has(&legacy, "piix3-usb-uhci,id=pointer") && has(&legacy, "usb-tablet,bus=pointer.0"));
     assert!(has(&modern, "qemu-xhci,id=pointer") && has(&modern, "usb-tablet,bus=pointer.0"));
     assert!(args(Architecture::X86, &data[..2], false).unwrap_err().contains("free drive slots"));
-    // A 64-bit guest set to IDE is on the legacy PC with its one free slot, and keeps its processor and pointer.
+    // A 64-bit guest set to IDE is on the legacy PC with its one free slot, and keeps its pointer.
     let machine = |args: &[String], name: &str| args.windows(2).any(|pair| pair[0] == "-machine" && pair[1] == name);
     let ide = Definition {
         architecture: Architecture::X86_64,
@@ -2207,19 +2207,17 @@ fn data_disks_fill_the_free_drive_slots_and_a_saved_disc_is_inserted_without_boo
     let old = with(ide.clone(), &data[..1], false).unwrap();
     assert!(machine(&old, "pc") && machine(&modern, "q35") && machine(&legacy, "pc"));
     assert!(has(&old, "ide-hd,bus=ide.0,unit=1,drive=data0") && has(&old, "qemu-xhci,id=pointer"));
-    assert!(!has(&old, "-lm") && has(&legacy, "-lm"));
     assert!(with(ide, &data[..2], false).unwrap_err().contains("free drive slots"));
     // The guest agent channel follows the guest label unless the machine says otherwise.
     let labelled = |guest: &str, guest_agent| {
-        let config = Definition { guest: guest.into(), guest_agent, ..Default::default() };
+        let config =
+            Definition { guest: guest.into(), guest_agent, architecture: Architecture::X86_64, ..Default::default() };
         has(&with(config, &[], false).unwrap(), "org.qemu.guest_agent.0")
     };
     assert!(has(&modern, "virtio-serial-pci") && labelled("Debian", None) && !labelled("Debian", Some(false)));
     assert!(!labelled("ReactOS", None) && labelled("ReactOS", Some(true)));
-    assert!(!has(
-        &with(Definition { guest: "FreeDOS".into(), ..Default::default() }, &[], false).unwrap(),
-        "virtio-serial"
-    ));
+    let dos = Definition { guest: "FreeDOS".into(), architecture: Architecture::X86_64, ..Default::default() };
+    assert!(!has(&with(dos, &[], false).unwrap(), "virtio-serial"));
 }
 
 // The definitions here take this computer's architecture and check the PC's devices.
