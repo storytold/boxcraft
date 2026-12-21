@@ -1,6 +1,6 @@
 # Shared library plan
 
-Use [storytold/craft-libs at the workspace revision](https://github.com/storytold/craft-libs/tree/5229d7074a090aac5980eeae887acf87f9ce93b4/crates) before implementing another parser, protocol or widget. The root Cargo manifest pins one revision for every direct Craft dependency and aligns the [egui](https://github.com/storytold/egui) and [winit](https://github.com/storytold/winit) forks. Update them together with the lockfile and rerun the desktop smoke test.
+Use [storytold/craft-libs at the workspace revision](https://github.com/storytold/craft-libs/tree/a982bf798916cd96264b76322b7cc937878b04bd/crates) before implementing another parser, protocol or widget. The root Cargo manifest pins one revision for every direct Craft dependency and aligns the [egui](https://github.com/storytold/egui) and [winit](https://github.com/storytold/winit) forks. Update them together with the lockfile and rerun the desktop smoke test.
 
 ## Active dependencies
 
