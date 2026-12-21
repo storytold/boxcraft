@@ -36,6 +36,8 @@ pub enum Error {
     Size,
     #[error("Library changed on disk. Reload before editing.")]
     Conflict,
+    #[error("Another BoxCraft is using this library. Try again in a moment.")]
+    Busy,
     #[error(transparent)]
     Invalid(#[from] Invalid),
     #[error("Invalid OVF XML ({0})")]
@@ -93,6 +95,22 @@ impl Locked {
     }
 }
 
+impl Locked {
+    /// A save holds the lock for a moment, so a second writer waits up to two seconds for it.
+    /// A disk operation holds it for minutes, and the writer is then told who has it.
+    fn wait(file: File) -> Result<Self, Error> {
+        for _ in 0..100 {
+            match Self::try_new(file.try_clone()?) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(20))
+                }
+                locked => return Ok(locked?),
+            }
+        }
+        Err(Error::Busy)
+    }
+}
+
 impl Drop for Locked {
     fn drop(&mut self) {
         let _ = self.0.unlock();
@@ -123,7 +141,7 @@ fn save_prepared(
     let mut lock_name = path.as_os_str().to_owned();
     lock_name.push(".lock");
     let lock = File::options().create(true).truncate(false).write(true).open(lock_name)?;
-    let _guard = Locked::try_new(lock)?;
+    let _guard = Locked::wait(lock)?;
     if load(path)? != *previous {
         return Err(Error::Conflict);
     }

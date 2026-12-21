@@ -131,7 +131,7 @@ pub fn set_floppy(
 fn update(library: &Path, known: impl Fn(MachineId) -> bool, change: impl FnOnce(&mut Saved)) -> Result<(), Error> {
     // The inventory's lock file also serializes writers of this file.
     let lock = File::options().create(true).truncate(false).write(true).open(sibling(library, ".lock"))?;
-    let _guard = Locked::try_new(lock)?;
+    let _guard = Locked::wait(lock)?;
     let mut saved = read(library)?;
     saved.optical.retain(|machine, _| known(*machine));
     saved.floppy.retain(|machine, _| known(*machine));
