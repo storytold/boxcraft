@@ -380,6 +380,20 @@ impl Review {
 }
 
 pub(super) fn field(ui: &mut Ui, label: &'static str, value: &mut String, hint: &'static str, secret: bool) {
+    entry(ui, label, value, hint, secret, false);
+}
+
+/// A field of a short form that Enter submits: true when Enter was pressed in it. With `focus` it takes the
+/// keyboard, which a page asks for once as it opens.
+pub(super) fn entry(
+    ui: &mut Ui,
+    label: &'static str,
+    value: &mut String,
+    hint: &'static str,
+    secret: bool,
+    focus: bool,
+) -> bool {
+    use craft_ui::runtime::focus::FocusRequest;
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_width(106.);
@@ -387,9 +401,13 @@ pub(super) fn field(ui: &mut Ui, label: &'static str, value: &mut String, hint: 
         });
         ui.allocate_ui(egui::vec2(ui.available_width(), 30.), |ui| {
             let field = TextField::new(label, Bind::bound(value)).id_salt(label).placeholder(hint).sizing(Sizing::Fill);
-            if secret { field.masked() } else { field }.show(ui);
-        });
-    });
+            let field = if secret { field.masked() } else { field };
+            let field = if focus { field.submits().request_focus(FocusRequest::Take) } else { field.submits() };
+            field.show(ui).submitted
+        })
+        .inner
+    })
+    .inner
 }
 
 #[cfg(test)]

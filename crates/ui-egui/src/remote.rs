@@ -8,6 +8,7 @@ use craft_theme::{TypeRole, Variant};
 use craft_ui::buttons::Button;
 use craft_ui::contract::{Bind, Props as _, Show as _, Sizing};
 use craft_ui::display::Text;
+use craft_ui::runtime::focus::FocusRequest;
 use craft_ui::text::TextField;
 use egui::{Context, ScrollArea, Ui};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -195,22 +196,26 @@ impl Page {
                 let busy = self.pending.is_some();
                 let draining = self.pending.as_ref().is_some_and(|pending| pending.generation != self.generation);
                 let before = self.alias.clone();
-                let field = TextField::new("SSH host or alias", Bind::bound(&mut self.alias))
-                    .placeholder("user@host or SSH alias")
-                    .sizing(Sizing::Fill)
-                    .enabled(!busy || draining)
-                    .show(ui);
-                if self.focus_alias && (!busy || draining) {
-                    field.response.request_focus();
-                    self.focus_alias = false;
-                }
+                // The field asks the framework for the keyboard once. A fill-sized field takes all the room it is given.
+                let focus = self.focus_alias && (!busy || draining);
+                self.focus_alias &= !focus;
+                let field = ui
+                    .allocate_ui(egui::vec2(ui.available_width(), 30.), |ui| {
+                        let field = TextField::new("SSH host or alias", Bind::bound(&mut self.alias))
+                            .placeholder("user@host or SSH alias")
+                            .sizing(Sizing::Fill)
+                            .enabled(!busy || draining)
+                            .submits();
+                        if focus { field.request_focus(FocusRequest::Take) } else { field }.show(ui)
+                    })
+                    .inner;
                 if before != self.alias {
                     self.connected = None;
                     self.error = None;
                     self.notice = None;
                 }
                 caption(ui, "Configure SSH and verify the host key before connecting.");
-                let enter = field.response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let enter = field.submitted;
                 let ready = !busy && !self.alias.trim().is_empty();
                 if Button::new(if self.connected.is_some() { "Refresh" } else { "Connect" })
                     .variant(Variant::PRIMARY)
