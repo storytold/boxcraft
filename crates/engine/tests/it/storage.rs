@@ -385,6 +385,88 @@ fn efi_clone_has_a_separate_variable_store() {
     owner.lease(id).unwrap();
 }
 
+#[test]
+fn secure_boot_needs_uefi_and_a_machine_without_a_disk_just_saves_it() {
+    use boxcraft_engine::SecureBoot;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut owner = Manager::open(Some(tmp.path().join("library.json"))).unwrap();
+    let id = owner.create(Definition { name: "Lab".into(), firmware: Firmware::Bios, ..Default::default() }).unwrap();
+    assert!(owner.set_secure_boot(id, SecureBoot::Capable, false).unwrap_err().contains("needs UEFI"));
+    owner.update(id, Definition { name: "Lab".into(), firmware: Firmware::Uefi, ..Default::default() }).unwrap();
+    // No disk, so no variables file to replace and nothing to confirm.
+    owner.set_secure_boot(id, SecureBoot::Enforcing, false).unwrap();
+    assert_eq!(owner.get(id).unwrap().config.secure_boot, SecureBoot::Enforcing);
+    owner.set_secure_boot(id, SecureBoot::Off, false).unwrap();
+    assert!(!fs::read_to_string(tmp.path().join("library.json")).unwrap().contains("secure_boot"));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires qemu-img and a Secure Boot firmware descriptor without enrolled keys, as QEMU installs"]
+fn a_secure_boot_change_replaces_the_variables_file_only_when_confirmed_and_keeps_the_old_one() {
+    use boxcraft_engine::{DiskRemoval, SecureBoot, SnapshotAction::Create};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut owner = Manager::open(Some(tmp.path().join("library.json"))).unwrap();
+    let uefi = Definition { name: "Source".into(), firmware: Firmware::Uefi, disk_gib: 1, ..Default::default() };
+    let id = owner.create(uefi.clone()).unwrap();
+    owner.allocate_disk(id).unwrap();
+    let dir = owner.disk_dir(id).unwrap();
+    let (plain, vars) = owner.lease(id).unwrap().efi.unwrap();
+    let template = fs::read(&vars).unwrap();
+    // Stands for the boot entries a guest saved.
+    let mut written = template.clone();
+    written[0] ^= 1;
+    fs::write(&vars, &written).unwrap();
+    let spec = fs::read(dir.join("spec.json")).unwrap();
+    assert!(!String::from_utf8_lossy(&spec).contains("secure_boot"));
+
+    // Neither an ordinary edit nor an unconfirmed request touches the disk.
+    let secure = Definition { secure_boot: SecureBoot::Capable, ..uefi.clone() };
+    assert!(owner.update(id, secure).unwrap_err().to_string().contains("replaces its UEFI variables file"));
+    assert!(owner.set_secure_boot(id, SecureBoot::Capable, false).unwrap_err().contains("boot entries"));
+    assert_eq!((fs::read(&vars).unwrap(), fs::read(dir.join("spec.json")).unwrap()), (written.clone(), spec.clone()));
+    assert_eq!(owner.get(id).unwrap().config.secure_boot, SecureBoot::Off);
+
+    owner.set_secure_boot(id, SecureBoot::Capable, true).unwrap();
+    let lease = owner.lease(id).unwrap();
+    let code = lease.efi.clone().unwrap().0;
+    assert_eq!(
+        (lease.secure_boot, owner.get(id).unwrap().config.secure_boot),
+        (SecureBoot::Capable, SecureBoot::Capable)
+    );
+    assert_ne!(code, plain);
+    let kept = dir.join("vars.fd.before-secure-boot");
+    assert_eq!(fs::read(&kept).unwrap(), written);
+    assert_ne!(fs::read(&vars).unwrap(), written);
+    assert_eq!(fs::read(&vars).unwrap().len(), written.len());
+    drop(lease);
+    Manager::open(Some(tmp.path().join("library.json"))).unwrap().lease(id).unwrap();
+
+    // A clone keeps the build and the variables. Snapshots stay refused for UEFI, with or without Secure Boot.
+    let clone = owner.clone_machine(id, "Copy".into()).unwrap();
+    let copy = owner.lease(clone).unwrap();
+    assert_eq!((copy.secure_boot, copy.efi.clone().unwrap().0), (SecureBoot::Capable, code));
+    assert_eq!(fs::read(copy.efi.clone().unwrap().1).unwrap(), fs::read(&vars).unwrap());
+    assert!(!owner.disk_dir(clone).unwrap().join("vars.fd.before-secure-boot").exists());
+    drop(copy);
+    assert!(owner.snapshot(id, "EFI", Create).unwrap_err().contains("BIOS"));
+    // The sectors still export. The variables file is not part of a disk export.
+    owner.export_disk(id, &tmp.path().join("out.vdi")).unwrap();
+
+    // Encryption covers the disk image only, so the change works on an encrypted disk too. Changing back
+    // before a start brings the earlier file back.
+    owner.set_disk_passphrase(id, None, Some("synthetic passphrase")).unwrap();
+    owner.set_secure_boot(id, SecureBoot::Off, true).unwrap();
+    assert_eq!(fs::read(&vars).unwrap(), written);
+    assert!(!kept.exists() && dir.join("vars.fd.without-keys").is_file());
+    assert_eq!(owner.lease(id).unwrap().efi.unwrap().0, plain);
+    assert_eq!(fs::read(dir.join("spec.json")).unwrap(), spec);
+
+    // Trash takes the kept file with the disk.
+    assert!(matches!(owner.remove_with_disk(id).unwrap(), DiskRemoval::MovedToTrash { .. }));
+    assert!(dir.with_extension("trash").join("vars.fd.without-keys").is_file());
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn stale_request_and_conflicting_files_are_preserved_without_opening_an_image() {
@@ -689,6 +771,8 @@ fn resize_grows_a_disk_refuses_snapshots_and_finishes_after_an_interruption() {
 
 /// The whole unattended Windows install, passed with Windows 11 build 26300.9457. The disk goes
 /// with the test, so sign-in from disk is checked by hand: see docs/GUIDED-SETUP.md.
+/// BOXCRAFT_WINDOWS_SECURE_BOOT=capable or enforcing installs on UEFI with Secure Boot firmware and
+/// the TPM, where Setup runs its own checks. Unset installs on BIOS with those checks skipped.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 #[ignore = "requires KVM, xorriso, 70 GiB in /var/tmp and stock en-US x64 Windows media in BOXCRAFT_WINDOWS_ISO"]
@@ -697,13 +781,17 @@ fn windows_installs_unattended_and_the_new_account_signs_in() {
     let var = |name: &str| std::env::var(name).ok();
     let iso = std::path::PathBuf::from(var("BOXCRAFT_WINDOWS_ISO").expect("set BOXCRAFT_WINDOWS_ISO"));
     let (edition, key) = (var("BOXCRAFT_WINDOWS_EDITION"), var("BOXCRAFT_WINDOWS_KEY"));
+    let secure_boot: boxcraft_engine::SecureBoot =
+        var("BOXCRAFT_WINDOWS_SECURE_BOOT").map_or_else(Default::default, |mode| mode.parse().unwrap());
     let tmp = tempfile::tempdir_in("/var/tmp").unwrap();
     let mut owner = Manager::open(Some(tmp.path().join("library.json"))).unwrap();
     let id = owner
         .create(Definition {
             name: "Windows".into(),
             architecture: Architecture::X86_64,
-            firmware: Firmware::Bios,
+            firmware: if secure_boot.is_off() { Firmware::Bios } else { Firmware::Uefi },
+            secure_boot,
+            tpm: !secure_boot.is_off(),
             cpus: 2,
             memory_mib: 4096,
             disk_gib: 64,

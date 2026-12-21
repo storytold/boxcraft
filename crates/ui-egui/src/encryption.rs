@@ -1,7 +1,7 @@
 //! Disk encryption page. Passphrases live in this form until a request takes them, and nowhere else.
 use super::{Passthrough, PathBuf, Ui, Variant, action, caption, heading, section};
 use crate::drives::{Request, Response};
-use crate::install::field;
+use crate::install::entry;
 use boxcraft_engine::Machine;
 use zeroize::Zeroizing;
 
@@ -16,6 +16,8 @@ pub(super) struct Form {
     current: Zeroizing<String>,
     new: Zeroizing<String>,
     repeat: Zeroizing<String>,
+    /// The first field took the keyboard when the page opened.
+    focused: bool,
 }
 
 enum Choice {
@@ -67,33 +69,36 @@ impl Form {
         }
         ui.separator();
         let mut choice = None;
-        let new_fields = |ui: &mut Ui, form: &mut Self| {
-            field(ui, "New passphrase", &mut form.new, "One line, up to 512 bytes", true);
-            field(ui, "Confirm", &mut form.repeat, "Repeat the new passphrase", true);
+        // The page's first field takes the keyboard once, and Enter in a field runs the action under it.
+        let focus = !std::mem::replace(&mut self.focused, true);
+        let new_fields = |ui: &mut Ui, form: &mut Self, focus| {
+            let new = entry(ui, "New passphrase", &mut form.new, "One line, up to 512 bytes", true, focus);
+            entry(ui, "Confirm", &mut form.repeat, "Repeat the new passphrase", true, false) || new
         };
         if self.start.is_some() {
             section(ui, "This disk is encrypted");
-            field(ui, "Passphrase", &mut self.current, "Needed for this start only", true);
-            if action(ui, "Start VM", "play", Variant::PRIMARY) {
+            let enter = entry(ui, "Passphrase", &mut self.current, "Needed for this start only", true, focus);
+            if action(ui, "Start VM", "play", Variant::PRIMARY) || enter {
                 choice = Some(Choice::Start);
             }
         } else if machine.disk.is_none() {
             section(ui, "Create an encrypted disk");
-            new_fields(ui, self);
-            if action(ui, "Create encrypted disk", "drive", Variant::PRIMARY) {
+            let enter = new_fields(ui, self, focus);
+            if action(ui, "Create encrypted disk", "drive", Variant::PRIMARY) || enter {
                 choice = Some(Choice::Create);
             }
         } else if self.encrypted {
             section(ui, "This disk is encrypted");
-            field(ui, "Passphrase", &mut self.current, "Current passphrase", true);
+            // Enter here runs nothing: this passphrase serves both removing and changing.
+            entry(ui, "Passphrase", &mut self.current, "Current passphrase", true, focus);
             if action(ui, "Remove encryption", "warning", Variant::SECONDARY) {
                 choice = Some(Choice::Decrypt);
             }
             caption(ui, "Removing encryption writes the disk contents to this computer unencrypted.");
             ui.add_space(12.);
             section(ui, "Change passphrase");
-            new_fields(ui, self);
-            if action(ui, "Change passphrase", "refresh", Variant::SECONDARY) {
+            let enter = new_fields(ui, self, false);
+            if action(ui, "Change passphrase", "refresh", Variant::SECONDARY) || enter {
                 choice = Some(Choice::Change);
             }
             caption(
@@ -102,8 +107,8 @@ impl Form {
             );
         } else {
             section(ui, "This disk is not encrypted");
-            new_fields(ui, self);
-            if action(ui, "Encrypt disk", "drive", Variant::PRIMARY) {
+            let enter = new_fields(ui, self, focus);
+            if action(ui, "Encrypt disk", "drive", Variant::PRIMARY) || enter {
                 choice = Some(Choice::Encrypt);
             }
             caption(

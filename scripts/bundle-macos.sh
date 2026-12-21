@@ -8,7 +8,7 @@ case "$profile" in debug|release) ;; *) echo 'Use debug or release.' >&2; exit 2
 out="${CARGO_TARGET_DIR:-target}/$profile"
 dest="$out/BoxCraft.app"
 for exe in boxcraft boxcraft-cli boxcraft-vz; do
-    [[ -x "$out/$exe" ]] || { echo "Missing $out/$exe; build the desktop, CLI, and Apple helper first." >&2; exit 1; }
+    [[ -x "$out/$exe" ]] || { echo "Missing $out/$exe; build the desktop and CLI first (the build makes the Apple helper)." >&2; exit 1; }
 done
 [[ ! -e "$dest" && ! -L "$dest" ]] || { echo "Move the existing $dest before bundling." >&2; exit 1; }
 

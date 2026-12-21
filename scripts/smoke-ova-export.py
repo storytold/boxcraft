@@ -16,7 +16,8 @@ VBOX = "{http://www.virtualbox.org/ovf/machine}"
 def main(cli, loose):
     name = "Export & round trip"
     with tempfile.TemporaryDirectory(prefix="boxcraft-ova-export-") as tmp:
-        root = Path(tmp)
+        # Resolved, because a Mac's temporary folder is behind a link and the CLI reports real paths.
+        root = Path(tmp).resolve()
         library = root / "source.json"
         base = [cli, "--library", str(library)]
         raw = root / "source.raw"

@@ -31,7 +31,7 @@ impl Manager {
     }
 
     /// Never fails the start: the outcome, including a skip for low space, goes to the troubleshooting log.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(qemu_host)]
     pub(crate) fn auto_snapshot(&self, id: MachineId) {
         use boxcraft_host::managed::log;
         let keep = self.get(id).map_or(0, |m| m.config.auto_snapshots);

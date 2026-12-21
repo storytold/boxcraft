@@ -64,11 +64,16 @@ pub(crate) fn transfer(
         hash.update(&buf[..count]);
         target.write_all(&buf[..count])?;
     }
-    if n != size || format!("{:x}", hash.finalize()) != digest {
+    if n != size || hex(&hash.finalize()) != digest {
         return Err("Size or SHA-256 mismatch. Check the catalog version or choose a different directory.".into());
     }
     target.flush()?;
     Ok(())
+}
+
+/// Lowercase hex, the form the catalog pins and checksum files use.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The system Downloads folder, or the library's media directory on hosts with no such folder.
@@ -158,7 +163,8 @@ mod tests {
     use super::*;
     #[test]
     fn pinned_stream_rejects_wrong_content_truncation_excess_and_cancellation() {
-        let digest = format!("{:x}", Sha256::digest(b"abc"));
+        let digest = hex(&Sha256::digest(b"abc"));
+        assert_eq!(digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         for bytes in [&b"ab"[..], b"abcd", b"xyz", b"abc"] {
             assert_eq!(transfer(bytes, Vec::new(), 3, &digest, "test", &mut |_, _, _| true).is_ok(), bytes == b"abc");
         }

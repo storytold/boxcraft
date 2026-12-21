@@ -20,7 +20,7 @@ One pinned QEMU release for every platform: **QEMU 11.1.4**, from `https://downl
 | iPXE | as shipped in QEMU 11.1.4 | [ipxe.org](https://ipxe.org/) | GPL-2.0-or-later, some files also under the UBDL (`roms/ipxe/COPYING*`) | `efi-` and `pxe-` ROMs for e1000, e1000e, rtl8139 and virtio |
 | EDK II (OVMF and ArmVirt) | `edk2-stable202408` per `roms/edk2-version` | [tianocore.org](https://www.tianocore.org/) | BSD-2-Clause-Patent, with OpenSSL and other included parts under their own licences | `edk2-x86_64-code.fd`, `edk2-i386-vars.fd`, `edk2-aarch64-code.fd`, `edk2-arm-vars.fd`, descriptors `60-edk2-x86_64.json` and `60-edk2-aarch64.json` |
 
-No Secure Boot firmware, no firmware for other architectures and no other QEMU programs are kept.
+No Secure Boot firmware, no firmware for other architectures and no other QEMU programs are kept. With a bundled QEMU, [Secure Boot](HOSTS.md#secure-boot) therefore still depends on firmware the system installed. To offer it from the bundle alone, the bundle would add `edk2-x86_64-secure-code.fd` and its descriptor `50-edk2-x86_64-secure.json` from the same QEMU build, which share `edk2-i386-vars.fd` and give **Supported, not enforcing**. **Enforcing** would also need a variables file with keys enrolled and a descriptor listing `enrolled-keys`. QEMU ships none, so it would have to be built, for example with virt-firmware's `virt-fw-vars`, and the enrolled certificates listed here with their source.
 
 ### Libraries that travel with QEMU
 

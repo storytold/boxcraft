@@ -115,6 +115,23 @@ for a in $WANT_ARCHS; do
   esac
 done
 
+# Everything a guest needs is inside the app: the CLI, the server and the virtualization helper,
+# which alone carries the entitlement that lets it start a machine. These fail in every mode.
+for exe in boxcraft-cli boxcraft-server boxcraft-vz; do
+  if [[ ! -x "$APP/Contents/MacOS/$exe" ]]; then
+    echo "error: BoxCraft.app has no Contents/MacOS/$exe" >&2
+    exit 1
+  fi
+done
+if ! codesign -d --entitlements - "$APP/Contents/MacOS/boxcraft-vz" 2>/dev/null | grep -q com.apple.security.virtualization; then
+  echo "error: boxcraft-vz is not signed with the virtualization entitlement, so no guest can start" >&2
+  exit 1
+fi
+if [[ ! -d "$APP/Contents/Resources/osinfo-db" ]]; then
+  echo "error: BoxCraft.app has no Contents/Resources/osinfo-db" >&2
+  exit 1
+fi
+
 codesign --verify --strict --deep --verbose=2 "$APP"
 details="$(codesign -d --verbose=2 "$APP" 2>&1)"
 printf '%s\n' "$details" | grep -E '^(Identifier|Format|CodeDirectory|Authority|Timestamp|TeamIdentifier)[= ]' || true

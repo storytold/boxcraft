@@ -74,13 +74,15 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         show: Option<String>,
     },
+    /// List the contributors and AI models credited in this copy. Built in, nothing is fetched.
+    Credits,
     /// Create and immediately release an empty VM. No guest code is run.
     Check,
     /// Suggest editable hardware and guest settings from a local ISO.
     Plan { iso: PathBuf },
     /// Preview an OVF or the first descriptor of an OVA without extraction.
     Inspect { path: PathBuf },
-    /// Import one local raw or stream-optimized VMDK appliance (Linux x86-64 only). Leaves it powered off.
+    /// Import one local raw or stream-optimized VMDK appliance as a QEMU disk machine. Leaves it powered off.
     ImportAppliance {
         path: PathBuf,
         #[arg(long)]
@@ -95,7 +97,7 @@ enum Command {
         #[arg(long, required = true)]
         trust_source: bool,
     },
-    /// Copy a standalone VDI, VHD or sparse VMDK (Linux x86-64 only). Leaves it powered off.
+    /// Copy a standalone VDI, VHD or sparse VMDK into a new QEMU disk machine. Leaves it powered off.
     ImportDisk {
         path: PathBuf,
         #[arg(long)]
@@ -107,7 +109,7 @@ enum Command {
         #[arg(long)]
         firmware: Firmware,
     },
-    /// Copy a trusted cold VirtualBox machine with one nearby disk (Linux x86-64 only).
+    /// Copy a trusted cold VirtualBox machine with one nearby disk into a new QEMU disk machine.
     ImportVirtualbox {
         path: PathBuf,
         /// Override the VM name stored in the source settings.
@@ -120,7 +122,7 @@ enum Command {
         #[arg(long, required = true)]
         trust_source: bool,
     },
-    /// Copy a trusted cold VMware machine with one nearby single-file growable disk (Linux x86-64 only).
+    /// Copy a trusted cold VMware machine with one nearby single-file growable disk into a new QEMU disk machine.
     ImportVmware {
         path: PathBuf,
         /// Override the VM name stored in the source settings.
@@ -171,7 +173,7 @@ enum Command {
         #[arg(long, conflicts_with = "encrypt")]
         change: bool,
     },
-    /// Grow a powered-off managed disk to a larger capacity (Linux x86-64). Never shrinks. Delete its snapshots first.
+    /// Grow a powered-off QEMU disk to a larger capacity. Never shrinks. Delete its snapshots first.
     Resize { id: MachineId, gib: u32 },
     /// List a machine's data disks. Add an empty one of a size in GiB, or delete one for good,
     /// while the machine is powered off (Linux x86-64). Snapshots and clones do not cover data disks.
@@ -194,7 +196,7 @@ enum Command {
         #[arg(long, conflicts_with = "iso")]
         clear: bool,
     },
-    /// Start in the background, or on Windows wait in VMConnect. Optionally boot a manual installer once with the writable disk attached.
+    /// Start in the background. On Windows wait instead: in VMConnect for a Hyper-V disk, with no window for a QEMU disk. Optionally boot a manual installer once with the writable disk attached.
     Start {
         id: MachineId,
         #[arg(long)]
@@ -340,7 +342,7 @@ enum Command {
     },
     /// Make an independent, powered-off copy of a disk guest without snapshot history.
     Clone { id: MachineId, name: String },
-    /// Export a stopped Linux managed disk as VDI, VHD or VMDK, selected by the filename extension.
+    /// Export a stopped QEMU disk as VDI, VHD or VMDK, selected by the filename extension.
     ExportDisk { id: MachineId, destination: PathBuf },
     /// Export a powered-off BIOS VM as OVA or loose OVF, without snapshots or network configuration.
     ExportAppliance {
@@ -432,6 +434,10 @@ enum Command {
         id: MachineId,
         #[arg(long)]
         name: Option<String>,
+        /// Confirm that a --secure-boot change on a machine with a disk replaces its UEFI variables file, which
+        /// loses the boot entries, boot order and keys saved in it.
+        #[arg(long)]
+        replace_variables: bool,
         #[command(flatten)]
         options: Options,
     },
@@ -538,6 +544,11 @@ struct Options {
     /// true or false. Give a disk guest on a Linux host a TPM 2.0 device. Needs swtpm on PATH. Snapshots and exports are refused while it is on.
     #[arg(long)]
     tpm: Option<bool>,
+    /// off, capable or enforcing. Secure Boot firmware for a UEFI disk guest on a Linux host. capable enrolls no keys
+    /// and checks no signatures. enforcing starts from the host's variables file with keys enrolled. To change it on
+    /// a machine with a disk, use edit with --replace-variables.
+    #[arg(long)]
+    secure_boot: Option<boxcraft_engine::SecureBoot>,
     /// true or false. Give a Linux disk guest a playback-only sound card through PulseAudio or PipeWire. No microphone.
     #[arg(long)]
     sound: Option<bool>,
@@ -558,6 +569,18 @@ struct Options {
     /// true or false. Closing the desktop window leaves this Linux disk guest running without asking.
     #[arg(long)]
     keep_running_on_close: Option<bool>,
+    /// Network card of a QEMU disk guest on Linux: e1000 (the default) or pcnet (AMD PCnet, for DOS and other
+    /// systems with no e1000 driver).
+    #[arg(long)]
+    network_card: Option<boxcraft_engine::NetworkCard>,
+    /// Where a 64-bit QEMU guest on Linux finds its disk and CD: sata (the default) or ide, the legacy PC that
+    /// 32-bit guests always get. IDE leaves room for 1 data disk.
+    #[arg(long)]
+    disk_controller: Option<boxcraft_engine::DiskController>,
+    /// true or false. Give a Linux disk guest the QEMU guest agent channel. Unset, every guest has it except
+    /// those labelled DOS, OS/2, ReactOS or a Windows before 10, which would ask for a driver for it.
+    #[arg(long)]
+    guest_agent: Option<bool>,
     /// Free-text description of up to 2000 characters. Pass an empty string to clear it.
     #[arg(long)]
     notes: Option<String>,
@@ -599,12 +622,16 @@ impl Options {
             },
             auto_snapshots: current.auto_snapshots,
             tpm: self.tpm.unwrap_or(current.tpm),
+            secure_boot: self.secure_boot.unwrap_or(current.secure_boot),
             notes: self.notes.unwrap_or(current.notes),
             group: self.group.unwrap_or(current.group),
             favorite: self.favorite.unwrap_or(current.favorite),
             autostart: self.autostart.unwrap_or(current.autostart),
             clock: self.clock.unwrap_or(current.clock),
             keep_running_on_close: self.keep_running_on_close.unwrap_or(current.keep_running_on_close),
+            network_card: self.network_card.unwrap_or(current.network_card),
+            disk_controller: self.disk_controller.unwrap_or(current.disk_controller),
+            guest_agent: self.guest_agent.or(current.guest_agent),
         }
     }
 }
@@ -638,6 +665,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             print!("{}", boxcraft_engine::third_party::license_text(&bundle, &name)?);
             return Ok(None);
         }
+        Command::Credits => json!(boxcraft_engine::credits::credits()),
         Command::Check => {
             check_vm_creation()?;
             json!({"empty_vm_created_and_released": true})
@@ -744,7 +772,13 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 manager.start_foreground(id, installer.as_deref(), &devices)?
             };
             // A Hyper-V guest ends with its session, so stay until VMConnect closes or it powers off.
+            // QEMU for Windows cannot detach either: its guest ends with this command.
             if cfg!(target_os = "windows") {
+                if manager.disk_engine(id) == Some(boxcraft_engine::DiskEngine::Qemu) {
+                    eprintln!(
+                        "Guest running with no window of its own, for as long as this command runs. From another                          terminal, run `boxcraft-cli capture {id} FILE.png` and `boxcraft-cli send-key {id} KEY`,                          and stop it with `boxcraft-cli power {id} shutdown` or `boxcraft-cli power {id} off --confirm`.                          Ctrl+C here cuts its power."
+                    );
+                }
                 session.wait()?;
             }
             if cfg!(target_os = "macos") {
@@ -804,7 +838,8 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                     accept_license,
                     unverified_media,
                 };
-                eprintln!("{}", windows::NOTICE);
+                let uefi = manager.get(id)?.config.firmware == boxcraft_engine::Firmware::Uefi;
+                eprintln!("{}", windows::notice(uefi));
                 let _session = manager.install_windows(id, &iso, &answers)?;
                 return Ok(Some(
                     json!({"id":id,"state":manager.machine_state(id)?,"install":manager.install_state(id),"recipe":"Windows 11, unverified media"}),
@@ -1097,10 +1132,19 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let id = manager.create(options.apply(defaults, Some(name)))?;
             json!(manager.get(id)?)
         }
-        Command::Edit { id, name, options } => {
+        Command::Edit { id, name, replace_variables, options } => {
             let mut manager = open()?;
-            let config = manager.get(id)?.config.clone();
-            manager.update(id, options.apply(config, name))?;
+            let current = manager.get(id)?.clone();
+            // A disk's variables file belongs to its firmware build, so that change is its own step.
+            let secure_boot = options.secure_boot.filter(|_| current.disk.is_some());
+            let mut config = options.apply(current.config.clone(), name);
+            if secure_boot.is_some() {
+                config.secure_boot = current.config.secure_boot;
+            }
+            manager.update(id, config)?;
+            if let Some(mode) = secure_boot {
+                manager.set_secure_boot(id, mode, replace_variables)?;
+            }
             json!(manager.get(id)?)
         }
         Command::Config { id, qemu: true, .. } => {

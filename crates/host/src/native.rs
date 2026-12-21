@@ -45,7 +45,7 @@ pub fn open_hypervisor_setup(reason: &str) -> Result<(), String> {
 pub fn command(action: &str) -> Result<Command, String> {
     let path = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("boxcraft-vz");
     if !path.is_file() {
-        return Err("Apple VM helper missing. Build it with scripts/build-apple.sh.".into());
+        return Err("Apple VM helper missing beside BoxCraft. Reinstall BoxCraft, or rebuild it with the Xcode command line tools installed.".into());
     }
     let mut command = Command::new(path);
     command.arg(action);

@@ -112,12 +112,17 @@ fn windows_arm_and_tiny11_keep_windows_installation_guidance() {
         let plan = plan_install(&path).unwrap();
         assert_eq!(plan.config.guest, "Windows 11");
         assert_eq!(plan.config.architecture, architecture);
-        // Only a Linux x86-64 host has the guided BIOS install, and only for 64-bit x86 media.
+        // Only a Linux x86-64 host has the guided install, and only for 64-bit x86 media. It suggests UEFI with
+        // Secure Boot and the TPM when this computer has the firmware and swtpm, and BIOS otherwise.
         let guided = cfg!(all(target_os = "linux", target_arch = "x86_64")) && architecture == Architecture::X86_64;
-        assert_eq!(plan.config.firmware, if guided { Firmware::Bios } else { Firmware::Uefi });
+        let secure = !plan.config.secure_boot.is_off();
+        assert!(!secure || (guided && plan.config.tpm));
+        assert_eq!(plan.config.firmware, if guided && !secure { Firmware::Bios } else { Firmware::Uefi });
         assert!(plan.guidance.contains("Secure Boot and TPM 2.0"));
         assert_eq!(plan.guidance.contains("cannot install Windows 11"), !guided);
-        assert_eq!(plan.guidance.contains("guided setup can install"), guided);
+        assert_eq!(plan.guidance.contains("guided setup can install"), guided && !secure);
+        assert_eq!(plan.guidance.contains("Windows Setup runs its own checks"), secure);
+        plan.config.validate().unwrap();
     }
     let path = dir.path().join("Win11_English_x64.iso");
     let mut image = vec![0; 18 * 2048];
@@ -168,4 +173,23 @@ fn an_online_recipe_needs_explicit_consent_before_anything_is_read_or_created() 
         assert!(manager.get(id).unwrap().disk.is_none());
         fs::remove_file(iso).unwrap();
     }
+}
+
+/// Opt-in tool for hosts without a screen: types the text of the file BOXCRAFT_TYPE_FILE into the running guest
+/// BOXCRAFT_TYPE_ID of the library BOXCRAFT_TYPE_LIBRARY, through the console and the key mapping the desktop's paste uses.
+#[cfg(qemu_host)]
+#[test]
+#[ignore = "types into a running guest named by BOXCRAFT_TYPE_LIBRARY, BOXCRAFT_TYPE_ID and BOXCRAFT_TYPE_FILE"]
+fn type_text_into_a_running_guest() {
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+    let manager = Manager::open(Some(var("BOXCRAFT_TYPE_LIBRARY").into())).unwrap();
+    let session = manager.reconnect(var("BOXCRAFT_TYPE_ID").parse().unwrap()).unwrap();
+    let console = session.console().expect("a console");
+    let text = fs::read_to_string(var("BOXCRAFT_TYPE_FILE")).unwrap();
+    for (key, down) in boxcraft_engine::typed_keys(&text).unwrap() {
+        console.send(boxcraft_engine::Control::Key(key, down)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    // The console sends keys from its own thread. Give it time before the session closes.
+    std::thread::sleep(std::time::Duration::from_secs(1));
 }

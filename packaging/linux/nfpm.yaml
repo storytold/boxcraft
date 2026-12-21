@@ -37,6 +37,8 @@ overrides:
       - ovmf
       - xorriso
       - openssl
+      - swtpm
+      - virtiofsd
       - libwayland-client0
       - libx11-6
       - libxcursor1
@@ -55,8 +57,12 @@ overrides:
     recommends:
       - qemu-system-x86
       - qemu-img
+      # UEFI firmware: Fedora and RHEL name it edk2-ovmf, openSUSE qemu-ovmf-x86_64.
+      - (edk2-ovmf or qemu-ovmf-x86_64)
       - xorriso
       - openssl
+      - swtpm
+      - virtiofsd
       - libwayland-client
       - libX11
       - mesa-vulkan-drivers

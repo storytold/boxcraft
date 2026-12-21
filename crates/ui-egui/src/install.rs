@@ -54,8 +54,15 @@ fn guided_eligibility(config: &Definition, recipe: Option<&guided::Recipe>, wind
         None if windows => (windows::CPUS, windows::MEMORY_MIB, windows::DISK_GIB, windows::requirements()),
         None => return Err(guided::media_error()),
     };
-    if config.architecture.resolved() != Architecture::X86_64 || config.firmware == Firmware::Uefi {
-        return Err("Guided setup requires x86-64 with BIOS firmware.".into());
+    // Windows Setup runs its own checks on UEFI, so that machine needs Secure Boot firmware and a TPM.
+    let checked = windows && recipe.is_none() && !config.secure_boot.is_off() && config.tpm;
+    if config.architecture.resolved() != Architecture::X86_64 || (config.firmware == Firmware::Uefi && !checked) {
+        return Err(if windows && recipe.is_none() {
+            "Guided Windows setup requires x86-64 with BIOS firmware, or with UEFI, Secure Boot and a TPM 2.0 device."
+        } else {
+            "Guided setup requires x86-64 with BIOS firmware."
+        }
+        .into());
     }
     if config.memory_mib < memory_mib || config.cpus < cpus || config.disk_gib < disk_gib {
         return Err(format!("{requirements} Change them in Settings."));
@@ -165,7 +172,8 @@ impl Review {
                     return Err("Compare the SHA-256 above with Microsoft's value and confirm that you trust this file, or choose Manual install.".into());
                 }
                 // Rendering the answer file is the check of every Windows rule. The text is discarded.
-                Zeroizing::new(windows::autounattend(&answers.answers(account))?);
+                let uefi = machine.config.firmware == Firmware::Uefi;
+                Zeroizing::new(windows::autounattend(&answers.answers(account), uefi)?);
                 self.repeat.zeroize();
                 return Ok(Request::InstallWindows {
                     iso,
@@ -253,7 +261,7 @@ impl Review {
                 .label("I accept the Microsoft Software License Terms")
                 .show(ui);
             caption(ui, "Left unticked, Setup shows the terms in the console and waits for you.");
-            Text::new(windows::NOTICE).show(ui);
+            Text::new(windows::notice(cfg.firmware == Firmware::Uefi)).show(ui);
             section(ui, "Installer file");
             if answers.digest.is_none() {
                 match answers.pending.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
@@ -380,6 +388,20 @@ impl Review {
 }
 
 pub(super) fn field(ui: &mut Ui, label: &'static str, value: &mut String, hint: &'static str, secret: bool) {
+    entry(ui, label, value, hint, secret, false);
+}
+
+/// A field of a short form that Enter submits: true when Enter was pressed in it. With `focus` it takes the
+/// keyboard, which a page asks for once as it opens.
+pub(super) fn entry(
+    ui: &mut Ui,
+    label: &'static str,
+    value: &mut String,
+    hint: &'static str,
+    secret: bool,
+    focus: bool,
+) -> bool {
+    use craft_ui::runtime::focus::FocusRequest;
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_width(106.);
@@ -387,9 +409,13 @@ pub(super) fn field(ui: &mut Ui, label: &'static str, value: &mut String, hint: 
         });
         ui.allocate_ui(egui::vec2(ui.available_width(), 30.), |ui| {
             let field = TextField::new(label, Bind::bound(value)).id_salt(label).placeholder(hint).sizing(Sizing::Fill);
-            if secret { field.masked() } else { field }.show(ui);
-        });
-    });
+            let field = if secret { field.masked() } else { field };
+            let field = if focus { field.submits().request_focus(FocusRequest::Take) } else { field.submits() };
+            field.show(ui).submitted
+        })
+        .inner
+    })
+    .inner
 }
 
 #[cfg(test)]
@@ -544,5 +570,16 @@ mod tests {
         machine.config.firmware = Firmware::Bios;
         machine.config.memory_mib = 256;
         assert!(guided_eligibility(&machine.config, guided::RECIPES.first().copied(), false).is_err());
+        // Windows media alone may use UEFI, and only with both Secure Boot firmware and the TPM.
+        let mut config = machine.config.clone();
+        (config.firmware, config.cpus) = (Firmware::Uefi, windows::CPUS);
+        (config.memory_mib, config.disk_gib) = (windows::MEMORY_MIB, windows::DISK_GIB);
+        config.secure_boot = boxcraft_engine::SecureBoot::Capable;
+        assert!(guided_eligibility(&config, None, true).unwrap_err().contains("Secure Boot and a TPM"));
+        config.tpm = true;
+        assert_eq!(guided_eligibility(&config, None, true), Ok(()));
+        assert!(guided_eligibility(&config, guided::RECIPES.first().copied(), false).is_err());
+        config.secure_boot = boxcraft_engine::SecureBoot::Off;
+        assert!(guided_eligibility(&config, None, true).is_err());
     }
 }

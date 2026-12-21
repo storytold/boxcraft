@@ -1,5 +1,14 @@
 <p align="center">
-  <img src="assets/boxcraft-icon.png" width="128" height="128" alt="BoxCraft icon: a tortoise">
+  <a href="https://getartcraft.com/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/brand/artcraft-logo-white.svg">
+      <img alt="ArtCraft" src="docs/brand/artcraft-logo.svg" width="200">
+    </picture>
+  </a>
+</p>
+
+<p align="center">
+  <img src="assets/app-icon/hicolor/256x256/apps/ai.storyteller.boxcraft.png" width="128" height="128" alt="BoxCraft icon: an engraved tortoise on a blue tile">
 </p>
 
 <h1 align="center">BoxCraft</h1>
@@ -103,8 +112,9 @@ host; the [Status](#status) table says what Windows and macOS can do.
     setup powers off, choose **Start from disk** and sign in. Guided setup needs a Linux x86-64
     host. It also installs Windows 11 from Microsoft's English (United States) x64 image, which
     BoxCraft cannot verify: the review shows the file's SHA-256 for you to compare with Microsoft's
-    value and asks you to confirm it. That install skips Windows Setup's TPM and Secure Boot
-    checks, and without a product key Windows is not activated. See
+    value and asks you to confirm it. On a UEFI machine with Secure Boot firmware and a TPM,
+    Windows Setup runs its own checks. On a BIOS machine the install skips Setup's TPM and
+    Secure Boot checks. Without a product key Windows is not activated. See
     [guided setup](docs/GUIDED-SETUP.md).
   - **Install OS → Manual install** boots the installer with a writable disk. The guest installer
     controls partitioning. Choose this for other media, including older systems.
@@ -138,7 +148,9 @@ host; the [Status](#status) table says what Windows and macOS can do.
 - **Guest integration, off until you turn it on.** On Linux a disk guest can mount host folders
   with a printed command, exchange clipboard text in the directions you allow, receive a file
   dropped on its console, play sound through the host, write its serial port to a log or a private
-  socket, and have a TPM 2.0 device. Clipboard text needs spice-vdagent in the guest and file
+  socket, and have a TPM 2.0 device. A UEFI guest can use the Secure Boot firmware your
+  distribution installs, which enforces signatures only when it comes with keys enrolled.
+  Clipboard text needs spice-vdagent in the guest and file
   transfer needs qemu-guest-agent, which BoxCraft names but does not install. On Windows the
   console can type the host clipboard's text into any guest as key presses. On Apple silicon a
   disk guest can mount the same folders over virtiofs, follow the console's size, and share the
@@ -201,7 +213,7 @@ hypervisor, and the manager itself needs no hypervisor. To boot a guest, the hos
 | --- | --- |
 | Linux x86-64 | An account that can access `/dev/kvm`, and `qemu-system-x86_64` with VNC support and SeaBIOS. Install `qemu-img` for disk operations and, for UEFI, OVMF when QEMU did not bring [its own firmware](docs/HOSTS.md#uefi-firmware). Guided setup also needs xorriso, OpenSSL and temporary space for a verified copy of the installer. |
 | Windows x64 | Hyper-V turned on, with its management tools, and an account allowed to manage local Hyper-V VMs. BoxCraft never enables the feature or elevates itself. |
-| macOS 13 or newer | Xcode command line tools. Run `scripts/build-apple.sh` after the build to make and sign the virtualization helper. |
+| macOS 13 or newer | Xcode command line tools. The build compiles the virtualization helper and signs it locally, so nothing else is needed. |
 
 On Linux, QEMU never opens a window of its own. The desktop renders every guest in its console
 over a private socket. A CLI live ISO session runs with no window and can be opened in the desktop

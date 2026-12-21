@@ -42,6 +42,8 @@ pub struct DiskLease {
     pub dir: PathBuf,
     pub image: PathBuf,
     pub efi: Option<(PathBuf, PathBuf)>,
+    /// The firmware build and variables template this disk's variables file was made for.
+    pub secure_boot: boxcraft_model::SecureBoot,
     pub disk: Disk,
     /// The system disk is LUKS-encrypted QCOW2. Only start and `recrypt` take its passphrase.
     #[cfg(qcow_store)]
@@ -79,6 +81,7 @@ impl DiskLease {
             dir,
             image,
             efi: None,
+            secure_boot: boxcraft_model::SecureBoot::Off,
             disk,
             encrypted: false,
             data: Vec::new(),
@@ -112,6 +115,10 @@ impl DiskLease {
     /// Export only the currently visible disk sectors, not its snapshot tree.
     #[cfg(qcow_store)]
     pub fn export_disk(&self, destination: &Path) -> Result<DiskExport, Error> {
+        #[cfg(not(target_os = "linux"))]
+        if self.native.is_some() {
+            return qemu_only();
+        }
         disk_export::export(self, destination)
     }
 
@@ -122,6 +129,10 @@ impl DiskLease {
         destination: &Path,
         mode: ApplianceExport,
     ) -> Result<PathBuf, Error> {
+        #[cfg(not(target_os = "linux"))]
+        if self.native.is_some() {
+            return qemu_only();
+        }
         disk_export::export_appliance(self, config, destination, mode)
     }
 
@@ -238,7 +249,7 @@ pub use native::disk_busy;
 #[cfg(qcow_store)]
 pub use platform::free_space;
 #[cfg(qcow_store)]
-pub use platform::{add_data_disk, allocate_encrypted, grow, is_encrypted, recrypt};
+pub use platform::{add_data_disk, allocate_encrypted, grow, is_encrypted, recrypt, set_secure_boot};
 pub use platform::{
     allocate, copy_disk, directory, engine, import_disk, lease, open_raw_appliance, open_standalone_disk,
     open_virtualbox, open_vmware, pending_clone,
@@ -323,7 +334,7 @@ mod platform {
         validate_name,
     };
     use crate::appliance::raw;
-    use boxcraft_model::{Firmware, firmware};
+    use boxcraft_model::{Firmware, SecureBoot, firmware};
     use serde::{Deserialize, Serialize};
     use std::fs::{self, File};
     use std::io::{Read, Seek, SeekFrom as IoSeekFrom, Write};
@@ -334,6 +345,13 @@ mod platform {
     const SPEC: &str = "spec.json";
     const PENDING_CLONE: &str = "clone.pending.json";
     const VARS: &str = "vars.fd";
+    /// The variables file a Secure Boot change replaced, named for the setting it belongs to.
+    /// One at most is kept, until the next successful start.
+    const KEPT_VARS: [(SecureBoot, &str); 3] = [
+        (SecureBoot::Off, "vars.fd.before-secure-boot"),
+        (SecureBoot::Capable, "vars.fd.without-keys"),
+        (SecureBoot::Enforcing, "vars.fd.with-keys"),
+    ];
     const TPM_STATE: &str = "tpm";
 
     #[derive(Serialize, Deserialize)]
@@ -343,6 +361,10 @@ mod platform {
         machine: MachineId,
         disk: Disk,
         code: Option<String>,
+        // Left out while off, so a disk without Secure Boot keeps the spec it always had and a
+        // build that predates the setting refuses a disk it could not start correctly.
+        #[serde(default, skip_serializing_if = "SecureBoot::is_off")]
+        secure_boot: SecureBoot,
     }
 
     pub fn directory(path: &Path, id: MachineId) -> Result<PathBuf, Error> {
@@ -943,10 +965,13 @@ mod platform {
                 let kind_ok = match entry.file_name().to_str() {
                     Some(
                         IMAGE | SPEC | PENDING_CLONE | "runtime.json" | "install.log" | "startup.lock" | "console.lock"
-                        | "command.lock" | "agent.lock" | "boxcraft.log" | "boxcraft.log.1" | "serial.log"
+                        | "command.lock" | "agent.lock" | "boxcraft.log" | "boxcraft.log.1" | "qemu.err" | "serial.log"
                         | "serial.log.1",
                     ) => meta.is_file(),
                     Some(VARS) if self.efi.is_some() => meta.is_file(),
+                    Some(name) if self.efi.is_some() && KEPT_VARS.iter().any(|(_, kept)| *kept == name) => {
+                        meta.is_file()
+                    }
                     Some(_) if self.data.contains(&entry.path()) => meta.is_file(),
                     Some("display" | "display2" | "monitor" | "commands" | "agent" | "tpm.sock" | "serial") => {
                         os::is_socket(&meta)
@@ -1029,13 +1054,19 @@ mod platform {
         let disk = machine.disk.clone().ok_or_else(|| Error::Disk("Missing disk".into()))?;
         let dir = directory(path, id)?;
         let parent = dir.parent().expect("parent");
-        let pair = if let Source::Clone(source) = &source {
-            source.efi.clone()
+        // A clone keeps its source's firmware build and copies its variables, enrolled keys included.
+        let (pair, secure_boot) = if let Source::Clone(source) = &source {
+            (source.efi.clone(), source.secure_boot)
         } else if disk.firmware == Firmware::Uefi {
-            let pair = firmware::pick().map_err(Error::Disk)?;
-            Some((pair.code, pair.vars))
+            let wanted = machine.config.secure_boot;
+            let pairs = firmware::pairs_for(disk.architecture).map_err(Error::Disk)?;
+            let pair = pairs
+                .into_iter()
+                .find(|pair| pair.secure == wanted)
+                .ok_or_else(|| Error::Disk(firmware::missing(wanted)))?;
+            (Some((pair.code, pair.vars)), pair.secure)
         } else {
-            None
+            (None, SecureBoot::Off)
         };
         let pending_registration = matches!(source, Source::Clone(_) | Source::Raw(_));
         let mut published = false;
@@ -1053,28 +1084,16 @@ mod platform {
             let image = stage.path().join(IMAGE);
             make_image(parent, &image, &disk, &mut source)?;
             if let Some((_, template)) = &pair {
-                // The private copy is always raw: a clone's source already is, and a qcow2
-                // template is converted once so QEMU never has to probe a guest-writable file.
-                let target = stage.path().join(VARS);
-                let mut vars = os::create_new(&target)?;
-                match (&source, firmware::image(template)?) {
-                    (Source::Clone(_), _) | (_, (firmware::Format::Raw, _)) => {
-                        std::io::copy(&mut File::open(template)?, &mut vars)?;
-                    }
-                    (_, (firmware::Format::Qcow2, size)) => {
-                        vars.set_len(size)?;
-                        // qemu-img on Windows cannot open a file this process still holds open for writing.
-                        drop(vars);
-                        run(boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg)
-                            .args(["convert", "-n", "-f", "qcow2", "-O", "raw"])
-                            .arg(template)
-                            .arg(&target))?;
-                    }
-                }
-                os::flush(&target)?;
+                // A clone's source is already a private raw copy.
+                write_vars(template, &stage.path().join(VARS), matches!(source, Source::Clone(_)))?;
             }
-            let spec =
-                Spec { version: 1, machine: id, disk, code: pair.map(|(code, _)| code.to_string_lossy().into_owned()) };
+            let spec = Spec {
+                version: 1,
+                machine: id,
+                disk,
+                code: pair.map(|(code, _)| code.to_string_lossy().into_owned()),
+                secure_boot,
+            };
             let mut file = os::create_new(&stage.path().join(SPEC))?;
             file.write_all(&serde_json::to_vec_pretty(&spec)?)?;
             file.sync_all()?;
@@ -1108,6 +1127,102 @@ mod platform {
             }
         }
         result
+    }
+
+    /// Write a new private variables file. It is always raw: a qcow2 template is converted once,
+    /// so QEMU never has to probe a guest-writable file. With `raw`, the source is copied as it is.
+    fn write_vars(template: &Path, target: &Path, raw: bool) -> Result<(), Error> {
+        let mut vars = os::create_new(target)?;
+        match firmware::image(template)? {
+            (firmware::Format::Qcow2, size) if !raw => {
+                vars.set_len(size)?;
+                // qemu-img on Windows cannot open a file this process still holds open for writing.
+                drop(vars);
+                run(boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg)
+                    .args(["convert", "-n", "-f", "qcow2", "-O", "raw"])
+                    .arg(template)
+                    .arg(target))?;
+            }
+            _ => {
+                std::io::copy(&mut File::open(template)?, &mut vars)?;
+            }
+        }
+        Ok(os::flush(target)?)
+    }
+
+    /// Give a powered-off UEFI disk the firmware build and a new variables file for the Secure Boot
+    /// setting `next` records. The variables file in use was made for the other build, so it is
+    /// set aside under a name of its own, and comes back if the setting is changed back before the
+    /// next successful start. spec.json takes the new build last: a run that stops earlier leaves the
+    /// disk on its old setting, and repeating the request finishes the work.
+    pub fn set_secure_boot(path: &Path, previous: &Library, next: &Library, id: MachineId) -> Result<(), Error> {
+        let machine =
+            next.machines.iter().find(|m| m.id == id).ok_or_else(|| Error::Disk("Missing target machine".into()))?;
+        let target = machine.config.secure_boot;
+        commit_volume(path, previous, next, || {
+            let lease = lease_or_grow(path, machine, None)?;
+            if lease.secure_boot == target {
+                return Ok(()); // an earlier run stopped just before the inventory commit
+            }
+            let Some((_, vars)) = &lease.efi else {
+                return Err(Error::Disk("Secure Boot needs a disk with UEFI firmware".into()));
+            };
+            let pair = firmware::pairs_for(lease.disk.architecture)
+                .map_err(Error::Disk)?
+                .into_iter()
+                .find(|pair| pair.secure == target)
+                .ok_or_else(|| Error::Disk(firmware::missing(target)))?;
+            let kept = |mode| lease.dir.join(KEPT_VARS.iter().find(|(m, _)| *m == mode).expect("every mode").1);
+            let size = firmware::image(&pair.vars)?.1;
+            let stage = tempfile::Builder::new().prefix("vars-").tempfile_in(&lease.dir)?.into_temp_path();
+            fs::remove_file(&stage)?;
+            // The file this machine last ran with under the wanted setting, when it is still here.
+            match private_file(&kept(target)) {
+                Ok(file) if file.metadata()?.len() == size => write_vars(&kept(target), &stage, true)?,
+                _ => write_vars(&pair.vars, &stage, false)?,
+            }
+            recheck(&lease)?;
+            // A file already kept for the current setting is from a run that stopped after replacing
+            // the variables: it is the one worth keeping.
+            let old = kept(lease.secure_boot);
+            if !old.try_exists()? {
+                let aside = tempfile::Builder::new().prefix("vars-").tempfile_in(&lease.dir)?;
+                std::io::copy(&mut private_file(vars)?, &mut aside.as_file())?;
+                aside.as_file().sync_all()?;
+                aside.persist(&old).map_err(|e| e.error)?;
+            }
+            for other in KEPT_VARS.iter().map(|(_, name)| lease.dir.join(name)).filter(|path| *path != old) {
+                match fs::remove_file(other) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
+                }
+            }
+            stage.persist(vars).map_err(|e| e.error)?;
+            let spec = Spec {
+                version: 1,
+                machine: id,
+                disk: lease.disk.clone(),
+                code: Some(pair.code.to_string_lossy().into_owned()),
+                secure_boot: target,
+            };
+            let mut journal = tempfile::Builder::new().prefix("spec-").tempfile_in(&lease.dir)?;
+            journal.write_all(&serde_json::to_vec_pretty(&spec)?)?;
+            journal.as_file().sync_all()?;
+            // The lease locks the old spec.json inode. Lock its replacement before it takes the name.
+            let _relock = crate::Locked::try_new(journal.as_file().try_clone()?)?;
+            os::replace(journal.into_temp_path(), &lease.dir.join(SPEC))?;
+            os::sync_dir(&lease.dir)?;
+            Ok(())
+        })
+    }
+
+    impl DiskLease {
+        /// After a successful start, drop the variables file a Secure Boot change set aside.
+        pub fn forget_replaced_variables(&self) {
+            for (_, name) in KEPT_VARS {
+                let _ = fs::remove_file(self.dir.join(name));
+            }
+        }
     }
 
     pub fn lease(path: &Path, machine: &Machine) -> Result<DiskLease, Error> {
@@ -1165,14 +1280,18 @@ mod platform {
         expected.config.disk_gib = if grow_from.is_some() { spec.disk.gib } else { expected.config.disk_gib };
         expected.disk = Some(spec.disk.clone());
         expected.validate_disk()?;
+        if spec.disk.firmware != Firmware::Uefi && !spec.secure_boot.is_off() {
+            return Err(Error::Disk("Disk and firmware mismatch".into()));
+        }
+        let secure_boot = spec.secure_boot;
         let efi = match (spec.disk.firmware, spec.code) {
             (Firmware::Bios, None) => None,
             (Firmware::Uefi, Some(code)) => {
                 let vars = dir.join(VARS);
-                let pair = firmware::pairs()
+                let pair = firmware::pairs_for(spec.disk.architecture)
                     .map_err(Error::Disk)?
                     .into_iter()
-                    .find(|pair| pair.code == Path::new(&code))
+                    .find(|pair| pair.code == Path::new(&code) && pair.secure == secure_boot)
                     .ok_or_else(|| {
                         Error::Disk(format!(
                             "This disk was created with the UEFI firmware {code}, which is missing or no longer a \
@@ -1221,6 +1340,7 @@ mod platform {
             encrypted,
             data,
             efi,
+            secure_boot,
             _lock: Some(lock),
             #[cfg(not(target_os = "linux"))]
             native: None,
@@ -1306,6 +1426,7 @@ mod platform {
                 machine: id,
                 disk: target.clone(),
                 code: lease.efi.as_ref().map(|(code, _)| code.to_string_lossy().into_owned()),
+                secure_boot: lease.secure_boot,
             };
             let mut journal = tempfile::Builder::new().prefix("spec-").tempfile_in(&lease.dir)?;
             journal.write_all(&serde_json::to_vec_pretty(&spec)?)?;

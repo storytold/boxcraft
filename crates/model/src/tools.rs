@@ -97,6 +97,10 @@ pub fn find(tool: Tool) -> Option<Found> {
     if cfg!(target_os = "macos") {
         dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"].map(PathBuf::from));
     }
+    // QEMU's Windows installer does not put its folder on PATH.
+    if cfg!(target_os = "windows") {
+        dirs.extend(std::env::var_os("ProgramFiles").map(|dir| Path::new(&dir).join("qemu")));
+    }
     find_in(tool, bundle_dir().as_deref(), &dirs)
 }
 

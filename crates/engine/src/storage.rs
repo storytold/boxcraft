@@ -5,13 +5,54 @@ use std::path::{Path, PathBuf};
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 const ENCRYPTION_HOST: &str = "Disk encryption requires a Linux x86-64 host";
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+const SNAPSHOT_OFFLINE: &str =
+    "Power off this guest to list or change its snapshots. Only a Linux host snapshots a running guest.";
 
-/// An import makes a QCOW2 disk for QEMU, which starts disks on Linux only so far.
-fn qemu_disks() -> Result<(), String> {
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        return Ok(());
+/// The firmware of a new disk and whether QEMU runs it. QEMU comes first wherever it can run the
+/// machine. On a Mac and on Windows the host's own engine takes the machines QEMU cannot.
+fn new_disk(cfg: &super::Definition) -> Result<(super::Firmware, bool), String> {
+    #[cfg(qemu_host)]
+    let reason = match boxcraft_host::qemu_disk(cfg).and_then(|firmware| {
+        let native = cfg!(not(target_os = "linux")) && NATIVE_DISKS.load(std::sync::atomic::Ordering::Relaxed);
+        if native { Err("this client still creates the host's own disks".into()) } else { Ok(firmware) }
+    }) {
+        Ok(firmware) => return Ok((firmware, true)),
+        Err(reason) if cfg!(target_os = "linux") => return Err(reason),
+        Err(reason) => reason,
+    };
+    #[cfg(not(qemu_host))]
+    let reason = "QEMU does not run disks on this host.";
+    compatibility(cfg).map(|firmware| (firmware, false)).map_err(|native| format!("{native}. QEMU: {reason}"))
+}
+
+// shortcut: the desktop on a Mac and on Windows cannot yet reconnect to a QEMU disk guest or offer its
+// actions per machine, so it keeps creating the host's own disks. Remove this with that desktop work.
+static NATIVE_DISKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keep this process creating Apple and Hyper-V disks where it otherwise would create QEMU's. Linux ignores it.
+pub fn keep_native_disks() {
+    NATIVE_DISKS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What a user confirms before a machine with a disk changes its Secure Boot setting.
+pub const SECURE_BOOT_CHANGE: &str = "Changing Secure Boot gives this machine a new UEFI variables file, because the one it has was made for the other firmware build. The boot entries, boot order and keys saved in it are lost. A guest that starts through the fallback loader on its disk still boots. The old file stays in the machine folder until the next successful start and comes back if you change the setting back before then.";
+/// An import makes a QCOW2 disk, so QEMU must be able to run this machine from a disk here with the
+/// firmware the source was set up for.
+fn qemu_import(config: &super::Definition) -> Result<(), String> {
+    #[cfg(qemu_host)]
+    {
+        if cfg!(not(target_os = "linux")) && NATIVE_DISKS.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("The desktop does not manage QEMU disks on this host yet. Import with boxcraft-cli.".into());
+        }
+        let firmware = boxcraft_host::qemu_disk(config)?;
+        if firmware != config.firmware {
+            return Err(format!("QEMU would start this machine with {} firmware here", firmware.label()));
+        }
+        Ok(())
     }
-    Err("Importing a disk, machine or appliance currently requires a Linux x86-64 host".into())
+    #[cfg(not(qemu_host))]
+    Err(format!("Importing {} needs QEMU on Linux x86-64, an Apple silicon Mac or Windows x64", config.name))
 }
 
 /// The definition was removed. Disk bytes are either in the library's Trash
@@ -178,7 +219,6 @@ impl Manager {
         architecture: super::Architecture,
         firmware: super::Firmware,
     ) -> Result<MachineId, String> {
-        qemu_disks()?;
         let raw = storage::open_raw_appliance(path).map_err(|err| err.to_string())?;
         self.register_import(raw, name, architecture, firmware, None)
     }
@@ -191,7 +231,6 @@ impl Manager {
         architecture: super::Architecture,
         firmware: super::Firmware,
     ) -> Result<MachineId, String> {
-        qemu_disks()?;
         let raw = storage::open_standalone_disk(path).map_err(|err| err.to_string())?;
         self.register_import(raw, name, architecture, firmware, None)
     }
@@ -203,7 +242,6 @@ impl Manager {
         name: Option<String>,
         architecture: super::Architecture,
     ) -> Result<MachineId, String> {
-        qemu_disks()?;
         let (raw, settings) = storage::open_virtualbox(path).map_err(|err| err.to_string())?;
         self.register_import(
             raw,
@@ -221,7 +259,6 @@ impl Manager {
         name: Option<String>,
         architecture: super::Architecture,
     ) -> Result<MachineId, String> {
-        qemu_disks()?;
         let (raw, settings) = storage::open_vmware(path).map_err(|err| err.to_string())?;
         self.register_import(
             raw,
@@ -259,7 +296,7 @@ impl Manager {
             config.cpus = cpus;
             config.memory_mib = memory_mib;
         }
-        compatibility(&config)?;
+        qemu_import(&config)?;
         let disk = Disk { id: MachineId::new_v4(), gib: config.disk_gib, architecture, firmware };
         let mut next = self.library.clone();
         next.machines.push(Machine {
@@ -278,7 +315,7 @@ impl Manager {
 
     /// Remove a stopped definition and move its own managed disk directory to
     /// the library's Trash. External media are not part of that directory.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(qemu_host)]
     pub fn remove_with_disk(&mut self, id: MachineId) -> Result<DiskRemoval, String> {
         let lease = self.lease(id)?;
         if self.machine_state(id)? != "off" {
@@ -298,9 +335,9 @@ impl Manager {
         }
     }
 
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(qemu_host))]
     pub fn remove_with_disk(&mut self, _: MachineId) -> Result<DiskRemoval, String> {
-        Err("Moving managed disks to BoxCraft Trash requires Linux x86-64".into())
+        Err("Moving managed disks to BoxCraft Trash requires a QEMU disk".into())
     }
 
     /// Grow a powered-off managed disk; it never shrinks. Snapshots must be
@@ -316,7 +353,7 @@ impl Manager {
         disk.gib = gib;
         machine.config.disk_gib = gib;
         let disk = disk.clone();
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(qemu_host)]
         {
             if self.machine_state(id)? != "off" {
                 return Err("Shut down the machine before resizing its disk".into());
@@ -325,8 +362,41 @@ impl Manager {
             self.library = next;
             Ok(disk)
         }
+        #[cfg(not(qemu_host))]
+        Err(format!("Resizing a managed disk to {} GiB requires a QEMU disk", disk.gib))
+    }
+
+    /// Change the Secure Boot setting. A machine with a disk gets the matching firmware build and a new
+    /// variables file, which `confirmed` must allow: see [`SECURE_BOOT_CHANGE`].
+    pub fn set_secure_boot(
+        &mut self,
+        id: MachineId,
+        mode: boxcraft_model::SecureBoot,
+        confirmed: bool,
+    ) -> Result<(), String> {
+        let mut next = self.library.clone();
+        let machine = next.machines.iter_mut().find(|m| m.id == id).ok_or_else(|| Error::Missing(id).to_string())?;
+        machine.config.secure_boot = mode;
+        machine.config.validate().map_err(|e| e.to_string())?;
+        if machine.disk.is_none() {
+            let config = machine.config.clone();
+            return self.update(id, config).map_err(|e| e.to_string());
+        }
+        if self.machine_state(id)? != "off" {
+            return Err("Shut down the machine before changing Secure Boot".into());
+        }
+        // An interrupted change left the disk ahead of the definition. Finishing it replaces nothing.
+        if self.lease(id)?.secure_boot != mode && !confirmed {
+            return Err(format!("{SECURE_BOOT_CHANGE} Confirm to continue."));
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            storage::set_secure_boot(&self.path, &self.library, &next, id).map_err(|e| e.to_string())?;
+            self.library = next;
+            Ok(())
+        }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        Err(format!("Resizing a managed disk to {} GiB requires Linux x86-64", disk.gib))
+        Err("Changing Secure Boot on a machine with a disk requires a Linux x86-64 host".into())
     }
 
     pub fn allocate_disk(&mut self, id: MachineId) -> Result<Disk, String> {
@@ -402,7 +472,9 @@ impl Manager {
             return Err("This machine already has a disk".into());
         }
         let cfg = &mut machine.config;
-        cfg.firmware = compatibility(cfg)?;
+        let (firmware, qemu) = new_disk(cfg)?;
+        debug_assert!(qemu || !cfg!(target_os = "linux"), "Linux has no other engine");
+        cfg.firmware = firmware;
         cfg.architecture = cfg.architecture.resolved();
         let planned =
             Disk { id: MachineId::new_v4(), gib: cfg.disk_gib, firmware: cfg.firmware, architecture: cfg.architecture };
@@ -417,10 +489,8 @@ impl Manager {
                 Some(key) => storage::allocate_encrypted(&self.path, &self.library, &next, id, key),
                 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
                 Some(_) => return Err(ENCRYPTION_HOST.into()),
-                // These hosts still start disks with their own engine only, so a new disk is that engine's.
                 #[cfg(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64")))]
-                None => storage::allocate_native(&self.path, &self.library, &next, id),
-                #[cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))]
+                None if !qemu => storage::allocate_native(&self.path, &self.library, &next, id),
                 None => storage::allocate(&self.path, &self.library, &next, id),
             }
             .map_err(|e| e.to_string())?;
@@ -438,6 +508,8 @@ impl Manager {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) && !machine.data_disks.is_empty() {
             return Err("This machine has data disks, which require a Linux x86-64 host".into());
         }
+        #[cfg(all(windows, qemu_host))]
+        self.release_stopped();
         let lease = storage::lease(&self.path, machine).map_err(|e| e.to_string())?;
         if boxcraft_io::load(&self.path).map_err(|e| e.to_string())? != self.library {
             return Err(boxcraft_io::Error::Conflict.to_string());
@@ -480,6 +552,10 @@ impl Manager {
         if self.is_running(id) {
             return Ok(self.live_snapshots(id)?.into_iter().map(|(name, _)| name).collect());
         }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        if self.is_running(id) {
+            return Err(SNAPSHOT_OFFLINE.into());
+        }
         self.lease(id)?.snapshots().map_err(|e| e.to_string())
     }
 
@@ -499,6 +575,10 @@ impl Manager {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if self.is_running(id) {
             return self.live_snapshot(id, name, action);
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        if self.is_running(id) {
+            return Err(SNAPSHOT_OFFLINE.into());
         }
         self.lease(id)?.snapshot(name, action).map_err(|e| e.to_string())
     }

@@ -2,7 +2,9 @@
 //!
 //! Order: the user's override, QEMU firmware descriptors (BoxCraft's bundled ones first), then
 //! well-known distribution paths.
-//! Secure Boot builds are skipped because BoxCraft does not configure Secure Boot or SMM.
+//! A Secure Boot build is used only for a machine that asks for one, and is found only through a
+//! descriptor, which is what says that the build needs SMM and whether its template has keys enrolled.
+use crate::SecureBoot;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read;
@@ -60,10 +62,13 @@ impl Format {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Pair {
     pub code: PathBuf,
     pub vars: PathBuf,
+    /// Off: a build without Secure Boot. Otherwise a Secure Boot build that needs SMM, and whether
+    /// its variables template has keys enrolled.
+    pub secure: SecureBoot,
 }
 
 /// The format and guest-visible size of a firmware file. Only for files the host owner
@@ -112,24 +117,34 @@ fn descriptor(root: &Path, share: Option<&Path>, file: &Path) -> Option<Pair> {
     });
     let mapping = &json["mapping"];
     let split = mapping["nvram-template"]["mode"].as_str().is_none_or(|mode| mode == "split");
-    if !has("interface-types", "uefi")
-        || !q35
-        || mapping["device"] != "flash"
-        || !split
-        || ["secure-boot", "requires-smm", "enrolled-keys"].iter().any(|feature| has("features", feature))
-    {
+    if !has("interface-types", "uefi") || !q35 || mapping["device"] != "flash" || !split {
         return None;
     }
+    // Every Secure Boot build distributions ship for x86-64 needs SMM, and BoxCraft turns SMM on with
+    // Secure Boot. Other combinations are skipped instead of guessing what the build expects.
+    let secure = match ["secure-boot", "requires-smm", "enrolled-keys"].map(|feature| has("features", feature)) {
+        [false, false, false] => SecureBoot::Off,
+        [true, true, false] => SecureBoot::Capable,
+        [true, true, true] => SecureBoot::Enforcing,
+        _ => return None,
+    };
     let part = |key: &str| {
         let named = mapping[key]["filename"].as_str()?;
         let path = match share {
             Some(share) => share.join(Path::new(named).file_name()?),
-            None => under(root, named),
+            None => {
+                let stated = under(root, named);
+                // A package manager's linked folder outlives the versioned one its descriptor names
+                // (Homebrew's Cellar), and a disk remembers this path. Take the same file from beside the descriptors.
+                let beside = file.parent()?.parent()?.join(Path::new(named).file_name()?);
+                let same = beside.canonicalize().is_ok_and(|real| stated.canonicalize().is_ok_and(|s| s == real));
+                if same { beside } else { stated }
+            }
         };
         // A descriptor that misstates the format is not trusted for anything else.
         (image(&path).ok()?.0.name() == mapping[key]["format"].as_str()?).then_some(path)
     };
-    Some(Pair { code: part("executable")?, vars: part("nvram-template")? })
+    Some(Pair { code: part("executable")?, vars: part("nvram-template")?, secure })
 }
 
 fn under(root: &Path, path: &str) -> PathBuf {
@@ -149,7 +164,7 @@ pub fn pairs_in(
     match (code, vars) {
         (None, None) => {}
         (Some(code), Some(vars)) => {
-            let pair = Pair { code: code.into(), vars: vars.into() };
+            let pair = Pair { code: code.into(), vars: vars.into(), secure: SecureBoot::Off };
             if !pair.code.is_absolute() || !pair.vars.is_absolute() {
                 return Err(format!("{CODE_ENV} and {VARS_ENV} need absolute paths"));
             }
@@ -177,7 +192,8 @@ pub fn pairs_in(
     }
     files.sort_by(|(a, _), (b, _)| a.file_name().cmp(&b.file_name()));
     let described = files.iter().filter_map(|(file, share)| descriptor(root, *share, file));
-    let known = KNOWN.iter().map(|(code, vars)| Pair { code: under(root, code), vars: under(root, vars) });
+    let known =
+        KNOWN.iter().map(|(code, vars)| Pair { code: under(root, code), vars: under(root, vars), ..Pair::default() });
     for pair in described.chain(known) {
         if check(&pair).is_ok() && !found.contains(&pair) {
             found.push(pair);
@@ -198,11 +214,46 @@ pub fn pairs() -> Result<Vec<Pair>, String> {
 }
 
 /// The pair a new UEFI guest uses, or where BoxCraft looked and how to point it elsewhere.
-pub fn pick() -> Result<Pair, String> {
-    pairs()?.into_iter().next().ok_or_else(missing)
+pub fn pick(secure: SecureBoot) -> Result<Pair, String> {
+    pairs()?.into_iter().find(|pair| pair.secure == secure).ok_or_else(|| missing(secure))
 }
 
-pub fn missing() -> String {
+/// The UEFI build for Arm64 guests that ships with the QEMU that runs them: in the data folder of a bundled
+/// QEMU, or in `share/qemu` beside the `bin` folder of the system's. Each file is a whole flash image.
+pub fn arm_pair() -> Result<Pair, String> {
+    let beside =
+        || Some(crate::tools::find(crate::tools::Tool::QemuAarch64)?.path.parent()?.parent()?.join("share/qemu"));
+    let share = crate::tools::bundle_share().or_else(beside).ok_or("QEMU's Arm system emulator was not found")?;
+    let code = share.join("edk2-aarch64-code.fd");
+    // QEMU names the template after the 32-bit Arm build it shares it with.
+    let vars = share.join("edk2-arm-vars.fd");
+    if let Some(missing) = [&code, &vars].into_iter().find(|file| !file.is_file()) {
+        return Err(format!("QEMU's Arm UEFI firmware {} is missing. Reinstall QEMU.", missing.display()));
+    }
+    Ok(Pair { code, vars, ..Pair::default() })
+}
+
+/// Every pair a UEFI disk of this architecture can use here, best first.
+pub fn pairs_for(architecture: crate::Architecture) -> Result<Vec<Pair>, String> {
+    if architecture.resolved() == crate::Architecture::Aarch64 { Ok(vec![arm_pair()?]) } else { pairs() }
+}
+
+pub fn missing(secure: SecureBoot) -> String {
+    if secure != SecureBoot::Off {
+        return format!(
+            "No Secure Boot firmware {} was found. Looked in {} for a QEMU firmware descriptor for x86-64 on Q35 that \
+             lists secure-boot and requires-smm{}. Install your distribution's OVMF or edk2-ovmf package{}, or choose \
+             another Secure Boot setting.",
+            if secure == SecureBoot::Enforcing { "with enrolled keys" } else { "without enrolled keys" },
+            DESCRIPTORS[1..].join(", "),
+            if secure == SecureBoot::Enforcing { " and enrolled-keys" } else { " but not enrolled-keys" },
+            if secure == SecureBoot::Enforcing {
+                ", which ships such a variables file on Fedora and Debian"
+            } else {
+                ""
+            },
+        );
+    }
     let mut dirs: Vec<&str> = Vec::new();
     for (code, _) in KNOWN {
         let dir = code.rsplit_once('/').map_or(code, |(dir, _)| dir);
@@ -221,7 +272,7 @@ pub fn missing() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{CODE_ENV, Format, Pair, image, missing, pairs_in};
+    use super::{CODE_ENV, Format, Pair, SecureBoot, image, missing, pairs_in};
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -263,7 +314,7 @@ mod tests {
     fn nothing_is_found_in_an_empty_tree_and_the_message_names_the_places_and_the_override() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(find(tmp.path()).is_empty());
-        let message = missing();
+        let message = missing(SecureBoot::Off);
         assert_eq!(message.matches("/usr/share/edk2/ovmf").count(), 1, "{message}");
         for part in ["/usr/share/qemu/firmware", "/usr/share/OVMF", "/usr/share/edk2/ovmf", CODE_ENV] {
             assert!(message.contains(part), "{message}");
@@ -299,10 +350,53 @@ mod tests {
         let known = Pair {
             code: raw(root, "usr/share/edk2/ovmf/OVMF_CODE.fd", 1920),
             vars: raw(root, "usr/share/edk2/ovmf/OVMF_VARS.fd", 128),
+            ..Pair::default()
         };
+        // The Secure Boot build is listed for machines that ask for it, and never as a plain pair.
+        let secure = Pair { code: secure, vars: vars.clone(), secure: SecureBoot::Capable };
+        assert_eq!(find(root), [secure, Pair { code, vars, ..Pair::default() }, known]);
+    }
+
+    #[test]
+    fn secure_boot_builds_come_from_descriptors_only_and_say_whether_keys_are_enrolled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let code = raw(root, "fw/secure-code.fd", 3568);
+        let vars = raw(root, "fw/vars.fd", 528);
+        let enrolled = raw(root, "fw/vars.ms.fd", 528);
+        describe(
+            root,
+            "40-enrolled.json",
+            "fw/secure-code.fd",
+            "fw/vars.ms.fd",
+            "raw",
+            r#""enrolled-keys","requires-smm","secure-boot""#,
+        );
+        describe(root, "50-secure.json", "fw/secure-code.fd", "fw/vars.fd", "raw", r#""requires-smm","secure-boot""#);
+        // Not offered: Secure Boot without SMM, SMM alone and enrolled keys alone are not what BoxCraft configures.
+        for (name, features) in
+            [("51.json", r#""secure-boot""#), ("52.json", r#""requires-smm""#), ("53.json", r#""enrolled-keys""#)]
+        {
+            describe(root, name, "fw/secure-code.fd", "fw/vars.fd", "raw", features);
+        }
+        // A well-known path alone never counts as a Secure Boot build.
+        raw(root, "usr/share/edk2/ovmf/OVMF_CODE.fd", 1920);
+        raw(root, "usr/share/edk2/ovmf/OVMF_VARS.fd", 128);
         let found = find(root);
-        assert_eq!(found, [Pair { code, vars }, known]);
-        assert!(found.iter().all(|pair| pair.code != secure));
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0], Pair { code: code.clone(), vars: enrolled, secure: SecureBoot::Enforcing });
+        assert_eq!(found[1], Pair { code, vars, secure: SecureBoot::Capable });
+        assert_eq!(found[2].secure, SecureBoot::Off);
+        for (mode, with, without) in [
+            (SecureBoot::Capable, "but not enrolled-keys", "Fedora"),
+            (SecureBoot::Enforcing, "and enrolled-keys", "but not"),
+        ] {
+            let message = missing(mode);
+            assert!(
+                message.contains("/usr/share/qemu/firmware") && message.contains(with) && !message.contains(without),
+                "{message}"
+            );
+        }
     }
 
     #[test]
@@ -336,7 +430,7 @@ mod tests {
         let root = tmp.path();
         let code = qcow2(root, "usr/share/edk2/ovmf/OVMF_CODE_4M.qcow2", 3568);
         let vars = qcow2(root, "usr/share/edk2/ovmf/OVMF_VARS_4M.qcow2", 528);
-        assert_eq!(find(root), [Pair { code, vars: vars.clone() }]);
+        assert_eq!(find(root), [Pair { code, vars: vars.clone(), ..Pair::default() }]);
         assert_eq!(image(&vars).unwrap(), (Format::Qcow2, 528 * 1024));
         assert_eq!(image(&raw(root, "plain", 4)).unwrap(), (Format::Raw, 4096));
     }
@@ -354,7 +448,7 @@ mod tests {
         };
         let found = find(Some(&code), Some(&vars)).unwrap();
         assert_eq!(found.len(), 2);
-        assert_eq!(found[0], Pair { code: code.clone(), vars: vars.clone() });
+        assert_eq!(found[0], Pair { code: code.clone(), vars: vars.clone(), ..Pair::default() });
         assert!(find(Some(&code), None).unwrap_err().contains("both"));
         assert!(find(Some(&code), Some(&root.join("mine/none.fd"))).unwrap_err().contains("not a file"));
         assert!(find(Some(&vars), Some(&code)).unwrap_err().contains("not a code file"));
@@ -375,7 +469,7 @@ mod tests {
         fs::create_dir_all(config.join("qemu")).unwrap();
         fs::rename(root.join("usr/share/qemu/firmware"), config.join("qemu/firmware")).unwrap();
         assert!(find(&root).is_empty());
-        assert_eq!(pairs_in(&root, Some(&config), None, None, None).unwrap(), [Pair { code, vars }]);
+        assert_eq!(pairs_in(&root, Some(&config), None, None, None).unwrap(), [Pair { code, vars, ..Pair::default() }]);
     }
 
     #[test]
@@ -400,7 +494,7 @@ mod tests {
             text.replace("/fw/vars.fd", "/usr/local/share/qemu/edk2-i386-vars.fd").as_bytes(),
         );
         let found = pairs_in(&root, None, Some(&share), None, None).unwrap();
-        assert_eq!(found[0], Pair { code, vars });
+        assert_eq!(found[0], Pair { code, vars, ..Pair::default() });
         assert_eq!(found[1].code, root.join("fw/code.fd"));
         assert_eq!(found.len(), 2);
     }

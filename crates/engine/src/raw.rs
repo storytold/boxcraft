@@ -26,6 +26,9 @@ impl Manager {
         if edited.data_disks != current.data_disks {
             return Err("Data disks cannot be edited here. Add or remove one with its own command.".into());
         }
+        if current.disk.is_some() && edited.config.secure_boot != current.config.secure_boot {
+            return Err(super::SECURE_BOOT_OWN_STEP.into());
+        }
         if edited.created != current.created {
             return Err("The creation time cannot be edited".into());
         }

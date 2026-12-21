@@ -78,8 +78,21 @@ choices!(Firmware, Auto, Auto => "Auto", Bios => "BIOS", Uefi => "UEFI");
 choices!(DisplayAdapter, Auto, Auto => "Automatic", Vga => "Standard VGA", Virtio => "VirtIO");
 choices!(CpuModel, Host, Host => "Host passthrough", Baseline => "Baseline (Nehalem)");
 choices!(Serial, Off, Off => "Off", Log => "Log file", Socket => "Socket");
+// Capable: a Secure Boot firmware build with no keys enrolled, which checks no signatures.
+// Enforcing: the same with the keys the host's variables template has enrolled.
+choices!(SecureBoot, Off, Off => "Off", Capable => "Supported, not enforcing", Enforcing => "Enforcing");
+
+impl SecureBoot {
+    pub fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
+}
 // What the guest's hardware clock reads at boot. UTC is what QEMU gives when nothing is asked.
 choices!(Clock, Utc, Utc => "UTC", Local => "Host local time");
+// The network card of a QEMU guest. Systems older than about 2001 have no driver for the e1000.
+choices!(NetworkCard, E1000, E1000 => "Intel e1000", Pcnet => "AMD PCnet");
+// Where a 64-bit QEMU guest finds its disk and CD. A 32-bit guest always has IDE.
+choices!(DiskController, Sata, Sata => "SATA", Ide => "IDE");
 // "Added" keeps the order machines were saved in, so an untouched list looks as it always did.
 choices!(Sort, Added, Added => "Date added", Name => "Name", Started => "Last started");
 choices!(Architecture, Native, Native => "Native", X86 => "x86 (32-bit)", X86_64 => "x86-64", Aarch64 => "Arm64");
@@ -145,6 +158,28 @@ impl Clock {
     fn is_utc(&self) -> bool {
         *self == Self::Utc
     }
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+impl NetworkCard {
+    /// The QEMU device.
+    pub fn device(self) -> &'static str {
+        match self {
+            Self::E1000 => "e1000",
+            Self::Pcnet => "pcnet",
+        }
+    }
+}
+
+/// Whether a guest with this label gets the guest agent channel unless its machine says otherwise. DOS, OS/2,
+/// ReactOS and Windows before 10 have no agent for it and open a hardware wizard for its unknown device.
+pub fn agent_by_default(guest: &str) -> bool {
+    let guest = guest.to_lowercase();
+    let old_windows = guest.contains("windows") && !["10", "11", "server"].iter().any(|new| guest.contains(new));
+    !(old_windows || ["dos", "os/2", "reactos"].iter().any(|system| guest.contains(system)))
 }
 
 impl Serial {
@@ -222,6 +257,9 @@ pub struct Definition {
     /// A TPM 2.0 device for disk guests on a Linux host. Left out while off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tpm: bool,
+    /// Secure Boot firmware for a UEFI disk guest on a Linux host. Left out while off.
+    #[serde(default, skip_serializing_if = "SecureBoot::is_off")]
+    pub secure_boot: SecureBoot,
     /// How many automatic snapshots to keep. One is taken before each start from disk. 0 is off.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub auto_snapshots: u8,
@@ -259,6 +297,15 @@ pub struct Definition {
     /// Closing the desktop window leaves this guest running without asking. Left out while off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_running_on_close: bool,
+    /// The network card of a QEMU guest. Left out while e1000.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub network_card: NetworkCard,
+    /// IDE puts a 64-bit QEMU guest on the legacy PC a 32-bit guest always has. Left out while SATA.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub disk_controller: DiskController,
+    /// Whether a QEMU disk guest has the guest agent channel. Left out to follow the guest label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_agent: Option<bool>,
 }
 
 /// The least memory a balloon may leave a guest configured with `memory_mib`: a quarter, and never under 256 MiB.
@@ -298,6 +345,7 @@ impl Default for Definition {
             clipboard: Clipboard::default(),
             auto_snapshots: 0,
             tpm: false,
+            secure_boot: SecureBoot::Off,
             processor: Processor::default(),
             serial: Serial::default(),
             sound: false,
@@ -311,7 +359,27 @@ impl Default for Definition {
             autostart: false,
             clock: Clock::default(),
             keep_running_on_close: false,
+            network_card: NetworkCard::default(),
+            disk_controller: DiskController::default(),
+            guest_agent: None,
         }
+    }
+}
+
+impl Definition {
+    /// A QEMU guest on the legacy PC, with its disks and CD on IDE ports: every 32-bit guest, and a 64-bit
+    /// one set to IDE.
+    pub fn legacy_pc(&self) -> bool {
+        match self.architecture.resolved() {
+            Architecture::X86 => true,
+            Architecture::X86_64 => self.disk_controller == DiskController::Ide,
+            _ => false,
+        }
+    }
+
+    /// Whether a QEMU disk guest gets the guest agent channel: the saved choice, or what suits the guest label.
+    pub fn agent_channel(&self) -> bool {
+        self.guest_agent.unwrap_or_else(|| agent_by_default(&self.guest))
     }
 }
 
@@ -333,6 +401,10 @@ pub enum Invalid {
     AutoSnapshots,
     #[error("Choose a network delay of 0–1000 ms")]
     NetworkDelay,
+    #[error(
+        "Secure Boot needs UEFI firmware and a 64-bit machine on the SATA disk controller. Choose UEFI, or turn Secure Boot off."
+    )]
+    SecureBoot,
     #[error("{0}")]
     Monitors(&'static str),
     #[error("A machine with this name already exists")]
@@ -399,6 +471,15 @@ impl Definition {
         }
         if let Some(remote) = &self.remote_display {
             remote.validate()?;
+        }
+        // The saved values, not the resolved ones: a library must validate the same on every host.
+        // Secure Boot firmware needs Q35, which a 64-bit machine set to IDE leaves for the legacy PC.
+        if !self.secure_boot.is_off()
+            && (self.firmware != Firmware::Uefi
+                || self.architecture == Architecture::X86
+                || self.disk_controller == DiskController::Ide)
+        {
+            return Err(Invalid::SecureBoot);
         }
         match self.monitors {
             1 => {}
@@ -491,9 +572,9 @@ impl Machine {
     }
 
     /// Data disks use the drive slots the system disk and the two optical drives leave free:
-    /// three on a 64-bit machine and one on a 32-bit machine.
+    /// three on SATA and one on the IDE ports of a 32-bit machine or a 64-bit one set to IDE.
     pub fn data_disk_limit(&self) -> usize {
-        if self.config.architecture.resolved() == Architecture::X86 { 1 } else { 3 }
+        if self.config.legacy_pc() { 1 } else { 3 }
     }
 
     fn validate_data_disks(&self) -> Result<(), Invalid> {
@@ -597,6 +678,29 @@ mod tests {
         assert!(saved.contains("\"tpm\":true"), "{saved}");
         assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
         assert!(serde_json::from_str::<Definition>(&saved.replace("true", "\"2.0\"")).is_err());
+    }
+
+    #[test]
+    fn secure_boot_is_off_and_absent_until_chosen_and_needs_uefi_on_a_64_bit_machine() {
+        let mut config = Definition { name: "Lab".into(), firmware: Firmware::Uefi, ..Default::default() };
+        let untouched = serde_json::to_string(&config).unwrap();
+        assert!(config.secure_boot.is_off() && !untouched.contains("secure"), "{untouched}");
+        for (mode, text) in [(SecureBoot::Capable, "capable"), (SecureBoot::Enforcing, "enforcing")] {
+            config.secure_boot = mode;
+            let saved = serde_json::to_string(&config).unwrap();
+            assert!(saved.contains(&format!("\"secure_boot\":\"{text}\"")), "{saved}");
+            assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+            config.validate().unwrap();
+            // A label never calls a guest without enrolled keys protected.
+            assert_eq!(mode.label().contains("not enforcing"), mode == SecureBoot::Capable);
+        }
+        for firmware in [Firmware::Auto, Firmware::Bios] {
+            assert!(matches!(Definition { firmware, ..config.clone() }.validate(), Err(Invalid::SecureBoot)));
+        }
+        let legacy = Definition { architecture: Architecture::X86, ..config.clone() };
+        assert!(matches!(legacy.validate(), Err(Invalid::SecureBoot)));
+        let ide = Definition { disk_controller: DiskController::Ide, ..config.clone() };
+        assert!(matches!(ide.validate(), Err(Invalid::SecureBoot)));
     }
 
     #[test]
@@ -765,6 +869,46 @@ mod tests {
         assert!(saved.contains("\"balloon\":true") && saved.contains("\"overcommit\":true"), "{saved}");
         assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
         assert_eq!((balloon_floor_mib(4096), balloon_floor_mib(512), balloon_floor_mib(128)), (1024, 256, 128));
+    }
+
+    #[test]
+    fn old_guest_hardware_is_absent_until_chosen_and_the_agent_channel_follows_the_label() {
+        let mut config = Definition { name: "Lab".into(), ..Default::default() };
+        let untouched = serde_json::to_string(&config).unwrap();
+        for field in ["network_card", "disk_controller", "guest_agent"] {
+            assert!(!untouched.contains(field), "{untouched}");
+        }
+        assert!(config.agent_channel());
+        assert!(!Definition { architecture: Architecture::X86_64, ..config.clone() }.legacy_pc());
+        config.network_card = NetworkCard::Pcnet;
+        config.disk_controller = DiskController::Ide;
+        config.guest_agent = Some(false);
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(saved.contains(r#""network_card":"pcnet""#) && saved.contains(r#""disk_controller":"ide""#), "{saved}");
+        assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+        config.architecture = Architecture::X86_64;
+        assert!(config.legacy_pc() && !config.agent_channel());
+        assert!(!Definition { architecture: Architecture::Aarch64, ..config.clone() }.legacy_pc());
+        assert!(Definition { architecture: Architecture::X86, ..Default::default() }.legacy_pc());
+        for (guest, agent) in [
+            ("Linux", true),
+            ("Other", true),
+            ("Debian", true),
+            ("FreeBSD", true),
+            ("Windows 11", true),
+            ("Windows 10", true),
+            ("Windows Server", true),
+            ("Windows XP", false),
+            ("Windows 98", false),
+            ("ReactOS", false),
+            ("FreeDOS", false),
+            ("MS-DOS", false),
+            ("OS/2 Warp", false),
+        ] {
+            assert_eq!(agent_by_default(guest), agent, "{guest}");
+            assert_eq!(Definition { guest: guest.into(), ..Default::default() }.agent_channel(), agent);
+            assert!(Definition { guest: guest.into(), guest_agent: Some(true), ..Default::default() }.agent_channel());
+        }
     }
 
     #[test]

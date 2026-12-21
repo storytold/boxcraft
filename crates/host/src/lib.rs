@@ -281,6 +281,46 @@ mod platform {
 #[cfg(qemu_host)]
 pub mod managed;
 
+/// Whether QEMU can run this machine from a disk on this host, with the firmware the disk gets. Linux
+/// always can. A Mac needs QEMU's system emulator for the machine's architecture, and Windows QEMU
+/// with the Windows Hypervisor Platform. Every host needs qemu-img, and UEFI its firmware pair.
+#[cfg(qemu_host)]
+pub fn qemu_disk(config: &boxcraft_model::Definition) -> Result<boxcraft_model::Firmware, String> {
+    use boxcraft_model::{Architecture, Firmware, firmware, tools};
+    if cfg!(target_os = "linux") {
+        return compatibility(config);
+    }
+    #[cfg(target_os = "windows")]
+    windows::ready()?;
+    #[cfg(target_os = "macos")]
+    find_qemu_for(config)?;
+    tools::find(tools::Tool::QemuImg).ok_or("QEMU's qemu-img was not found beside its system emulator")?;
+    let uefi = || {
+        // A Secure Boot build is not what a machine without the setting starts.
+        let plain = boxcraft_model::SecureBoot::Off;
+        let pairs = firmware::pairs_for(config.architecture)?;
+        let found = pairs.iter().find(|pair| pair.secure == plain).map(|_| Firmware::Uefi);
+        // The paths in the usual message are Linux's.
+        found.ok_or_else(|| match cfg!(target_os = "windows") {
+            true => format!(
+                "QEMU for Windows installs UEFI code without the variables template a disk needs. Set {} and {} to a matching code and variables file, or use BIOS.",
+                firmware::CODE_ENV,
+                firmware::VARS_ENV
+            ),
+            false => firmware::missing(plain),
+        })
+    };
+    match (config.architecture.resolved(), config.firmware) {
+        (Architecture::Aarch64, Firmware::Auto | Firmware::Uefi) if cfg!(target_os = "macos") => uefi(),
+        (Architecture::Aarch64, _) => Err("Arm64 guests start with UEFI firmware, on an Apple silicon Mac".into()),
+        (Architecture::X86, Firmware::Uefi) => Err("32-bit guests currently need BIOS".into()),
+        // QEMU for Windows installs UEFI code without its variables template, so Automatic is UEFI only where a pair exists.
+        (Architecture::X86_64, Firmware::Auto) if cfg!(target_os = "windows") => Ok(uefi().unwrap_or(Firmware::Bios)),
+        (_, Firmware::Auto | Firmware::Bios) => Ok(Firmware::Bios),
+        (_, Firmware::Uefi) => uefi(),
+    }
+}
+
 /// A flash drive argument for a firmware file the host owner installed, in that file's own format.
 #[cfg(qemu_host)]
 fn pflash(unit: u8, file: &std::path::Path, mode: &str) -> Result<String, String> {
@@ -314,6 +354,24 @@ pub fn tpm_available() -> Result<(), String> {
         );
     }
     boxcraft_model::tools::find(boxcraft_model::tools::Tool::Swtpm).map(drop).ok_or_else(|| NO_SWTPM.into())
+}
+
+/// Whether this host can start a disk guest with this Secure Boot setting, with the reason when it cannot.
+pub fn secure_boot_available(mode: boxcraft_model::SecureBoot) -> Result<(), String> {
+    if mode.is_off() {
+        return Ok(());
+    }
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Err(NO_SECURE_BOOT.into());
+    }
+    boxcraft_model::firmware::pick(mode).map(drop)
+}
+
+const NO_SECURE_BOOT: &str = "BoxCraft provides Secure Boot for a start from disk on a Linux x86-64 host only. Turn Secure Boot off in Settings to start this machine this way.";
+
+/// Only a QEMU disk boot on Linux configures Secure Boot. Every other start refuses a machine that asks for it.
+fn no_secure_boot(config: &boxcraft_model::Definition) -> Result<(), String> {
+    if config.secure_boot.is_off() { Ok(()) } else { Err(NO_SECURE_BOOT.into()) }
 }
 
 /// Open the system tool that fixes the given unavailable reason. Nothing changes without the user.

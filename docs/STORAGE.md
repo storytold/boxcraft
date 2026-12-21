@@ -164,7 +164,7 @@ BoxCraft records the new capacity in `spec.json`, replaces the image and then up
 
 ## Add data disks
 
-On Linux x86-64, a powered-off machine with a system disk can get extra empty disks. A 64-bit machine takes up to 3 and a 32-bit machine 1, because they use the drive slots the system disk and the optical drives leave free. They appear in the guest as further IDE or SATA disks after the system disk, in the order shown.
+On Linux x86-64, a powered-off machine with a system disk can get extra empty disks. A 64-bit machine takes up to 3, and a 32-bit machine or a 64-bit one with its disk controller set to IDE takes 1, because they use the drive slots the system disk and the optical drives leave free. They appear in the guest as further IDE or SATA disks after the system disk, in the order shown.
 
 ```sh
 "$cli" data-disk "$id" --add 20
@@ -315,7 +315,7 @@ On Linux x86-64 a machine's system disk can be encrypted at rest with LUKS insid
 
 - **Create a disk encrypted.** Choose **Disk encryption…** from the machine menu before the machine has a disk, or pipe one line: `printf '%s\n' "$passphrase" | "$cli" disk "$id" --encrypt-stdin`.
 - **Encrypt, decrypt or change the passphrase** of a powered-off disk on the same page, or with `"$cli" disk-encryption "$id" --encrypt`, `--decrypt` or `--change`. Each reads the passphrase as one line from a pipe. `--change` reads the current one and then the new one. Without a flag the command prints whether the disk is encrypted. Delete the disk's snapshots and remove its data disks first.
-- **Start** from the desktop, which asks in a masked field, or with `printf '%s\n' "$passphrase" | "$cli" start "$id" --passphrase-stdin`. A wrong or missing passphrase starts nothing. The [MCP server](MCP.md) cannot start an encrypted machine because it accepts no secrets.
+- **Start** from the desktop, which asks in a masked field that has the keyboard as it opens and takes Enter, or with `printf '%s\n' "$passphrase" | "$cli" start "$id" --passphrase-stdin`. A wrong or missing passphrase starts nothing. The [MCP server](MCP.md) cannot start an encrypted machine because it accepts no secrets.
 
 A passphrase is one line of 1 to 512 bytes without control characters. Encrypting or decrypting writes a new image beside the old one, compares the two sector for sector, checks the new one and only then renames it over the old one, so a failure or a wrong passphrase leaves the disk as it was. An interrupted run can leave a file beginning with `encrypting-` or `snapshot-`, which BoxCraft never boots. Changing the passphrase adds a keyslot for the new one and erases the old one on a private copy published the same way. The data key stays the same, so a copy of the file made earlier still opens with the old passphrase.
 
@@ -351,9 +351,11 @@ For an inventory called `lab.json`, storage lives under `lab.json.machines/<mach
 | `disk.qcow2` | Guest sectors and any internal BIOS disk snapshots |
 | `data-<disk-uuid>.qcow2` | An added data disk. It never holds snapshots |
 | `vars.fd` | Writable UEFI variables private to this guest, present for UEFI only |
+| `vars.fd.before-secure-boot`, `vars.fd.without-keys`, `vars.fd.with-keys` | The variables file a [Secure Boot change](HOSTS.md#secure-boot) replaced, one at most, kept until the next successful start |
 | `spec.json` | Machine and disk identity, boot profile, firmware choice and the advisory lock used during setup and offline operations |
 | `clone.pending.json` | Temporary definition for an independent clone awaiting inventory registration |
 | `runtime.json`, `qemu.pid` and local sockets | Session metadata and control channels for reconnecting to QEMU |
+| `qemu.err` | On Windows, what QEMU printed in its last run. Elsewhere its startup messages go to the troubleshooting log |
 | `tpm/`, `tpm.sock` | State of the machine's [TPM](#add-a-tpm) and the socket swtpm serves it on while the guest runs |
 | `boxcraft.log`, `boxcraft.log.1` | Troubleshooting log of recent launches, at most 64 KiB each |
 | `serial.log`, `serial.log.1`, `serial.fifo` | Guest serial output when the serial port is set to Log file, at most 1 MiB each, and the pipe QEMU writes it to |
@@ -366,7 +368,7 @@ Existing version 1 inventories remain readable. The next successful write upgrad
 
 A disk stays with the engine that created it, and BoxCraft never converts one. The engine is not saved in the library. It is read from the identity file in the machine folder: `spec.json` beside `disk.qcow2` is a QEMU disk, `apple-disk.json` beside `disk.raw` is a disk of Apple's Virtualization.framework, and `hyperv-disk.json` beside `disk.vhdx` is a Hyper-V disk. The host's own identity file wins when a folder holds both. On a Mac and on Windows the machine overview shows this as **Engine**. Linux has only QEMU disks and shows no such row.
 
-The QCOW2 storage code now also builds on Apple silicon Macs and on Windows, and its file operations (create, snapshot, grow, data disk, clone, export and Trash) pass there against the real `qemu-img`. No command on those hosts creates or starts a QEMU disk yet: a new disk is still an Apple raw image or a Hyper-V VHDX, and imports are still refused. On Windows the machine folders have no owner or access check and the free-space check asks PowerShell, as the Hyper-V disks already do.
+QEMU comes first for a new disk wherever it can run the machine. On an Apple silicon Mac with QEMU installed the CLI creates and runs [QCOW2 disks](HOSTS.md#qemu-disk-machines-on-a-mac), and the desktop still creates Apple raw images. On Windows x64 with QEMU and the Windows Hypervisor Platform the CLI creates and runs [QCOW2 disks](HOSTS.md#qemu-disk-machines-on-windows) for BIOS machines, and the desktop still creates Hyper-V VHDX disks. The QCOW2 file operations (create, snapshot, grow, data disk, clone, export and Trash) pass on both against the real `qemu-img`, and the CLI offers them for QEMU disks there, except data disks: wherever this page says Linux x86-64 for [growing a disk](#grow-a-disk), [exporting a VirtualBox disk](#export-a-virtualbox-disk), [importing an appliance](#import-a-local-appliance), a VirtualBox machine, a [VMware machine](#import-a-cold-vmware-machine) or a standalone VDI, VHD or VMDK, [exporting an appliance](#export-a-powered-off-appliance) and [moving a disk to Trash](#remove-a-machine), the same commands work on a QEMU disk on an Apple silicon Mac and on Windows x64. An import always makes a QEMU disk, so it needs QEMU able to run that machine there, and the desktop on those hosts does not offer these yet. An Apple raw disk or a Hyper-V VHDX is refused by name. On Windows a guest that ended with its starting command shows `interrupted`, and like a killed QEMU on Linux it must be started and shut down once before its disk can be exported, resized or moved to Trash. On Windows the machine folders have no owner or access check and the free-space check asks PowerShell, as the Hyper-V disks already do.
 
 A sparse image grows as the guest writes. BoxCraft checks for 1 GiB of free space before allocation or a snapshot edit. Cloning requires the estimated image size plus that reserve. The logical capacity remains unreserved.
 
@@ -419,7 +421,7 @@ Choose the source VM's architecture and firmware; an imported machine gets the s
 
 `--trust-source` is required because BoxCraft does not authenticate manifests or signatures during import. Do not import untrusted appliances. Split or parent-backed VMDK, QCOW2-container appliances, links, external URLs, multi-VM appliances and hardware/network import are not supported in this workflow. The preview remains read-only until you explicitly choose Import. macOS and Windows builds can preview OVF/OVA; managed appliance import is Linux x86-64 only.
 
-BoxCraft decodes the VMDK in process with the MIT-licensed [rust-img-vmdk](https://docs.rs/crate/rust-img-vmdk/0.6.0) block-device API. The reader receives only the selected member’s byte range, has no filesystem names to follow, and checks both stored and decoded sizes before staging. QEMU receives only the private staged raw bytes.
+BoxCraft decodes the VMDK in process with the MIT-licensed [rust-img-vmdk](https://docs.rs/crate/rust-img-vmdk/0.7.0) block-device API. The reader receives only the selected member’s byte range, has no filesystem names to follow, and checks both stored and decoded sizes before staging. QEMU receives only the private staged raw bytes.
 
 To run the synthetic, no-boot smoke on Linux with qemu-img installed, build the CLI and run `python3 scripts/smoke-appliance.py target/debug/boxcraft-cli`.
 
@@ -514,3 +516,5 @@ Before importing on an x86 VirtualBox host, review the configuration with [`VBox
 | BoxCraft to VirtualBox | OVA and loose OVF | Imported, identical, with CPU count and memory. No network adapter is created. |
 
 An appliance import takes its name from the descriptor. It does not yet read CPU count, memory or network from OVF hardware items, so those start at BoxCraft defaults. A native VirtualBox machine keeps its CPU count and memory. Repeat this check after changing an importer or exporter and after a VirtualBox release.
+
+**2026-12-21 · VirtualBox 7.2.24 and BoxCraft with QEMU 11.2, both on Windows 11.** VBoxManage made a dynamic VDI from the raw contents of an installed Alpine 3.25.1 disk (`convertfromraw`). `import-disk` copied it with every sector identical, and the copy booted under QEMU with its marker file. After a clean shutdown, `export-disk` wrote a VDI that VirtualBox read as a dynamic 4096 MB VDI, and `export-appliance` an OVA that VirtualBox imported as a BIOS machine with one disk. `clonemedium --format RAW` of each gave the same SHA-256 as the QCOW2 disk converted to raw. A machine VBoxManage created with 2 CPUs, 768 MiB and that VDI beside its `.vbox` file was imported with those settings and an identical disk. Neither machine was started in VirtualBox. The same host imported fixed and dynamic VHD, sparse and stream-optimized VMDK, a fixed VDI and a `.vmx` machine with Windows line endings, exported VHD, VMDK, OVA and loose OVF, and took its own OVA back, each with identical sectors by `qemu-img compare`. On macOS 27 the eight smoke scripts for these paths pass with Homebrew's QEMU 11.1.4, and a VDI exported from an installed Alpine disk booted after `import-disk`.

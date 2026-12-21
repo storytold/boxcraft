@@ -3,6 +3,7 @@ mod activity;
 mod appliance;
 mod commands;
 mod console;
+mod credits;
 mod download;
 mod drives;
 mod editor;
@@ -97,6 +98,8 @@ pub struct Desktop {
     confirm_remove: bool,
     confirm_disk_trash: Option<MachineId>,
     confirm_power: Option<Control>,
+    /// Remove this machine once its guest in this window has stopped.
+    remove_when_off: Option<MachineId>,
     /// Samples the selected background guest. Reset it whenever the selection changes.
     meter: activity::Meter,
     message: String,
@@ -109,6 +112,8 @@ pub struct Desktop {
     devices: Option<Vec<Device>>,
     selected_devices: Passthrough,
     about: bool,
+    /// How the About page lists the contributors.
+    credits: credits::View,
     /// Shown in place of About: the scope, the gathered bundle and its preview or the error.
     support: Option<(Option<MachineId>, Option<boxcraft_engine::SupportBundle>, String)>,
     /// Shown in place of About: the bundled third-party software and the licence text being read.
@@ -180,6 +185,7 @@ impl Desktop {
             confirm_remove: false,
             confirm_disk_trash: None,
             confirm_power: None,
+            remove_when_off: None,
             meter: Default::default(),
             message: String::new(),
             media: HashMap::new(),
@@ -190,6 +196,7 @@ impl Desktop {
             devices: None,
             selected_devices: Passthrough::default(),
             about: false,
+            credits: Default::default(),
             support: None,
             notices: None,
             page: None,
@@ -199,6 +206,8 @@ impl Desktop {
             preview: None,
             autostart: None,
         };
+        // Off Linux the desktop cannot yet reconnect to a QEMU disk guest, so its new disks stay the host's own.
+        boxcraft_engine::keep_native_disks();
         // Only a QEMU guest on Linux keeps running without a console. No console opens and the selection stays.
         if PERSISTENT_HOST && desktop.manager.machines().iter().any(|m| m.config.autostart) {
             let (sender, results) = std::sync::mpsc::channel();
@@ -223,6 +232,20 @@ impl Desktop {
             desktop.attach(None, iso);
         }
         desktop
+    }
+
+    /// Finish a "Power off and remove" once the guest has stopped.
+    fn remove_stopped(&mut self) {
+        let Some(id) = self.remove_when_off.take() else { return };
+        match self.manager.remove(id) {
+            Ok(()) => {
+                self.media.remove(&id);
+                self.views.remove(&id);
+                self.select(self.manager.machines().first().map(|m| m.id));
+                self.message = "Machine powered off and its definition removed. Files were kept.".into();
+            }
+            Err(error) => self.message = format!("Machine powered off, but it was not removed. {error}"),
+        }
     }
 
     fn select(&mut self, id: Option<MachineId>) {
@@ -544,11 +567,23 @@ impl Desktop {
         let mut grow = None;
         let id = if let Some(id) = editor.id {
             // An attached disk fixes the saved capacity. Save the rest, then grow it off the frame loop.
-            let current = self.manager.get(id).map_err(|err| err.to_string())?.config.disk_gib;
+            let saved = &self.manager.get(id).map_err(|err| err.to_string())?.config;
+            let (current, secure) = (saved.disk_gib, saved.secure_boot);
             if editor.fixed_disk && config.disk_gib != current {
                 grow = Some(std::mem::replace(&mut config.disk_gib, current));
             }
+            // An attached disk's variables file belongs to its firmware build. Changing that is its own step.
+            let mut secure_boot = None;
+            if editor.fixed_disk && config.secure_boot != secure {
+                if !editor.replace_variables {
+                    return Err("Tick \"Replace this machine's UEFI variables file\" under Secure Boot to change it, or set Secure Boot back.".into());
+                }
+                secure_boot = Some(std::mem::replace(&mut config.secure_boot, secure));
+            }
             self.manager.update(id, config).map_err(|err| err.to_string())?;
+            if let Some(mode) = secure_boot {
+                self.manager.set_secure_boot(id, mode, true)?;
+            }
             id
         } else {
             self.manager.create(config).map_err(|err| err.to_string())?
@@ -722,6 +757,8 @@ impl Desktop {
                     self.notices = Some((boxcraft_engine::third_party::third_party(), None));
                 }
             });
+            ui.add_space(10.);
+            self.credits.show(ui);
         } else if let Some(preview) = &mut self.preview {
             if preview.show(ui, self.manager.path(), self.session.is_none()) {
                 self.preview = None;
@@ -892,8 +929,12 @@ impl ShellApp for Desktop {
                 Err(err) => self.message = err.to_string(),
             }
             active.finished(ctx);
+            let ended = active.id;
             self.session = None;
             self.next_probe = None;
+            if self.remove_when_off == Some(ended) {
+                self.remove_stopped();
+            }
         }
     }
 

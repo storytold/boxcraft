@@ -10,7 +10,9 @@ Oracle VirtualBox and VMware Workstation Pro are independent reference products.
 
 The BoxCraft tortoise illustration was supplied by Dylan Taylor for use as the app icon.
 
-The icon uses a 112 px corner radius on a 512 px tile, matching StencilCraft. The macOS bundle uses the same artwork on a centered 412 px tile to match the suite’s Dock icon margins.
+The icon uses a 112 px corner radius on a 512 px tile, matching StencilCraft. The macOS bundle uses the same artwork on a centered 412 px tile to match the suite’s Dock icon margins. The deeper-navy variant of the same artwork is kept as the nightly icon (`assets/boxcraft-icon-nightly.png`, `assets/boxcraft-icon-nightly-macos.png`, and the packaged nightly icons in `assets/app-icon/`).
+
+The ArtCraft wordmarks in `docs/brand/` (`artcraft-logo.svg` and `artcraft-logo-white.svg`) are trademarks of the ArtCraft Team and are not open source; see [`docs/brand/LICENSE-brand.txt`](docs/brand/LICENSE-brand.txt).
 
 ## Installer catalog data
 

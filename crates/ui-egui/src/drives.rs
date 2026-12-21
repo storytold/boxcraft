@@ -491,7 +491,13 @@ impl Desktop {
                     };
                     format!("{done} {clock}").trim_end().to_owned()
                 }
-                Err(error) => error,
+                Err(error) => {
+                    // A power-off that failed leaves the machine running, so nothing is removed later.
+                    if self.remove_when_off == Some(id) {
+                        self.remove_when_off = None;
+                    }
+                    error
+                }
             };
             // Settings stays open across a data disk change, with its other unsaved edits.
             if let (Some(editor), Ok(machine)) = (&mut self.editor, self.manager.get(id))
@@ -516,6 +522,14 @@ impl Desktop {
                 }
             }
             self.next_probe = Some(Instant::now() + Duration::from_secs(2));
+            // A background guest that was asked to power off for removal has now stopped.
+            if let Some(id) = self.remove_when_off
+                && self.job.is_none()
+                && !self.background.contains(&id)
+                && !self.session.as_ref().is_some_and(|r| r.id == id)
+            {
+                self.remove_stopped();
+            }
         }
         if PERSISTENT_HOST && !self.manager.machines().is_empty() {
             ctx.request_repaint_after(Duration::from_secs(2));

@@ -76,17 +76,29 @@ pub fn plan_install(path: &Path) -> Result<SetupPlan, Error> {
     let defaults = Definition::default();
     let (guest, cpus, memory_mib, disk_gib) =
         preset.unwrap_or(("Other", defaults.cpus, defaults.memory_mib, defaults.disk_gib));
-    // On Linux, guided setup installs 64-bit Windows 11 on BIOS. No BoxCraft guest passes Setup's own checks.
+    // On Linux, guided setup installs 64-bit Windows 11: on UEFI with Secure Boot firmware and a TPM when
+    // this host has both, which passes Setup's own checks, and otherwise on BIOS with those checks skipped.
     let guided_windows = cfg!(all(target_os = "linux", target_arch = "x86_64"))
         && guest == "Windows 11"
         && !matches!(architecture, Some("aarch64" | "x86"));
+    // Enrolled keys when the host ships them: that is what enforces signatures.
+    let secure_boot = [crate::SecureBoot::Enforcing, crate::SecureBoot::Capable]
+        .into_iter()
+        .find(|mode| guided_windows && crate::tpm_available().is_ok() && crate::secure_boot_available(*mode).is_ok())
+        .unwrap_or_default();
     let guidance = match (guest, architecture) {
         ("FreeDOS" | "MS-DOS", _) => "Legacy PC with BIOS. Use bootable CD media for this session.",
         ("Windows 11", Some("x86")) => {
             "This looks like 32-bit x86 media. Windows 11 requires a 64-bit installer, UEFI, Secure Boot and TPM 2.0."
         }
+        ("Windows 11", _) if secure_boot == crate::SecureBoot::Enforcing => {
+            "Windows 11 requires UEFI, Secure Boot and TPM 2.0. This computer has Secure Boot firmware with enrolled keys and swtpm, so these settings use them and Windows Setup runs its own checks."
+        }
+        ("Windows 11", _) if secure_boot == crate::SecureBoot::Capable => {
+            "Windows 11 requires UEFI, Secure Boot and TPM 2.0. This computer has Secure Boot firmware and swtpm, so these settings use them and Windows Setup runs its own checks. The firmware has no keys enrolled, so it enforces no signatures."
+        }
         ("Windows 11", _) if guided_windows => {
-            "Windows 11 requires UEFI, Secure Boot and TPM 2.0, and this release has no Secure Boot. On BIOS, guided setup can install stock English (United States) media and tells Windows Setup to skip those checks."
+            "Windows 11 requires UEFI, Secure Boot and TPM 2.0. This computer lacks Secure Boot firmware or swtpm, so these settings use BIOS, where guided setup can install stock English (United States) media and tells Windows Setup to skip those checks."
         }
         ("Windows 11", _) => "Plan for UEFI, Secure Boot and TPM 2.0. This release cannot install Windows 11.",
         (_, Some("aarch64")) => "Arm64 media suggested. Use an Arm64 host with native UEFI support.",
@@ -95,6 +107,7 @@ pub fn plan_install(path: &Path) -> Result<SetupPlan, Error> {
     };
     let name = if preset.is_some() { guest.to_owned() } else { String::new() };
     let firmware = match (guest, architecture) {
+        _ if !secure_boot.is_off() => Firmware::Uefi,
         _ if guided_windows => Firmware::Bios,
         ("Windows 11", _) | (_, Some("aarch64")) => Firmware::Uefi,
         (_, Some("x86")) => Firmware::Bios,
@@ -107,6 +120,8 @@ pub fn plan_install(path: &Path) -> Result<SetupPlan, Error> {
         memory_mib,
         disk_gib,
         firmware,
+        secure_boot,
+        tpm: !secure_boot.is_off(),
         architecture: architecture.and_then(|a| a.parse().ok()).unwrap_or_default(),
         ..defaults
     };
