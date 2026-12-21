@@ -290,10 +290,6 @@ pub fn qemu_disk(config: &boxcraft_model::Definition) -> Result<boxcraft_model::
     if cfg!(target_os = "linux") {
         return compatibility(config);
     }
-    // QEMU disks on Windows wait for their own checks: QEMU there cannot detach and does not lock its images.
-    if cfg!(target_os = "windows") {
-        return Err("QEMU does not run disks on Windows yet".into());
-    }
     #[cfg(target_os = "windows")]
     windows::ready()?;
     #[cfg(target_os = "macos")]

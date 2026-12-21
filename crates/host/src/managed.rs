@@ -319,8 +319,13 @@ impl Instance {
                     std::thread::sleep(Duration::from_millis(40));
                     attempts += 1;
                 }
+                // Seen once on Windows right after another client left: anything but the greeting is read again.
+                Ok(_) if attempts < 5 => {
+                    std::thread::sleep(Duration::from_millis(40));
+                    attempts += 1;
+                }
                 Err(e) => return Err(e),
-                _ => return Err(io::Error::other("No QMP greeting")),
+                Ok(_) => return Err(io::Error::other("No QMP greeting")),
             }
         };
         request(&mut reader, "qmp_capabilities")?;

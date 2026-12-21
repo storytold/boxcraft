@@ -899,6 +899,10 @@ impl Manager {
         if self.native_disk(id) {
             return self.start_hyperv(id, iso, devices, false);
         }
-        self.start(id, iso, devices)
+        // The caller only waits. The desktop or the CLI's other commands take the console.
+        self.start(id, iso, devices).map(|mut session| {
+            session.release_console();
+            session
+        })
     }
 }

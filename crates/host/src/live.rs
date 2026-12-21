@@ -152,6 +152,12 @@ impl LiveSession {
     pub fn console(&self) -> Option<&super::Console> {
         self.console.as_ref()
     }
+    /// Give up the console of a QEMU guest, which runs on without it, so another client can take it.
+    pub fn release_console(&mut self) {
+        if self.persistent() {
+            self.console = None;
+        }
+    }
     pub fn force_stop(&mut self) -> std::io::Result<()> {
         match &mut self.process {
             Process::Local(child) => {

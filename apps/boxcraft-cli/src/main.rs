@@ -194,7 +194,7 @@ enum Command {
         #[arg(long, conflicts_with = "iso")]
         clear: bool,
     },
-    /// Start in the background, or on Windows wait in VMConnect. Optionally boot a manual installer once with the writable disk attached.
+    /// Start in the background. On Windows wait instead: in VMConnect for a Hyper-V disk, with no window for a QEMU disk. Optionally boot a manual installer once with the writable disk attached.
     Start {
         id: MachineId,
         #[arg(long)]
@@ -742,7 +742,13 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 manager.start_foreground(id, installer.as_deref(), &devices)?
             };
             // A Hyper-V guest ends with its session, so stay until VMConnect closes or it powers off.
+            // QEMU for Windows cannot detach either: its guest ends with this command.
             if cfg!(target_os = "windows") {
+                if manager.disk_engine(id) == Some(boxcraft_engine::DiskEngine::Qemu) {
+                    eprintln!(
+                        "Guest running with no window of its own, for as long as this command runs. From another                          terminal, run `boxcraft-cli capture {id} FILE.png` and `boxcraft-cli send-key {id} KEY`,                          and stop it with `boxcraft-cli power {id} shutdown` or `boxcraft-cli power {id} off --confirm`.                          Ctrl+C here cuts its power."
+                    );
+                }
                 session.wait()?;
             }
             if cfg!(target_os = "macos") {

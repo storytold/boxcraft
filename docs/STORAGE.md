@@ -354,6 +354,7 @@ For an inventory called `lab.json`, storage lives under `lab.json.machines/<mach
 | `spec.json` | Machine and disk identity, boot profile, firmware choice and the advisory lock used during setup and offline operations |
 | `clone.pending.json` | Temporary definition for an independent clone awaiting inventory registration |
 | `runtime.json`, `qemu.pid` and local sockets | Session metadata and control channels for reconnecting to QEMU |
+| `qemu.err` | On Windows, what QEMU printed in its last run. Elsewhere its startup messages go to the troubleshooting log |
 | `tpm/`, `tpm.sock` | State of the machine's [TPM](#add-a-tpm) and the socket swtpm serves it on while the guest runs |
 | `boxcraft.log`, `boxcraft.log.1` | Troubleshooting log of recent launches, at most 64 KiB each |
 | `serial.log`, `serial.log.1`, `serial.fifo` | Guest serial output when the serial port is set to Log file, at most 1 MiB each, and the pipe QEMU writes it to |
@@ -366,7 +367,7 @@ Existing version 1 inventories remain readable. The next successful write upgrad
 
 A disk stays with the engine that created it, and BoxCraft never converts one. The engine is not saved in the library. It is read from the identity file in the machine folder: `spec.json` beside `disk.qcow2` is a QEMU disk, `apple-disk.json` beside `disk.raw` is a disk of Apple's Virtualization.framework, and `hyperv-disk.json` beside `disk.vhdx` is a Hyper-V disk. The host's own identity file wins when a folder holds both. On a Mac and on Windows the machine overview shows this as **Engine**. Linux has only QEMU disks and shows no such row.
 
-QEMU comes first for a new disk wherever it can run the machine. On an Apple silicon Mac with QEMU installed the CLI creates and runs [QCOW2 disks](HOSTS.md#qemu-disk-machines-on-a-mac), and the desktop still creates Apple raw images. On Windows a new disk is still a Hyper-V VHDX. The QCOW2 file operations (create, snapshot, grow, data disk, clone, export and Trash) pass on both against the real `qemu-img`, but only create, offline snapshots and clone are offered off Linux so far. On Windows the machine folders have no owner or access check and the free-space check asks PowerShell, as the Hyper-V disks already do.
+QEMU comes first for a new disk wherever it can run the machine. On an Apple silicon Mac with QEMU installed the CLI creates and runs [QCOW2 disks](HOSTS.md#qemu-disk-machines-on-a-mac), and the desktop still creates Apple raw images. On Windows x64 with QEMU and the Windows Hypervisor Platform the CLI creates and runs [QCOW2 disks](HOSTS.md#qemu-disk-machines-on-windows) for BIOS machines, and the desktop still creates Hyper-V VHDX disks. The QCOW2 file operations (create, snapshot, grow, data disk, clone, export and Trash) pass on both against the real `qemu-img`, but only create, offline snapshots and clone are offered off Linux so far. On Windows the machine folders have no owner or access check and the free-space check asks PowerShell, as the Hyper-V disks already do.
 
 A sparse image grows as the guest writes. BoxCraft checks for 1 GiB of free space before allocation or a snapshot edit. Cloning requires the estimated image size plus that reserve. The logical capacity remains unreserved.
 
