@@ -741,13 +741,18 @@ fn guided_setup_needs_each_consent_stays_in_the_read_root_and_never_repeats_the_
         assert!(!refused.to_string().contains("--"), "{refused}");
         replies.push(refused);
     }
-    // A recipe that downloads during setup waits for online, whatever the host.
-    let recipe = boxcraft_engine::guided::RECIPES.iter().find(|recipe| recipe.online.is_some()).unwrap();
-    let image = boxcraft_engine::catalog::IMAGES.iter().find(|image| image.id == recipe.image).unwrap();
-    std::fs::File::create(dir.path().join("in/candidate.iso")).unwrap().set_len(image.iso_size).unwrap();
-    let online = call(&mut server, "install_machine", answers(path("in/candidate.iso")));
-    assert!(online.to_string().contains("Set online to true"), "{online}");
-    replies.push(online);
+    // A recipe that downloads during setup waits for online on a host that runs it. A host that cannot run a
+    // recipe refuses it first, before any consent, with the engine's reason.
+    for recipe in boxcraft_engine::guided::RECIPES.iter().filter(|recipe| recipe.online.is_some()) {
+        let image = boxcraft_engine::catalog::IMAGES.iter().find(|image| image.id == recipe.image).unwrap();
+        std::fs::File::create(dir.path().join("in/candidate.iso")).unwrap().set_len(image.iso_size).unwrap();
+        let online = call(&mut server, "install_machine", answers(path("in/candidate.iso")));
+        match recipe.host_refusal() {
+            Some(why) => assert!(online.to_string().contains(&why), "{online}"),
+            None => assert!(online.to_string().contains("Set online to true"), "{online}"),
+        }
+        replies.push(online);
+    }
     // A password is one line, and a refused one is not repeated either.
     let mut multiline = answers(path("in/other.iso"));
     multiline["password"] = json!(format!("{password}\nroot"));
