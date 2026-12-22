@@ -87,7 +87,11 @@ pub fn plan_install(path: &Path) -> Result<SetupPlan, Error> {
         .find(|mode| guided_windows && crate::tpm_available().is_ok() && crate::secure_boot_available(*mode).is_ok())
         .unwrap_or_default();
     let guidance = match (guest, architecture) {
-        ("FreeDOS" | "MS-DOS", _) => "Legacy PC with BIOS. Use bootable CD media for this session.",
+        // Measured from 32 MiB to 3 GiB: the LiveCD's warning does not depend on the memory given.
+        ("FreeDOS", _) => {
+            "Legacy PC with BIOS. Use bootable CD media for this session. Under QEMU the FreeDOS LiveCD warns of limited RAM drive space and packages it could not load at every memory size, so more memory does not help. It still reaches its shell and runs from the CD."
+        }
+        ("MS-DOS", _) => "Legacy PC with BIOS. Use bootable CD media for this session.",
         ("Windows 11", Some("x86")) => {
             "This looks like 32-bit x86 media. Windows 11 requires a 64-bit installer, UEFI, Secure Boot and TPM 2.0."
         }
