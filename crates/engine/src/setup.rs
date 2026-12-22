@@ -72,11 +72,11 @@ pub fn plan_install_with(path: &Path, new_machine: &Definition) -> Result<SetupP
     let boot = crate::guided::boot_modes(path);
     let filename = path.file_stem().unwrap_or_default().to_string_lossy();
     let (preset, source) = if let Some(preset) = volume.as_deref().and_then(profile) {
-        (Some(preset), "ISO volume label")
+        (Some(preset), "Recognised from its volume label")
     } else if let Some(preset) = profile(&filename) {
-        (Some(preset), "ISO filename")
+        (Some(preset), "Recognised from its file name")
     } else {
-        (None, "Manual setup")
+        (None, "Not recognised: fill in the details")
     };
     let architecture = if matches!(preset, Some(("FreeDOS" | "MS-DOS", ..))) {
         Some("x86")
@@ -119,7 +119,7 @@ pub fn plan_install_with(path: &Path, new_machine: &Definition) -> Result<SetupP
         }
         // On an Apple silicon Mac, guided setup installs Arm64 media on an Arm64 QEMU disk machine.
         ("Windows 11", Some("aarch64")) if mac_arm => {
-            "Windows 11 requires UEFI, Secure Boot and TPM 2.0. On this Mac, with QEMU installed, guided setup (**Create and Install…** here, or `boxcraft-cli install`) can install stock English (United States) Arm64 media on an Arm64 UEFI machine. QEMU has no Secure Boot firmware for Arm, so Windows Setup is told to skip that check, and it checks the TPM itself when the machine has one (`--tpm true`, which needs swtpm). It also adds the VirtIO drivers Windows lacks for this machine's network adapter and graphics."
+            "Windows 11 requires UEFI, Secure Boot and TPM 2.0. On this Mac, with QEMU installed, guided setup (Create and Install… here, or boxcraft-cli install) can install stock English (United States) Arm64 media on an Arm64 UEFI machine. QEMU has no Secure Boot firmware for Arm, so Windows Setup is told to skip that check, and it checks the TPM itself when the machine has one (--tpm true, which needs swtpm). It also adds the VirtIO drivers Windows lacks for this machine's network adapter and graphics."
         }
         ("Windows 11", _) if mac_arm => {
             "Plan for UEFI, Secure Boot and TPM 2.0. On this Mac, guided setup installs Windows 11 from Arm64 media only."
@@ -131,7 +131,7 @@ pub fn plan_install_with(path: &Path, new_machine: &Definition) -> Result<SetupP
             "Plan for UEFI, Secure Boot and TPM 2.0. This release cannot install Windows 11 on this computer."
         }
         _ if mac_arm && recipe == Some(crate::Architecture::Aarch64) => {
-            "On this Mac, with QEMU and xorriso installed, guided setup (**Create and Install…** here, or `boxcraft-cli install`) can install this image unattended on an Arm64 QEMU disk machine with UEFI."
+            "On this Mac, with QEMU and xorriso installed, guided setup (Create and Install… here, or boxcraft-cli install) can install this image unattended on an Arm64 QEMU disk machine with UEFI."
         }
         _ if mac_arm && recipe.is_some() => {
             "On this Mac, guided setup installs Arm64 images. Download the Arm64 image of this system to install it unattended, or install this one by hand."

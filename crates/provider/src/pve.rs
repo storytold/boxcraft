@@ -9,7 +9,10 @@
 //! `POST /nodes/{node}/qemu/{vmid}/status/{start,shutdown,stop,reset,suspend,resume}`
 //! (<https://pve.proxmox.com/pve-docs/>). No source code was read. It has not been run against a
 //! real node: every test here uses JSON written by hand from those field descriptions.
-use crate::{Destination, Error, MAX_REPLY, Power, RemoteControl, TIMEOUT};
+use crate::{
+    Destination, Error, Failure, MAX_REPLY, Power, RemoteControl, RemoteError, TIMEOUT, capture_stderr, classify,
+    collected, exited,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -342,11 +345,13 @@ fn ssh(destination: &Destination, ssh_config: Option<&Path>, remote: &[String]) 
     Ok(command)
 }
 
-/// Run one command to its end and return its bounded output. Never retries.
-fn run(command: &mut Command, timeout: Duration) -> Result<Vec<u8>, Error> {
+/// Run one command to its end and return its bounded output. Never retries. What SSH and the far
+/// shell write to stderr is kept for diagnostics, not shown in the message.
+fn run(command: &mut Command, destination: &str, timeout: Duration) -> Result<Vec<u8>, Error> {
     let timeout_message = "The SSH request timed out. Check VM status before retrying a control.";
     let deadline = Instant::now() + timeout;
-    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let stderr = capture_stderr(child.stderr.take());
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
@@ -370,16 +375,8 @@ fn run(command: &mut Command, timeout: Duration) -> Result<Vec<u8>, Error> {
         if bytes.len() > MAX_REPLY {
             return Err("The node's answer exceeds the size limit.".into());
         }
-        loop {
-            if let Some(status) = child.try_wait()? {
-                break Ok((bytes, status));
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(timeout_message.into());
-            }
-            thread::sleep(left.min(Duration::from_millis(10)));
-        }
+        let status = exited(&mut child, deadline)?.ok_or(timeout_message)?;
+        Ok((bytes, status))
     })();
     if outcome.is_err() {
         // Closing the connection cannot undo a command the node already accepted.
@@ -388,7 +385,16 @@ fn run(command: &mut Command, timeout: Duration) -> Result<Vec<u8>, Error> {
     }
     let (bytes, status) = outcome?;
     if !status.success() {
-        return Err(format!("The SSH connection or the node's command failed ({status})").into());
+        let stderr = collected(&stderr);
+        let failure = match classify(status.code(), &stderr) {
+            Failure::NoSubsystem => Failure::Other,
+            other => other,
+        };
+        let fallback = match failure {
+            Failure::NoCommand => format!("{destination} has no pvesh command."),
+            _ => format!("The pvesh command on {destination} failed."),
+        };
+        return Err(RemoteError::new(failure, destination, fallback, stderr).into());
     }
     Ok(bytes)
 }
@@ -405,7 +411,8 @@ pub struct Node {
 impl Node {
     /// Ask the host whether it is this kind. Nothing is inferred from its name.
     pub fn probe(destination: &Destination, ssh_config: Option<&Path>) -> Result<Self, Error> {
-        let fetch = |path: &str| run(&mut ssh(destination, ssh_config, &get(path.into()))?, TIMEOUT);
+        let fetch =
+            |path: &str| run(&mut ssh(destination, ssh_config, &get(path.into()))?, destination.as_str(), TIMEOUT);
         let version = parse_version(&fetch("/version")?)?;
         let name = parse_single_node(&fetch("/nodes")?)?;
         Ok(Self { destination: destination.clone(), ssh_config: ssh_config.map(Path::to_owned), name, version })
@@ -426,13 +433,17 @@ impl Node {
         ssh(&self.destination, self.ssh_config.as_deref(), remote)
     }
 
+    fn run(&self, remote: &[String]) -> Result<Vec<u8>, Error> {
+        run(&mut self.ssh(remote)?, self.destination.as_str(), TIMEOUT)
+    }
+
     pub fn list(&self) -> Result<Vec<NodeMachine>, Error> {
-        parse_list(&run(&mut self.ssh(&get(format!("/nodes/{}/qemu", self.name.0)))?, TIMEOUT)?)
+        parse_list(&self.run(&get(format!("/nodes/{}/qemu", self.name.0)))?)
     }
 
     pub fn status(&self, id: VmId) -> Result<NodeMachine, Error> {
         let path = format!("/nodes/{}/qemu/{id}/status/current", self.name.0);
-        parse_status(&run(&mut self.ssh(&get(path))?, TIMEOUT)?, id)
+        parse_status(&self.run(&get(path))?, id)
     }
 
     /// Make exactly one request. `allow` is the user's explicit allowance for this host, and
@@ -440,7 +451,7 @@ impl Node {
     /// permissions for the SSH account still apply. A lost reply does not mean the command failed.
     pub fn power(&self, id: VmId, power: NodePower, allow: bool, confirm: bool) -> Result<(), Error> {
         let mut command = self.power_command(id, power, allow, confirm)?;
-        run(&mut command, TIMEOUT).map(drop)
+        run(&mut command, self.destination.as_str(), TIMEOUT).map(drop)
     }
 
     fn power_command(&self, id: VmId, power: NodePower, allow: bool, confirm: bool) -> Result<Command, Error> {
@@ -649,14 +660,33 @@ mod tests {
             let mut command = Command::new("sh");
             command.args(["-c", script]);
             let start = Instant::now();
-            let result = run(&mut command, Duration::from_millis(timeout));
+            let result = run(&mut command, "lab", Duration::from_millis(timeout));
             assert!(start.elapsed() < Duration::from_secs(5), "{script}");
             result
         };
         assert!(sh("exec sleep 10", 100).unwrap_err().to_string().contains("timed out"));
         assert!(sh("printf '[]'; exec 1>&-; exec sleep 10", 100).unwrap_err().to_string().contains("timed out"));
-        assert!(sh("printf '[]'; exit 255", 3000).unwrap_err().to_string().contains("failed"));
+        // An answer followed by a failed exit is not an answer.
+        assert!(crate::failure(&*sh("printf '[]'; exit 255", 3000).unwrap_err()).is_some());
         assert!(sh("exec yes", 3000).unwrap_err().to_string().contains("size limit"));
         assert_eq!(sh("printf '[]'", 3000).unwrap(), b"[]");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_pvesh_is_told_from_a_failing_one_without_the_shell_text() {
+        let fail = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            run(&mut command, "lab", Duration::from_secs(10)).unwrap_err()
+        };
+        let missing = fail("printf 'zsh:1: command not found: pvesh\\n' >&2; exit 127");
+        assert_eq!(crate::failure(&*missing), Some(Failure::NoCommand));
+        assert!(!missing.to_string().contains("127") && !missing.to_string().contains("zsh"), "{missing}");
+        assert!(crate::diagnostics(&*missing).contains("command not found"));
+        let failing = fail("printf 'permission denied\\n' >&2; exit 2");
+        assert_eq!(crate::failure(&*failing), Some(Failure::Other));
+        let lost = fail("printf 'ssh: connect to host lab port 22: Connection refused\\n' >&2; exit 255");
+        assert_eq!(crate::failure(&*lost), Some(Failure::Connect(crate::Connect::Refused)));
     }
 }

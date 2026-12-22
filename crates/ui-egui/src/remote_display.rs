@@ -137,7 +137,9 @@ impl Page {
             {
                 result = Response::RemoteDisplay(Action::Off);
             }
-            if Button::new(if self.at_start { "Continue without it" } else { "Cancel" }).show(ui).clicked() {
+            let back =
+                if self.at_start { Button::new("Continue without it").show(ui).clicked() } else { super::cancel(ui) };
+            if back {
                 result = Response::Back;
             }
         });

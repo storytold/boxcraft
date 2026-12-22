@@ -125,7 +125,7 @@ impl Rules {
                     Err(e) => self.error = e,
                 }
             }
-            if Button::new("Cancel").show(ui).clicked() {
+            if super::cancel(ui) {
                 result = Response::Back;
             }
         });

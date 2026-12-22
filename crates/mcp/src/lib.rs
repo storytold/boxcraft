@@ -222,7 +222,12 @@ impl LibraryTools {
                 }
                 let mut manager = open()?;
                 let id = manager.create(serde_json::from_value(config)?)?;
-                json!(manager.get(id)?)
+                let mut machine = json!(manager.get(id)?);
+                // A definition allocates nothing, so it is saved. `allocate_disk` refuses until the capacity fits.
+                if let Some(reason) = manager.disk_space_shortfall(manager.get(id)?.config.disk_gib) {
+                    machine["warning"] = json!(format!("{reason} The definition was saved without a disk."));
+                }
+                machine
             }
             "allocate_disk" => {
                 let id = id()?;
@@ -238,8 +243,12 @@ impl LibraryTools {
                 let manager = open()?;
                 // A suspended machine does not boot: its saved memory is loaded, as the CLI reports it.
                 let boot = if manager.is_suspended(id) { "saved state" } else { "disk" };
-                let _session = manager.start(id, None, &Default::default())?;
-                json!({"id":id, "requested":"start", "boot":boot})
+                let session = manager.start(id, None, &Default::default())?;
+                let mut result = json!({"id":id, "requested":"start", "boot":boot});
+                if let Some(notice) = session.notice() {
+                    result["notice"] = json!(notice);
+                }
+                result
             }
             "power" => {
                 let id = id()?;

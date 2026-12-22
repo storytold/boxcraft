@@ -32,7 +32,7 @@ pub fn iso_filename(url: &str) -> Result<String> {
     Ok(name.to_owned())
 }
 
-fn is_reserved(stem: &str) -> bool {
+pub(super) fn is_reserved(stem: &str) -> bool {
     let upper = stem.to_ascii_uppercase();
     matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || ["COM", "LPT"].iter().any(|prefix| {

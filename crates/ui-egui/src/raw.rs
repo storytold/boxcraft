@@ -352,10 +352,10 @@ mod tests {
         page.check(&manager, id);
         assert!(page.draft.is_none() && page.refusal.is_none(), "an untouched page shows the saved settings");
 
-        page.text = page.saved.replace("\"cpus\": 1", "\"cpus\": 4").replace("\"nat\"", "\"disconnected\"");
+        page.text = page.saved.replace("\"cpus\": 1", "\"cpus\": 2").replace("\"nat\"", "\"disconnected\"");
         page.check(&manager, id);
         let draft = page.draft.as_deref().expect("a valid edit is described");
-        assert_eq!(changes(&saved, draft), [("Virtual CPUs", "1", "4"), ("Network", "NAT", "Disconnected")]);
+        assert_eq!(changes(&saved, draft), [("Virtual CPUs", "1", "2"), ("Network", "NAT", "Disconnected")]);
         assert_eq!(manager.get(id).unwrap().config.cpus, 1, "describing an edit saves nothing");
 
         page.text = page.saved.replace("\"cpus\": 1", "\"cpus\": 0");

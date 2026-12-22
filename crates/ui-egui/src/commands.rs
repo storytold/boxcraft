@@ -1,7 +1,7 @@
 //! Console menus, toolbar and host key combinations use the same availability rules.
 use super::*;
+use craft_ui::buttons::IconButton;
 use craft_ui::contract::TooltipSpec;
-use craft_ui::{buttons::IconButton, menu::MenuItem};
 use egui::{Event, Key};
 
 #[derive(Clone, Copy, Default)]
@@ -55,11 +55,11 @@ pub(super) enum Command {
 
 use Command::*;
 const TOOLBAR: &[Command] = &[Pause, SecureAttention, Screenshot, FullScreen, Monitor, Shutdown, Reset, PowerOff];
-const MENU: &[Command] =
+pub(super) const MENU: &[Command] =
     &[Manager, Capture, Pause, SecureAttention, Screenshot, FullScreen, Shutdown, Suspend, Reset, PowerOff];
 
 impl Command {
-    fn label(self, options: Options) -> &'static str {
+    pub(super) fn label(self, options: Options) -> &'static str {
         match self {
             Manager => "Manager",
             Capture => "Send input to guest",
@@ -80,7 +80,7 @@ impl Command {
     }
 
     /// Why this command is off, where one sentence says it for certain. Shown on the disabled control.
-    fn unavailable(self, options: Options) -> Option<&'static str> {
+    pub(super) fn unavailable(self, options: Options) -> Option<&'static str> {
         if self.enabled(options) {
             return None;
         }
@@ -109,7 +109,7 @@ impl Command {
         }
     }
 
-    fn enabled(self, options: Options) -> bool {
+    pub(super) fn enabled(self, options: Options) -> bool {
         !options.blocked
             && match self {
                 Manager | FullScreen | PowerOff => true,
@@ -123,7 +123,7 @@ impl Command {
             }
     }
 
-    fn shortcut(self) -> Option<(Key, &'static str)> {
+    pub(super) fn shortcut(self) -> Option<(Key, &'static str)> {
         match self {
             Manager => Some((Key::M, "Ctrl+M")),
             Capture => Some((Key::G, "Ctrl+G")),
@@ -134,6 +134,35 @@ impl Command {
             Reset => Some((Key::R, "Ctrl+R")),
             Monitor | Shutdown | Suspend | PowerOff => None,
         }
+    }
+
+    /// This command's item in the system menu bar on a Mac. The power commands share the ids of the
+    /// Machine menu's items, so one id names one action wherever the machine is shown.
+    pub(super) fn native_id(self) -> &'static str {
+        match self {
+            Manager => "boxcraft.console.manager",
+            Capture => "boxcraft.console.capture",
+            Pause => "boxcraft.pause",
+            SecureAttention => "boxcraft.ctrl-alt-del",
+            Screenshot => "boxcraft.screenshot",
+            FullScreen => "boxcraft.full-screen",
+            Monitor => "boxcraft.monitor",
+            Shutdown => "boxcraft.shutdown",
+            Suspend => "boxcraft.suspend",
+            Reset => "boxcraft.reset",
+            PowerOff => "boxcraft.power-off",
+        }
+    }
+
+    /// The console's key for this command as the system menu bar shows it: Control, not Command. The
+    /// menu hands the key press back to the window, so the console still decides what it does and a
+    /// guest that has input gets it.
+    #[cfg(target_os = "macos")]
+    pub(super) fn chord(self) -> Option<craft_keymap::Chord> {
+        let key = craft_keymap::Key::from_egui(self.shortcut()?.0)?;
+        let mods =
+            craft_keymap::Mods { ctrl: self != FullScreen, shift: self == Screenshot, ..craft_keymap::Mods::NONE };
+        Some(craft_keymap::Chord::new(mods, key))
     }
 
     fn matches(self, event: &Event) -> bool {
@@ -216,23 +245,6 @@ pub(super) fn return_to_console(ctx: &Context) -> bool {
     })
 }
 
-pub(super) fn menu(ui: &mut Ui, options: Options) -> Option<Command> {
-    let mut choice = None;
-    for &cmd in MENU {
-        let mut item = MenuItem::new(cmd.label(options)).enabled(cmd.enabled(options));
-        if let Some((_, chord)) = cmd.shortcut() {
-            item = item.shortcut(host_keys(chord));
-        }
-        if let Some(reason) = cmd.unavailable(options) {
-            item = item.tooltip(TooltipSpec::new(cmd.label(options)).disabled_text(reason));
-        }
-        if item.show(ui).ran {
-            choice = Some(cmd);
-        }
-    }
-    choice
-}
-
 pub(super) fn toolbar(ui: &mut Ui, options: Options) -> Option<Command> {
     let width = ui.available_width();
     let mut choice = None;
@@ -286,6 +298,23 @@ mod tests {
                 assert_eq!(shortcut(&event, blocked), None);
             }
             assert_eq!(shortcut(&key(keycode, modifiers | Modifiers::ALT), ready), None);
+        }
+    }
+
+    /// The system menu hands a key it shows back to the window: the console then runs the same
+    /// command, and a guest that has input gets the key instead.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_menu_keys_run_the_console_commands_they_show() {
+        let ready = Options { active: true, frame: true, ..Default::default() };
+        for &cmd in MENU {
+            let Some(chord) = cmd.chord() else {
+                assert!(cmd.shortcut().is_none(), "{cmd:?}");
+                continue;
+            };
+            let event = key(chord.key.to_egui(), chord.mods.to_egui(craft_keymap::Platform::Mac));
+            assert_eq!(shortcut(&event, ready), Some(cmd));
+            assert_eq!(shortcut(&event, Options { captured: true, ..ready }), None);
         }
     }
 

@@ -227,7 +227,7 @@ impl Review {
             {
                 self.start(library, request, ui.ctx().clone());
             }
-            close = Button::new("Cancel").show(ui).clicked();
+            close = super::cancel(ui);
         });
         close
     }

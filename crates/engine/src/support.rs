@@ -210,6 +210,7 @@ impl Manager {
             "host": Host::probe(),
             "tools": tools,
             "gpu_readiness": if gpu.supported { json!(gpu) } else { json!("not available on this host") },
+            "readiness_3d": crate::readiness_3d(false),
             "library": {"machines": self.machines().len(), "included": machines.len()},
         });
         redactor.value(&mut installation);

@@ -1,8 +1,10 @@
 //! Console menus and display geometry. Retain the view while switching VMs or reconnecting.
 use super::*;
 use crate::commands::{self, Command, Options};
+use craft_ui::contract::TooltipSpec;
 use craft_ui::menu::{MenuBar, MenuItem, MenuTitle};
 use egui::{Rect, Vec2};
+use std::borrow::Cow;
 
 #[derive(Default)]
 pub(super) struct View {
@@ -35,123 +37,213 @@ pub(super) enum Choice {
     HoldPointer,
 }
 
+/// How an item of the console's menus is marked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mark {
+    None,
+    Check(bool),
+    Radio(bool),
+}
+
+/// One item of the console's menus. The in-window menu bar and, on a Mac, the system menu bar both
+/// show these, so an item runs in one exactly when it runs in the other.
+#[derive(Clone)]
+pub(super) struct Entry {
+    /// The item's id in the system menu bar.
+    pub id: Cow<'static, str>,
+    pub label: &'static str,
+    pub choice: Choice,
+    pub enabled: bool,
+    pub mark: Mark,
+}
+
+/// The console's menus, each title with its items.
+pub(super) type Menus = Vec<(&'static str, Vec<Entry>)>;
+
+impl Entry {
+    fn new(id: impl Into<Cow<'static, str>>, label: &'static str, choice: Choice, enabled: bool) -> Self {
+        Self { id: id.into(), label, choice, enabled, mark: Mark::None }
+    }
+
+    fn mark(self, mark: Mark) -> Self {
+        Self { mark, ..self }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl craft_ui::contract::MemoProps for Entry {
+    // The id says which choice the item makes.
+    fn key(&self, key: &mut craft_ui::contract::MemoKey) {
+        let mark = match self.mark {
+            Mark::None => 0u8,
+            Mark::Check(on) => 2 | u8::from(on),
+            Mark::Radio(on) => 4 | u8::from(on),
+        };
+        (&*self.id, self.label, self.enabled, mark).key(key);
+    }
+}
+
 impl View {
+    /// The items of the Console, Keys, View and Devices menus for this console as it is now.
+    pub fn entries(&self, options: Options) -> Menus {
+        let live = options.active && !options.blocked;
+        let console = commands::MENU
+            .iter()
+            .map(|&cmd| Entry::new(cmd.native_id(), cmd.label(options), Choice::Host(cmd), cmd.enabled(options)));
+        let mut keys: Vec<Entry> = CHORDS
+            .iter()
+            .map(|&(label, chord)| {
+                let id = format!("boxcraft.keys.{}", label.to_ascii_lowercase().replace(['+', ' '], "-"));
+                Entry::new(id, label, Choice::Keys(chord), live)
+            })
+            .collect();
+        // Key presses, not clipboard sharing: nothing in the guest takes part.
+        if options.type_text {
+            keys.push(Entry::new("boxcraft.keys.type-clipboard", "Type clipboard text", Choice::TypeText, live));
+        }
+        let mut view = vec![
+            Entry::new("boxcraft.view.fit", "Fit to window", Choice::Fit, true)
+                .mark(Mark::Radio(!self.actual && !self.follow)),
+            Entry::new("boxcraft.view.actual", "Actual size", Choice::Actual, true).mark(Mark::Radio(self.actual)),
+        ];
+        // QEMU's display and Apple's framework take a size request. Hyper-V shares this console.
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            view.push(
+                Entry::new("boxcraft.view.follow", "Resize guest to window", Choice::Follow, true)
+                    .mark(Mark::Radio(self.follow)),
+            );
+        }
+        view.push(Entry::new("boxcraft.view.center", "Center display", Choice::Center, self.actual));
+        // A guest that reads its pointer as a mouse follows movement, not positions. One on a PS/2
+        // mouse alone has no choice, and the mark says so.
+        if let Some((held, choice)) = options.hold_pointer {
+            view.push(
+                Entry::new(
+                    "boxcraft.view.hold-pointer",
+                    "Hold pointer in guest",
+                    Choice::HoldPointer,
+                    choice && !options.blocked,
+                )
+                .mark(Mark::Check(held)),
+            );
+        }
+        if let Some(shown) = options.monitor {
+            for (head, (id, label)) in
+                [("boxcraft.view.monitor-1", "Monitor 1"), ("boxcraft.view.monitor-2", "Monitor 2")]
+                    .into_iter()
+                    .enumerate()
+            {
+                view.push(
+                    Entry::new(id, label, Choice::Monitor(head), !options.blocked).mark(Mark::Radio(shown == head)),
+                );
+            }
+        }
+        let mut menus = vec![("&Console", console.collect()), ("Keys", keys), ("View", view)];
+        if options.optical || options.floppy || options.network || options.balloon || options.paste || options.copy {
+            let mut devices = Vec::new();
+            if options.optical {
+                devices.push(Entry::new("boxcraft.devices.eject", "Eject installer ISO", Choice::Eject, live));
+            }
+            if options.floppy {
+                devices.push(Entry::new(
+                    "boxcraft.devices.floppy-change",
+                    "Change floppy disk…",
+                    Choice::Floppy(true),
+                    live,
+                ));
+                devices.push(Entry::new(
+                    "boxcraft.devices.floppy-eject",
+                    "Eject floppy disk",
+                    Choice::Floppy(false),
+                    live,
+                ));
+            }
+            if options.network {
+                devices.push(Entry::new(
+                    "boxcraft.devices.connect-network",
+                    "Connect network",
+                    Choice::Network(true),
+                    live,
+                ));
+                devices.push(Entry::new(
+                    "boxcraft.devices.disconnect-network",
+                    "Disconnect network",
+                    Choice::Network(false),
+                    live,
+                ));
+            }
+            if let Some(recording) = options.traffic {
+                let label = if recording { "Stop traffic capture" } else { "Start traffic capture" };
+                devices.push(Entry::new(
+                    "boxcraft.devices.traffic",
+                    label,
+                    Choice::Traffic(!recording),
+                    !options.blocked,
+                ));
+            }
+            if options.balloon {
+                for (label, percent) in [
+                    ("Guest memory: all", 100),
+                    ("Guest memory: three quarters", 75),
+                    ("Guest memory: half", 50),
+                    ("Guest memory: a quarter", 25),
+                ] {
+                    let id = format!("boxcraft.devices.memory-{percent}");
+                    devices.push(Entry::new(id, label, Choice::Memory(percent), live));
+                }
+            }
+            if options.paste {
+                devices.push(Entry::new(
+                    "boxcraft.devices.paste",
+                    "Send host clipboard text to guest",
+                    Choice::Paste,
+                    live,
+                ));
+            }
+            if options.copy {
+                let enabled = options.copied && !options.blocked;
+                devices.push(Entry::new(
+                    "boxcraft.devices.copy",
+                    "Copy guest clipboard text to host",
+                    Choice::Copy,
+                    enabled,
+                ));
+            }
+            menus.push(("Devices", devices));
+        }
+        menus
+    }
+
     pub fn menus(&self, ui: &mut Ui, options: Options) -> (bool, Option<Choice>) {
         let pick = std::cell::Cell::new(None);
-        let mut titles = vec![
-            MenuTitle::new("&Console", |ui| {
-                if let Some(command) = commands::menu(ui, options) {
-                    pick.set(Some(Choice::Host(command)));
-                }
-            }),
-            MenuTitle::new("Keys", |ui| {
-                for &(label, chord) in CHORDS {
-                    if MenuItem::new(label).enabled(options.active && !options.blocked).show(ui).ran {
-                        pick.set(Some(Choice::Keys(chord)));
-                    }
-                }
-                // Key presses, not clipboard sharing: nothing in the guest takes part.
-                if options.type_text
-                    && MenuItem::new("Type clipboard text").enabled(options.active && !options.blocked).show(ui).ran
-                {
-                    pick.set(Some(Choice::TypeText));
-                }
-            }),
-            MenuTitle::new("View", |ui| {
-                if MenuItem::new("Fit to window").radio_mark(!self.actual && !self.follow).show(ui).ran {
-                    pick.set(Some(Choice::Fit));
-                }
-                if MenuItem::new("Actual size").radio_mark(self.actual).show(ui).ran {
-                    pick.set(Some(Choice::Actual));
-                }
-                // QEMU's display and Apple's framework take a size request. Hyper-V shares this console.
-                if cfg!(any(target_os = "linux", target_os = "macos"))
-                    && MenuItem::new("Resize guest to window").radio_mark(self.follow).show(ui).ran
-                {
-                    pick.set(Some(Choice::Follow));
-                }
-                if MenuItem::new("Center display").enabled(self.actual).show(ui).ran {
-                    pick.set(Some(Choice::Center));
-                }
-                // A guest that reads its pointer as a mouse follows movement, not positions. One on a PS/2
-                // mouse alone has no choice, and the mark says so.
-                if let Some((held, choice)) = options.hold_pointer
-                    && MenuItem::new("Hold pointer in guest")
-                        .check(held)
-                        .enabled(choice && !options.blocked)
-                        .show(ui)
-                        .ran
-                {
-                    pick.set(Some(Choice::HoldPointer));
-                }
-                if let Some(shown) = options.monitor {
-                    for (head, label) in ["Monitor 1", "Monitor 2"].into_iter().enumerate() {
-                        if MenuItem::new(label).radio_mark(shown == head).enabled(!options.blocked).show(ui).ran {
-                            pick.set(Some(Choice::Monitor(head)));
+        let menus = self.entries(options);
+        let titles = menus
+            .iter()
+            .map(|(title, items)| {
+                let pick = &pick;
+                MenuTitle::new(*title, move |ui| {
+                    for entry in items {
+                        let mut item = MenuItem::new(entry.label).enabled(entry.enabled);
+                        item = match entry.mark {
+                            Mark::None => item,
+                            Mark::Check(on) => item.check(on),
+                            Mark::Radio(on) => item.radio_mark(on),
+                        };
+                        if let Choice::Host(cmd) = entry.choice {
+                            if let Some((_, chord)) = cmd.shortcut() {
+                                item = item.shortcut(commands::host_keys(chord));
+                            }
+                            if let Some(reason) = cmd.unavailable(options) {
+                                item = item.tooltip(TooltipSpec::new(entry.label).disabled_text(reason));
+                            }
+                        }
+                        if item.show(ui).ran {
+                            pick.set(Some(entry.choice));
                         }
                     }
-                }
-            }),
-        ];
-        if options.optical || options.floppy || options.network || options.balloon || options.paste || options.copy {
-            titles.push(MenuTitle::new("Devices", |ui| {
-                if options.optical
-                    && MenuItem::new("Eject installer ISO").enabled(options.active && !options.blocked).show(ui).ran
-                {
-                    pick.set(Some(Choice::Eject));
-                }
-                if options.floppy {
-                    for (label, change) in [("Change floppy disk…", true), ("Eject floppy disk", false)] {
-                        if MenuItem::new(label).enabled(options.active && !options.blocked).show(ui).ran {
-                            pick.set(Some(Choice::Floppy(change)));
-                        }
-                    }
-                }
-                if options.network {
-                    for (label, on) in [("Connect network", true), ("Disconnect network", false)] {
-                        if MenuItem::new(label).enabled(options.active && !options.blocked).show(ui).ran {
-                            pick.set(Some(Choice::Network(on)));
-                        }
-                    }
-                }
-                if let Some(recording) = options.traffic
-                    && MenuItem::new(if recording { "Stop traffic capture" } else { "Start traffic capture" })
-                        .enabled(!options.blocked)
-                        .show(ui)
-                        .ran
-                {
-                    pick.set(Some(Choice::Traffic(!recording)));
-                }
-                if options.balloon {
-                    for (label, percent) in [
-                        ("Guest memory: all", 100),
-                        ("Guest memory: three quarters", 75),
-                        ("Guest memory: half", 50),
-                        ("Guest memory: a quarter", 25),
-                    ] {
-                        if MenuItem::new(label).enabled(options.active && !options.blocked).show(ui).ran {
-                            pick.set(Some(Choice::Memory(percent)));
-                        }
-                    }
-                }
-                if options.paste
-                    && MenuItem::new("Send host clipboard text to guest")
-                        .enabled(options.active && !options.blocked)
-                        .show(ui)
-                        .ran
-                {
-                    pick.set(Some(Choice::Paste));
-                }
-                if options.copy
-                    && MenuItem::new("Copy guest clipboard text to host")
-                        .enabled(options.copied && !options.blocked)
-                        .show(ui)
-                        .ran
-                {
-                    pick.set(Some(Choice::Copy));
-                }
-            }));
-        }
+                })
+            })
+            .collect();
         // Keep Alt and F10 available to firmware and guest applications during capture.
         let menu = MenuBar::new("Console menu", titles).in_view(true).keyboard(!options.captured).show(ui);
         (menu.open || menu.opened, pick.get())

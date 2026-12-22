@@ -84,14 +84,22 @@ fn one_library_is_shared_with_the_engine_and_read_resources_refresh() {
     let mut reader = Server::new(INFO, library(&dir, false, false));
     let mut writer = Server::new(INFO, library(&dir, true, false));
     assert_eq!(data(&call(&mut reader, "list_machines", json!({}))), json!({"machines":[]}));
-    let config = json!({"name":"Debian", "cpus":2, "firmware":"bios", "architecture":"x86_64"});
+    // A planned disk that fits any runner, so the result carries no free-space warning.
+    let config = json!({"name":"Debian", "cpus":2, "disk_gib":1, "firmware":"bios", "architecture":"x86_64"});
     let vm = data(&call(&mut writer, "create_machine", config.clone()));
+    assert!(vm["warning"].is_null(), "{vm}");
     let id = vm["id"].clone();
     assert_eq!(vm["config"]["cpus"], 2);
     assert_eq!(vm["config"]["network"], "nat");
     assert!(vm["disk"].is_null());
     assert_eq!(Manager::open(reader.tools().library.clone()).unwrap().machines().len(), 1);
     assert_eq!(call(&mut writer, "create_machine", config)["result"]["isError"], true);
+    // A planned disk above the free space is saved, since a definition allocates nothing, and says so.
+    let manager = Manager::open(reader.tools().library.clone()).unwrap();
+    if let Some(over) = manager.free_bytes().map(|free| (free >> 30) + 1).filter(|gib| *gib <= 1_048_576) {
+        let big = data(&call(&mut writer, "create_machine", json!({"name":"Big", "disk_gib":over})));
+        assert!(big["warning"].as_str().is_some_and(|text| text.contains("free")), "{big}");
+    }
     assert_eq!(data(&call(&mut reader, "get_machine", json!({"id":id}))), vm);
     let listed = data(&call(&mut reader, "list_snapshots", json!({"id":id})));
     assert_eq!((&listed["snapshots"], &listed["tree"], &listed["id"]), (&json!([]), &json!([]), &json!(id)));

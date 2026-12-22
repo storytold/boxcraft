@@ -99,7 +99,7 @@ fn cli_and_read_only_rpc_share_inventory() {
     assert!(create.status.success());
     let machine: Value = serde_json::from_slice(&create.stdout).unwrap();
     let id = machine["id"].as_str().unwrap();
-    assert!(cli().args(["edit", id, "--cpus", "4"]).output().unwrap().status.success());
+    assert!(cli().args(["edit", id, "--cpus", "2"]).output().unwrap().status.success());
     assert!(!cli().args(["create", "sandbox"]).output().unwrap().status.success());
 
     let mut server = cli().arg("rpc").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
@@ -119,7 +119,7 @@ fn cli_and_read_only_rpc_share_inventory() {
     let replies: Vec<Value> =
         std::str::from_utf8(&output.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(replies.len(), 3);
-    assert_eq!(replies[0]["result"][0]["config"]["cpus"], 4);
+    assert_eq!(replies[0]["result"][0]["config"]["cpus"], 2);
     assert_eq!(replies[0]["result"][0]["config"]["network"], "host-only");
     assert_eq!(replies[1]["error"]["code"], -32601);
     assert_eq!(replies[2]["error"]["code"], -32700);
@@ -138,14 +138,14 @@ fn installer_suggestions_respect_overrides_and_do_not_store_paths() {
         .arg(&path)
         .args(["create", "lab", "--iso"])
         .arg(&iso)
-        .args(["--cpus", "6"])
+        .args(["--cpus", "1"])
         .output()
         .unwrap();
     assert!(result.status.success());
     let machine: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(machine["config"]["name"], "lab");
     assert_eq!(machine["config"]["guest"], "Ubuntu Server");
-    assert_eq!(machine["config"]["cpus"], 6);
+    assert_eq!(machine["config"]["cpus"], 1);
     assert!(!std::fs::read_to_string(&path).unwrap().contains(".iso"));
 }
 
@@ -291,6 +291,26 @@ fn forwards_and_shares_are_refused_where_no_backend_applies_them() {
     }
 }
 
+#[test]
+fn a_closed_output_pipe_ends_the_cli_without_a_panic_or_message() {
+    let dir = tempfile::tempdir().unwrap();
+    for command in [&["catalog"][..], &["list"], &["credits"]] {
+        // The reader is gone before the CLI starts, so its first write to stdout fails.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let result = Command::new(env!("CARGO_BIN_EXE_boxcraft-cli"))
+            .arg("--library")
+            .arg(dir.path().join("lab.json"))
+            .args(command)
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{command:?}");
+        assert!(result.stderr.is_empty(), "{command:?}: {}", String::from_utf8_lossy(&result.stderr));
+    }
+}
+
 // `disk --engine` names the engine of a new disk. A named engine that cannot run the machine is
 // refused with the reason, and no disk of the other engine is made in its place.
 #[test]
@@ -301,8 +321,10 @@ fn disk_engine_is_refused_by_name_where_it_cannot_run_the_machine() {
         Command::new(env!("CARGO_BIN_EXE_boxcraft-cli")).arg("--library").arg(&path).args(args).output().unwrap()
     };
     let create = |name: &str, architecture: &str| {
+        // A small disk, so a runner short of space still makes the one asked for by name.
         let made: Value =
-            serde_json::from_slice(&cli(&["create", name, "--architecture", architecture]).stdout).unwrap();
+            serde_json::from_slice(&cli(&["create", name, "--architecture", architecture, "--disk-gib", "2"]).stdout)
+                .unwrap();
         made["id"].as_str().unwrap().to_owned()
     };
     let x86 = create("Old PC", "x86");
