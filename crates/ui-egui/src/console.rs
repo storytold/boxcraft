@@ -40,6 +40,8 @@ pub(super) struct Running {
     pub stopping: Option<Instant>,
     exit_after_stop: bool,
     info: String,
+    /// This Mac's loopback resolver, when the guest is on Apple's NAT, which cannot forward to it.
+    no_dns: Option<std::net::IpAddr>,
     /// A floppy change (true) or eject chosen in the Devices menu, for the desktop to carry out.
     pub floppy_request: Option<bool>,
     /// Console → Suspend was chosen, for the desktop to carry out through the engine.
@@ -125,6 +127,13 @@ fn a_dropped_file_suggests_a_guest_path_and_other_input_does_not() {
 impl Running {
     pub fn new(id: MachineId, name: String, session: LiveSession) -> Self {
         let visible = session.console().is_some();
+        // Apple's NAT: the engine a Mac uses for a guest that is not a QEMU one.
+        let apple_nat = cfg!(target_os = "macos")
+            && session.online()
+            && !session.emulated()
+            && !session.hypervisor_qemu()
+            && !session.persistent();
+        let no_dns = apple_nat.then(boxcraft_engine::loopback_resolver).flatten();
         Self {
             id,
             name,
@@ -152,6 +161,7 @@ impl Running {
             traffic: (None, None, None),
             exit_after_stop: false,
             info: String::new(),
+            no_dns,
             floppy_request: None,
             suspend_request: false,
             resize: None,
@@ -828,7 +838,11 @@ impl Running {
                         } else {
                             "KVM"
                         };
-                        let network = if self.session.online() { "NAT" } else { "Offline" };
+                        let network = match (self.session.online(), self.no_dns) {
+                            (true, Some(_)) => "NAT without DNS",
+                            (true, None) => "NAT",
+                            (false, _) => "Offline",
+                        };
                         let keys = if self.captured {
                             "US keyboard"
                         } else if self.fullscreen {
@@ -852,6 +866,13 @@ impl Running {
                 });
                 if !self.info.is_empty() {
                     Text::new(self.info.clone()).shade(Shade::Muted).elide(Elide::End).show(ui);
+                }
+                if let Some(resolver) = self.no_dns {
+                    Text::new(format!(
+                        "This Mac looks up names through {resolver}, a local resolver Apple's NAT cannot reach, so the guest is online without name lookups. Set a DNS server in the guest, such as your router's address."
+                    ))
+                    .shade(Shade::Muted)
+                    .show(ui);
                 }
             });
         });

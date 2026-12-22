@@ -369,6 +369,23 @@ fn portal_lock(path: &str) -> &'static str {
 }
 
 /// Whether this host can give a disk guest a TPM 2.0 device, with the reason when it cannot.
+/// The resolver this computer's names go through when every one it lists is a loopback address,
+/// such as a local DNS proxy. Apple's NAT hands its guests a DNS server that forwards to the host's
+/// resolvers, and it cannot reach one on the host's loopback, so such a guest is online without
+/// name lookups. None when a resolver is on the network, or none is listed.
+pub fn loopback_resolver() -> Option<std::net::IpAddr> {
+    loopback_only(&std::fs::read_to_string("/etc/resolv.conf").ok()?)
+}
+
+fn loopback_only(resolv_conf: &str) -> Option<std::net::IpAddr> {
+    let servers: Vec<std::net::IpAddr> = resolv_conf
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("nameserver"))
+        .filter_map(|rest| rest.trim().split('%').next()?.parse().ok())
+        .collect();
+    servers.iter().all(std::net::IpAddr::is_loopback).then(|| servers.first().copied()).flatten()
+}
+
 pub fn tpm_available() -> Result<(), String> {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return Err(
@@ -420,4 +437,15 @@ pub fn open_hypervisor_setup(reason: &str) -> Result<(), String> {
     return platform::open_hypervisor_setup(reason);
     #[cfg(not(target_os = "windows"))]
     Err(format!("Only Windows has Hyper-V setup to open ({reason})"))
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_resolver_list_of_loopback_addresses_counts_as_one_apples_nat_cannot_reach() {
+    let proxy = "# local proxy\nnameserver 127.0.2.2\nnameserver ::1\n";
+    assert!(loopback_only(proxy).is_some_and(|ip| ip.is_loopback()));
+    // One resolver on the network is enough for the guest's lookups.
+    assert_eq!(loopback_only("nameserver 127.0.0.1\nnameserver 192.168.1.1\n"), None);
+    assert_eq!(loopback_only("search example.test\nnameserver 100.100.100.100\nnameserver fe80::1%en0\n"), None);
+    assert_eq!(loopback_only("# no resolvers\n"), None);
 }
