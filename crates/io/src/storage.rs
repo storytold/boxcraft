@@ -147,12 +147,9 @@ impl DiskLease {
         Engine::Qemu
     }
 
+    /// On a UEFI disk each snapshot also keeps the variables file as it was, and a restore puts
+    /// both back together.
     pub fn snapshots(&self) -> Result<Vec<String>, Error> {
-        if self.efi.is_some() {
-            return Err(Error::Disk(
-                "Snapshots currently require BIOS. EFI variables cannot be rolled back independently.".into(),
-            ));
-        }
         Ok(self.snapshots.clone())
     }
 
@@ -424,6 +421,13 @@ mod platform {
         (SecureBoot::Enforcing, "vars.fd.with-keys"),
     ];
     const TPM_STATE: &str = "tpm";
+    /// A UEFI disk's snapshots each keep the variables file as it was when the snapshot was taken,
+    /// in this folder, named by the snapshot's name in hexadecimal.
+    const SNAPSHOT_VARS: &str = "snapshot-vars";
+    /// The variables a restore is putting back, and the stamp of the image the restore replaces.
+    /// Both exist only while a restore runs; the next lease finishes or undoes an interrupted one.
+    const RESTORING_VARS: &str = "vars.fd.restoring";
+    const RESTORE_JOURNAL: &str = "restore.json";
 
     #[derive(Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -1061,7 +1065,8 @@ mod platform {
                     // Whose disk this was, from an earlier stay in Trash, and the definition a removal saved.
                     | "trashed.json" | "definition.json",
                 ) => meta.is_file(),
-                Some(VARS) if efi => meta.is_file(),
+                Some(VARS | RESTORING_VARS | RESTORE_JOURNAL) if efi => meta.is_file(),
+                Some(SNAPSHOT_VARS) if efi => meta.is_dir(),
                 Some(name) if efi && KEPT_VARS.iter().any(|(_, kept)| *kept == name) => meta.is_file(),
                 Some(_) if data.contains(&entry.path()) => meta.is_file(),
                 Some("display" | "display2" | "monitor" | "commands" | "agent" | "tpm.sock" | "serial") => {
@@ -1369,6 +1374,12 @@ mod platform {
             let Some((_, vars)) = &lease.efi else {
                 return Err(Error::Disk("Secure Boot needs a disk with UEFI firmware".into()));
             };
+            if !lease.snapshots.is_empty() {
+                // A snapshot's variables file was made for the firmware build in use now.
+                return Err(Error::Disk(
+                    "Delete this disk's snapshots before changing Secure Boot. Their saved UEFI variables belong to the current firmware.".into(),
+                ));
+            }
             let pair = firmware::pairs_for(lease.disk.architecture)
                 .map_err(Error::Disk)?
                 .into_iter()
@@ -1502,6 +1513,7 @@ mod platform {
                             firmware::VARS_ENV
                         ))
                     })?;
+                finish_restore(&dir, &vars, &image)?;
                 if private_file(&vars)?.metadata()?.len() != firmware::image(&pair.vars)?.1 {
                     return Err(Error::Disk("Incorrect UEFI variable storage size".into()));
                 }
@@ -1686,7 +1698,12 @@ mod platform {
                 "-c"
             }
             _ if !exists => return Err(Error::Disk("Snapshot not found".into())),
-            SnapshotAction::Restore => "-a",
+            SnapshotAction::Restore => {
+                if let Some((_, vars)) = &lease.efi {
+                    saved_vars_for(&lease.dir, vars, name)?;
+                }
+                "-a"
+            }
             SnapshotAction::Delete => {
                 names.retain(|s| s != name);
                 "-d"
@@ -1780,21 +1797,197 @@ mod platform {
         }
         command(&["check", "-q", "-f", "qcow2"], &stage)?;
         recheck(lease)?;
+        if let Some((_, vars)) = &lease.efi {
+            vars_before(lease, vars, change)?;
+        }
         let plan = tree::before(&lease.dir, &lease.snapshots, change);
         if let Err(e) = stage.persist(&lease.image) {
             tree::failed(&lease.dir, &lease.snapshots, change);
+            if let Some((_, vars)) = &lease.efi {
+                // The image was not replaced, so this undoes a restore's prepared variables.
+                let _ = finish_restore(&lease.dir, vars, &lease.image);
+            }
             return Err(e.error.into());
         }
         tree::after(&lease.dir, &names, change, &plan);
         os::sync_dir(&lease.dir).map_err(|e| {
             Error::Disk(format!("Snapshot edit published but directory flush failed ({e}). Refresh before retrying."))
-        })
+        })?;
+        if let Some((_, vars)) = &lease.efi {
+            vars_after(lease, vars, change)?;
+        }
+        Ok(())
+    }
+
+    /// Where the variables file saved with snapshot `name` is kept.
+    fn saved_vars(dir: &Path, name: &str) -> PathBuf {
+        let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+        dir.join(SNAPSHOT_VARS).join(format!("{hex}.fd"))
+    }
+
+    /// The variables file saved with snapshot `name`. A snapshot made by hand with qemu-img has none,
+    /// and restoring its disk alone would pair it with the variables of another moment.
+    fn saved_vars_for(dir: &Path, vars: &Path, name: &str) -> Result<PathBuf, Error> {
+        let saved = saved_vars(dir, name);
+        let size = private_file(vars)?.metadata()?.len();
+        match private_file(&saved) {
+            Ok(file) if file.metadata()?.len() == size => Ok(saved),
+            _ => Err(Error::Disk(
+                "This snapshot has no saved UEFI variables, so restoring it would pair its disk with variables from another moment. Nothing was changed.".into(),
+            )),
+        }
+    }
+
+    /// Copy `from` over `to` through a private staging file beside `to`. The copy keeps the file's
+    /// holes, since an Arm64 variables file is 64 MiB of mostly nothing.
+    fn copy_vars(from: &Path, to: &Path) -> Result<(), Error> {
+        let folder = to.parent().ok_or_else(|| Error::Disk("Missing machine folder".into()))?;
+        let stage = tempfile::Builder::new().prefix("vars-").tempfile_in(folder)?;
+        os::copy_image(folder, &private_file(from)?, stage.as_file())?;
+        stage.as_file().sync_all()?;
+        os::replace(stage.into_temp_path(), to)?;
+        Ok(os::sync_dir(folder)?)
+    }
+
+    /// Before the snapshot image is published: save the variables of a new or renamed snapshot, or
+    /// stage a restore's variables and record which image the restore replaces. A file saved here
+    /// for a snapshot that then never appears is harmless and is replaced if the name is used again.
+    fn vars_before(lease: &DiskLease, vars: &Path, change: &Change) -> Result<(), Error> {
+        let saved = lease.dir.join(SNAPSHOT_VARS);
+        if change.create.is_some() || change.rename.is_some() {
+            match os::create_dir(&saved) {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+                _ => {}
+            }
+        }
+        if let Some(name) = change.create {
+            copy_vars(vars, &saved_vars(&lease.dir, name))?;
+        }
+        if let Some((from, to)) = change.rename {
+            // A snapshot made by hand stays without variables under its new name.
+            if saved_vars(&lease.dir, from).try_exists()? {
+                copy_vars(&saved_vars(&lease.dir, from), &saved_vars(&lease.dir, to))?;
+            }
+        }
+        if let Some(name) = change.restore {
+            copy_vars(&saved_vars_for(&lease.dir, vars, name)?, &lease.dir.join(RESTORING_VARS))?;
+            let mut journal = tempfile::Builder::new().prefix("restore-").tempfile_in(&lease.dir)?;
+            journal.write_all(&serde_json::to_vec(&lease.stamp)?)?;
+            journal.as_file().sync_all()?;
+            os::replace(journal.into_temp_path(), &lease.dir.join(RESTORE_JOURNAL))?;
+            os::sync_dir(&lease.dir)?;
+        }
+        Ok(())
+    }
+
+    /// After the snapshot image is published: put a restore's variables in place and drop the
+    /// saved variables of deleted snapshots and of a renamed snapshot's old name.
+    fn vars_after(lease: &DiskLease, vars: &Path, change: &Change) -> Result<(), Error> {
+        for name in change.delete.iter().map(String::as_str).chain(change.rename.map(|(from, _)| from)) {
+            let _ = fs::remove_file(saved_vars(&lease.dir, name));
+        }
+        if change.restore.is_some() {
+            finish_restore(&lease.dir, vars, &lease.image).map_err(|e| {
+                Error::Disk(format!(
+                    "The disk was restored but its UEFI variables were not put back yet ({e}). They are put back before this disk is next used."
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Finish or undo a restore that stopped between its two files. When the image is no longer the
+    /// one the journal names, the restored image was published, so its variables go in place too.
+    /// Otherwise the image is the old one and keeps the variables it had. Changes nothing when no
+    /// restore was under way.
+    fn finish_restore(dir: &Path, vars: &Path, image: &Path) -> Result<(), Error> {
+        let (journal, staged) = (dir.join(RESTORE_JOURNAL), dir.join(RESTORING_VARS));
+        let replaced: Option<FileStamp> = match fs::read(&journal) {
+            Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let published = match &replaced {
+            Some(replaced) => stamp(&private_file(image)?)? != *replaced,
+            None => false,
+        };
+        let staged_exists = staged.try_exists()?;
+        if replaced.is_none() && !staged_exists {
+            return Ok(());
+        }
+        if staged_exists {
+            if published {
+                private_file(&staged)?;
+                fs::rename(&staged, vars)?;
+            } else {
+                fs::remove_file(&staged)?;
+            }
+        }
+        os::sync_dir(dir)?;
+        if replaced.is_some() {
+            fs::remove_file(&journal)?;
+            os::sync_dir(dir)?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
     mod tests {
         use super::{Error, Library, Machine, MachineId, commit_volume, fs};
         use boxcraft_model::Definition;
+
+        /// A restore replaces the image, then the variables file. Whatever point it stopped at, the
+        /// next lease leaves the image and the variables from the same moment.
+        #[test]
+        fn an_interrupted_restore_never_leaves_a_disk_with_variables_from_another_moment() {
+            use super::{RESTORE_JOURNAL, RESTORING_VARS, finish_restore, os, stamp};
+            use std::io::Write;
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let (image, vars) = (dir.join("disk.qcow2"), dir.join("vars.fd"));
+            let write = |path: &std::path::Path, bytes: &[u8]| {
+                let _ = fs::remove_file(path);
+                os::create_new(path).unwrap().write_all(bytes).unwrap();
+            };
+            // Stopped before the image was published: the old disk keeps its variables.
+            write(&image, b"now");
+            write(&vars, b"vars now");
+            write(&dir.join(RESTORING_VARS), b"vars then");
+            let journal = serde_json::to_vec(&stamp(&fs::File::open(&image).unwrap()).unwrap()).unwrap();
+            write(&dir.join(RESTORE_JOURNAL), &journal);
+            finish_restore(dir, &vars, &image).unwrap();
+            assert_eq!(fs::read(&vars).unwrap(), b"vars now");
+            assert!(!dir.join(RESTORING_VARS).exists() && !dir.join(RESTORE_JOURNAL).exists());
+            // Stopped after the restored image took the old one's name: its variables follow it.
+            write(&dir.join(RESTORING_VARS), b"vars then");
+            write(&dir.join(RESTORE_JOURNAL), &journal);
+            write(&dir.join("staged"), b"then");
+            fs::rename(dir.join("staged"), &image).unwrap();
+            finish_restore(dir, &vars, &image).unwrap();
+            assert_eq!(fs::read(&vars).unwrap(), b"vars then");
+            assert!(!dir.join(RESTORING_VARS).exists() && !dir.join(RESTORE_JOURNAL).exists());
+            // With no restore under way nothing changes.
+            finish_restore(dir, &vars, &image).unwrap();
+            assert_eq!(fs::read(&vars).unwrap(), b"vars then");
+        }
+
+        /// A snapshot made by hand with qemu-img has no saved variables, so its disk is never restored alone.
+        #[test]
+        fn a_snapshot_without_saved_variables_is_not_restored() {
+            use super::{SNAPSHOT_VARS, os, saved_vars, saved_vars_for};
+            use std::io::Write;
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let vars = dir.join("vars.fd");
+            os::create_new(&vars).unwrap().write_all(b"variables").unwrap();
+            assert!(saved_vars_for(dir, &vars, "Manual").is_err());
+            os::create_dir(&dir.join(SNAPSHOT_VARS)).unwrap();
+            os::create_new(&saved_vars(dir, "Short")).unwrap().write_all(b"var").unwrap();
+            assert!(saved_vars_for(dir, &vars, "Short").is_err(), "a file of another size is not this firmware's");
+            os::create_new(&saved_vars(dir, "Taken")).unwrap().write_all(b"VARIABLES").unwrap();
+            assert_eq!(saved_vars_for(dir, &vars, "Taken").unwrap(), saved_vars(dir, "Taken"));
+            assert_ne!(saved_vars(dir, "a b"), saved_vars(dir, "a_b"));
+        }
 
         #[test]
         fn external_inventory_change_after_directory_publication_survives() {
@@ -1908,8 +2101,17 @@ mod tests {
     /// A 1 GiB BIOS machine in a new library, before its disk exists.
     #[cfg(qcow_store)]
     fn fixture(path: &std::path::Path) -> (super::Library, super::Library, super::MachineId) {
-        use boxcraft_model::{Architecture, Definition, Firmware};
-        let (architecture, firmware) = (Architecture::X86_64, Firmware::Bios);
+        use boxcraft_model::{Architecture, Firmware};
+        fixture_with(path, Architecture::X86_64, Firmware::Bios)
+    }
+
+    #[cfg(qcow_store)]
+    fn fixture_with(
+        path: &std::path::Path,
+        architecture: boxcraft_model::Architecture,
+        firmware: boxcraft_model::Firmware,
+    ) -> (super::Library, super::Library, super::MachineId) {
+        use boxcraft_model::Definition;
         let id = super::MachineId::new_v4();
         let machine = super::Machine {
             id,
@@ -2003,6 +2205,46 @@ mod tests {
         let image = open().image.clone();
         super::platform::command(&["snapshot", "-f", "qcow2", "-c", "Manual"], &image).unwrap();
         assert_eq!(shape(), "B<- C<- Auto 2026-12-21 08.31.55<C Manual<? current<Auto 2026-12-21 08.31.55");
+    }
+
+    /// A UEFI disk's snapshots keep its variables file, over the real qemu-img and this computer's
+    /// UEFI firmware: a restore brings back the variables of the snapshot's moment, after a rename too.
+    #[cfg(qcow_store)]
+    #[test]
+    #[ignore = "requires qemu-img and UEFI firmware for this computer's architecture"]
+    fn a_uefi_snapshot_restores_its_variables_with_its_disk() {
+        use super::{SnapshotAction, allocate, lease};
+        use boxcraft_model::{Architecture, Firmware};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lab.json");
+        let architecture = if cfg!(target_arch = "aarch64") { Architecture::Aarch64 } else { Architecture::X86_64 };
+        let (before, after, id) = fixture_with(&path, architecture, Firmware::Uefi);
+        allocate(&path, &before, &after, id).unwrap();
+        let open = || lease(&path, &after.machines[0]).unwrap();
+        let vars = open().efi.clone().unwrap().1;
+        let original = std::fs::read(&vars).unwrap();
+        let mut changed = original.clone();
+        changed[0] ^= 0xff;
+        open().snapshot("Clean", SnapshotAction::Create).unwrap();
+        std::fs::write(&vars, &changed).unwrap();
+        open().snapshot("Changed", SnapshotAction::Create).unwrap();
+        open().snapshot("Clean", SnapshotAction::Restore).unwrap();
+        assert_eq!(std::fs::read(&vars).unwrap(), original);
+        open().rename_snapshot("Changed", "Later").unwrap();
+        open().snapshot("Later", SnapshotAction::Restore).unwrap();
+        assert_eq!(std::fs::read(&vars).unwrap(), changed);
+        open().snapshot("Later", SnapshotAction::Delete).unwrap();
+        assert_eq!(open().snapshots().unwrap(), ["Clean"]);
+        // One made with qemu-img by hand has no saved variables, so its disk is not restored alone.
+        let image = open().image.clone();
+        super::platform::command(&["snapshot", "-f", "qcow2", "-c", "Manual"], &image).unwrap();
+        let stamp = std::fs::metadata(&image).unwrap().modified().unwrap();
+        assert!(open().snapshot("Manual", SnapshotAction::Restore).is_err());
+        assert_eq!(std::fs::metadata(&image).unwrap().modified().unwrap(), stamp, "the disk is untouched");
+        assert_eq!(std::fs::read(&vars).unwrap(), changed);
+        // Only the saved variables of remaining snapshots are kept.
+        let saved = open().dir.join("snapshot-vars");
+        assert_eq!(std::fs::read_dir(&saved).unwrap().count(), 1);
     }
 
     /// What `remove` leaves behind: a folder with a disk identity and no definition. The image is

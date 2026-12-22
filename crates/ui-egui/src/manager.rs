@@ -1870,9 +1870,6 @@ impl Desktop {
                 caption(ui, "Live boot has no writable disk or network. Changes are discarded.");
             }
         }
-        if disk_actions && attached && !snapshots && engine == Some(boxcraft_engine::DiskEngine::Qemu) {
-            caption(ui, "Disk snapshots currently require BIOS firmware.");
-        }
     }
 }
 #[cfg(target_os = "macos")]

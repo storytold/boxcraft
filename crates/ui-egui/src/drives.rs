@@ -1,7 +1,7 @@
 //! Manager-side disk operations. Keep file transfers, image tools and VM startup off the frame loop.
 use super::*;
 use crate::install::{Account, Review};
-use boxcraft_engine::{Firmware, LiveSession, Machine, SnapshotAction, SnapshotRow, SnapshotTree};
+use boxcraft_engine::{LiveSession, Machine, SnapshotAction, SnapshotRow, SnapshotTree};
 use craft_behavior::{DisplayOrder, ItemSource, Selection};
 use craft_ui::contract::ShowCollection as _;
 use craft_ui::list::{List, ListRow};
@@ -1109,14 +1109,9 @@ fn current_detail(tree: &SnapshotTree) -> String {
 /// Whether this disk takes snapshots, which its engine decides and not the host.
 pub(super) fn snapshots_supported(machine: &Machine, engine: Option<boxcraft_engine::DiskEngine>) -> bool {
     use boxcraft_engine::DiskEngine;
-    machine.disk.as_ref().is_some_and(|d| match engine {
-        // A Hyper-V guest keeps no firmware variables between boots, so its disk is its whole state.
-        Some(DiskEngine::HyperV) => true,
-        // A QCOW2 snapshot holds the disk and not a UEFI machine's variables file.
-        Some(DiskEngine::Qemu) => d.firmware == Firmware::Bios,
-        // Apple's raw image has none.
-        Some(DiskEngine::Apple) | None => false,
-    })
+    // A Hyper-V guest keeps no firmware variables between boots, so its disk is its whole state. A
+    // QCOW2 snapshot of a UEFI disk keeps its variables file beside it. Apple's raw image has none.
+    machine.disk.is_some() && matches!(engine, Some(DiskEngine::HyperV | DiskEngine::Qemu))
 }
 
 /// Whether this disk can be copied into a clone: a QCOW2 disk or a Hyper-V VHDX, never Apple's raw image.
@@ -1284,7 +1279,7 @@ fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manage
 
 #[test]
 fn what_a_disk_offers_follows_its_engine_and_not_the_host() {
-    use boxcraft_engine::{Architecture, Definition, Disk, DiskEngine};
+    use boxcraft_engine::{Architecture, Definition, Disk, DiskEngine, Firmware};
     let disk = |firmware| Machine {
         id: MachineId::new_v4(),
         config: Definition::default(),
@@ -1295,8 +1290,8 @@ fn what_a_disk_offers_follows_its_engine_and_not_the_host() {
         created: None,
     };
     let (bios, uefi) = (disk(Firmware::Bios), disk(Firmware::Uefi));
-    // QEMU snapshots a BIOS disk, Hyper-V any, Apple's raw image none.
-    assert!(snapshots_supported(&bios, Some(DiskEngine::Qemu)) && !snapshots_supported(&uefi, Some(DiskEngine::Qemu)));
+    // QEMU and Hyper-V snapshot either firmware's disk, Apple's raw image none.
+    assert!(snapshots_supported(&bios, Some(DiskEngine::Qemu)) && snapshots_supported(&uefi, Some(DiskEngine::Qemu)));
     assert!(snapshots_supported(&uefi, Some(DiskEngine::HyperV)));
     assert!(!snapshots_supported(&bios, Some(DiskEngine::Apple)) && !snapshots_supported(&bios, None));
     let mut none = bios.clone();

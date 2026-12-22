@@ -88,7 +88,9 @@ A whole session on Linux, from a new machine to a first snapshot, with the comma
 
 ## Take and restore a snapshot
 
-With a BIOS guest powered off, a snapshot records the system disk's contents only. A machine with [data disks](#add-data-disks) cannot create or restore one. Memory, guest devices, host settings and network preferences stay outside it. A running guest can be snapshotted with its memory, as described below. UEFI snapshots are unavailable because restoring a disk without its corresponding firmware variables could leave an inconsistent guest.
+With a guest powered off, a snapshot records the system disk's contents and, for a UEFI disk, its UEFI variables. A machine with [data disks](#add-data-disks) cannot create or restore one, and neither can one with a TPM, whose state stays outside. Memory, guest devices, host settings and network preferences stay outside it. A running BIOS guest on Linux x86-64 can be snapshotted with its memory, as described below.
+
+A UEFI disk keeps its boot entries, Secure Boot keys and other firmware settings in `vars.fd`, beside the image. Each snapshot of such a disk saves a copy of that file in the machine's `snapshot-vars` folder, named by the snapshot, and a restore puts the disk and that copy back together, so a restored disk never boots with variables from another moment. The copy keeps the file's empty ranges, so it takes little space: about 1 MiB for an Arm64 guest whose file is 64 MiB. A rename moves the copy and a delete removes it. A snapshot made with `qemu-img` by hand has no copy, so restoring it is refused and nothing changes. A restore replaces the image first and then `vars.fd`. If BoxCraft is stopped in between, the next use of the disk finishes the restore, or undoes it when the image was not replaced yet, before anything else reads either file. A [Secure Boot change](HOSTS.md#secure-boot) replaces the variables file with one for another firmware build, so it is refused while the disk has snapshots.
 
 ![The Snapshots page on Linux with a name field, the automatic snapshot choices and one disk snapshot offering Restore, Rename and Delete](snapshots.png)
 
@@ -150,7 +152,7 @@ On Linux x86-64, the same commands work while a BIOS disk guest is running or pa
 
 Restoring such a snapshot into the running guest replaces its disk, memory and devices, so the guest continues from the saved moment. It keeps running, or stays paused, as it was before the restore. **Everything since the snapshot is lost, including unsaved work in memory.** Status and activity requests can fail for the moment a save or load takes.
 
-- UEFI guests and guided setup sessions are refused, because EFI variables and the installer's boot files are outside the snapshot.
+- Taking, restoring and deleting a snapshot of a running UEFI guest is refused, because QEMU saves the disk with memory but not the variables file an offline snapshot keeps. Power it off first. Listing works. Guided setup sessions are refused, because the installer's boot files are outside the snapshot.
 - A snapshot taken while powered off holds no memory. A running guest refuses to restore it. Power off first.
 - Restoring a memory snapshot while the guest is off restores only its disk, as if power had been cut at that moment. The guest then boots normally and may run a filesystem check.
 - Memory only loads into the same virtual hardware. If memory size, CPU count, network mode or attached media differ from when the snapshot was taken, the load fails. BoxCraft then powers the guest off so stale memory cannot write to the disk. Restore the snapshot again while off to get its disk contents.
@@ -159,7 +161,7 @@ Restoring such a snapshot into the running guest replaces its disk, memory and d
 
 ### Automatic snapshots
 
-On Linux x86-64, and on an Apple silicon Mac for a disk QEMU runs, a BIOS disk guest can take a snapshot by itself before each start from disk. It is off by default. Turn it on per machine with the number of automatic snapshots to keep, from 1 to 32, on the desktop Snapshots page or from the CLI:
+On Linux x86-64, and on an Apple silicon Mac for a disk QEMU runs, a BIOS or UEFI disk guest can take a snapshot by itself before each start from disk. It is off by default. Turn it on per machine with the number of automatic snapshots to keep, from 1 to 32, on the desktop Snapshots page or from the CLI:
 
 ```sh
 "$cli" auto-snapshot "$id" --keep 3
@@ -172,7 +174,7 @@ On Linux x86-64, and on an Apple silicon Mac for a disk QEMU runs, a BIOS disk g
 - **Failure never blocks the start.** With less than 1 GiB free, or less than the disk file's size plus 1 GiB on a filesystem without reflinks, the snapshot is skipped. So is one that fails for any other reason, such as the 128-snapshot limit. The guest starts anyway and the troubleshooting log (`"$cli" log "$id"`) records `Automatic snapshot skipped` with the reason, or the name taken and the names pruned. There is no option to stop the start instead.
 - **Cost.** Like every offline snapshot edit, it works on a private copy of the disk file. On a filesystem without reflinks each start therefore copies the whole disk file first, which can take minutes for a large disk.
 - **No timed snapshots.** Nothing is saved while the guest runs. That needs a supervisor that outlives the app and the CLI, and BoxCraft has none. A guest left running for days gets no automatic snapshot until its next start.
-- A clone copies the setting with the other machine settings and starts with no snapshots. The setting is unavailable for UEFI disks, on Windows, where each snapshot is a full copy of the disk, and on Apple silicon.
+- A clone copies the setting with the other machine settings and starts with no snapshots. The setting is unavailable on Windows, where each snapshot is a full copy of the disk, and on Apple silicon. A UEFI disk's automatic snapshots save its variables too, like any other.
 
 ## Suspend a guest to disk
 
@@ -418,9 +420,11 @@ For an inventory called `lab.json`, storage lives under `lab.json.machines/<mach
 
 | File | Purpose |
 | --- | --- |
-| `disk.qcow2` | Guest sectors and any internal BIOS disk snapshots |
+| `disk.qcow2` | Guest sectors and any internal disk snapshots |
 | `data-<disk-uuid>.qcow2` | An added data disk. It never holds snapshots |
 | `vars.fd` | Writable UEFI variables private to this guest, present for UEFI only |
+| `snapshot-vars/` | The UEFI variables each snapshot of a UEFI disk was taken with, one file per snapshot named by its name in hexadecimal |
+| `vars.fd.restoring`, `restore.json` | A restore's variables and the record of the image it replaces, present only while a UEFI restore runs |
 | `vars.fd.before-secure-boot`, `vars.fd.without-keys`, `vars.fd.with-keys` | The variables file a [Secure Boot change](HOSTS.md#secure-boot) replaced, one at most, kept until the next successful start |
 | `snapshots.json` | Which snapshot each snapshot and the current state were taken from, and when. See [the snapshot tree](#the-snapshot-tree) |
 | `spec.json` | Machine and disk identity, boot profile, firmware choice and the advisory lock used during setup and offline operations |

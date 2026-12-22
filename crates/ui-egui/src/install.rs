@@ -92,13 +92,12 @@ pub(super) fn qemu_label(config: &Definition) -> &'static str {
 }
 
 /// One line on what a disk of this engine gives this machine on this host and what it lacks.
-fn engine_line(engine: DiskEngine, config: &Definition, firmware: Option<Firmware>) -> String {
+fn engine_line(engine: DiskEngine, config: &Definition) -> String {
     match engine {
         DiskEngine::Qemu => {
-            // An offline snapshot covers the disk only, so a UEFI machine, whose variables are a second file, has none.
-            let (gives, lacks) = if firmware == Some(Firmware::Bios) { ("snapshots, ", "") } else { ("", " Lacks snapshots.") };
+            // An offline snapshot of a UEFI disk keeps its variables file too.
             format!(
-                "{}   ·   A QCOW2 disk. Gives {gives}clone, resize, export, Trash, suspend, shared folders over 9p, clipboard text in the directions you allow, from the console's Devices menu, and a guest that keeps running in the background and can be reconnected.{lacks}",
+                "{}   ·   A QCOW2 disk. Gives snapshots, clone, resize, export, Trash, suspend, shared folders over 9p, clipboard text in the directions you allow, from the console's Devices menu, and a guest that keeps running in the background and can be reconnected.",
                 qemu_label(config)
             )
         }
@@ -317,7 +316,7 @@ impl Review {
         }
         for offer in &self.engines {
             match &offer.firmware {
-                Ok(firmware) => caption(ui, &engine_line(offer.engine, config, Some(*firmware))),
+                Ok(_) => caption(ui, &engine_line(offer.engine, config)),
                 Err(why) => caption(ui, &format!("{}   ·   Not available: {why}", offer.engine.label())),
             }
         }

@@ -1,6 +1,6 @@
 //! Automatic snapshots: one before each start from disk, while the disk is still offline.
 //! Nothing runs while the guest does, so there are no timed snapshots.
-use super::{Definition, Firmware, MachineId, Manager};
+use super::{Definition, MachineId, Manager};
 
 const RESERVED: &str = "Names like “Auto 2026-01-31 12.00.00” are reserved for automatic snapshots.";
 
@@ -16,8 +16,8 @@ impl Manager {
         if keep > 0 {
             // Hyper-V snapshots are full disk copies and were never tested with this policy. Apple disks have no snapshots.
             self.qemu_disk_feature(id, "Automatic snapshots are")?;
-            if machine.disk.as_ref().is_none_or(|d| d.firmware != Firmware::Bios) {
-                return Err("Automatic snapshots need an attached BIOS disk.".into());
+            if machine.disk.is_none() {
+                return Err("Automatic snapshots need an attached disk.".into());
             }
             if !machine.data_disks.is_empty() {
                 return Err("Automatic snapshots are unavailable for a machine with data disks. A snapshot holds the system disk only.".into());
@@ -60,7 +60,7 @@ mod tests {
     use crate::{Definition, Manager};
 
     #[test]
-    fn policy_is_off_by_default_needs_a_bios_disk_and_reserves_its_names() {
+    fn policy_is_off_by_default_needs_a_disk_and_reserves_its_names() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lab.json");
         let mut manager = Manager::open(Some(path.clone())).unwrap();
@@ -74,7 +74,7 @@ mod tests {
             all(target_os = "linux", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         )) && manager.runs_on_qemu(id);
-        assert_eq!(refused.contains("BIOS disk"), qemu, "{refused}");
+        assert_eq!(refused.contains("attached disk"), qemu, "{refused}");
         manager.set_auto_snapshots(id, 0).unwrap();
         assert_eq!(manager.get(id).unwrap().config.auto_snapshots, 0);
         assert!(super::user_name("Auto 2026-12-20 08.31.55").is_err());

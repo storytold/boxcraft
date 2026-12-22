@@ -1473,13 +1473,11 @@ impl Editor {
         ui.add_space(14.);
         super::section(ui, "Snapshots");
         let why = if super::APPLE_MANAGED_HOST {
-            "On a Mac, snapshots and automatic snapshots are offered for a disk QEMU runs with BIOS firmware, such as an x86-64 one. Apple's Virtualization framework has no snapshots. The saved number is kept."
+            "On a Mac, snapshots and automatic snapshots are offered for a disk QEMU runs. Apple's Virtualization framework has no snapshots. The saved number is kept."
         } else if !super::DISK_COPY_HOST {
             "This computer cannot take snapshots. The saved number is kept for one that can."
         } else if !self.fixed_disk {
             "Snapshots need a disk. Create one from the machine overview."
-        } else if super::PERSISTENT_HOST {
-            "Snapshots are not available for this machine right now. On Linux they need a disk with BIOS firmware."
         } else {
             "Snapshots are not available for this machine right now."
         };

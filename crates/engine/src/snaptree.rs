@@ -6,7 +6,7 @@ use boxcraft_io::storage::tree;
 pub use boxcraft_io::storage::tree::{CurrentState, Row as SnapshotRow, SnapshotNode, SnapshotTree};
 
 impl Manager {
-    /// A running Linux BIOS guest answers over QMP. Otherwise the disk must be free.
+    /// A running Linux guest answers over QMP. Otherwise the disk must be free.
     pub fn snapshot_tree(&self, id: MachineId) -> Result<SnapshotTree, String> {
         self.without_tpm(id, "Snapshots")?;
         self.without_encryption(id, "A snapshot")?;

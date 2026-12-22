@@ -375,7 +375,7 @@ enum Command {
         #[arg(long, conflicts_with = "rule")]
         clear: bool,
     },
-    /// Show or set how many automatic snapshots a BIOS disk guest keeps (Linux x86-64, or a QEMU disk on an Apple silicon Mac). One is taken before each
+    /// Show or set how many automatic snapshots a disk guest keeps (Linux x86-64, or a QEMU disk on an Apple silicon Mac). One is taken before each
     /// start from disk and the oldest automatic ones are deleted. --keep 0 turns them off.
     AutoSnapshot {
         id: MachineId,
@@ -532,7 +532,7 @@ enum Command {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Work with BIOS disk snapshots, or on Windows full copies of a powered-off disk with either firmware. On a running Linux guest they include memory. Restore and delete require --confirm. Rename takes --to and a powered-off guest.
+    /// Work with QEMU disk snapshots, which on a UEFI disk keep its UEFI variables too, or on Windows full copies of a powered-off Hyper-V disk. On a running Linux BIOS guest they include memory. Restore and delete require --confirm. Rename takes --to and a powered-off guest.
     Snapshot {
         id: MachineId,
         action: Snapshot,

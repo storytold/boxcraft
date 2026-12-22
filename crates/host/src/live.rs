@@ -317,7 +317,8 @@ fn launch(
 ) -> Result<LiveSession, String> {
     use std::process::Stdio;
     // QEMU with the Windows Hypervisor Platform comes first. Hyper-V runs the guest when it cannot.
-    #[cfg(target_os = "windows")]
+    // Windows on Arm has no QEMU path yet, so `compatibility` refuses its live boots before this point.
+    #[cfg(all(target_os = "windows", qemu_host))]
     if embedded && super::windows::ready().is_ok() {
         return super::console::qemu::launch(prepare(config, iso, firmware, _devices)?)
             .map_err(|e| format!("Cannot start QEMU ({e})"));
@@ -695,7 +696,7 @@ fn prepare(
 }
 
 /// The same machine as on Linux, run by QEMU for Windows with the Windows Hypervisor Platform.
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", qemu_host))]
 fn prepare(
     config: &Definition,
     iso: &Path,
@@ -732,7 +733,7 @@ fn command(config: &Definition, path: &str) -> std::process::Command {
     command_with(boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuX86_64), "kvm", config, path, None)
 }
 
-#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "windows"))]
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "windows", qemu_host)))]
 fn command_with(
     mut cmd: std::process::Command,
     accel: &str,
