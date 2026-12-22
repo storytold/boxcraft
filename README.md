@@ -74,9 +74,9 @@ forward: a familiar machine manager, a short path from ISO to desktop and the fr
 lab between hosts.
 
 - **Familiar.** A library on the left, hardware settings grouped by kind, and the guest console
-  with its controls in the same window. Double-click a machine to start it or open its console,
-  and right-click it for everything else. **Start in background** starts a disk machine without
-  opening its console, on Linux and on an Apple silicon Mac. The manager's keys are the ones VirtualBox users know,
+  with its controls in the same window. Double-click a machine, or press Enter on it, to start it
+  or open its console, and right-click it, or press Shift+F10, for everything else. **Start in background**
+  starts a disk machine without opening its console, on Linux and on an Apple silicon Mac. The manager's keys are the ones VirtualBox users know,
   with Ctrl, or Command on a Mac: N new machine, S settings, I inspect an appliance to import,
   O clone, L troubleshooting log, R remove, B start in the background, and for a guest in the
   background P pause or resume and T reset. **File → Disks and media…** lists every disk and disc the library keeps or points

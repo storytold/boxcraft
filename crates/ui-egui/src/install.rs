@@ -615,7 +615,7 @@ impl Review {
                     Ok(request) => result = Response::Run(request),
                 }
             }
-            if Button::new("Cancel").show(ui).clicked() {
+            if super::cancel(ui) {
                 result = Response::Back;
             }
         });

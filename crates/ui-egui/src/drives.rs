@@ -854,7 +854,7 @@ impl Snapshots {
             Text::new(prompt).show(ui);
             let mut result = Response::None;
             ui.horizontal_wrapped(|ui| {
-                if Button::new("Cancel").show(ui).clicked() {
+                if super::cancel(ui) {
                     self.confirm = None;
                 }
                 if action(ui, if restore { "Restore" } else { "Delete snapshot" }, "warning", Variant::DANGER)
@@ -875,7 +875,7 @@ impl Snapshots {
             let ready = !to.trim().is_empty() && to.trim() != from;
             let mut result = Response::None;
             ui.horizontal_wrapped(|ui| {
-                if Button::new("Cancel").show(ui).clicked() {
+                if super::cancel(ui) {
                     self.rename = None;
                 }
                 if Button::new("Rename snapshot").variant(Variant::PRIMARY).enabled(ready).show(ui).clicked()
@@ -1236,8 +1236,12 @@ fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manage
     );
     ui.add_space(12.);
     section(ui, "Name of copy");
+    // Opened from Clone or its shortcut, the page starts in its one field.
+    let focus = super::opened(ui, ui.make_persistent_id("clone opened"));
     ui.allocate_ui(egui::vec2(ui.available_width(), 32.), |ui| {
-        TextField::new("Name of copy", Bind::bound(name)).placeholder("New machine name").sizing(Sizing::Fill).show(ui);
+        let field =
+            TextField::new("Name of copy", Bind::bound(name)).placeholder("New machine name").sizing(Sizing::Fill);
+        if focus { field.request_focus(craft_ui::runtime::focus::FocusRequest::Take) } else { field }.show(ui);
     });
     ui.add_space(12.);
     section(ui, "Full clone");
@@ -1271,7 +1275,7 @@ fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manage
         {
             result = Response::Run(Request::Clone(suggestion.to_owned()));
         }
-        if Button::new("Cancel").show(ui).clicked() {
+        if super::cancel(ui) {
             result = Response::Back;
         }
     });

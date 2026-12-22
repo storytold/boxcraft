@@ -76,6 +76,8 @@ Always name a scratch library. The walk reads and saves no preferences, so yours
 | `double LABEL` | Double-click that widget. On a machine row this starts the machine or opens its console, so it starts a real guest where `click Start VM` would. |
 | `at X Y`, `move X Y`, `scroll X Y DY` | Click a point, move the pointer there, or turn the wheel there by DY points (negative scrolls down). |
 | `type TEXT`, `key NAME`, `keys TEXT` | Type into the focused host field, press a key such as `Escape`, or press the keys of a US keyboard one by one, which is what a guest with input reads. |
+| `chord KEYS` | Press a key with modifiers, such as `chord cmd+N` or `chord shift+Tab`. `cmd` is Command on a Mac and Ctrl elsewhere; `ctrl`, `alt` and `shift` are the others. |
+| `focus TAG` | List in log.txt the role and name of the accessibility node that has keyboard focus, such as `FOCUS TAG: Some(Node(Button)) Some("New")`. Use it after `key Tab` to check the Tab order. |
 | `size W H`, `wait MS` | Resize the window, or let a running guest draw. |
 | `until MS LABEL` | Wait until that widget can be clicked, such as the end of a verification or a guest powering off. Past MS milliseconds the step is listed in log.txt. |
 | `iso PATH` | Attach an ISO to the selected machine, as **Choose ISO…** would. |

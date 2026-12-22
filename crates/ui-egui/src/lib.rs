@@ -37,13 +37,17 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use boxcraft_engine::{Definition, Host, Machine, MachineId, Manager, Sort, Status, inspect, plan_install_with};
-use craft_behavior::IconId;
+use craft_behavior::{IconId, Selection};
 use craft_dialogs::{Answer, Dialogs, FileDialog, Wake};
 use craft_theme::variant::Tone;
 use craft_theme::{AppDefaults, AppId, ComponentSet, ModeChoice, Size, ThemeId, ThemePair, TypeRole, Variant};
 use craft_ui::buttons::Button;
-use craft_ui::contract::{Bind, PopupKind, Props as _, Show as _, ShowContainer as _, Sizing, Trigger};
+use craft_ui::contract::{
+    Bind, CollectionEvent, PopupKind, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
+    Sizing, Trigger,
+};
 use craft_ui::display::{Badge, Divider, Elide, Icon, Shade, Text};
+use craft_ui::list::{List, ListRow};
 use craft_ui::menu::{Menu, MenuItem};
 use craft_ui::notices::Notice;
 use craft_ui::runtime::access::Politeness;
@@ -145,6 +149,8 @@ pub struct Desktop {
     filter: String,
     /// List order for this window. Not saved.
     sort: Sort,
+    /// The groups whose machines the list hides for this window. Not saved.
+    closed_groups: std::collections::HashSet<String>,
     /// Last start per machine, read from beside the library. Refreshed on reload and after a start.
     starts: HashMap<MachineId, u64>,
     confirm_remove: bool,
@@ -265,6 +271,7 @@ impl Desktop {
             editor_action: None,
             filter: String::new(),
             sort: Sort::default(),
+            closed_groups: Default::default(),
             confirm_remove: false,
             confirm_disk_trash: None,
             confirm_power: None,
@@ -435,86 +442,93 @@ impl Desktop {
         });
         ui.add_space(8.);
         let query = self.filter.to_lowercase();
-        let mut chosen = None;
-        let mut menu_action = None;
-        let groups = self.manager.groups();
         let visible: Vec<_> = self
             .manager
             .listing(self.sort, &self.starts)
             .into_iter()
             .filter(|m| m.config.name.to_lowercase().contains(&query) || m.config.guest.to_lowercase().contains(&query))
             .collect();
+        if visible.is_empty() {
+            caption(
+                ui,
+                if self.manager.machines().is_empty() {
+                    "Your machines will appear here."
+                } else {
+                    "No matching machines"
+                },
+            );
+            return;
+        }
         // The status dot takes the theme's status inks, so it follows every theme.
         let tokens = craft_ui::runtime::env::Env::of(ui).tokens.clone();
         let dot = |tone: Tone| craft_ui::style::DataColor::new(craft_ui::style::rgba_color(tone.ink(tokens.tokens())));
-        ScrollArea::vertical().show(ui, |ui| {
-            let mut row = |ui: &mut Ui, machine: &Machine| {
-                let cfg = &machine.config;
-                let selected = self.preview.is_none()
-                    && self.editor.as_ref().is_none_or(|e| e.id.is_some())
-                    && Some(machine.id) == self.selection;
-                let status = self.status(machine.id);
-                if selected {
-                    let bounds =
-                        egui::Rect::from_min_size(ui.next_widget_position(), egui::vec2(ui.available_width(), 44.));
-                    ui.painter().rect_filled(bounds, 5., ui.visuals().selection.bg_fill.gamma_multiply(0.65));
+        let rows = Rows::new(&visible, &self.closed_groups);
+        // No row shows as selected while a page for a machine still to be made is open.
+        let shown = self.preview.is_none() && self.editor.as_ref().is_none_or(|e| e.id.is_some());
+        let mut selection =
+            self.selection.filter(|_| shown).map(Row::Machine).map_or_else(Selection::default, Selection::single);
+        // One Tab stop: Up, Down, Home and End move the selection, Left and Right close and open a group,
+        // Enter does what a double click does and the Menu key or Shift+F10 opens the row's menu.
+        let out = List::<Row>::new("Machines")
+            .tree(true)
+            .select(SelectMode::Single)
+            .enabled(!self.busy())
+            .selection(Bind::bound(&mut selection))
+            .show_items(ui, &rows, &mut |row, item| match row {
+                Row::Group(name) => ListRow::new(name.clone()).depth(0).group(item.row.open).state(item.row.clone()),
+                Row::Machine(id) => {
+                    let Some(machine) = visible.iter().find(|m| m.id == *id) else { return ListRow::spacer() };
+                    let cfg = &machine.config;
+                    let status = self.status(machine.id);
+                    let row = ListRow::new(cfg.name.clone()).depth(usize::from(!cfg.group.is_empty()));
+                    let row = if cfg.favorite { row.trailing_icon(IconId::new("star"), "Favorite") } else { row };
+                    row.detail(format!("{}   ·   {status}", cfg.guest))
+                        .icon({
+                            let icon = guest_icons::icon(&cfg.guest);
+                            match status {
+                                "Running" | "In background" => icon.badge(dot(Tone::Good)),
+                                "Working" | "Paused" => icon.badge(dot(Tone::Warn)),
+                                _ => icon,
+                            }
+                        })
+                        .state(item.row.clone())
                 }
-                let row = ui
-                    .allocate_ui(egui::vec2(ui.available_width(), 44.), |ui| {
-                        let row = craft_ui::list::ListRow::new(cfg.name.clone());
-                        let row = if cfg.favorite { row.trailing_icon(IconId::new("star"), "Favorite") } else { row };
-                        row.detail(format!("{}   ·   {status}", cfg.guest))
-                            .icon({
-                                let icon = guest_icons::icon(&cfg.guest);
-                                match status {
-                                    "Running" | "In background" => icon.badge(dot(Tone::Good)),
-                                    "Working" | "Paused" => icon.badge(dot(Tone::Warn)),
-                                    _ => icon,
-                                }
-                            })
-                            .state(craft_ui::contract::RowState { selected, ..Default::default() })
-                            .id_salt(machine.id.as_u128())
-                            .enabled(!self.busy())
-                            .sizing(Sizing::Fill)
-                            .show(ui)
-                    })
-                    .inner;
-                let clicked = row.response.clicked();
-                if clicked {
-                    chosen = Some(machine.id);
+            });
+        let mut chosen = None;
+        let mut menu_action = None;
+        for event in &out.events {
+            match event {
+                CollectionEvent::Selection { .. } => {
+                    if let Some(Row::Machine(id)) = selection.items.first() {
+                        chosen = Some(*id);
+                    }
                 }
-                if let Some(action) = self.machine_context_menu(ui, machine, &groups, &row.response) {
-                    menu_action = Some(action);
+                // A click on the selected row leaves a page such as Settings for the machine's overview.
+                CollectionEvent::Picked { key: Row::Machine(id), .. } => chosen = Some(*id),
+                // Enter or a double click starts the machine or opens its console, as its primary button does.
+                CollectionEvent::Activate(Row::Machine(id)) => menu_action = self.machine_double_click(*id),
+                CollectionEvent::Open(change) => {
+                    if let Row::Group(name) = &change.key {
+                        if change.open {
+                            self.closed_groups.remove(name);
+                        } else {
+                            self.closed_groups.insert(name.clone());
+                        }
+                    }
                 }
-                // A double click starts the machine or opens its console, as its primary button does.
-                if row.response.double_clicked()
-                    && let Some(action) = self.machine_double_click(machine.id)
-                {
-                    menu_action = Some(action);
+                // Enter on a group's row opens or closes it.
+                CollectionEvent::Activate(Row::Group(name)) if !self.closed_groups.remove(name) => {
+                    self.closed_groups.insert(name.clone());
                 }
-            };
-            // The listing keeps each group together: ungrouped machines first, then one heading per group.
-            for members in visible.chunk_by(|a, b| a.config.group == b.config.group) {
-                let group = &members[0].config.group;
-                if group.is_empty() {
-                    members.iter().for_each(|machine| row(ui, machine));
-                } else {
-                    Section::new(group.clone()).id_salt(group.as_str()).show(ui, |ui, _| {
-                        members.iter().for_each(|machine| row(ui, machine));
-                    });
-                }
+                _ => {}
             }
-            if visible.is_empty() {
-                caption(
-                    ui,
-                    if self.manager.machines().is_empty() {
-                        "Your machines will appear here."
-                    } else {
-                        "No matching machines"
-                    },
-                );
-            }
-        });
+        }
+        if let Some(Row::Machine(id)) = out.menu.as_ref().map(|request| &request.key)
+            && let Some(machine) = visible.iter().find(|m| m.id == *id)
+            && let Some(action) = self.machine_context_menu(ui, machine, &self.manager.groups(), &out.response)
+        {
+            menu_action = Some(action);
+        }
         if let Some(request) = menu_action {
             self.run_machine_context(request);
         } else if let Some(id) = chosen {
@@ -1245,14 +1259,7 @@ impl Desktop {
                 ui.add_space(4.);
             });
         }
-        Panel::left("sidebar").exact_size(260.).resizable(false).show(ui, |ui| {
-            // In a short window the machine list keeps the height: a host with nothing to fix takes one line.
-            let short = ui.available_height() < SHORT_SIDEBAR;
-            Panel::bottom("host").resizable(false).show(ui, |ui| {
-                egui::Frame::NONE.inner_margin(12).show(ui, |ui| self.host_info(ui, short));
-            });
-            egui::Frame::NONE.inner_margin(12).show(ui, |ui| self.library(ui));
-        });
+        Panel::left("sidebar").exact_size(260.).resizable(false).show(ui, |ui| self.sidebar(ui));
         egui::CentralPanel::default().show(ui, |ui| {
             // The settings page's buttons stay in view however short the window is.
             if self.editor_page()
@@ -1272,6 +1279,93 @@ impl Desktop {
             });
         });
         self.dialogs.show_pending::<eframe::Frame>(None);
+    }
+}
+
+/// A row of the machine list: a group's heading or a machine.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Row {
+    Group(String),
+    Machine(MachineId),
+}
+
+/// The machine list in its display order, as a tree one level deep: ungrouped machines first, then each group's
+/// row and, while the group is open, its machines under it.
+struct Rows<'a> {
+    rows: Vec<Row>,
+    closed: &'a std::collections::HashSet<String>,
+}
+
+impl<'a> Rows<'a> {
+    /// `listing` keeps each group's machines together, as `Manager::listing` gives them.
+    fn new(listing: &[&Machine], closed: &'a std::collections::HashSet<String>) -> Self {
+        let mut rows = Vec::new();
+        for members in listing.chunk_by(|a, b| a.config.group == b.config.group) {
+            let group = &members[0].config.group;
+            if !group.is_empty() {
+                rows.push(Row::Group(group.clone()));
+                if closed.contains(group) {
+                    continue;
+                }
+            }
+            rows.extend(members.iter().map(|machine| Row::Machine(machine.id)));
+        }
+        Rows { rows, closed }
+    }
+}
+
+impl craft_behavior::DisplayOrder<Row> for Rows<'_> {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+    fn key(&self, at: usize) -> Row {
+        self.rows[at].clone()
+    }
+    /// A machine under a group's row is one step in.
+    fn depth(&self, at: usize) -> usize {
+        let group = self.rows[..at].iter().rev().find_map(|row| match row {
+            Row::Group(_) => Some(true),
+            Row::Machine(_) => None,
+        });
+        usize::from(matches!(self.rows[at], Row::Machine(_)) && group.is_some())
+    }
+    fn has_children(&self, at: usize) -> bool {
+        matches!(self.rows[at], Row::Group(_))
+    }
+    fn open(&self, at: usize) -> bool {
+        matches!(&self.rows[at], Row::Group(name) if !self.closed.contains(name))
+    }
+}
+
+impl craft_behavior::ItemSource<Row> for Rows<'_> {}
+
+impl Desktop {
+    /// The library over the host panel. The library is laid out first, so Tab reaches the sort, the search and
+    /// the list before the host panel, in the order they are read. The host panel keeps the height it took in the
+    /// pass before.
+    fn sidebar(&mut self, ui: &mut Ui) {
+        let id = ui.scope_id().with("host panel height");
+        let room = ui.available_rect_before_wrap();
+        // In a short window the machine list keeps the height: a host with nothing to fix takes one line.
+        let short = room.height() < SHORT_SIDEBAR;
+        let height = ui.ctx().data(|data| data.get_temp::<f32>(id)).unwrap_or_default();
+        let split = (room.bottom() - height).max(room.top());
+        ui.scope_builder(egui::UiBuilder::new().max_rect(room.with_max_y(split)), |ui| {
+            egui::Frame::NONE.inner_margin(12).show(ui, |ui| self.library(ui));
+        });
+        let host = ui.scope_builder(egui::UiBuilder::new().max_rect(room.with_min_y(split)), |ui| {
+            egui::Frame::side_top_panel(ui.style()).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                egui::Frame::NONE.inner_margin(12).show(ui, |ui| self.host_info(ui, short));
+            });
+        });
+        // The line a bottom panel draws over its top edge.
+        ui.painter().hline(room.x_range(), split, ui.visuals().widgets.noninteractive.bg_stroke);
+        let taken = host.response.rect.height();
+        if (taken - height).abs() > 0.5 {
+            ui.ctx().data_mut(|data| data.insert_temp(id, taken));
+            ui.ctx().request_discard("the sidebar's host panel changed height");
+        }
     }
 }
 
@@ -1304,6 +1398,26 @@ fn section(ui: &mut Ui, value: &'static str) {
 fn heading(ui: &mut Ui, value: &str) {
     Text::new(value.to_owned()).role(TypeRole::PageTitle).show(ui);
     ui.add_space(4.);
+}
+
+/// A page's Cancel button. Escape presses it too, unless a field, a list or a menu on the page took that Escape.
+fn cancel(ui: &mut Ui) -> bool {
+    craft_ui::layout_components::Stack::new()
+        .show(ui, |ui, body| Button::new("Cancel").show(ui).clicked() | body.take_cancel())
+        .inner
+        .unwrap_or_default()
+}
+
+/// Whether the page that `id` names is shown for the first time since it opened: it was not shown in the pass
+/// before. A page opened from a shortcut puts the focus in its first field then.
+fn opened(ui: &Ui, id: egui::Id) -> bool {
+    let pass = ui.ctx().cumulative_pass_nr();
+    let last = ui.ctx().data_mut(|data| {
+        let last = data.get_temp::<u64>(id);
+        data.insert_temp(id, pass);
+        last
+    });
+    last.is_none_or(|last| last + 1 < pass)
 }
 
 /// A machine to remove once its guest has stopped. With `trash` its disk moves to BoxCraft Trash, once its
