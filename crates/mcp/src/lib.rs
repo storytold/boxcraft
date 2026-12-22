@@ -197,7 +197,12 @@ impl LibraryTools {
             }
             "allocate_disk" => {
                 let id = id()?;
-                json!({"id":id, "disk":open()?.allocate_disk(id)?})
+                let engine = args
+                    .get("engine")
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto")
+                    .parse::<boxcraft_engine::EngineChoice>()?;
+                json!({"id":id, "disk":open()?.allocate_disk_on(id, engine)?})
             }
             "start_machine" => {
                 let id = id()?;

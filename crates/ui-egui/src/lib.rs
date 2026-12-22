@@ -15,6 +15,7 @@ mod guest_tools;
 mod guests;
 mod install;
 mod manager;
+mod media_library;
 mod network;
 mod raw;
 mod remote;
@@ -59,11 +60,13 @@ static NESTED: std::sync::LazyLock<Result<&'static str, String>> =
 // holds several consoles at once on these hosts. A Hyper-V guest lives inside its one console.
 const BACKGROUND_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST;
 // Linux has the existing QEMU-only device, snapshot and forwarding features.
-// Apple silicon can run a managed disk via the native console.
+// Apple silicon runs a managed disk in QEMU or in Apple's framework, whichever created that disk:
+// what a page offers there follows the machine's own engine (`Manager::disk_engine`), not the host.
 const APPLE_MANAGED_HOST: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 // Hyper-V runs a managed disk in BoxCraft's own console, with NAT on the Default Switch and no forwarding.
 const HYPERV_MANAGED_HOST: bool = cfg!(all(target_os = "windows", target_arch = "x86_64"));
-// QEMU offers host folders over virtio-9p and Apple's framework over virtiofs. Hyper-V has neither.
+// QEMU offers host folders over virtio-9p on Linux and Apple's framework over virtiofs. Hyper-V has
+// neither, and neither has a QEMU disk on a Mac: see `drives::shares_supported`.
 const SHARES_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST;
 const MANAGED_DISK_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST || HYPERV_MANAGED_HOST;
 /// What this host's managed disk is, as shown beside its capacity.
@@ -99,7 +102,8 @@ fn an_existing_disk_is_named_by_its_own_engine_and_a_new_one_by_this_host() {
 fn virtual_cpus(cpus: u16) -> &'static str {
     if cpus == 1 { "virtual CPU" } else { "virtual CPUs" }
 }
-// Offline snapshots and full clones: QCOW2 on Linux, whole VHDX copies on Windows.
+// Every disk here takes offline snapshots and full clones: QCOW2 on Linux, whole VHDX copies on Windows.
+// A Mac has them for its QEMU disks only, so there each machine's own engine says (`drives::snapshots_supported`).
 const DISK_COPY_HOST: bool = PERSISTENT_HOST || HYPERV_MANAGED_HOST;
 const DISK_NETWORK_HOST: bool = MANAGED_DISK_HOST;
 
@@ -154,9 +158,13 @@ pub struct Desktop {
     outside: guests::Outside,
     views: HashMap<MachineId, viewer::View>,
     catalog: Option<download::Catalog>,
+    /// The Disks and media page, shown in place of the selected machine.
+    files: Option<media_library::Page>,
     devices: Option<Vec<Device>>,
     selected_devices: Passthrough,
     about: bool,
+    /// Shown in place of About: the keyboard shortcuts.
+    shortcuts: bool,
     /// Help → Check for Updates… and its dialogs.
     updates: updates::Updates,
     /// How the About page lists the contributors.
@@ -245,9 +253,11 @@ impl Desktop {
             outside: Default::default(),
             views: HashMap::new(),
             catalog: None,
+            files: None,
             devices: None,
             selected_devices: Passthrough::default(),
             about: false,
+            shortcuts: false,
             updates: Default::default(),
             credits: Default::default(),
             support: None,
@@ -261,8 +271,9 @@ impl Desktop {
             existing: None,
             autostart: None,
         };
-        // Off Linux the desktop cannot yet reconnect to a QEMU disk guest, so its new disks stay the host's own.
-        boxcraft_engine::keep_native_disks();
+        // shortcut: on Windows this window cannot yet show or control a QEMU disk guest, so its new disks
+        // stay Hyper-V's. A Mac and Linux ignore the call.
+        boxcraft_engine::keep_hyperv_disks();
         // Only a QEMU guest on Linux keeps running without a console. No console opens and the selection stays.
         if PERSISTENT_HOST && desktop.manager.machines().iter().any(|m| m.config.autostart) {
             let (sender, results) = std::sync::mpsc::channel();
@@ -293,11 +304,11 @@ impl Desktop {
     fn remove_stopped(&mut self) {
         let Some(id) = self.remove_when_off.take() else { return };
         match self.manager.remove(id) {
-            Ok(()) => {
+            Ok(kept) => {
                 self.media.remove(&id);
                 self.views.remove(&id);
                 self.select(self.manager.machines().first().map(|m| m.id));
-                self.message = "Machine powered off and its definition removed. Files were kept.".into();
+                self.message = format!("Machine powered off and its definition removed. {}", manager::kept_note(kept));
             }
             Err(error) => self.message = format!("Machine powered off, but it was not removed. {error}"),
         }
@@ -319,7 +330,9 @@ impl Desktop {
         self.devices = None;
         self.selected_devices = Passthrough::default();
         self.catalog = None;
+        self.files = None;
         self.about = false;
+        self.shortcuts = false;
         self.notices = None;
         self.confirm_remove = false;
         self.confirm_disk_trash = None;
@@ -693,6 +706,27 @@ impl Desktop {
         self.about = true;
     }
 
+    fn shortcuts_page(&mut self, ui: &mut Ui) {
+        heading(ui, "Keyboard shortcuts");
+        if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
+            self.shortcuts = false;
+            return;
+        }
+        for (group, rows) in manager::shortcuts() {
+            ui.add_space(10.);
+            section(ui, group);
+            // The keys column is the same width in every group, in control heights, so the groups line up.
+            const COLUMNS: &[craft_behavior::ColumnWidth] =
+                &[craft_behavior::ColumnWidth::Controls(7.), craft_behavior::ColumnWidth::Content];
+            craft_ui::layout_components::Grid::new(COLUMNS).fit(craft_ui::layout::GridFit::Fixed).show(ui, |ui, _| {
+                for (keys, what) in &rows {
+                    Text::new(keys.clone()).show(ui);
+                    Text::new(*what).show(ui);
+                }
+            });
+        }
+    }
+
     fn notices_page(&mut self, ui: &mut Ui) {
         heading(ui, "Third-party software");
         if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
@@ -785,6 +819,8 @@ impl Desktop {
         ui.spacing_mut().item_spacing.y = 7.;
         if self.page.is_some() || self.job.is_some() {
             self.storage_page(ui);
+        } else if self.files.is_some() {
+            self.media_library_page(ui);
         } else if let Some(catalog) = &mut self.catalog {
             match catalog.show(ui, self.manager.path().with_file_name("Media")) {
                 Some(download::Event::Close) => self.catalog = None,
@@ -805,25 +841,25 @@ impl Desktop {
             }
         } else if self.about && self.support.is_some() {
             self.support_page(ui);
+        } else if self.about && self.shortcuts {
+            self.shortcuts_page(ui);
         } else if self.about && self.notices.is_some() {
             self.notices_page(ui);
         } else if self.about {
             heading(ui, "About BoxCraft");
-            caption(ui, "Rust desktop virtualization   ·   Experimental build");
-            Text::new(format!("Version {}   ·   {}", env!("CARGO_PKG_VERSION"), self.host.backend)).show(ui);
-            caption(
-                ui,
-                &commands::host_keys(
-                    "Click the display or press Ctrl+G to send input. Ctrl+Alt releases it. Press F10 for console shortcuts or F11 for full screen.",
-                ),
-            );
-            caption(ui, &manager::shortcut_help());
-            if let Some(qemu) = &self.host.qemu {
-                caption(ui, &qemu.summary());
-            }
+            Text::new(format!("Version {}   ·   Experimental build", env!("CARGO_PKG_VERSION"))).show(ui);
+            let engines = match &self.host.qemu {
+                Some(qemu) => format!("{}   ·   {}", self.host.backend, qemu.status_line()),
+                None => self.host.backend.to_string(),
+            };
+            caption(ui, &engines);
+            ui.add_space(6.);
             ui.horizontal_wrapped(|ui| {
                 if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
                     self.about = false;
+                }
+                if action(ui, "Keyboard shortcuts", "keyboard", Variant::SECONDARY) {
+                    self.shortcuts = true;
                 }
                 if action(ui, "Third-party software", "info", Variant::SECONDARY) {
                     self.notices = Some((boxcraft_engine::third_party::third_party(), None));
@@ -845,6 +881,7 @@ impl Desktop {
                 Some(Event::Catalog) => self.catalog = Some(Default::default()),
                 Some(Event::ChooseIso) => self.choose_iso(None),
                 Some(Event::ChooseFloppy) => self.choose_floppy(None),
+                Some(Event::Open(page)) => self.open_linked(page),
                 Some(Event::AddDataDisk(gib)) => {
                     if let Some(id) = self.editor.as_ref().and_then(|editor| editor.id) {
                         self.begin(id, drives::Request::AddDataDisk(gib));

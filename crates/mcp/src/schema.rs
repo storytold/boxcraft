@@ -182,8 +182,8 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             tool(
                 "allocate_disk",
                 "Allocate disk",
-                "Allocate a new empty private disk for a VM without an attached disk.",
-                machine(),
+                "Allocate a new empty private disk for a VM without an attached disk. engine: auto (default: QEMU where it can run the machine, else the host's own engine), qemu or native. A named engine that cannot run the machine is refused with the reason. The engine is fixed once the disk exists.",
+                object(json!({"id":id(),"engine":{"type":"string","enum":["auto","qemu","native"]}}), &["id"]),
                 Effect::Files,
             ),
             tool(

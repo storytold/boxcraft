@@ -168,6 +168,11 @@ enum Command {
         /// Create the disk encrypted (Linux x86-64). Read one passphrase line from a pipe. It is not saved.
         #[arg(long, conflicts_with = "recover")]
         encrypt_stdin: bool,
+        /// Which engine the new disk belongs to, fixed once it exists: auto (QEMU where it can run this
+        /// machine, else the host's own), qemu, or native (Apple Virtualization on a Mac, Hyper-V on
+        /// Windows). A named engine that cannot run the machine here is refused with the reason.
+        #[arg(long, default_value = "auto", value_name = "auto|qemu|native", conflicts_with_all = ["recover", "encrypt_stdin"])]
+        engine: boxcraft_engine::EngineChoice,
     },
     /// Show whether a machine's disk is encrypted, or change that while it is powered off (Linux x86-64).
     /// Passphrases are read as lines from a pipe and never saved. Memory, snapshots with memory
@@ -245,6 +250,9 @@ enum Command {
         /// Windows media: you compared the SHA-256 this command reports with the value Microsoft publishes, and you trust the file.
         #[arg(long)]
         unverified_media: bool,
+        /// Windows on an Arm64 machine: do not download or attach the VirtIO driver disc. Windows then has no network until its driver is added.
+        #[arg(long)]
+        no_virtio_drivers: bool,
     },
     /// Start every powered-off machine marked with --autostart true, in the background, one after another (Linux
     /// x86-64 disk guests). BoxCraft has no service that runs before login: call this from your own login script.
@@ -519,12 +527,29 @@ enum Command {
         #[arg(long, conflicts_with_all = ["qemu", "set"])]
         explain: bool,
     },
-    /// Forget a definition by UUID, optionally moving its own managed disk to BoxCraft Trash.
+    /// Forget a definition by UUID, optionally moving its own managed disk to BoxCraft Trash. Without
+    /// --trash-disk the machine's folder and disk stay on this computer: the result says where and how large.
     Remove {
         id: MachineId,
         #[arg(long, requires = "confirm")]
         trash_disk: bool,
         #[arg(long, requires = "trash_disk")]
+        confirm: bool,
+    },
+    /// List every disk and disc this library keeps or points at: its kind, path, capacity, host space, format,
+    /// the machines that use it and why it can or cannot be deleted. `media remove` and `media empty-trash`
+    /// delete for good, only what no machine uses and only inside the library's own folders.
+    Media {
+        #[command(subcommand)]
+        action: Option<MediaAction>,
+    },
+    /// List the machine folders of this library that no definition points to, as `remove` leaves them, with
+    /// the space each takes on this computer. Reads only. --trash UUID --confirm moves one folder, whole,
+    /// to BoxCraft Trash (QEMU disks): nothing is deleted and no space is freed.
+    KeptDisks {
+        #[arg(long)]
+        trash: Option<MachineId>,
+        #[arg(long, requires = "trash")]
         confirm: bool,
     },
     /// Use an SSH-configured host instead of this computer: a BoxCraft provider, or a node that
@@ -558,6 +583,24 @@ enum Command {
         /// Allow starting a machine from its disk and power actions.
         #[arg(long)]
         allow_write: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MediaAction {
+    /// Delete one file from the library's Media folder for good, by its file name there. Refused for a link
+    /// and while a machine uses the file. Requires --confirm.
+    Remove {
+        name: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Delete the disk of one removed machine from BoxCraft Trash for good, or every disk in Trash without an
+    /// ID. Nothing else deletes a system disk. Requires --confirm.
+    EmptyTrash {
+        id: Option<MachineId>,
+        #[arg(long)]
+        confirm: bool,
     },
 }
 
@@ -805,16 +848,17 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Download { id, directory } => {
             json!({"iso":boxcraft_engine::catalog::download(&id,&directory,&mut |_,_,_|true).map_err(|e|e.to_string())?})
         }
-        Command::Disk { id, recover, encrypt_stdin } => {
+        Command::Disk { id, recover, encrypt_stdin, engine } => {
             let mut manager = open()?;
             let disk = if recover {
                 manager.recover_disk(id)?
             } else if encrypt_stdin {
                 manager.allocate_encrypted_disk(id, &passphrases(1)?[0])?
             } else {
-                manager.allocate_disk(id)?
+                manager.allocate_disk_on(id, engine)?
             };
-            json!({"disk":disk,"directory":manager.disk_dir(id)?,"encrypted":manager.disk_encrypted(id)?})
+            let engine = manager.disk_engine(id).map(boxcraft_engine::DiskEngine::label);
+            json!({"disk":disk,"directory":manager.disk_dir(id)?,"encrypted":manager.disk_encrypted(id)?,"engine":engine})
         }
         Command::DiskEncryption { id, encrypt, decrypt, change } => {
             let manager = open()?;
@@ -899,6 +943,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             product_key_stdin,
             accept_license,
             unverified_media,
+            no_virtio_drivers,
         } => {
             use boxcraft_engine::guided::windows;
             let mut manager = open()?;
@@ -936,14 +981,41 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                     accept_license,
                     unverified_media,
                 };
-                eprintln!("{}", windows::notice(manager.windows_target(id)?));
-                let _session = manager.install_windows(id, &iso, &answers)?;
+                let target = manager.windows_target(id)?;
+                let wanted = manager.windows_wants_drivers(id);
+                if no_virtio_drivers && !wanted {
+                    return Err("--no-virtio-drivers applies to an Arm64 machine only. This machine's network adapter needs no added driver.".into());
+                }
+                let drivers = wanted && !no_virtio_drivers;
+                let bundled = boxcraft_engine::bundled_drivers().is_some();
+                eprintln!("{}", windows::notice(target, drivers.then_some(bundled)));
+                if wanted && !drivers {
+                    eprintln!(
+                        "The VirtIO driver disc is left out, as asked. Windows will have no network until its VirtIO network driver is added: see `boxcraft-cli guest-tools {id}`."
+                    );
+                }
+                // The notice above has said what is fetched and from where, before anything is.
+                let disc = if drivers {
+                    eprintln!("Pass --no-virtio-drivers to install without the disc.");
+                    let mut last = "";
+                    Some(manager.driver_disc(&mut |phase, _, _| {
+                        if phase != last {
+                            eprintln!("VirtIO driver disc: {phase}");
+                            last = phase;
+                        }
+                        true
+                    })?)
+                } else {
+                    None
+                };
+                let _session = manager.install_windows(id, &iso, &answers, disc.as_ref())?;
+                let drivers = disc.as_ref().map(boxcraft_engine::DriverDisc::describe);
                 return Ok(Some(
-                    json!({"id":id,"state":manager.machine_state(id)?,"install":manager.install_state(id),"recipe":"Windows 11, unverified media"}),
+                    json!({"id":id,"state":manager.machine_state(id)?,"install":manager.install_state(id),"recipe":"Windows 11, unverified media","virtio_drivers":drivers}),
                 ));
             }
-            if edition.is_some() || product_key_stdin || accept_license || unverified_media {
-                return Err("--edition, --product-key-stdin, --accept-license and --unverified-media apply to Windows media only".into());
+            if edition.is_some() || product_key_stdin || accept_license || unverified_media || no_virtio_drivers {
+                return Err("--edition, --product-key-stdin, --accept-license, --unverified-media and --no-virtio-drivers apply to Windows media only".into());
             }
             if let Some(notice) = recipe.and_then(|recipe| recipe.online_notice()).filter(|_| !online) {
                 return Err(format!("{notice} Pass --online to agree.").into());
@@ -1243,8 +1315,9 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::GuestTools { id } => {
             let manager = open()?;
-            let guest = &manager.get(id)?.config.guest;
-            json!({"id":id,"guest":guest,"packages":boxcraft_engine::GUEST_PACKAGES,"install":boxcraft_engine::guest_tools(guest),"scope":boxcraft_engine::GUEST_TOOLS_SCOPE})
+            let config = &manager.get(id)?.config;
+            let guest = &config.guest;
+            json!({"id":id,"guest":guest,"packages":boxcraft_engine::GUEST_PACKAGES,"install":boxcraft_engine::guest_tools(guest),"network_driver":boxcraft_engine::network_driver(id, config),"scope":boxcraft_engine::GUEST_TOOLS_SCOPE})
         }
         Command::Create { name, iso, options } => {
             let mut manager = open()?;
@@ -1292,11 +1365,59 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Remove { id, trash_disk: true, confirm: true } => {
             json!({"removed": id, "disk": open()?.remove_with_disk(id)?})
         }
-        Command::Remove { id, trash_disk: false, .. } => {
-            open()?.remove(id)?;
-            json!({"removed": id})
-        }
+        Command::Remove { id, trash_disk: false, .. } => match open()?.remove(id)? {
+            Some(kept) => json!({
+                "removed": id,
+                "kept": kept,
+                "note": "The definition is gone and the machine's folder was kept with its disk. `kept-disks` lists such folders and `kept-disks --trash UUID --confirm` moves one to BoxCraft Trash.",
+            }),
+            None => json!({"removed": id, "kept": null}),
+        },
         Command::Remove { .. } => return Err("--trash-disk requires --confirm".into()),
+        Command::Media { action: None } => json!(open()?.media_inventory(&[])),
+        Command::Media { action: Some(MediaAction::Remove { name, confirm }) } => {
+            if !confirm {
+                return Err("This deletes the file for good. Add --confirm to continue.".into());
+            }
+            json!({"removed": open()?.remove_media_file(&name, &[])?})
+        }
+        Command::Media { action: Some(MediaAction::EmptyTrash { id, confirm }) } => {
+            let manager = open()?;
+            if !confirm {
+                let inventory = manager.media_inventory(&[]);
+                let trashed = inventory
+                    .items
+                    .iter()
+                    .filter(|item| item.trashed.as_ref().is_some_and(|from| id.is_none_or(|id| id == from.machine)));
+                let (count, bytes) =
+                    trashed.fold((0, 0), |(count, bytes), item| (count + 1, bytes + item.disk_bytes.unwrap_or(0)));
+                return Err(format!(
+                    "This deletes {count} disk folder(s) in BoxCraft Trash for good, {bytes} bytes on this computer. \
+                     Run `media` to see them. Add --confirm to continue."
+                )
+                .into());
+            }
+            let outcomes = manager.empty_trash(id)?;
+            // Folders that were kept are an error when nothing else was asked for.
+            if !outcomes.is_empty() && outcomes.iter().all(|outcome| !outcome.deleted) {
+                let reasons: Vec<_> = outcomes
+                    .iter()
+                    .map(|outcome| {
+                        format!("{}: {}", outcome.path.display(), outcome.reason.clone().unwrap_or_default())
+                    })
+                    .collect();
+                return Err(format!("Nothing was deleted. {}", reasons.join(" ")).into());
+            }
+            let freed: u64 = outcomes.iter().filter(|outcome| outcome.deleted).map(|outcome| outcome.bytes).sum();
+            json!({"freed_bytes": freed, "folders": outcomes})
+        }
+        Command::KeptDisks { trash: Some(id), confirm: true } => {
+            json!({"trashed": id, "path": open()?.trash_kept_disk(id)?})
+        }
+        Command::KeptDisks { trash: Some(_), .. } => {
+            return Err("This moves the folder and its disk to BoxCraft Trash. Add --confirm to continue.".into());
+        }
+        Command::KeptDisks { trash: None, .. } => json!({"kept_disks": open()?.kept_disks()?}),
         Command::Remote { destination, request, ssh_config, allow_power } => {
             if cli.library.is_some() {
                 return Err("For remote access, the library is selected on the server.".into());
