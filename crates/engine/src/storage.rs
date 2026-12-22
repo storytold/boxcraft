@@ -39,7 +39,7 @@ pub fn keep_native_disks() {
 pub const SECURE_BOOT_CHANGE: &str = "Changing Secure Boot gives this machine a new UEFI variables file, because the one it has was made for the other firmware build. The boot entries, boot order and keys saved in it are lost. A guest that starts through the fallback loader on its disk still boots. The old file stays in the machine folder until the next successful start and comes back if you change the setting back before then.";
 /// An import makes a QCOW2 disk, so QEMU must be able to run this machine from a disk here with the
 /// firmware the source was set up for.
-fn qemu_import(config: &super::Definition) -> Result<(), String> {
+pub(super) fn qemu_import(config: &super::Definition) -> Result<(), String> {
     #[cfg(qemu_host)]
     {
         if cfg!(not(target_os = "linux")) && NATIVE_DISKS.load(std::sync::atomic::Ordering::Relaxed) {

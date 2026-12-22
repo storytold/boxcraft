@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 /// The desktop needs the fixture's context, which exists only once the fixture does.
-struct Late(Option<Desktop>, PathBuf);
+pub(crate) struct Late(pub(crate) Option<Desktop>, pub(crate) PathBuf);
 impl ShellApp for Late {
     fn frame_input(&mut self) -> FrameInput {
         self.0.as_mut().map_or_else(|| FrameInput::new(Default::default()), ShellApp::frame_input)
@@ -136,6 +136,15 @@ fn walk_the_desktop_offscreen() {
                     desktop.attach(selected, PathBuf::from(rest));
                 }
                 fixture.settle();
+            }
+            // File dialogs are not drawn here: the next one asked for answers with this path.
+            "pick" => {
+                if let Some(desktop) = &mut app.borrow_mut().0 {
+                    let path = PathBuf::from(rest);
+                    desktop
+                        .dialogs
+                        .set_override(Some(Box::new(move |_| craft_dialogs::Answer::Paths(vec![path.clone()]))));
+                }
             }
             "host" => {
                 let reason = match rest {

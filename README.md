@@ -162,9 +162,12 @@ host; the [Status](#status) table says what Windows and macOS can do.
   Mac's clipboard in both directions at once.
 - **Bring machines in, take disks out.** Every desktop host can preview OVF and descriptor-first
   OVA metadata. On Linux x86-64, BoxCraft can also import a trusted appliance with one raw or
-  stream-optimized VMDK disk. From the CLI it can import a standalone VDI, VHD or sparse VMDK, or
+  stream-optimized VMDK disk. It can import a standalone VDI, VHD or sparse VMDK, or
   a cold VirtualBox or VMware machine with one disk beside its settings file, and export a stopped
-  disk as VDI, VHD or VMDK or a powered-off BIOS machine as OVA or OVF. The copy is compared with
+  disk as VDI, VHD or VMDK or a powered-off BIOS machine as OVA or OVF. In the desktop these are
+  **File → Add existing machine or disk…**, which shows what the file holds before anything is
+  copied, and **Machine → Export…**; the CLI has a command for each. On a Mac and on Windows the
+  desktop exports QEMU disks and does not import yet, and says so. The copy is compared with
   the source, and the source stays unchanged. Snapshots, linked clones, split and multi-disk
   machines are refused, and the VMware path has only met hand-written fixtures, so keep existing
   machines where they are until you have tested the copy. See the

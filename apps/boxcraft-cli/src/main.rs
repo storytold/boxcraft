@@ -80,7 +80,8 @@ enum Command {
     Check,
     /// Suggest editable hardware and guest settings from a local ISO.
     Plan { iso: PathBuf },
-    /// Preview an OVF or the first descriptor of an OVA without extraction.
+    /// Preview an OVF or the first descriptor of an OVA without extraction, or say what a .vbox or .vmx
+    /// machine or a standalone .vdi, .vhd or .vmdk disk holds. Nothing is copied, started or changed.
     Inspect { path: PathBuf },
     /// Import one local raw or stream-optimized VMDK appliance as a QEMU disk machine. Leaves it powered off.
     ImportAppliance {
@@ -701,6 +702,9 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!({"empty_vm_created_and_released": true})
         }
         Command::Plan { iso } => json!(plan_install(&iso)?),
+        Command::Inspect { path } if boxcraft_engine::ExistingKind::of(&path).is_some() => {
+            json!(boxcraft_engine::inspect_existing(&path)?)
+        }
         Command::Inspect { path } => json!(inspect(&path)?),
         Command::ImportAppliance { path, name, architecture, firmware, trust_source: true } => {
             let mut manager = open()?;

@@ -1,6 +1,8 @@
 //! Shared operations for interactive and headless clients.
+mod existing;
 mod export;
 mod guest_tools;
+pub use existing::{Existing, ExistingKind, import_check, inspect_existing};
 pub use export::{ApplianceExport, DiskExport};
 pub use guest_tools::{GuestTools, PACKAGES as GUEST_PACKAGES, SCOPE as GUEST_TOOLS_SCOPE, guest_tools};
 mod autosnap;

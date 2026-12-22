@@ -12,6 +12,8 @@ enum Command {
     Settings,
     Download,
     Inspect,
+    /// Review a machine or disk made elsewhere, then import a copy.
+    AddExisting,
     Reload,
     Remove,
     About,
@@ -21,6 +23,7 @@ enum Command {
     Install,
     Snapshots,
     Clone,
+    Export,
     Encryption,
     Forwarding,
     Shares,
@@ -49,7 +52,7 @@ impl Command {
         match self {
             Start | StartDisk | Install | Connect | Console | Pause | Shutdown | Reset | PowerOff => 1,
             Settings | Media | Eject | Forwarding | Shares | RemoteDisplay | RawConfig => 2,
-            Snapshots | Clone | Encryption | Reveal | Log | Captures => 3,
+            Snapshots | Clone | Export | Encryption | Reveal | Log | Captures => 3,
             Remove => 4,
             _ => 0,
         }
@@ -70,6 +73,9 @@ impl Command {
             Self::Clone => Key::O,
             Self::Log => Key::L,
             Self::Remove => Key::R,
+            Self::Export => Key::E,
+            // Command and A alone selects all text in a field, so adding takes Shift as well.
+            Self::AddExisting => return Some(Chord::new(Mods { shift: true, ..Mods::CMD }, Key::A)),
             _ => return None,
         };
         Some(Chord::new(Mods::CMD, key))
@@ -89,6 +95,7 @@ pub(super) fn shortcut_help() -> String {
         "In the manager, {} creates a machine, {} opens settings, {} downloads an ISO and {} inspects an appliance. \
          For the selected machine, {} clones it, {} shows its troubleshooting log and {} removes it after a question. \
          While it runs in the background, {} pauses or resumes it and {} resets it after a question. \
+         {} adds an existing machine or disk and {} exports the selected powered-off machine. \
          Double-click a machine to start it or open its console.",
         key(Command::New),
         key(Command::Settings),
@@ -98,7 +105,9 @@ pub(super) fn shortcut_help() -> String {
         key(Command::Log),
         key(Command::Remove),
         key(Command::Pause),
-        key(Command::Reset)
+        key(Command::Reset),
+        key(Command::AddExisting),
+        key(Command::Export)
     )
 }
 
@@ -139,6 +148,11 @@ fn manager_shortcuts_use_the_command_key_of_each_system() {
     keys.dedup();
     assert_eq!(keys.len(), count, "{keys:?}");
     assert_eq!(Command::PowerOff.shortcut(), None);
+    // Export's letter is among the keys just counted. Adding keeps Shift, so select-all still works in a text field.
+    assert_eq!(Command::Export.shortcut().map(|chord| chord.mods), Some(craft_keymap::Mods::CMD));
+    let add = Command::AddExisting.shortcut().unwrap();
+    assert!(add.mods.cmd && add.mods.shift && add.key == craft_keymap::Key::A);
+    assert_eq!(add.spoken(Platform::Linux), "Ctrl+Shift+A");
     let expected = if cfg!(target_os = "macos") { "Cmd+N creates" } else { "Ctrl+N creates" };
     assert!(shortcut_help().contains(expected), "{}", shortcut_help());
 }
@@ -235,6 +249,8 @@ impl ToolbarState {
             ("boxcraft.raw-config", "Edit configuration…", RawConfig, idle),
             ("boxcraft.snapshots", "Snapshots…", Snapshots, (manage || connect) && snapshots),
             ("boxcraft.clone", "Clone…", Clone, manage && disk && DISK_COPY_HOST),
+            // Any powered-off machine with a disk. The engine says which disks and firmware it exports.
+            ("boxcraft.export", "Export…", Export, idle && disk),
             ("boxcraft.encryption", "Disk encryption…", Encryption, manage && PERSISTENT_HOST),
             ("boxcraft.reveal", "Show disk folder", Reveal, available && disk),
             ("boxcraft.captures", "Traffic captures…", Captures, available && disk && PERSISTENT_HOST),
@@ -254,7 +270,7 @@ impl ToolbarState {
         let live = background || running || connect;
         Some(match command {
             _ if !available => "Close the open page or wait for the current task first.",
-            Home | Download | Inspect | Reload | About | Updates | Support | Detach => return None,
+            Home | Download | Inspect | AddExisting | Reload | About | Updates | Support | Detach => return None,
             Pause | Shutdown | Reset | Connect if running => "This guest runs in this window. Use its console.",
             Pause | Shutdown | Reset | PowerOff | Connect if !live => "Select a machine that runs in the background.",
             Console if !self.console => "No guest runs in this window.",
@@ -267,7 +283,7 @@ impl ToolbarState {
             _ if !idle => "Select a powered-off machine first.",
             Start if !media && !disk => "Choose an ISO first.",
             Eject if !media => "No ISO is chosen.",
-            StartDisk | Clone if !disk => "Create the machine's disk first.",
+            StartDisk | Clone | Export if !disk => "Create the machine's disk first.",
             _ => return None,
         })
     }
@@ -311,6 +327,12 @@ impl Desktop {
                 FileDialog::open().title("Inspect a virtual appliance").filter("Virtual appliance", &["ova", "ovf"]),
                 Pick::Appliance,
             ),
+            Command::AddExisting => self.dialogs.ask(crate::existing::dialog(), Pick::Existing),
+            Command::Export => {
+                if selected.is_some() {
+                    self.page = Some(drives::Page::Export(Default::default()));
+                }
+            }
             Command::Home => self.select(None),
             Command::Reload => self.reload(),
             Command::About => self.about = true,
@@ -640,6 +662,7 @@ impl Desktop {
                             ui.separator();
                             item(ui, "Download ISO…", Download, available);
                             item(ui, "Inspect appliance…", Inspect, available);
+                            item(ui, "Add existing machine or disk…", AddExisting, available);
                             item(ui, "Reload library", Reload, available);
                         }),
                         MenuTitle::new("&Machine", |ui| {
@@ -721,9 +744,10 @@ impl Desktop {
             if primary.show(ui).clicked() {
                 pick.set(Some(primary_action));
             }
-            // The Machine menu's keys, for the commands with no toolbar button. On a Mac the system menu runs them.
+            // The menus' keys, for the commands with no toolbar button. On a Mac the system menu runs them.
             if show_window_menu && !craft_ui::menu::bar::is_open(ui.ctx()) {
-                for (_, _, cmd, enabled) in state.machine_items() {
+                let add = (Command::AddExisting, available);
+                for (cmd, enabled) in state.machine_items().into_iter().map(|item| (item.2, item.3)).chain([add]) {
                     if enabled
                         && let Some(chord) = cmd.shortcut()
                         && ui.input_mut(|i| i.consume_shortcut(&chord.to_egui_shortcut()))
@@ -766,6 +790,13 @@ impl Desktop {
                 Variant::SECONDARY,
                 Some(Command::Inspect),
                 "Preview an OVF or OVA exported from VirtualBox or VMware before importing it.",
+            ),
+            (
+                "Add existing",
+                "folder_open",
+                Variant::SECONDARY,
+                Some(Command::AddExisting),
+                "Copy in a VirtualBox or VMware machine, or a VDI, VHD or VMDK disk. The original stays as it is.",
             ),
             ("Remote host", "network", Variant::SECONDARY, None, "Use BoxCraft on another computer over SSH."),
         ] {
@@ -1396,6 +1427,7 @@ fn native_command(id: &str, blocked: bool, state: ToolbarState) -> Option<Comman
         "boxcraft.download" if !blocked => Some(Download),
         "boxcraft.home" if !blocked => Some(Home),
         "boxcraft.inspect" if !blocked => Some(Inspect),
+        "boxcraft.add-existing" if !blocked => Some(AddExisting),
         "boxcraft.reload" if !blocked => Some(Reload),
         "boxcraft.about" | "boxcraft.help" if !blocked => Some(About),
         "boxcraft.updates" if !blocked => Some(Updates),
@@ -1425,6 +1457,7 @@ fn native_layout(state: ToolbarState) -> craft_menu::Layout {
                 file("boxcraft.new", "New Machine…", Command::New),
                 file("boxcraft.download", "Download ISO…", Command::Download),
                 file("boxcraft.inspect", "Inspect Appliance…", Command::Inspect),
+                file("boxcraft.add-existing", "Add Existing Machine or Disk…", Command::AddExisting),
                 item("boxcraft.home", "Get Started"),
                 Node::Separator,
                 item("boxcraft.reload", "Reload Library"),
@@ -1508,6 +1541,10 @@ fn native_menu_keeps_system_items_and_disables_unavailable_actions() {
         assert!(item.shortcut.is_some_and(|chord| chord.mods == craft_keymap::Mods::CMD), "{id}");
     }
     assert!(items.iter().any(|item| item.command.id == "boxcraft.power-off" && item.shortcut.is_none()));
+    for (id, command) in [("boxcraft.add-existing", Command::AddExisting), ("boxcraft.export", Command::Export)] {
+        let item = items.iter().find(|item| item.command.id == id).expect(id);
+        assert_eq!(item.shortcut, command.shortcut(), "{id}");
+    }
     assert!(items.iter().any(|item| item.command.id == "boxcraft.console" && !item.enabled));
 
     assert!(idle.bar.menus.iter().any(|menu| menu.title == "Machine"));
@@ -1557,6 +1594,8 @@ fn row_context_lists_only_the_available_machine_actions() {
         ..Default::default()
     });
     assert!(!with_disk.contains(&Command::Start));
+    // Export is for a powered-off machine that has a disk.
+    assert!(with_disk.contains(&Command::Export) && !idle.contains(&Command::Export));
 
     assert!(!idle.contains(&Command::Console));
     assert_eq!(commands(ToolbarState { available: true, console: true, ..Default::default() }), [Command::Console]);
