@@ -155,8 +155,11 @@ pub(crate) fn prepare(config: &Definition, iso: &Path, qemu: &Path, headless: bo
 /// The display device of an Arm64 guest: a plain framebuffer (ramfb) that early kernels can keep, or VirtIO graphics.
 #[cfg(any(test, qemu_host))]
 pub(crate) fn arm_display(config: &Definition) -> &'static str {
-    match config.display.resolved(config.architecture) {
-        boxcraft_model::DisplayAdapter::Vga => "ramfb",
+    use boxcraft_model::DisplayAdapter;
+    match config.display {
+        DisplayAdapter::Vga => "ramfb",
+        // Windows on Arm has no VirtIO graphics driver: its boot stops at the firmware logo with one.
+        DisplayAdapter::Auto if config.guest.starts_with("Windows") => "ramfb",
         _ => "virtio-gpu-pci",
     }
 }

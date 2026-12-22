@@ -11,7 +11,7 @@ const SNAPSHOT_OFFLINE: &str =
 
 /// The firmware of a new disk and whether QEMU runs it. QEMU comes first wherever it can run the
 /// machine. On a Mac and on Windows the host's own engine takes the machines QEMU cannot.
-fn new_disk(cfg: &super::Definition) -> Result<(super::Firmware, bool), String> {
+pub(crate) fn new_disk(cfg: &super::Definition) -> Result<(super::Firmware, bool), String> {
     #[cfg(qemu_host)]
     let reason = match boxcraft_host::qemu_disk(cfg).and_then(|firmware| {
         let native = cfg!(not(target_os = "linux")) && NATIVE_DISKS.load(std::sync::atomic::Ordering::Relaxed);

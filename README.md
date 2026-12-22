@@ -115,7 +115,9 @@ host; the [Status](#status) table says what Windows and macOS can do.
     amd64 disc1 image offline. Arch Linux 2026.12.01 has no offline installer, so its recipe asks
     first and then downloads packages during setup. Enter a username, hostname and password. When
     setup powers off, choose **Start from disk** and sign in. Guided setup needs a Linux x86-64
-    host. It also installs Windows 11 from Microsoft's English (United States) x64 image, which
+    host, except that `boxcraft-cli install` on an Apple silicon Mac installs Windows 11 on Arm
+    from Microsoft's Arm64 image, with a TPM and with Setup's Secure Boot check skipped, and so
+    far without a network in Windows. It also installs Windows 11 from Microsoft's English (United States) x64 image, which
     BoxCraft cannot verify: the review shows the file's SHA-256 for you to compare with Microsoft's
     value and asks you to confirm it. On a UEFI machine with Secure Boot firmware and a TPM,
     Windows Setup runs its own checks. On a BIOS machine the install skips Setup's TPM and
@@ -297,7 +299,7 @@ BoxCraft is an experiment. Milestone M1, a first installed guest on Linux x86-64
 **What's missing everywhere:**
 
 - a Windows 11 installation that passes Setup's own TPM and Secure Boot checks, on any host
-  (guided setup on Linux skips them);
+  (guided setup on Linux skips them, and on a Mac it skips the Secure Boot check);
 - releases, installers, signed updates and guest tools of BoxCraft's own;
 - suspend to disk, linked clones and snapshot trees;
 - bridged networking, multiple network adapters and a network editor;

@@ -820,3 +820,42 @@ fn windows_installs_unattended_and_the_new_account_signs_in() {
     // The temporary library is removed with the test, disk included.
     assert!(finished, "Setup stopped, or ran for two hours, without reporting completion");
 }
+
+/// Which of Setup's checks the answer file skips is decided from the machine alone, before any disk
+/// exists: an Arm64 machine on a Mac never has Secure Boot firmware, and keeps a TPM it was given.
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
+#[test]
+fn guided_windows_setup_names_the_checks_it_skips_or_refuses_the_machine() {
+    use boxcraft_engine::guided::windows::Target;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut owner = Manager::open(Some(tmp.path().join("library.json"))).unwrap();
+    // Each host creates only machines it can run: Arm64 with UEFI on the Mac, x86-64 with BIOS on Linux.
+    let mac = cfg!(target_os = "macos");
+    let mut target = |name: &str, change: &dyn Fn(&mut Definition)| {
+        let mut config = Definition {
+            name: name.into(),
+            guest: "Windows 11".into(),
+            architecture: if mac { Architecture::Aarch64 } else { Architecture::X86_64 },
+            firmware: if mac { Firmware::Uefi } else { Firmware::Bios },
+            cpus: 2,
+            memory_mib: 4096,
+            disk_gib: 64,
+            ..Default::default()
+        };
+        change(&mut config);
+        let id = owner.create(config).unwrap();
+        owner.windows_target(id)
+    };
+    let plain = target("plain", &|_| {});
+    if mac {
+        assert_eq!(plain, Ok(Target::Arm { tpm: false }));
+        assert_eq!(target("tpm", &|config| config.tpm = true), Ok(Target::Arm { tpm: true }));
+        // The board gives only a guest labelled Windows the devices Windows has drivers for.
+        assert!(target("other", &|config| config.guest = "Other".into()).is_err());
+        // An x86-64 machine runs under emulation here, which guided setup does not use.
+        assert!(target("x64", &|config| config.architecture = Architecture::X86_64).is_err());
+    } else {
+        assert_eq!(plain, Ok(Target::Bios));
+    }
+    assert!(target("small", &|config| config.disk_gib = 32).unwrap_err().contains("64 GiB"));
+}

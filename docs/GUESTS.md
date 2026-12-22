@@ -113,7 +113,7 @@ Not tested on this host:
 | OmniOS aarch64 preview (illumos) | The image starts from its own U-Boot firmware file. Virtualization.framework only starts its built-in UEFI. |
 | postmarketOS | No generic UEFI Arm64 image was found on the project's site. |
 | macOS guests | Need Apple's restore image and Virtualization.framework's separate macOS guest mode, which BoxCraft does not use. Media the owner supplies. |
-| Windows 11 on Arm | Media the owner supplies. See [Windows 11 as a guest](HOSTS.md#windows-11-as-a-guest). |
+| Windows 11 on Arm | Not run here for the table. The test Mac's owner saw a black screen under Virtualization.framework. It installs through QEMU instead, see [Arm64 guests through QEMU on macOS](#arm64-guests-through-qemu-on-macos). |
 | OS/2 Warp, classic Mac OS, old Windows | Proprietary media the owner supplies, and none of them is an Arm64 UEFI system. |
 | ReactOS, FreeDOS, Haiku x86 and other x86 systems | Not Arm64 systems. See [x86 guests under software emulation](#x86-guests-under-software-emulation-on-macos). |
 
@@ -203,6 +203,8 @@ Tested on 2026-12-20 on macOS 27.4, Apple silicon (M5 Max), with Homebrew's QEMU
 | FreeBSD 15.2 | `FreeBSD-15.2-RELEASE-arm64-aarch64-bootonly.iso` | Works | yes | yes | – | – | – | – | Installer welcome in about 25 s with VirtIO graphics, and with the plain framebuffer in a manual QEMU run. Enter chose Install and reached the keymap list. Did not boot under Virtualization.framework. |
 | NetBSD 11.1 | `NetBSD-11.1-evbarm-aarch64.iso` | Works | yes | yes | – | – | – | – | Boot menu in under 30 s, then the installer's language menu. Enter reached the install menu. VirtIO graphics. Under Virtualization.framework it stopped at "GOP: PixelBltOnly pixel format not supported". |
 | Alpine Linux 3.25.1 | `alpine-virt-3.25.1-aarch64.iso` | Works | yes | yes | – | – | – | – | Started from the desktop with **Start from ISO**. Login prompt in under 25 s. `root` and `uname -m` typed in the console answered `aarch64`. Power off ended the session. |
+
+**Windows 11 on Arm.** From the CLI on 2026-12-21 with QEMU 11.2.0, `Windows11_Client_arm64_en-us_26300_9457.iso` (build 26300.9457, Pro, no product key) was installed by [guided setup](GUIDED-SETUP.md#windows-on-arm-on-a-mac) to an 80 GiB QEMU disk with 4 CPUs, 8 GiB, UEFI, an NVMe disk, USB disc drives, the plain framebuffer and a TPM 2.0 from swtpm, with Setup's Secure Boot check skipped by the answer file. It took 23 minutes with no input. From the disk with the ISO detached it showed the lock screen, the typed password signed in and the desktop appeared at 800 × 600. Display, keys and pointer clicks worked through `capture`, `send-key`, `type-text` and `click`, and `power shutdown` powered it off. Windows reported the TPM as present, version 2.0 and ready. No network: Windows has no driver for the VirtIO adapter, nor for `e1000e`, `igb` or `usb-net`, each tried in the installed guest. No Secure Boot. Under Virtualization.framework the same media showed a black screen, as the test Mac's owner saw before this run; that was not repeated.
 
 **Disk machines.** From the CLI on 2026-12-21, Alpine 3.25.1 Arm64 (`alpine-standard-3.25.1-aarch64.iso`, 2 CPUs, 1 GiB, NAT) was installed to a 4 GiB [QEMU disk](HOSTS.md#qemu-disk-machines-on-a-mac) with `setup-disk` in under a minute. It booted from the disk with its marker file and `nproc` said 2, and a clone ran beside the original with its own variables file. A UEFI disk has no snapshots, as on Linux.
 

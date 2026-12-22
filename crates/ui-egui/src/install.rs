@@ -48,6 +48,11 @@ pub(super) struct Review {
     error: String,
 }
 
+/// The desktop reviews x86-64 Windows installs only: BIOS, or UEFI with Secure Boot firmware and a TPM.
+fn windows_target(config: &Definition) -> windows::Target {
+    if config.firmware == Firmware::Uefi { windows::Target::Uefi } else { windows::Target::Bios }
+}
+
 fn guided_eligibility(config: &Definition, recipe: Option<&guided::Recipe>, windows: bool) -> Result<(), String> {
     let (cpus, memory_mib, disk_gib, requirements) = match recipe {
         Some(recipe) => (recipe.cpus, recipe.memory_mib, recipe.disk_gib, recipe.requirements()),
@@ -172,8 +177,7 @@ impl Review {
                     return Err("Compare the SHA-256 above with Microsoft's value and confirm that you trust this file, or choose Manual install.".into());
                 }
                 // Rendering the answer file is the check of every Windows rule. The text is discarded.
-                let uefi = machine.config.firmware == Firmware::Uefi;
-                Zeroizing::new(windows::autounattend(&answers.answers(account), uefi)?);
+                Zeroizing::new(windows::autounattend(&answers.answers(account), windows_target(&machine.config))?);
                 self.repeat.zeroize();
                 return Ok(Request::InstallWindows {
                     iso,
@@ -261,7 +265,7 @@ impl Review {
                 .label("I accept the Microsoft Software License Terms")
                 .show(ui);
             caption(ui, "Left unticked, Setup shows the terms in the console and waits for you.");
-            Text::new(windows::notice(cfg.firmware == Firmware::Uefi)).show(ui);
+            Text::new(windows::notice(windows_target(cfg))).show(ui);
             section(ui, "Installer file");
             if answers.digest.is_none() {
                 match answers.pending.as_ref().map(std::sync::mpsc::Receiver::try_recv) {

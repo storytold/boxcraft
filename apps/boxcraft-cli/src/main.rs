@@ -209,7 +209,7 @@ enum Command {
         #[arg(long)]
         passphrase_stdin: bool,
     },
-    /// Install a catalog image that has a guided recipe, or stock English (United States) Windows 11 x64 media, unattended onto a new disk. Read one password line from a pipe.
+    /// Install a catalog image that has a guided recipe, or stock English (United States) Windows 11 media (x64 on Linux, Arm64 on an Apple silicon Mac), unattended onto a new disk. Read one password line from a pipe.
     Install {
         id: MachineId,
         iso: PathBuf,
@@ -871,7 +871,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             }
             let recipe = boxcraft_engine::guided::recipe_for(&iso);
             let account = boxcraft_engine::guided::Account { user: &user, hostname: &hostname, password: line };
-            if recipe.is_none() && windows::fits(&iso) {
+            if recipe.is_none() && windows::media(&iso).is_some() {
                 if !unverified_media {
                     return Err(format!(
                         "{} SHA-256 of this file: {}. Then pass --unverified-media.",
@@ -887,8 +887,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                     accept_license,
                     unverified_media,
                 };
-                let uefi = manager.get(id)?.config.firmware == boxcraft_engine::Firmware::Uefi;
-                eprintln!("{}", windows::notice(uefi));
+                eprintln!("{}", windows::notice(manager.windows_target(id)?));
                 let _session = manager.install_windows(id, &iso, &answers)?;
                 return Ok(Some(
                     json!({"id":id,"state":manager.machine_state(id)?,"install":manager.install_state(id),"recipe":"Windows 11, unverified media"}),

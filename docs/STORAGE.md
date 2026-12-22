@@ -322,14 +322,16 @@ A writable folder lets the guest create, change and delete files there with your
 
 ## Add a TPM
 
-A disk guest on Linux x86-64 can have a TPM 2.0 device. It is off by default. Install the `swtpm` package first. BoxCraft looks for `swtpm` on PATH and tells you when it is missing instead of starting the guest without the device.
+A disk guest on Linux x86-64 can have a TPM 2.0 device, and so can an Arm64 [QEMU disk guest on an Apple silicon Mac](HOSTS.md#qemu-disk-machines-on-a-mac). It is off by default. Install the `swtpm` package first, on a Mac with `brew install swtpm`. BoxCraft looks for `swtpm` on PATH, and on a Mac in Homebrew's folder too, and tells you when it is missing instead of starting the guest without the device.
 
 ```sh
 "$cli" edit "$id" --tpm true
 "$cli" start "$id"
 ```
 
-In the desktop, choose **Settings → Hardware → Add a TPM 2.0 device**. The device appears at the next start from disk. A Linux guest shows it as `/dev/tpm0`. Guided setup and live ISO runs have no TPM.
+In the desktop, choose **Settings → Hardware → Add a TPM 2.0 device**. The device appears at the next start from disk. A Linux guest shows it as `/dev/tpm0`. Guided setup and live ISO runs have no TPM, except [guided Windows setup](GUIDED-SETUP.md#windows-11-from-unverified-media) on a machine that has one.
+
+On the Arm board the TPM is QEMU's `tpm-tis-device` without the physical presence interface (`ppi=off`), the small memory window through which a guest asks the firmware to clear the TPM at the next start: Apple's hypervisor maps memory in whole 16 KiB pages and QEMU 11.2 refuses to start with that 1 KiB window. Windows 11 Setup accepted this device as TPM 2.0. An x86 machine on a Mac, which runs under software emulation, gets no TPM: it is refused by name.
 
 The TPM's keys and counters are kept in the `tpm` folder of the machine folder, unencrypted, and belong with the disk:
 
@@ -338,7 +340,7 @@ The TPM's keys and counters are kept in the `tpm` folder of the machine folder, 
 - **Snapshots and exports** are refused while the TPM is on, because they cannot include its state. An automatic snapshot before a start is skipped with a line in the troubleshooting log. Turn the TPM off with `--tpm false` to use them. The guest then starts without the device.
 - **Turning the TPM off** keeps the `tpm` folder. Turning it on again brings the same TPM back. A snapshot restored in between is not matched to it. To discard the TPM for good, delete the `tpm` folder yourself while the machine is off.
 
-Back up the `tpm` folder together with the disk. There is no reset command, no endorsement certificate and no migration of the state to another host. The setting is hidden on Windows and macOS, and a machine that has it on does not start there.
+Back up the `tpm` folder together with the disk. There is no reset command, no endorsement certificate and no migration of the state to another host. The desktop hides the setting on Windows and macOS. A machine that has it on does not start on Windows, on an Apple disk or as an x86 machine on a Mac. On a Mac set it with `edit --tpm true`.
 
 ## Encrypt a disk
 

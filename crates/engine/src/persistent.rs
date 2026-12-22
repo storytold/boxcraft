@@ -502,12 +502,20 @@ mod qemu {
             if !run.guided {
                 return None;
             }
+            // Windows has no driver for the Arm board's serial port, so its completion line never arrives.
+            let unconfirmable = self.get(id).is_ok_and(|machine| {
+                machine.config.architecture.resolved() == Architecture::Aarch64
+                    && machine.config.guest.starts_with("Windows")
+            });
             Some(
                 match (run.running(), run.installed()) {
                     (true, false) if run.network => "Installing with packages downloaded from the network",
                     (true, false) => "Installing offline",
                     (true, true) => "Finishing setup and shutting down",
                     (false, true) => "Setup finished. Start from disk to check your login.",
+                    (false, false) if unconfirmable => {
+                        "The guest powered off. Windows on Arm cannot report that setup completed, so this is unconfirmed: start from disk and check that your login works. The disk was kept."
+                    }
                     (false, false) => "Setup stopped before completion was confirmed. The disk was kept.",
                 }
                 .into(),
@@ -672,38 +680,63 @@ mod qemu {
             };
             self.launch(id, Some(&prepared.iso), &Passthrough::default(), Some(setup), None)
         }
+        /// The machine guided Windows setup would run on, which says which of Setup's checks the
+        /// answer file skips, or why this machine cannot take it. Nothing is created or started.
+        pub fn windows_target(&self, id: MachineId) -> Result<guided::windows::Target, String> {
+            use guided::windows::{CPUS, DISK_GIB, MEMORY_MIB, Target, requirements};
+            let machine = self.get(id).map_err(|e| e.to_string())?;
+            let cfg = &machine.config;
+            if cfg.cpus < CPUS || cfg.memory_mib < MEMORY_MIB || cfg.disk_gib < DISK_GIB {
+                return Err(requirements());
+            }
+            if cfg.architecture.resolved() == Architecture::Aarch64 {
+                // The Arm board gives a guest labelled Windows the devices Windows has drivers for.
+                if !cfg!(all(target_os = "macos", target_arch = "aarch64")) || !cfg.guest.starts_with("Windows") {
+                    return Err(requirements());
+                }
+                return Ok(Target::Arm { tpm: cfg.tpm });
+            }
+            if !cfg!(target_os = "linux") {
+                return Err(LINUX_ONLY.into());
+            }
+            let uefi = crate::compatibility(cfg)? == Firmware::Uefi;
+            if cfg.architecture.resolved() != Architecture::X86_64 || (uefi && (cfg.secure_boot.is_off() || !cfg.tpm)) {
+                return Err(requirements());
+            }
+            Ok(if uefi { Target::Uefi } else { Target::Bios })
+        }
         /// Boots the installer disc with an answer disc and lets Setup restart the guest. On BIOS the
-        /// answer file skips Setup's TPM and Secure Boot checks. On UEFI the machine must have Secure
-        /// Boot firmware and a TPM, both stay attached, and Setup checks them itself.
+        /// answer file skips Setup's TPM and Secure Boot checks. On x86-64 UEFI the machine must have
+        /// Secure Boot firmware and a TPM, both stay attached, and Setup checks them itself. An Arm64
+        /// machine on a Mac has no Secure Boot firmware, so that check is skipped, and its TPM, when
+        /// it has one, stays attached.
         pub fn install_windows(
             &mut self,
             id: MachineId,
             iso: &Path,
             answers: &guided::windows::Answers,
         ) -> Result<LiveSession, String> {
-            use guided::windows::{CPUS, DISK_GIB, MEMORY_MIB};
-            if !cfg!(target_os = "linux") {
-                return Err(LINUX_ONLY.into());
-            }
+            use guided::windows::Target;
+            let target = self.windows_target(id)?;
             let machine = self.get(id).map_err(|e| e.to_string())?;
             if machine.disk.is_some() {
                 return Err("Guided installation requires a new disk. Existing disks cannot be selected.".into());
             }
             let cfg = &machine.config;
-            let uefi = crate::compatibility(cfg)? == Firmware::Uefi;
-            if cfg.architecture.resolved() != Architecture::X86_64
-                || (uefi && (cfg.secure_boot.is_off() || !cfg.tpm))
-                || cfg.cpus < CPUS
-                || cfg.memory_mib < MEMORY_MIB
-                || cfg.disk_gib < DISK_GIB
-            {
-                return Err(guided::windows::requirements());
-            }
             managed::preflight(cfg, true)?;
-            if uefi {
-                boxcraft_host::tpm_available()?;
+            let tpm = match target {
+                Target::Bios => false,
+                Target::Uefi => true,
+                Target::Arm { tpm } => tpm,
+            };
+            if tpm {
+                boxcraft_host::tpm_for(cfg)?;
             }
-            let prepared = guided::windows::prepare(iso, answers, uefi)?;
+            // The desktop on a Mac still creates Apple's own disks, which QEMU does not start.
+            if !crate::storage::new_disk(cfg)?.1 {
+                return Err("Guided Windows setup needs a QEMU disk, which this program does not create here yet. Use boxcraft-cli install.".into());
+            }
+            let prepared = guided::windows::prepare(iso, answers, target)?;
             self.allocate_disk(id)?;
             let setup = Setup {
                 kernel: None,
@@ -712,10 +745,12 @@ mod qemu {
                 append: "",
                 seed: Some(&prepared.seed),
                 online: false,
-                tpm: uefi,
+                tpm,
             };
             let session = self.launch(id, Some(iso), &Passthrough::default(), Some(setup), None)?;
-            if uefi && let Err(error) = self.instance(id)?.press_key_for_disc() {
+            if target != Target::Bios
+                && let Err(error) = self.instance(id)?.press_key_for_disc()
+            {
                 let _ = self.control(id, Control::PowerOff);
                 return Err(format!("{error} Setup was stopped and the new empty disk was kept."));
             }
@@ -951,6 +986,9 @@ mod unsupported {
             _: &Path,
             _: &crate::guided::windows::Answers,
         ) -> Result<LiveSession, String> {
+            unavailable()
+        }
+        pub fn windows_target(&self, _: MachineId) -> Result<crate::guided::windows::Target, String> {
             unavailable()
         }
     }

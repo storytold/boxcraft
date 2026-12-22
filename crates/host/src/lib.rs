@@ -367,6 +367,24 @@ pub fn tpm_available() -> Result<(), String> {
     boxcraft_model::tools::find(boxcraft_model::tools::Tool::Swtpm).map(drop).ok_or_else(|| NO_SWTPM.into())
 }
 
+/// Whether QEMU can give this machine a TPM 2.0 device here: any disk guest on Linux x86-64, and an
+/// Arm64 guest on an Apple silicon Mac, where swtpm comes from Homebrew.
+pub fn tpm_for(config: &boxcraft_model::Definition) -> Result<(), String> {
+    use boxcraft_model::tools::{Tool, find};
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        if config.architecture.resolved() != boxcraft_model::Architecture::Aarch64 {
+            return Err(
+                "On a Mac, BoxCraft provides a TPM to Arm64 guests only. Turn the TPM off to start this machine here."
+                    .into(),
+            );
+        }
+        return find(Tool::Swtpm).map(drop).ok_or_else(|| {
+            "The TPM needs swtpm, which was not found with BoxCraft or in Homebrew. Install it with `brew install swtpm`, or turn the TPM off (edit --tpm false).".into()
+        });
+    }
+    tpm_available()
+}
+
 /// Whether this host can start a disk guest with this Secure Boot setting, with the reason when it cannot.
 pub fn secure_boot_available(mode: boxcraft_model::SecureBoot) -> Result<(), String> {
     if mode.is_off() {

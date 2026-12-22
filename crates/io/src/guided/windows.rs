@@ -14,8 +14,45 @@ pub const DISK_GIB: u32 = 64;
 
 pub fn requirements() -> String {
     format!(
-        "Windows guided setup needs x86-64, {CPUS} CPUs, {MEMORY_MIB} MiB memory, a {DISK_GIB} GiB disk or larger, and either BIOS or UEFI with Secure Boot and a TPM 2.0 device."
+        "Windows guided setup needs x86-64, {CPUS} CPUs, {MEMORY_MIB} MiB memory, a {DISK_GIB} GiB disk or larger, and either BIOS or UEFI with Secure Boot and a TPM 2.0 device. On an Apple silicon Mac it needs an Arm64 machine with UEFI whose guest OS is set to Windows, with the same CPUs, memory and disk."
     )
+}
+
+/// The machine Setup runs on. It decides the component architecture in the answer file, the disk
+/// layout, and which of Setup's own checks the answer file skips.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Target {
+    /// x86-64 with BIOS: one MBR partition, and Setup's TPM and Secure Boot checks skipped.
+    Bios,
+    /// x86-64 with UEFI, Secure Boot firmware and a TPM: a GPT layout and no check skipped.
+    Uefi,
+    /// Arm64 with UEFI on QEMU's `virt` board, which has no Secure Boot firmware build: a GPT layout
+    /// and the Secure Boot check skipped. The TPM check is skipped only when the machine has no TPM.
+    Arm { tpm: bool },
+}
+
+impl Target {
+    fn uefi(self) -> bool {
+        self != Self::Bios
+    }
+    fn media(self) -> Media {
+        if matches!(self, Self::Arm { .. }) { Media::Arm64 } else { Media::X64 }
+    }
+    /// The checks the answer file tells Setup to skip, by their LabConfig names.
+    fn skipped(self) -> &'static [&'static str] {
+        match self {
+            Self::Bios | Self::Arm { tpm: false } => &["TPM", "SecureBoot"],
+            Self::Arm { tpm: true } => &["SecureBoot"],
+            Self::Uefi => &[],
+        }
+    }
+}
+
+/// The architecture stock English (United States) Microsoft media is for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Media {
+    X64,
+    Arm64,
 }
 
 pub struct Answers<'a> {
@@ -30,29 +67,42 @@ pub struct Answers<'a> {
     pub unverified_media: bool,
 }
 
-/// What guided Windows setup does that the user must read before it starts. With "uefi" the machine
-/// has UEFI with Secure Boot firmware and a TPM, so Setup runs its own checks.
-pub fn notice(uefi: bool) -> String {
-    let checks = if uefi {
-        "This machine has UEFI with Secure Boot firmware and a TPM 2.0 device, so Windows Setup runs its own checks and the answer file skips none of them. BoxCraft presses a key once at the disc's \"Press any key to boot from CD or DVD\" prompt."
-    } else {
-        "This machine starts with BIOS, without Secure Boot, and guided setup runs without a TPM, so the answer file tells Windows Setup to skip its TPM 2.0 and Secure Boot checks."
+/// What guided Windows setup does that the user must read before it starts: which of Setup's checks
+/// the answer file skips for this machine, and where the password goes.
+pub fn notice(target: Target) -> String {
+    const KEY: &str = "BoxCraft presses a key once at the disc's \"Press any key to boot from CD or DVD\" prompt.";
+    let checks = match target {
+        Target::Uefi => format!(
+            "This machine has UEFI with Secure Boot firmware and a TPM 2.0 device, so Windows Setup runs its own checks and the answer file skips none of them. {KEY}"
+        ),
+        Target::Bios => "This machine starts with BIOS, without Secure Boot, and guided setup runs without a TPM, so the answer file tells Windows Setup to skip its TPM 2.0 and Secure Boot checks.".into(),
+        Target::Arm { tpm: true } => format!(
+            "This Arm64 machine has UEFI and a TPM 2.0 device, and QEMU has no Secure Boot firmware for it, so the answer file tells Windows Setup to skip its Secure Boot check. Setup checks the TPM itself. {KEY}"
+        ),
+        Target::Arm { tpm: false } => format!(
+            "This Arm64 machine has UEFI without a TPM, and QEMU has no Secure Boot firmware for it, so the answer file tells Windows Setup to skip its TPM 2.0 and Secure Boot checks. {KEY}"
+        ),
     };
+    // A Mac has no memory-backed folder like /dev/shm.
+    let held = if cfg!(target_os = "macos") { "in your account's private temporary folder" } else { "held in memory" };
     format!(
-        "{checks} Windows Setup accepts no password hash: the password is written as typed to an answer disc held in memory, which is removed once the installer has opened it. Without a product key Windows is installed without one and is not activated. Setup runs offline and powers the machine off when the new account has signed in."
+        "{checks} Windows Setup accepts no password hash: the password is written as typed to an answer disc {held}, which is removed once the installer has opened it. Without a product key Windows is installed without one and is not activated. Setup runs offline and powers the machine off when the new account has signed in."
     )
 }
 
 pub const UNVERIFIED: &str = "BoxCraft cannot verify a Windows image. Compare its SHA-256 with the value Microsoft publishes, then confirm that you trust this file.";
 
-const COMPONENT: &str =
-    r#"processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS""#;
 const LOCALE: &str = "<InputLocale>en-US</InputLocale><SystemLocale>en-US</SystemLocale><UILanguage>en-US</UILanguage><UserLocale>en-US</UserLocale>";
 
-/// Renders autounattend.xml for a guest with one blank disk: one MBR partition and Setup's TPM and
-/// Secure Boot checks skipped for BIOS, or a GPT layout and no check skipped for UEFI. Windows Setup
-/// accepts no password hash, so the result holds the password and belongs in private memory only.
-pub fn autounattend(answers: &Answers, uefi: bool) -> Result<String, String> {
+/// Renders autounattend.xml for a guest with one blank disk: one MBR partition for BIOS or a GPT
+/// layout for UEFI, with the checks skipped that [`Target`] names. Windows Setup accepts no password
+/// hash, so the result holds the password and belongs in private storage only.
+pub fn autounattend(answers: &Answers, target: Target) -> Result<String, String> {
+    let uefi = target.uefi();
+    let component = format!(
+        r#"processorArchitecture="{}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS""#,
+        if target.media() == Media::Arm64 { "arm64" } else { "amd64" }
+    );
     let Account { user, hostname, password } = answers.account;
     validate(user, hostname, password)?;
     if ["administrator", "guest", "defaultaccount", "wdagutilityaccount", "system"].contains(&user) {
@@ -97,9 +147,10 @@ pub fn autounattend(answers: &Answers, uefi: bool) -> Result<String, String> {
     };
     let password = Zeroizing::new(craft_xml::esc(password).to_string());
     let password = password.as_str();
-    // A BIOS guest has no Secure Boot and guided setup gives it no TPM, so Windows 11 Setup would
-    // refuse it. LabConfig is the setup switch for that; Windows 10 and Server ignore it.
-    let bypass: String = ["TPM", "SecureBoot"]
+    // Windows 11 Setup refuses a guest without a TPM or Secure Boot. LabConfig is the setup switch
+    // for that; Windows 10 and Server ignore it.
+    let bypass: String = target
+        .skipped()
         .iter()
         .enumerate()
         .map(|(order, check)| {
@@ -109,7 +160,7 @@ pub fn autounattend(answers: &Answers, uefi: bool) -> Result<String, String> {
             )
         })
         .collect();
-    let bypass = if uefi { String::new() } else { format!("<RunSynchronous>{bypass}</RunSynchronous>") };
+    let bypass = if bypass.is_empty() { bypass } else { format!("<RunSynchronous>{bypass}</RunSynchronous>") };
     // Microsoft's documented UEFI layout: an EFI system partition, the reserved partition, then Windows.
     let (create, modify, windows) = if uefi {
         (
@@ -128,10 +179,10 @@ pub fn autounattend(answers: &Answers, uefi: bool) -> Result<String, String> {
         r#"<?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
 <settings pass="windowsPE">
-<component name="Microsoft-Windows-International-Core-WinPE" {COMPONENT}>
+<component name="Microsoft-Windows-International-Core-WinPE" {component}>
 <SetupUILanguage><UILanguage>en-US</UILanguage></SetupUILanguage>{LOCALE}
 </component>
-<component name="Microsoft-Windows-Setup" {COMPONENT}>
+<component name="Microsoft-Windows-Setup" {component}>
 {bypass}
 <DiskConfiguration><WillShowUI>OnError</WillShowUI>
 <Disk wcm:action="add"><DiskID>0</DiskID><WillWipeDisk>true</WillWipeDisk>
@@ -143,13 +194,13 @@ pub fn autounattend(answers: &Answers, uefi: bool) -> Result<String, String> {
 </component>
 </settings>
 <settings pass="specialize">
-<component name="Microsoft-Windows-Shell-Setup" {COMPONENT}>
+<component name="Microsoft-Windows-Shell-Setup" {component}>
 <ComputerName>{hostname}</ComputerName><TimeZone>UTC</TimeZone>
 </component>
 </settings>
 <settings pass="oobeSystem">
-<component name="Microsoft-Windows-International-Core" {COMPONENT}>{LOCALE}</component>
-<component name="Microsoft-Windows-Shell-Setup" {COMPONENT}>
+<component name="Microsoft-Windows-International-Core" {component}>{LOCALE}</component>
+<component name="Microsoft-Windows-Shell-Setup" {component}>
 <OOBE>{hide_eula}<HideOnlineAccountScreens>true</HideOnlineAccountScreens><HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE><ProtectYourPC>3</ProtectYourPC></OOBE>
 <UserAccounts><LocalAccounts><LocalAccount wcm:action="add"><Name>{user}</Name><Group>Administrators</Group><Password><Value>{password}</Value><PlainText>true</PlainText></Password></LocalAccount></LocalAccounts></UserAccounts>
 <AutoLogon><Enabled>true</Enabled><LogonCount>1</LogonCount><Username>{user}</Username><Password><Value>{password}</Value><PlainText>true</PlainText></Password></AutoLogon>
@@ -167,11 +218,25 @@ pub struct Prepared {
     _answers: TempDir,
 }
 
-/// The label and boot catalog say this is 64-bit English (United States) Microsoft media that
-/// boots with BIOS, as stock media does beside UEFI. Evidence of fit, never of authenticity.
-pub fn fits(iso: &Path) -> bool {
+/// What the label and boot catalog say this is: 64-bit English (United States) Microsoft media that
+/// boots with BIOS, as stock x64 media does beside UEFI, or Arm64 media that boots with UEFI.
+/// Evidence of fit, never of authenticity.
+pub fn media(iso: &Path) -> Option<Media> {
     let label = crate::volume_id(iso).ok().flatten().unwrap_or_default().to_ascii_uppercase();
-    label.contains("X64FRE") && label.contains("EN-US") && boot_modes(iso).is_some_and(|modes| modes.bios)
+    let modes = boot_modes(iso)?;
+    if !label.contains("EN-US") {
+        return None;
+    }
+    match () {
+        () if label.contains("X64FRE") && modes.bios => Some(Media::X64),
+        () if label.contains("A64FRE") && modes.uefi => Some(Media::Arm64),
+        () => None,
+    }
+}
+
+/// Whether this is stock x64 media, which the hosts with a desktop review install.
+pub fn fits(iso: &Path) -> bool {
+    media(iso) == Some(Media::X64)
 }
 
 /// The file's SHA-256, for the user to compare with the value Microsoft publishes.
@@ -196,18 +261,32 @@ pub fn sha256(iso: &Path) -> std::io::Result<String> {
 
 /// Windows media has no pinned digest, so nothing here calls it verified. The label and boot
 /// catalog are read as evidence that the answer file fits, and the user must confirm the file.
-pub fn prepare(iso: &Path, answers: &Answers, uefi: bool) -> Result<Prepared, String> {
-    let text = Zeroizing::new(autounattend(answers, uefi)?);
-    if !fits(iso) || (uefi && !boot_modes(iso).is_some_and(|modes| modes.uefi)) {
-        return Err("Guided Windows setup needs stock 64-bit English (United States) Microsoft media that boots with BIOS and UEFI. Choose manual install for other media.".into());
+pub fn prepare(iso: &Path, answers: &Answers, target: Target) -> Result<Prepared, String> {
+    let text = Zeroizing::new(autounattend(answers, target)?);
+    let found = media(iso);
+    if found != Some(target.media()) || (target == Target::Uefi && !boot_modes(iso).is_some_and(|modes| modes.uefi)) {
+        return Err(match (found, target.media()) {
+            (Some(Media::Arm64), Media::X64) => "This is Arm64 Windows media, and this machine is x86-64. Guided setup installs it on an Arm64 machine on an Apple silicon Mac.".into(),
+            (Some(Media::X64), Media::Arm64) => "This is x86-64 Windows media, and this machine is Arm64. Choose Microsoft's Arm64 image.".into(),
+            (_, Media::Arm64) => "Guided Windows setup on Arm64 needs stock 64-bit English (United States) Microsoft Arm64 media that boots with UEFI. Choose manual install for other media.".into(),
+            (_, Media::X64) => "Guided Windows setup needs stock 64-bit English (United States) Microsoft media that boots with BIOS and UEFI. Choose manual install for other media.".into(),
+        });
     }
     if !answers.unverified_media {
         return Err(UNVERIFIED.into());
     }
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        return Err("Guided install currently requires Linux x86-64.".into());
-    }
-    let answers = private_dir("/dev/shm")?;
+    // Linux keeps the answer disc in memory. A Mac has no such folder: its per-account temporary
+    // folder is private to the user, and the disc is deleted once QEMU has opened it.
+    let answers = if cfg!(all(target_os = "linux", target_arch = "x86_64")) && target.media() == Media::X64 {
+        private_dir(Path::new("/dev/shm"))?
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) && target.media() == Media::Arm64 {
+        private_dir(&std::env::temp_dir())?
+    } else {
+        return Err(
+            "Guided Windows setup runs on Linux x86-64 for x86-64 media and on an Apple silicon Mac for Arm64 media."
+                .into(),
+        );
+    };
     let seed = seed_iso(answers.path(), "BOXCRAFT", &[("autounattend.xml", text.as_bytes())])?;
     Ok(Prepared { seed, _answers: answers })
 }
@@ -234,7 +313,7 @@ mod tests {
 
     #[test]
     fn answer_file_creates_the_account_on_disk_zero_and_reports_completion() {
-        let text = autounattend(&answers(), false).unwrap();
+        let text = autounattend(&answers(), Target::Bios).unwrap();
         assert!(parsed(&text).is("u:unattend"));
         for part in [
             "<Name>tester</Name><Group>Administrators</Group>",
@@ -264,7 +343,7 @@ mod tests {
 
     #[test]
     fn a_uefi_guest_gets_a_gpt_layout_and_no_check_is_skipped() {
-        let text = autounattend(&answers(), true).unwrap();
+        let text = autounattend(&answers(), Target::Uefi).unwrap();
         assert!(parsed(&text).is("u:unattend"));
         for part in [
             "<Order>1</Order><Type>EFI</Type><Size>260</Size>",
@@ -282,8 +361,27 @@ mod tests {
         }
         assert_eq!(text.matches("<DiskID>0</DiskID>").count(), 2);
         // The review says which of the two happens, and never both.
-        assert!(notice(true).contains("skips none") && !notice(true).contains("to skip its"));
-        assert!(notice(false).contains("to skip its TPM 2.0") && !notice(false).contains("skips none"));
+        assert!(notice(Target::Uefi).contains("skips none") && !notice(Target::Uefi).contains("to skip its"));
+        assert!(notice(Target::Bios).contains("to skip its TPM 2.0") && !notice(Target::Bios).contains("skips none"));
+    }
+
+    #[test]
+    fn an_arm_guest_gets_arm64_components_and_only_the_checks_it_cannot_pass_are_skipped() {
+        let with_tpm = autounattend(&answers(), Target::Arm { tpm: true }).unwrap();
+        assert!(parsed(&with_tpm).is("u:unattend"));
+        assert!(with_tpm.contains(r#"processorArchitecture="arm64""#) && !with_tpm.contains("amd64"));
+        // UEFI layout, as the x86-64 UEFI case, and the same completion line.
+        assert!(with_tpm.contains("<Order>1</Order><Type>EFI</Type><Size>260</Size>"));
+        assert!(with_tpm.contains("echo BOXCRAFT_INSTALLED&gt;COM1 &amp; shutdown /s /t 0"));
+        // No Secure Boot firmware exists for the board. A TPM the machine has is left for Setup to check.
+        assert!(with_tpm.contains("BypassSecureBootCheck") && !with_tpm.contains("BypassTPMCheck"));
+        let without = autounattend(&answers(), Target::Arm { tpm: false }).unwrap();
+        assert!(without.contains("BypassSecureBootCheck") && without.contains("BypassTPMCheck"));
+        assert!(!autounattend(&answers(), Target::Uefi).unwrap().contains("arm64"));
+        // The review names what is skipped, and nothing more.
+        let (told, told_without) = (notice(Target::Arm { tpm: true }), notice(Target::Arm { tpm: false }));
+        assert!(told.contains("skip its Secure Boot check") && told.contains("checks the TPM itself"));
+        assert!(told_without.contains("skip its TPM 2.0 and Secure Boot checks"));
     }
 
     #[test]
@@ -291,22 +389,22 @@ mod tests {
         let key = "ABCDE-12345-FGHIJ-67890-KLMNO";
         let chosen =
             Answers { edition: Some("Windows 11 Pro"), product_key: Some(key), accept_license: true, ..answers() };
-        let text = autounattend(&chosen, false).unwrap();
+        let text = autounattend(&chosen, Target::Bios).unwrap();
         parsed(&text);
         assert!(text.contains("<Key>/IMAGE/NAME</Key><Value>Windows 11 Pro</Value>"));
         assert!(text.contains(&format!("<ProductKey><Key>{key}</Key>")));
         assert!(text.contains("<AcceptEula>true</AcceptEula>") && text.contains("<HideEULAPage>true</HideEULAPage>"));
         for edition in ["", " Pro", "Pro</Value>", "Pro\n"] {
-            assert!(autounattend(&Answers { edition: Some(edition), ..answers() }, false).is_err());
+            assert!(autounattend(&Answers { edition: Some(edition), ..answers() }, Target::Bios).is_err());
         }
         for key in ["", "ABCDE", "ABCDE-12345-FGHIJ-67890-KLMN<", "ABCDE-12345-FGHIJ-67890-KLMNOP"] {
-            assert!(autounattend(&Answers { product_key: Some(key), ..answers() }, true).is_err());
+            assert!(autounattend(&Answers { product_key: Some(key), ..answers() }, Target::Uefi).is_err());
         }
         for (user, host) in
             [("administrator", "lab"), ("guest", "lab"), ("tester", "sixteen-letters-x"), ("tester", "123")]
         {
             let account = Account { user, hostname: host, password: PASSWORD };
-            assert!(autounattend(&Answers { account, ..answers() }, false).is_err());
+            assert!(autounattend(&Answers { account, ..answers() }, Target::Bios).is_err());
         }
     }
 
@@ -314,7 +412,8 @@ mod tests {
     fn media_is_read_but_never_called_verified() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("installer.iso");
-        let image = |label: &[u8], bootable: bool| {
+        // `platform` is the boot catalog's platform ID: 0 for BIOS, 0xef for UEFI.
+        let image_for = |label: &[u8], bootable: bool, platform: u8| {
             let mut image = vec![0; 24 * 2048];
             image[16 * 2048..16 * 2048 + 7].copy_from_slice(b"\x01CD001\x01");
             image[16 * 2048 + 40..16 * 2048 + 40 + label.len()].copy_from_slice(label);
@@ -322,12 +421,17 @@ mod tests {
             image[17 * 2048 + 71] = 19;
             let catalog = &mut image[19 * 2048..];
             catalog[0] = 1;
-            catalog[28..32].copy_from_slice(&[0xaa, 0x55, 0x55, 0xaa]);
+            catalog[1] = platform;
+            // The validation entry's 16-bit words sum to zero.
+            let sum = u16::from_le_bytes([1, platform]).wrapping_add(0xaa55);
+            catalog[28..30].copy_from_slice(&sum.wrapping_neg().to_le_bytes());
+            catalog[30..32].copy_from_slice(&[0x55, 0xaa]);
             catalog[32] = if bootable { 0x88 } else { 0 };
             catalog[38] = 4;
             catalog[40] = 20;
             std::fs::write(&path, image).unwrap();
         };
+        let image = |label: &[u8], bootable: bool| image_for(label, bootable, 0);
         let confirmed = Answers { unverified_media: true, ..answers() };
         for (label, bootable) in [
             (&b"DEBIAN 13.8.0 AMD64 N"[..], true),
@@ -336,14 +440,25 @@ mod tests {
             (b"CCCOMA_X64FRE_EN-US_DV9", false),
         ] {
             image(label, bootable);
-            assert!(matches!(prepare(&path, &confirmed, false), Err(e) if e.contains("stock 64-bit")));
+            assert!(matches!(prepare(&path, &confirmed, Target::Bios), Err(e) if e.contains("stock 64-bit")));
         }
         image(b"CCCOMA_X64FRE_EN-US_DV9", true);
         // A recognizable label is evidence only. Without the user's confirmation nothing is staged.
         assert!(fits(&path));
-        assert!(matches!(prepare(&path, &answers(), false), Err(e) if e == UNVERIFIED));
+        assert!(matches!(prepare(&path, &answers(), Target::Bios), Err(e) if e == UNVERIFIED));
         // This synthetic disc has a BIOS boot entry only, so the UEFI install refuses it.
-        assert!(matches!(prepare(&path, &confirmed, true), Err(e) if e.contains("BIOS and UEFI")));
+        assert!(matches!(prepare(&path, &confirmed, Target::Uefi), Err(e) if e.contains("BIOS and UEFI")));
+        // Arm64 media boots with UEFI only, and is never taken for x64 media or the other way round.
+        image_for(b"CCCOMA_A64FRE_EN-US_DV9", true, 0xef);
+        assert_eq!((media(&path), fits(&path)), (Some(Media::Arm64), false));
+        assert!(
+            matches!(prepare(&path, &confirmed, Target::Bios), Err(e) if e.contains("This is Arm64 Windows media"))
+        );
+        assert!(matches!(prepare(&path, &answers(), Target::Arm { tpm: true }), Err(e) if e == UNVERIFIED));
+        image_for(b"CCCOMA_X64FRE_EN-US_DV9", true, 0);
+        assert!(
+            matches!(prepare(&path, &confirmed, Target::Arm { tpm: true }), Err(e) if e.contains("This is x86-64 Windows media"))
+        );
         std::fs::write(&path, b"abc").unwrap();
         assert_eq!(sha256(&path).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         assert!(super::super::recipe_for(&path).is_none());

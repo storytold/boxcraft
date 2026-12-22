@@ -231,19 +231,19 @@ fn run_xorriso(dir: &Path, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-fn private_dir(parent: &str) -> Result<TempDir, String> {
+fn private_dir(parent: &Path) -> Result<TempDir, String> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("boxcraft-setup-");
     #[cfg(unix)]
     builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-    builder.tempdir_in(parent).map_err(|err| format!("Cannot prepare private storage in {parent} ({err})"))
+    builder.tempdir_in(parent).map_err(|err| format!("Cannot prepare private storage in {} ({err})", parent.display()))
 }
 
 /// Builds an ISO 9660 disc with this volume label from in-memory files.
 fn seed_iso(dir: &Path, label: &str, files: &[(&str, &[u8])]) -> Result<PathBuf, String> {
     let mut args = vec!["-as", "mkisofs", "-quiet", "-V", label, "-J", "-r", "-o", "seed.iso"];
     for (name, data) in files {
-        fs::write(dir.join(name), data).map_err(|_| "Cannot write a private answer file in /dev/shm.")?;
+        fs::write(dir.join(name), data).map_err(|_| "Cannot write a private answer file to temporary storage.")?;
         args.push(name);
     }
     run_xorriso(dir, &args)?;
@@ -301,7 +301,7 @@ pub fn prepare(
     if !source.metadata().is_ok_and(|m| m.is_file() && m.len() == image.iso_size) {
         return Err(media_error());
     }
-    let media = private_dir("/var/tmp")?;
+    let media = private_dir(Path::new("/var/tmp"))?;
     let iso = media.path().join("source.iso");
     let target = File::create_new(&iso).map_err(|e| format!("Cannot stage installer ({e})"))?;
     let mut last = None;
@@ -353,7 +353,7 @@ pub fn prepare(
     if !progress("Preparing private installation media") {
         return Err("Cancelled".into());
     }
-    let answers = private_dir("/dev/shm")?;
+    let answers = private_dir(Path::new("/dev/shm"))?;
     let encoded = password_hash(account.password)?;
     let hash = std::str::from_utf8(&encoded).map_err(|_| "Invalid OpenSSL output.")?;
     let staged = (recipe.stage)(&Stage { dir: answers.path(), iso: &iso, initrd: &initrd, account, hash })?;

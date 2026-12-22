@@ -288,7 +288,8 @@ impl Instance {
         let attempt = |data: &[u8]| {
             data.split(|b| *b == b'\n').any(|line| {
                 let line = String::from_utf8_lossy(line);
-                line.contains("BdsDxe: starting") && (line.contains("DVD") || line.contains("CD"))
+                // The Arm board's disc for Windows is a USB drive, which the firmware names a USB hard drive.
+                line.contains("BdsDxe: starting") && ["DVD", "CD", "USB"].iter().any(|drive| line.contains(drive))
             })
         };
         loop {
@@ -1071,7 +1072,7 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
     cfg.validate().map_err(text)?;
     crate::qemu_disk(cfg)?;
     if cfg.tpm && !guided {
-        crate::tpm_available()?;
+        crate::tpm_for(cfg)?;
     }
     crate::secure_boot_available(cfg.secure_boot)?;
     super::live::nested_allowed(cfg)?;
@@ -1293,14 +1294,16 @@ fn unavailable_here(plan: &Boot<'_>, run: &Instance) -> Result<(), String> {
         (!plan.devices.is_empty(), "Device passthrough"),
         (run.floppy, "A floppy drive"),
         (two_monitors(plan), "A second monitor"),
-        (wants_tpm(plan), "A TPM"),
+        // An Arm64 guest on a Mac gets one from swtpm. `preflight` has checked that it is there.
+        (wants_tpm(plan) && crate::tpm_for(cfg).is_err(), "A TPM"),
         (!run.clipboard.is_off(), "Clipboard sharing"),
         (run.balloon, "The memory balloon"),
         (cfg.remote_display.is_some() && plan.setup.is_none(), "The remote display"),
         (cfg.serial != Default::default() && plan.setup.is_none(), "A serial port"),
         (run.network && cfg.network == Network::Internal, "The Internal network"),
         (cfg.network_delay_ms > 0, "A network delay"),
-        (plan.setup.is_some(), "Guided setup"),
+        // Guided setup here is Windows on the Arm board, which needs no kernel handed to QEMU.
+        (plan.setup.as_ref().is_some_and(|setup| !windows_arm(cfg) || setup.kernel.is_some()), "Guided setup"),
     ];
     match refused.iter().find(|(wanted, _)| *wanted) {
         Some((_, what)) => Err(format!(
@@ -1310,12 +1313,16 @@ fn unavailable_here(plan: &Boot<'_>, run: &Instance) -> Result<(), String> {
     }
 }
 
+/// Windows on Arm has drivers for NVMe and USB storage and none for VirtIO until the user adds them.
+fn windows_arm(cfg: &Definition) -> bool {
+    cfg.architecture.resolved() == Architecture::Aarch64 && cfg.guest.starts_with("Windows")
+}
+
 /// The QEMU invocation for a plan. Building it starts nothing and writes nothing.
 fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     let cfg = plan.config;
     let arm = cfg.architecture.resolved() == Architecture::Aarch64;
-    // Windows on Arm has drivers for NVMe and USB storage and none for VirtIO until the user adds them.
-    let windows_arm = arm && cfg.guest.starts_with("Windows");
+    let windows_arm = windows_arm(cfg);
     let (mut cmd, accel, cpu, smp) = accelerated(cfg);
     // A disk boot gets the closed remote display, ahead of BoxCraft's own display: QEMU's
     // display-update acts on the display created first. Guided setup never has one.
@@ -1474,7 +1481,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         cmd.args(VDAGENT);
     }
     if wants_tpm(plan) {
-        cmd.args(TPM);
+        cmd.args(tpm_args(arm));
     }
     if cfg.sound && plan.setup.is_none() {
         cmd.args(SOUND);
@@ -1491,6 +1498,8 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             (false, _) => return Err(BRIDGED.into()),
         };
         // The Arm board's guests bring a VirtIO network driver, not always one for the PC's e1000.
+        // Windows on Arm brings neither, nor one for e1000e, igb or the USB adapter, which it takes
+        // for a serial port: it has a network only after its VirtIO driver is installed.
         let model = if arm { "virtio-net-pci" } else { cfg.network_card.device() };
         cmd.args(["-netdev", &netdev, "-device"])
             .arg(format!("{model},id=nic0,netdev=nat0,mac={}", super::live::mac(run.id)));
@@ -1508,7 +1517,8 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     }
     if let Some(setup) = &plan.setup {
         if let Some(seed) = setup.seed {
-            optical(&mut cmd, seed, 3, None)?;
+            // The answer disc is never booted. On the Arm board it comes after the installer and the disk.
+            optical(&mut cmd, seed, 3, arm.then_some((3, windows_arm)))?;
         }
         cmd.args(["-serial", "file:install.log"]);
         if let (Some(kernel), Some(initrd)) = (setup.kernel, setup.initrd) {
@@ -1758,14 +1768,14 @@ const VDAGENT: [&str; 4] = [
 pub const TPM_STATE: &str = "tpm";
 const TPM_SOCKET: &str = "tpm.sock";
 // QEMU hands swtpm the data channel over this control socket, so nothing else listens.
-const TPM: [&str; 6] = [
-    "-chardev",
-    "socket,id=tpm,path=tpm.sock",
-    "-tpmdev",
-    "emulator,id=tpm0,chardev=tpm",
-    "-device",
-    "tpm-tis,tpmdev=tpm0",
-];
+/// The PC has the TPM on its ISA bus. The Arm board has none, so its TPM is a platform device. That
+/// one goes without the physical presence interface, a 1 KiB memory window the firmware would use
+/// for a request to clear the TPM: Apple's hypervisor maps whole 16 KiB pages only, and QEMU 11.2
+/// stops at start with it.
+fn tpm_args(arm: bool) -> [&'static str; 6] {
+    let device = if arm { "tpm-tis-device,tpmdev=tpm0,ppi=off" } else { "tpm-tis,tpmdev=tpm0" };
+    ["-chardev", "socket,id=tpm,path=tpm.sock", "-tpmdev", "emulator,id=tpm0,chardev=tpm", "-device", device]
+}
 
 /// Guided setup runs without the TPM, like shares and the clipboard, unless its installer checks for
 /// one. The first disk boot adds it.
@@ -1837,7 +1847,9 @@ fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
     let setup = Setup { kernel: None, initrd: None, restarts: true, append: "", seed: None, online: false, tpm: false };
     let args = |plan: &Boot<'_>| preview(plan).unwrap().join(" ");
     let with = args(&boot(&cfg, None));
-    assert!(with.contains(&TPM.join(" ")), "{with}");
+    // The machine has this computer's architecture, which on a Mac is Arm64 with its own TPM device.
+    let arm = cfg.architecture.resolved() == Architecture::Aarch64;
+    assert!(with.contains(&tpm_args(arm).join(" ")), "{with}");
     assert!(!with.contains("tcp"), "{with}");
     assert!(!args(&boot(&plain, None)).contains("tpm"));
     assert!(wants_tpm(&boot(&cfg, None)) && !wants_tpm(&boot(&cfg, Some(setup))));
@@ -2667,8 +2679,8 @@ fn an_arm_disk_guest_gets_the_virt_board_with_virtio_drives_and_boot_indexes_and
     // A saved disc is only inserted: the disk boots first.
     assert!(has(&args(false), "scsi-cd,drive=optical2,bus=scsi.0,bootindex=2"));
     // Windows has no VirtIO storage driver, so its disk is NVMe and its disc a USB drive.
-    let windows = Definition { guest: "Windows 11".into(), ..config.clone() };
-    let cmd = command(&Boot { config: &windows, ..plan(true) }, &run).unwrap();
+    let windows_guest = Definition { guest: "Windows 11".into(), ..config.clone() };
+    let cmd = command(&Boot { config: &windows_guest, ..plan(true) }, &run).unwrap();
     let windows: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
     for part in [
         "nvme,drive=system,serial=boxcraft-system,bootindex=1",
@@ -2678,6 +2690,49 @@ fn an_arm_disk_guest_gets_the_virt_board_with_virtio_drives_and_boot_indexes_and
         assert!(has(&windows, part), "{part}");
     }
     assert!(!has(&windows, "virtio-blk") && !has(&windows, "scsi-cd"), "{windows:?}");
+    // It has no VirtIO graphics driver either, so Automatic means the plain framebuffer for it and
+    // VirtIO graphics for other guests. A display chosen by name is kept.
+    assert!(has(&windows, "ramfb") && !has(&windows, "virtio-gpu"), "{windows:?}");
+    assert!(has(&installer, "virtio-gpu-pci") && !has(&installer, "ramfb"), "{installer:?}");
+    let chosen =
+        Definition { guest: "Windows 11".into(), display: boxcraft_model::DisplayAdapter::Virtio, ..config.clone() };
+    let cmd = command(&Boot { config: &chosen, ..plan(true) }, &run).unwrap();
+    assert!(cmd.get_args().any(|arg| arg == "virtio-gpu-pci"));
+    // The board has no ISA bus, so its TPM is the platform device.
+    let with_tpm = Definition { guest: "Windows 11".into(), tpm: true, ..config.clone() };
+    let cmd = command(&Boot { config: &with_tpm, ..plan(false) }, &run).unwrap();
+    let with_tpm: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    assert!(has(&with_tpm, "tpm-tis-device,tpmdev=tpm0,ppi=off") && has(&with_tpm, "path=tpm.sock"), "{with_tpm:?}");
+    assert!(!with_tpm.iter().any(|arg| arg.starts_with("tpm-tis,")), "{with_tpm:?}");
+    // Guided Windows setup adds the answer disc as a second USB drive that is never booted first,
+    // and is the only guided setup the board takes.
+    let seed = file("seed.iso");
+    let setup = || Setup {
+        kernel: None,
+        initrd: None,
+        restarts: true,
+        append: "",
+        seed: Some(&seed),
+        online: false,
+        tpm: false,
+    };
+    let guided: Instance =
+        serde_json::from_value(json!({"id":MachineId::nil(),"token":MachineId::nil(),"guided":true,"optical":true}))
+            .unwrap();
+    let answered = Boot { config: &windows_guest, setup: Some(setup()), ..plan(true) };
+    let cmd = command(&answered, &guided).unwrap();
+    let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    for part in [
+        "usb-storage,drive=optical2,bus=pointer.0,removable=on,bootindex=0",
+        "usb-storage,drive=optical3,bus=pointer.0,removable=on,bootindex=3",
+        "file:install.log",
+    ] {
+        assert!(has(&args, part), "{part}");
+    }
+    assert!(has(&args, "none") && !has(&args, "netdev"), "{args:?}");
+    assert_eq!(unavailable_here(&answered, &guided), Ok(()));
+    let other = Boot { setup: Some(setup()), ..plan(true) };
+    assert!(unavailable_here(&other, &guided).unwrap_err().starts_with("Guided setup for a QEMU disk guest"));
     if cfg!(target_os = "macos") {
         assert!(has(&installer, "hvf") && !has(&installer, "tcg"));
     }
