@@ -483,12 +483,7 @@ mod qemu {
         #[cfg(target_os = "linux")]
         pub(crate) fn live_snapshots(&self, id: MachineId) -> Result<Vec<(String, bool)>, String> {
             let run = self.instance(id)?;
-            // Only the system disk is captured. EFI variables and an unfinished install are not.
-            if self.get(id).map_err(|e| e.to_string())?.disk.as_ref().is_none_or(|d| d.firmware != Firmware::Bios) {
-                return Err(
-                    "Snapshots currently require BIOS. EFI variables cannot be rolled back independently.".into()
-                );
-            }
+            // Only the system disk is captured, so an unfinished install is not.
             if run.guided {
                 return Err("Snapshots are unavailable during guided setup. Wait for it to finish.".into());
             }
@@ -503,6 +498,11 @@ mod qemu {
         ) -> Result<(), String> {
             use crate::SnapshotAction::{Create, Delete, Restore};
             storage::validate_name(name).map_err(|e| e.to_string())?;
+            // QEMU saves the system disk with memory, not the UEFI variables file a powered-off
+            // snapshot keeps beside it.
+            if self.get(id).map_err(|e| e.to_string())?.disk.as_ref().is_none_or(|d| d.firmware != Firmware::Bios) {
+                return Err("Power off this UEFI guest to take, restore or delete a snapshot. A running UEFI guest's snapshots cannot keep its UEFI variables yet.".into());
+            }
             let existing = self.live_snapshots(id)?;
             let command = match (action, existing.iter().find(|(n, _)| n == name)) {
                 (Create, Some(_)) => return Err("A snapshot with this name already exists".into()),

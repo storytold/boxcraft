@@ -17,8 +17,8 @@ pub const MACOS_MIN_DISK_GIB: u32 = 40;
 /// The free space an install asks for on the library's volume. Apple's installer unpacks part of the
 /// restore image in the temporary folder and writes macOS to the new disk: 40% into an install of macOS
 /// 27.3.1, those had taken 7.4 GB and 5.6 GB.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const MACOS_INSTALL_FREE_GIB: u64 = 30;
+const GIB: u64 = 1 << 30;
 /// The memory a new macOS guest is given, unless the restore image needs more.
 const MACOS_MEMORY_MIB: u32 = 8192;
 const MACOS_CPUS: u16 = 4;
@@ -52,10 +52,21 @@ pub fn macos_download_size(image: &RestoreImage) -> Result<Option<u64>, String> 
     boxcraft_io::catalog::restore_size(&image.url).map(Some).map_err(|e| e.to_string())
 }
 
-/// Download the restore image Apple serves into `dir`, as the user asked after seeing its size.
+/// Download the restore image Apple serves into `dir`, as the user asked after seeing its size. This checks
+/// only the download's own folder: before an install, [`Manager::download_macos_install`] checks the whole job.
 pub fn download_macos(
     image: &RestoreImage,
     dir: &Path,
+    progress: &mut dyn FnMut(&'static str, u64, u64) -> bool,
+) -> Result<PathBuf, String> {
+    download_sized(image, dir, macos_download_size(image)?, progress)
+}
+
+/// Download `image` of `size` bytes, as its server said, into `dir`.
+fn download_sized(
+    image: &RestoreImage,
+    dir: &Path,
+    size: Option<u64>,
     progress: &mut dyn FnMut(&'static str, u64, u64) -> bool,
 ) -> Result<PathBuf, String> {
     if image.url.starts_with("file:") {
@@ -63,11 +74,83 @@ pub fn download_macos(
     }
     // A download that cannot fit is refused before it starts, with the size Apple's server gave.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if let Some(size) = macos_download_size(image)? {
+    if let Some(size) = size {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        boxcraft_io::storage::free_space(dir, size.saturating_add(1 << 30)).map_err(|e| e.to_string())?;
+        boxcraft_io::storage::free_space(dir, size.saturating_add(GIB)).map_err(|e| e.to_string())?;
     }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let _ = size;
     boxcraft_io::catalog::download_restore(&image.url, dir, progress).map_err(|e| e.to_string())
+}
+
+/// A restore image still to be downloaded, against the folder it goes to.
+#[derive(Clone, Copy, Debug)]
+struct Download {
+    bytes: u64,
+    /// Free bytes on the download folder's volume.
+    free: u64,
+    /// Whether that volume is also the library's.
+    shared: bool,
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / GIB as f64)
+}
+
+/// Why an install of macOS does not fit: the download needs its size plus 1 GiB on its folder's volume, and the
+/// library's volume needs the installer's working space or the new disk of `disk_gib`, whichever is larger, plus
+/// the download when it lands there too. A sparse disk is counted whole, as [`Manager::disk_space_shortfall`] does.
+fn macos_shortfall(disk_gib: Option<u32>, library_free: u64, download: Option<Download>) -> Option<String> {
+    let working = MACOS_INSTALL_FREE_GIB * GIB;
+    let disk = disk_gib.map_or(0, |gib| u64::from(gib) * GIB);
+    let image = download.filter(|d| d.shared).map_or(0, |d| d.bytes);
+    let needed = working.max(disk).saturating_add(image);
+    if needed > library_free {
+        let room = match disk_gib {
+            Some(size) if disk > working => format!("the new {size} GiB disk, which grows to that size"),
+            _ => format!("{} of working space for Apple's installer", gib(working)),
+        };
+        let parts = match image {
+            0 => room,
+            bytes => format!("the {} download and {room}", gib(bytes)),
+        };
+        return Some(format!(
+            "macOS does not fit: installing it needs {} free on the library's volume for {parts}, and it has {}. Free up space first.",
+            gib(needed),
+            gib(library_free)
+        ));
+    }
+    let download = download?;
+    let needed = download.bytes.saturating_add(GIB);
+    (needed > download.free).then(|| {
+        format!(
+            "The restore image does not fit: its download needs {} free in the download folder's volume, and it has {}. Free up space first.",
+            gib(needed),
+            gib(download.free)
+        )
+    })
+}
+
+/// The nearest folder of `path` that exists, which is where a new folder there would be made.
+fn existing(path: &Path) -> Option<PathBuf> {
+    std::path::absolute(path).ok()?.ancestors().find(|folder| folder.is_dir()).map(Path::to_path_buf)
+}
+
+/// Whether two folders are on one volume. Unknown counts as one, so its space is counted twice, not never.
+fn same_volume(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev(),
+            _ => true,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        true
+    }
 }
 
 /// What a new macOS guest of this image is given: at least what the image needs, on Arm64 with NAT.
@@ -143,6 +226,45 @@ pub fn validate_mac_account(account: &MacAccount<'_>) -> Result<(), String> {
 }
 
 impl Manager {
+    /// Why installing macOS on machine `id` does not fit on this computer's volumes, or None. `download` is
+    /// the folder and size of a restore image still to be downloaded, None for a local one. The library's volume
+    /// needs the installer's working space and, when the machine has no disk yet, the new disk; the download
+    /// counts on the volume it lands on. Free space that cannot be read is not refused here.
+    pub fn macos_space_refusal(&self, id: MachineId, download: Option<(&Path, u64)>) -> Option<String> {
+        let machine = self.get(id).ok()?;
+        let library = existing(std::path::absolute(self.path()).ok()?.parent()?)?;
+        let library_free = boxcraft_io::storage::free_bytes(&library)?;
+        let download = match download {
+            None => None,
+            Some((dir, bytes)) => {
+                let folder = existing(dir)?;
+                let free = boxcraft_io::storage::free_bytes(&folder)?;
+                Some(Download { bytes, free, shared: same_volume(&folder, &library) })
+            }
+        };
+        macos_shortfall(machine.disk.is_none().then_some(machine.config.disk_gib), library_free, download)
+    }
+
+    /// Download Apple's restore image into `dir` to install it on machine `id`, once the machine's settings and
+    /// the whole install, the download included, are known to fit. Nothing is downloaded otherwise.
+    pub fn download_macos_install(
+        &self,
+        id: MachineId,
+        image: &RestoreImage,
+        dir: &Path,
+        progress: &mut dyn FnMut(&'static str, u64, u64) -> bool,
+    ) -> Result<PathBuf, String> {
+        let machine = self.get(id).map_err(|e| e.to_string())?;
+        if let Some(refusal) = macos_refusal(&machine.config, Some(image)) {
+            return Err(refusal);
+        }
+        let size = macos_download_size(image)?;
+        if let Some(why) = self.macos_space_refusal(id, size.map(|bytes| (dir, bytes))) {
+            return Err(why);
+        }
+        download_sized(image, dir, size, progress)
+    }
+
     /// Install macOS from the restore image at `ipsw` on machine `id`, making its Apple disk first when it
     /// has none. `progress` gets each whole percent and stops the install by returning false. A stopped or
     /// failed install leaves a disk with no macOS, which another install may use.
@@ -161,12 +283,9 @@ impl Manager {
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            let root = self.path().parent().unwrap_or(Path::new("."));
-            boxcraft_io::storage::free_space(root, MACOS_INSTALL_FREE_GIB << 30).map_err(|_| {
-                format!(
-                    "Free at least {MACOS_INSTALL_FREE_GIB} GB on the library's disk first. Apple's installer unpacks the restore image and writes macOS to the new disk."
-                )
-            })?;
+            if let Some(why) = self.macos_space_refusal(id, None) {
+                return Err(why);
+            }
             if machine.disk.is_none() {
                 self.allocate_disk_on(id, crate::EngineChoice::Native)?;
             } else if self.disk_engine(id) != Some(crate::DiskEngine::Apple) {
@@ -277,6 +396,51 @@ mod tests {
         ] {
             assert!(refused(&changed, None).is_some(), "{changed:?}");
         }
+    }
+
+    #[test]
+    fn an_install_that_cannot_fit_after_its_download_is_refused_before_it() {
+        const GB: u64 = 1_000_000_000;
+        let image = 26 * GB;
+        let shared = |free| Some(Download { bytes: image, free, shared: true });
+        // 49 GiB free: the download alone fits, the install after it does not.
+        let free = 49 * GIB;
+        assert!(macos_shortfall(None, free, None).is_none(), "the working space alone fits");
+        assert!(free > image + GIB, "the download alone fits");
+        let refusal = macos_shortfall(Some(MACOS_DISK_GIB), free, shared(free)).expect("refused");
+        assert!(refusal.contains("49.0 GiB") && refusal.contains("library's volume"), "{refusal}");
+        // The same download kept on another volume leaves the library its space.
+        let elsewhere = Some(Download { bytes: image, free: 40 * GIB, shared: false });
+        assert!(macos_shortfall(Some(40), free, elsewhere).is_none());
+        assert!(macos_shortfall(Some(40), free, shared(free)).is_some(), "but not on the library's volume");
+        // A disk larger than the working space asks for more, and a machine that has its disk asks for none.
+        let roomy = u64::from(MACOS_DISK_GIB) * GIB + image;
+        assert!(macos_shortfall(Some(MACOS_DISK_GIB), roomy, shared(roomy)).is_none());
+        assert!(macos_shortfall(Some(MACOS_DISK_GIB + 1), roomy, shared(roomy)).is_some());
+        assert!(macos_shortfall(None, roomy - GIB, shared(roomy - GIB)).is_none());
+        // A download folder too small for the image is refused even when the library has room.
+        let cramped = Some(Download { bytes: image, free: image, shared: false });
+        assert!(macos_shortfall(Some(40), roomy, cramped).is_some_and(|why| why.contains("download")));
+    }
+
+    #[test]
+    fn this_computer_checks_a_machine_against_the_library_and_download_volumes() {
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            // Only an Apple silicon Mac can create a macOS guest to check.
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = crate::Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+        // The image's minimum, two CPUs and 4 GiB, fits every runner; the suggestion's 4 CPUs and 8 GiB may not.
+        let config = Definition { cpus: 2, memory_mib: 4096, ..suggest_macos(&image(2, 4), Definition::default()) };
+        let id = manager.create(config).unwrap();
+        if boxcraft_io::storage::free_bytes(dir.path()).is_none() {
+            return;
+        }
+        // The download folder does not exist yet: the volume it would be made on is checked.
+        let folder = dir.path().join("Downloads").join("macOS");
+        assert!(manager.macos_space_refusal(id, Some((&folder, u64::MAX / 2))).is_some());
+        assert!(!folder.exists(), "checking makes no folder");
     }
 
     #[test]

@@ -62,7 +62,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
         tool(
             "list_snapshots",
             "List snapshots",
-            "List the disk snapshots of a BIOS guest, running or off, as a tree with the snapshot the current state is based on.",
+            "List the disk snapshots of a guest, running or off, as a tree with the snapshot the current state is based on.",
             machine(),
             Effect::ReadOnly,
         ),
@@ -458,7 +458,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             tool(
                 "snapshot",
                 "Manage snapshot",
-                "Manage a BIOS disk snapshot. On a running guest, create and restore include memory. Restore and delete require confirm.",
+                "Manage a disk snapshot. On a UEFI disk it keeps the UEFI variables too. On a running BIOS guest, create and restore include memory. Restore and delete require confirm.",
                 snapshot,
                 Effect::Files,
             ),

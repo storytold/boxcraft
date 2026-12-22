@@ -3,9 +3,9 @@
 use super::*;
 use crate::drives::{Request, Response};
 use crate::install::field;
-use boxcraft_engine::{MACOS_LICENSE, MACOS_SETUP_NOTE, Machine, RestoreImage, macos_refusal};
+use boxcraft_engine::{MACOS_LICENSE, MACOS_SETUP_NOTE, Machine, Manager, RestoreImage, macos_refusal};
 use craft_ui::choice::{Checkbox, Segmented};
-use craft_ui::contract::Entry;
+use craft_ui::contract::{Entry, TooltipSpec};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use zeroize::{Zeroize, Zeroizing};
@@ -157,7 +157,8 @@ impl Review {
         })
     }
 
-    pub fn show(&mut self, ui: &mut Ui, machine: &Machine, library: &Path) -> Response {
+    pub fn show(&mut self, ui: &mut Ui, machine: &Machine, manager: &Manager) -> Response {
+        let library = manager.path();
         if let Some(pending) = &self.pending {
             match pending.try_recv() {
                 Ok(plan) => {
@@ -257,10 +258,17 @@ impl Review {
                 Path::new(&directory).display()
             ),
         );
-        if let Some(Ok(plan)) = &self.plan
-            && let Some(refusal) = macos_refusal(cfg, Some(&plan.image))
-        {
-            Text::new(refusal).show(ui);
+        // The whole install is checked before anything downloads: the image, the installer's working space
+        // and the new disk. The button stays off while it does not fit.
+        let refusal = match &self.plan {
+            Some(Ok(plan)) => macos_refusal(cfg, Some(&plan.image)).or_else(|| {
+                let download = plan.ipsw.is_none().then_some(plan.size).flatten();
+                manager.macos_space_refusal(machine.id, download.map(|bytes| (self.directory.as_path(), bytes)))
+            }),
+            _ => None,
+        };
+        if let Some(refusal) = &refusal {
+            Text::new(refusal.clone()).show(ui);
         }
         if !self.error.is_empty() {
             Text::new(self.error.clone()).show(ui);
@@ -268,8 +276,18 @@ impl Review {
         let mut result = Response::None;
         ui.horizontal_wrapped(|ui| {
             let verb = if downloads { "Download and install macOS" } else { "Install macOS" };
-            let ready = matches!(self.plan, Some(Ok(_)));
-            if Button::new(verb).icon(IconId::new("drive")).variant(Variant::PRIMARY).enabled(ready).show(ui).clicked()
+            let ready = matches!(self.plan, Some(Ok(_))) && refusal.is_none();
+            let hint = match &refusal {
+                Some(refusal) => TooltipSpec::new(verb).disabled_text(refusal.clone()),
+                None => TooltipSpec::new(verb),
+            };
+            if Button::new(verb)
+                .icon(IconId::new("drive"))
+                .tooltip(hint)
+                .variant(Variant::PRIMARY)
+                .enabled(ready)
+                .show(ui)
+                .clicked()
             {
                 match self.submit(machine) {
                     Err(message) => self.error = message,
@@ -353,6 +371,53 @@ mod tests {
         let Ok(Request::InstallMacos { setup: Some(setup), .. }) = review.submit(&machine()) else { panic!() };
         assert_eq!((setup.user.as_str(), setup.password.as_str()), ("ada", "correct horse"));
         assert!(review.answers.password.is_empty() && review.repeat.is_empty());
+    }
+
+    /// The page checks the whole install before anything downloads. A download that can never fit, as Apple's
+    /// server might give it, turns the button off and says why on the page; nothing is fetched.
+    #[test]
+    fn an_install_that_does_not_fit_turns_its_button_off_and_says_why() {
+        if !APPLE_MANAGED_HOST {
+            return;
+        }
+        use std::{cell::RefCell, rc::Rc};
+        let folder = tempfile::tempdir().unwrap();
+        let library = folder.path().join("library.json");
+        let mut manager = Manager::open(Some(library.clone())).unwrap();
+        // The image's minimum fits every CI runner; the suggestion's 4 CPUs and 8 GiB may not.
+        let id = manager.create(Definition { cpus: 2, memory_mib: 4096, ..machine().config }).unwrap();
+        let app = Rc::new(RefCell::new(crate::shots::Late(None, library, None)));
+        let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
+        fixture.window(egui::vec2(1000., 900.));
+        fixture.settle();
+        let mut show = |size| {
+            {
+                let mut app = app.borrow_mut();
+                let desktop = app.0.as_mut().unwrap();
+                desktop.select(Some(id));
+                let mut review = review();
+                review.plan = Some(Ok(MacosPlan { size, ..plan() }));
+                review.directory = folder.path().join("Downloads");
+                desktop.page = Some(crate::drives::Page::InstallMacos(review));
+            }
+            fixture.settle();
+            let tree = fixture.tree();
+            let button = tree
+                .keys()
+                .into_iter()
+                .find(|key| tree.name_of(*key) == Some("Download and install macOS"))
+                .expect("the install button");
+            let why =
+                tree.keys().into_iter().filter_map(|key| tree.name_of(key)).any(|name| name.contains("does not fit"));
+            (tree.is_disabled_key(button), why)
+        };
+        assert_eq!(show(Some(u64::MAX / 4)), (true, true));
+        // Without a size from Apple's server only what the library's volume has is known.
+        if manager.free_bytes().is_some_and(|free| free > u64::from(machine().config.disk_gib + 1) << 30) {
+            assert_eq!(show(None), (false, false));
+        }
+        assert!(!folder.path().join("Downloads").exists(), "nothing was downloaded");
+        drop(fixture);
     }
 
     #[test]

@@ -1043,7 +1043,7 @@ impl Manager {
         Ok(())
     }
 
-    /// A running Linux BIOS guest answers over QMP. Otherwise the disk must be free.
+    /// A running Linux guest answers over QMP. Otherwise the disk must be free.
     pub fn snapshots(&self, id: MachineId) -> Result<Vec<String>, String> {
         self.without_tpm(id, "Snapshots")?;
         self.without_encryption(id, "A snapshot")?;

@@ -375,7 +375,7 @@ enum Command {
         #[arg(long, conflicts_with = "rule")]
         clear: bool,
     },
-    /// Show or set how many automatic snapshots a BIOS disk guest keeps (Linux x86-64, or a QEMU disk on an Apple silicon Mac). One is taken before each
+    /// Show or set how many automatic snapshots a disk guest keeps (Linux x86-64, or a QEMU disk on an Apple silicon Mac). One is taken before each
     /// start from disk and the oldest automatic ones are deleted. --keep 0 turns them off.
     AutoSnapshot {
         id: MachineId,
@@ -532,7 +532,7 @@ enum Command {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Work with BIOS disk snapshots, or on Windows full copies of a powered-off disk with either firmware. On a running Linux guest they include memory. Restore and delete require --confirm. Rename takes --to and a powered-off guest.
+    /// Work with QEMU disk snapshots, which on a UEFI disk keep its UEFI variables too, or on Windows full copies of a powered-off Hyper-V disk. On a running Linux BIOS guest they include memory. Restore and delete require --confirm. Rename takes --to and a powered-off guest.
     Snapshot {
         id: MachineId,
         action: Snapshot,
@@ -1088,7 +1088,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 "licence": "Apple's software. It is downloaded from Apple at your request and is never bundled or shared by BoxCraft.",
             })
         }
-        Command::MacosDownload { directory } => json!({"ipsw": macos_download(&directory)?}),
+        Command::MacosDownload { directory } => json!({"ipsw": macos_download(&directory, None)?}),
         Command::InstallMacos {
             id,
             ipsw,
@@ -1134,7 +1134,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             }
             let ipsw = match (ipsw, download) {
                 (Some(ipsw), _) => ipsw,
-                (None, Some(directory)) => macos_download(&directory)?,
+                (None, Some(directory)) => macos_download(&directory, Some((&manager, id)))?,
                 (None, None) => return Err("Pass --ipsw or --download".into()),
             };
             let image = boxcraft_engine::macos_image(Some(&ipsw))?;
@@ -1936,27 +1936,40 @@ fn execute() -> std::process::ExitCode {
     }
 }
 
-/// Download Apple's latest restore image for this Mac into `directory`, saying its size first.
-fn macos_download(directory: &std::path::Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+/// Download Apple's latest restore image for this Mac into `directory`, saying its size first. With a machine to
+/// install it on, the engine first checks that the whole install fits, and downloads nothing when it does not.
+fn macos_download(
+    directory: &std::path::Path,
+    install: Option<(&Manager, MachineId)>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let image = boxcraft_engine::macos_image(None)?;
     if !image.supported {
         return Err(format!("This Mac cannot run macOS {} ({}).", image.version, image.build).into());
     }
-    let size = boxcraft_engine::macos_download_size(&image)?.unwrap_or_default();
+    let size = boxcraft_engine::macos_download_size(&image)?;
+    if let Some((manager, id)) = install
+        && let Some(why) = manager.macos_space_refusal(id, size.map(|bytes| (directory, bytes)))
+    {
+        return Err(why.into());
+    }
     eprintln!(
         "Downloading macOS {} ({}) from Apple: {:.1} GB into {}",
         image.version,
         image.build,
-        size as f64 / 1e9,
+        size.unwrap_or_default() as f64 / 1e9,
         directory.display()
     );
     let mut last = u64::MAX;
-    Ok(boxcraft_engine::download_macos(&image, directory, &mut |phase, done, total| {
+    let mut progress = |phase: &'static str, done: u64, total: u64| {
         let percent = done.saturating_mul(100).checked_div(total).unwrap_or(0);
-        if percent != last && percent % 5 == 0 {
+        if percent != last && percent.is_multiple_of(5) {
             eprintln!("{phase}: {percent}%");
             last = percent;
         }
         true
-    })?)
+    };
+    Ok(match install {
+        Some((manager, id)) => manager.download_macos_install(id, &image, directory, &mut progress)?,
+        None => boxcraft_engine::download_macos(&image, directory, &mut progress)?,
+    })
 }
