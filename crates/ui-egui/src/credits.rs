@@ -4,6 +4,7 @@ use super::{caption, section};
 use boxcraft_engine::credits::{
     CONTRIBUTORS, Contributor, MODELS, NameMode, SortKey, TOTAL_COMMITS, day, grouped, sorted,
 };
+use craft_behavior::IconId;
 use craft_theme::Variant;
 use craft_ui::buttons::Button;
 use craft_ui::choice::Segmented;
@@ -69,8 +70,10 @@ impl View {
                 self.key = key;
                 self.ascending = key.default_ascending();
             }
-            let order = if self.ascending { "Ascending" } else { "Descending" };
-            if Button::new(order).variant(Variant::GHOST).show(ui).clicked() {
+            // The icon marks this as the control that turns the order round, not a caption.
+            let (order, icon) =
+                if self.ascending { ("Ascending", "sort_ascending") } else { ("Descending", "sort_descending") };
+            if Button::new(order).icon(IconId::new(icon)).variant(Variant::GHOST).show(ui).clicked() {
                 self.ascending = !self.ascending;
             }
         });
@@ -120,13 +123,25 @@ fn models(ui: &mut Ui) {
                 model.model.to_owned(),
                 model.version.to_owned(),
                 grouped(model.commits),
-                format!("{}%", model.share(TOTAL_COMMITS)),
+                share(model.commits, model.share(TOTAL_COMMITS)),
             ] {
                 Text::new(cell).show(ui);
             }
             ui.end_row();
         }
     });
+}
+
+/// A share in whole percent. A model with commits is never shown as 0%.
+fn share(commits: u64, percent: u64) -> String {
+    if commits > 0 && percent == 0 { "<1%".into() } else { format!("{percent}%") }
+}
+
+#[test]
+fn a_small_share_is_not_shown_as_nothing() {
+    assert_eq!(share(1, 0), "<1%");
+    assert_eq!(share(0, 0), "0%");
+    assert_eq!(share(40, 21), "21%");
 }
 
 #[test]

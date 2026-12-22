@@ -37,6 +37,10 @@ fn profile(hint: &str) -> Option<(&'static str, u16, u32, u32)> {
         ("archlinux", "Arch Linux", 2, 2048, 30),
         ("alpine", "Alpine Linux", 1, 1024, 8),
         ("freebsd", "FreeBSD", 2, 2048, 30),
+        ("openbsd", "OpenBSD", 2, 2048, 30), // labelled OpenBSD/arm64 or OpenBSD/amd64, then the release
+        ("rocky", "Rocky Linux", 2, 4096, 40),
+        ("almalinux", "AlmaLinux", 2, 4096, 40),
+        ("kdelinux", "KDE Linux", 2, 4096, 40),
         ("rhel", "Red Hat Enterprise Linux", 2, 4096, 40),
     ]
     .into_iter()
@@ -86,6 +90,7 @@ pub fn plan_install(path: &Path) -> Result<SetupPlan, Error> {
         .into_iter()
         .find(|mode| guided_windows && crate::tpm_available().is_ok() && crate::secure_boot_available(*mode).is_ok())
         .unwrap_or_default();
+    let mac_arm = cfg!(all(target_os = "macos", target_arch = "aarch64"));
     let guidance = match (guest, architecture) {
         ("FreeDOS" | "MS-DOS", _) => "Legacy PC with BIOS. Use bootable CD media for this session.",
         ("Windows 11", Some("x86")) => {
@@ -100,7 +105,19 @@ pub fn plan_install(path: &Path) -> Result<SetupPlan, Error> {
         ("Windows 11", _) if guided_windows => {
             "Windows 11 requires UEFI, Secure Boot and TPM 2.0. This computer lacks Secure Boot firmware or swtpm, so these settings use BIOS, where guided setup can install stock English (United States) media and tells Windows Setup to skip those checks."
         }
-        ("Windows 11", _) => "Plan for UEFI, Secure Boot and TPM 2.0. This release cannot install Windows 11.",
+        // On an Apple silicon Mac, guided setup installs Arm64 media on an Arm64 QEMU disk machine.
+        ("Windows 11", Some("aarch64")) if mac_arm => {
+            "Windows 11 requires UEFI, Secure Boot and TPM 2.0. On this Mac, with QEMU installed, guided setup (**Create and Install…** here, or `boxcraft-cli install`) can install stock English (United States) Arm64 media on an Arm64 UEFI machine. QEMU has no Secure Boot firmware for Arm, so Windows Setup is told to skip that check, and it checks the TPM itself when the machine has one (`--tpm true`, which needs swtpm). It also adds the VirtIO drivers Windows lacks for this machine's network adapter and graphics."
+        }
+        ("Windows 11", _) if mac_arm => {
+            "Plan for UEFI, Secure Boot and TPM 2.0. On this Mac, guided setup installs Windows 11 from Arm64 media only."
+        }
+        ("Windows 11", Some("aarch64")) if cfg!(all(target_os = "linux", target_arch = "x86_64")) => {
+            "Plan for UEFI, Secure Boot and TPM 2.0. On this computer, guided setup installs Windows 11 from 64-bit x86 media only."
+        }
+        ("Windows 11", _) => {
+            "Plan for UEFI, Secure Boot and TPM 2.0. This release cannot install Windows 11 on this computer."
+        }
         (_, Some("aarch64")) => "Arm64 media suggested. Use an Arm64 host with native UEFI support.",
         ("Other", _) => "Unknown installer. Enter a name and check the guest OS and hardware.",
         _ => "Review these suggestions. Saving creates a definition only.",
@@ -109,10 +126,24 @@ pub fn plan_install(path: &Path) -> Result<SetupPlan, Error> {
     let firmware = match (guest, architecture) {
         _ if !secure_boot.is_off() => Firmware::Uefi,
         _ if guided_windows => Firmware::Bios,
-        ("Windows 11", _) | (_, Some("aarch64")) => Firmware::Uefi,
+        // No disk profile starts 32-bit x86 with UEFI, not even for 32-bit Windows 11 media.
         (_, Some("x86")) => Firmware::Bios,
+        ("Windows 11", _) | (_, Some("aarch64")) => Firmware::Uefi,
         _ => Firmware::Auto,
     };
+    // On an Apple silicon Mac guided setup installs Windows 11 on Arm through QEMU. Where QEMU can run that
+    // machine from a disk and swtpm was found, plan the TPM, so that Setup checks it instead of skipping it.
+    let arm = Definition {
+        guest: guest.into(),
+        architecture: crate::Architecture::Aarch64,
+        firmware: Firmware::Uefi,
+        ..Definition::default()
+    };
+    let arm_tpm = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && guest == "Windows 11"
+        && architecture == Some("aarch64")
+        && crate::storage::new_disk(&arm, crate::EngineChoice::Qemu).is_ok()
+        && boxcraft_host::tpm_for(&arm).is_ok();
     let config = Definition {
         name,
         guest: guest.into(),
@@ -121,7 +152,7 @@ pub fn plan_install(path: &Path) -> Result<SetupPlan, Error> {
         disk_gib,
         firmware,
         secure_boot,
-        tpm: !secure_boot.is_off(),
+        tpm: !secure_boot.is_off() || arm_tpm,
         architecture: architecture.and_then(|a| a.parse().ok()).unwrap_or_default(),
         ..defaults
     };
