@@ -75,10 +75,11 @@ lab between hosts.
 
 - **Familiar.** A library on the left, hardware settings grouped by kind, and the guest console
   with its controls in the same window. Double-click a machine to start it or open its console,
-  and right-click it for everything else. The manager's keys are the ones VirtualBox users know,
+  and right-click it for everything else. **Start in background** starts a disk machine without
+  opening its console, on Linux and on an Apple silicon Mac. The manager's keys are the ones VirtualBox users know,
   with Ctrl, or Command on a Mac: N new machine, S settings, I inspect an appliance to import,
-  O clone, L troubleshooting log, R remove, and for a guest in the background P pause or resume
-  and T reset. A control that is off says why when you point at it. BoxCraft is an independent
+  O clone, L troubleshooting log, R remove, B start in the background, and for a guest in the
+  background P pause or resume and T reset. A control that is off says why when you point at it. BoxCraft is an independent
   clean-room project that works from public behavior and published formats; the rules are in
   [AGENTS.md](AGENTS.md).
 - **Native virtualization.** BoxCraft drives the hypervisor your computer already has and reports

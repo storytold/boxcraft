@@ -13,6 +13,8 @@ pub(super) struct Form {
     encrypted: bool,
     /// A start waiting for the passphrase: its installer disc and devices.
     start: Option<(Option<PathBuf>, Passthrough)>,
+    /// That start leaves the guest running in the background, with no console in this window.
+    pub background: bool,
     current: Zeroizing<String>,
     new: Zeroizing<String>,
     repeat: Zeroizing<String>,
@@ -52,7 +54,7 @@ impl Form {
         Ok(match choice {
             Choice::Start => {
                 let (installer, devices) = self.start.take().unwrap_or_default();
-                Request::Unlock { installer, devices, passphrase: old }
+                Request::Unlock { installer, devices, passphrase: old, background: self.background }
             }
             Choice::Create => Request::AllocateEncrypted(fresh),
             _ => Request::Encryption { old: current.then_some(old), new: new.then_some(fresh) },
@@ -78,7 +80,8 @@ impl Form {
         if self.start.is_some() {
             section(ui, "This disk is encrypted");
             let enter = entry(ui, "Passphrase", &mut self.current, "Needed for this start only", true, focus);
-            if action(ui, "Start VM", "play", Variant::PRIMARY) || enter {
+            let label = if self.background { "Start in background" } else { "Start VM" };
+            if action(ui, label, "play", Variant::PRIMARY) || enter {
                 choice = Some(Choice::Start);
             }
         } else if machine.disk.is_none() {
@@ -145,8 +148,13 @@ mod tests {
         let mut form = Form::unlock(None, Default::default());
         assert!(form.submit(Choice::Start).is_err());
         form.current.push_str("only-a-fixture");
-        assert!(matches!(form.submit(Choice::Start), Ok(Request::Unlock { installer: None, .. })));
+        assert!(matches!(form.submit(Choice::Start), Ok(Request::Unlock { installer: None, background: false, .. })));
         assert!(form.current.is_empty());
+        // A start in the background keeps that choice across the passphrase page.
+        let mut form = Form::unlock(None, Default::default());
+        form.background = true;
+        form.current.push_str("only-a-fixture");
+        assert!(matches!(form.submit(Choice::Start), Ok(Request::Unlock { background: true, .. })));
         // Changing needs the current passphrase and a confirmed new one.
         let mut form = Form::new(true);
         form.current.push_str("only-a-fixture");

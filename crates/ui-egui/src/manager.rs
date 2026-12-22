@@ -20,6 +20,8 @@ enum Command {
     Updates,
     Start,
     StartDisk,
+    /// Start from disk as `boxcraft-cli start` does: the guest runs without a console in this window.
+    StartBackground,
     Install,
     Snapshots,
     Clone,
@@ -54,8 +56,8 @@ impl Command {
     fn group(self) -> u8 {
         use Command::*;
         match self {
-            Start | StartDisk | Install | Connect | Console | Pause | Shutdown | Suspend | Reset | PowerOff
-            | DiscardState => 1,
+            Start | StartDisk | StartBackground | Install | Connect | Console | Pause | Shutdown | Suspend | Reset
+            | PowerOff | DiscardState => 1,
             Settings | Media | Eject | Forwarding | Shares | RemoteDisplay | RawConfig => 2,
             Snapshots | Clone | Export | Encryption | Reveal | Log | Captures => 3,
             Remove => 4,
@@ -79,6 +81,7 @@ impl Command {
             Self::Log => Key::L,
             Self::Remove => Key::R,
             Self::Export => Key::E,
+            Self::StartBackground => Key::B,
             // Command and A alone selects all text in a field, so adding takes Shift as well.
             Self::AddExisting => return Some(Chord::new(Mods { shift: true, ..Mods::CMD }, Key::A)),
             _ => return None,
@@ -101,6 +104,7 @@ pub(super) fn shortcut_help() -> String {
          For the selected machine, {} clones it, {} shows its troubleshooting log and {} removes it after a question. \
          While it runs in the background, {} pauses or resumes it and {} resets it after a question. \
          {} adds an existing machine or disk and {} exports the selected powered-off machine. \
+         {} starts the selected machine from its disk in the background, without opening its console. \
          Double-click a machine to start it or open its console.",
         key(Command::New),
         key(Command::Settings),
@@ -112,7 +116,8 @@ pub(super) fn shortcut_help() -> String {
         key(Command::Pause),
         key(Command::Reset),
         key(Command::AddExisting),
-        key(Command::Export)
+        key(Command::Export),
+        key(Command::StartBackground)
     )
 }
 
@@ -195,6 +200,9 @@ struct ToolbarState {
     running: bool,
     /// The machine is off with its memory saved. Starting it resumes.
     suspended: bool,
+    /// The machine's disk belongs to the host's own engine. Started in the background, its guest has
+    /// no console this window can open.
+    no_console: bool,
 }
 
 impl ToolbarState {
@@ -229,6 +237,7 @@ impl ToolbarState {
             paused,
             running,
             suspended,
+            no_console,
         } = self;
         [
             ("boxcraft.new", "New…", New, available),
@@ -238,6 +247,18 @@ impl ToolbarState {
                 if suspended { "Resume VM" } else { "Start VM" },
                 StartDisk,
                 start && disk && MANAGED_DISK_HOST,
+            ),
+            // Listed on every host. Where no guest outlives its console the item is off and says why.
+            (
+                "boxcraft.start-background",
+                match (suspended, no_console) {
+                    (true, _) => "Resume in background",
+                    (false, false) => "Start in background",
+                    // Said in the choice itself: the system menu and a row's menu show no caption.
+                    (false, true) => "Start in background (no console)",
+                },
+                StartBackground,
+                start && disk && BACKGROUND_HOST,
             ),
             (
                 "boxcraft.install",
@@ -305,11 +326,20 @@ impl ToolbarState {
             Suspend if !disk => "Only a guest that runs from a disk can be suspended.",
             Suspend => return None,
             DiscardState if !self.suspended => "This machine has no saved state.",
+            StartBackground if running => {
+                "This guest runs in this window. Where its console can be detached, Detach console leaves it running in the background."
+            }
+            StartBackground if live => "This machine already runs in the background.",
             _ if live => "Power off the machine first.",
             _ if !idle => "Select a powered-off machine first.",
+            StartBackground if !BACKGROUND_HOST => NO_BACKGROUND_HOST,
+            // A live session is drawn by this window and ends with it.
+            StartBackground if !disk && media => {
+                "A live ISO session runs only in this window's console. Only a machine with a disk starts in the background."
+            }
             Start if !media && !disk => "Choose an ISO first.",
             Eject if !media => "No ISO is chosen.",
-            StartDisk | Clone | Export if !disk => "Create the machine's disk first.",
+            StartDisk | StartBackground | Clone | Export if !disk => "Create the machine's disk first.",
             _ => return None,
         })
     }
@@ -337,6 +367,16 @@ impl ToolbarState {
 
 /// Shown for a guest that runs outside this window and has no console to open, as a detached Apple guest.
 const NO_CONSOLE: &str = "This guest runs in the background without a console this window can open. Its power buttons work from here and the preview shows its screen. To use it in this window, shut it down and start it here.";
+/// Why no machine starts in the background on a host where a guest ends with its console.
+const NO_BACKGROUND_HOST: &str = if HYPERV_MANAGED_HOST {
+    "On Windows a guest runs only while its console is open, so it cannot start in the background. Use Start VM."
+} else {
+    "On this computer a guest runs only while its console is open, so it cannot start in the background."
+};
+/// Said beside the choice, before it is taken, for a disk of the host's own engine.
+const BACKGROUND_NO_CONSOLE: &str = "Start in background runs this machine without a console. Its disk uses Apple Virtualization, so this window then shows its screen as a preview and sends power requests, but cannot open its console until the guest is shut down and started with Start VM. A QEMU disk guest can be reconnected instead.";
+/// The same for a QEMU disk, which keeps a console that can be opened later.
+const BACKGROUND_RECONNECT: &str = "Start in background runs this machine without opening its console. It appears as In background, and Reconnect opens its console later.";
 /// Shown for a guest that lives inside this window's console, as an Apple guest or a live session started here.
 const NO_DETACH: &str = "This guest cannot be detached: it runs only while this window is open. Other machines can start while it runs, and each keeps its own console here.";
 
@@ -509,13 +549,21 @@ impl Desktop {
                     self.message = "Console detached. Reconnect from the machine list.".into();
                 }
             }
-            Command::Install | Command::Snapshots | Command::StartDisk | Command::Connect | Command::Eject => {
+            Command::Install
+            | Command::Snapshots
+            | Command::StartDisk
+            | Command::StartBackground
+            | Command::Connect
+            | Command::Eject => {
                 let Some(id) = selected else { return };
                 match cmd {
                     Command::Install => self.review(id),
                     Command::Snapshots => self.begin(id, Request::List),
                     Command::StartDisk => {
                         self.begin(id, Request::Start { installer: None, devices: self.selected_devices.clone() })
+                    }
+                    Command::StartBackground => {
+                        self.begin(id, Request::StartBackground { devices: self.selected_devices.clone() })
                     }
                     Command::Connect => self.begin(id, Request::Connect),
                     Command::Eject => {
@@ -605,6 +653,10 @@ impl Desktop {
             paused: connect && selection.is_some_and(|id| self.paused(id)),
             running: selected && guest.is_some_and(|r| r.session.console().is_some()),
             suspended: idle && selection.is_some_and(|id| self.suspended.contains(&id)),
+            // Not QEMU's: Apple's framework here. Only a QEMU session has a console to open later.
+            no_console: selection
+                .and_then(|id| self.manager.disk_engine(id))
+                .is_some_and(|engine| engine != boxcraft_engine::DiskEngine::Qemu),
             snapshots: DISK_COPY_HOST && machine.is_some_and(snapshots_supported),
         }
     }
@@ -1084,6 +1136,11 @@ impl Desktop {
                     "Suspended: the guest's memory is saved in its folder. Resume continues where it stopped. Settings and disk changes wait until it has been resumed and shut down, or its saved state is discarded.",
                 );
             }
+            // The second start, with no console, beside the first wherever a guest can run without one.
+            // A machine that boots only an ISO shows it off, with the reason.
+            let quiet_offered = BACKGROUND_HOST && (state.disk || state.media);
+            let quiet_on = state.start && state.disk && firmware.is_ok();
+            let quiet_off = state.unavailable(Command::StartBackground).filter(|_| !quiet_on);
             let choice = ui
                 .horizontal_wrapped(|ui| {
                     let boot = if let Some((label, command, enabled)) = state.boot_action(MANAGED_DISK_HOST) {
@@ -1110,6 +1167,24 @@ impl Desktop {
                     } else {
                         None
                     };
+                    let quiet = if quiet_offered {
+                        let label = if state.suspended { "Resume in background" } else { "Start in background" };
+                        let about = if state.no_console { BACKGROUND_NO_CONSOLE } else { BACKGROUND_RECONNECT };
+                        let mut tip = TooltipSpec::new(about);
+                        if let Some(reason) = quiet_off {
+                            tip = tip.disabled_text(reason);
+                        }
+                        Button::new(label)
+                            .icon(IconId::new("play"))
+                            .variant(Variant::SECONDARY)
+                            .enabled(quiet_on)
+                            .tooltip(tip)
+                            .show(ui)
+                            .clicked()
+                            .then_some(Command::StartBackground)
+                    } else {
+                        None
+                    };
                     let settings = Button::new("Settings")
                         .icon(IconId::new("settings"))
                         .variant(Variant::SECONDARY)
@@ -1121,7 +1196,7 @@ impl Desktop {
                         && state.idle
                         && action(ui, "Discard saved state…", "trash", Variant::SECONDARY))
                     .then_some(Command::DiscardState);
-                    boot.or(disk).or(settings).or(discard)
+                    boot.or(disk).or(quiet).or(settings).or(discard)
                 })
                 .inner;
             // A start button that is grey says why, in words beside it.
@@ -1131,6 +1206,17 @@ impl Desktop {
                 && let Some(why) = self.start_blocked(Some(id))
             {
                 caption(ui, &why);
+            }
+            // What the background choice gives up is said before it is taken, not only afterwards.
+            // Off while the ordinary start is on, it says why in words: a tooltip needs a pointer.
+            if quiet_offered && quiet_on && state.no_console {
+                caption(ui, BACKGROUND_NO_CONSOLE);
+            } else if quiet_offered
+                && state.start
+                && firmware.is_ok()
+                && let Some(why) = quiet_off
+            {
+                caption(ui, why);
             }
             if let Some(command) = choice {
                 self.execute(command);
@@ -1780,6 +1866,50 @@ fn a_disk_guest_is_suspended_from_the_console_or_the_background_and_a_suspended_
     assert!(!commands(suspended).contains(&Command::Install) && !commands(suspended).contains(&Command::Suspend));
     assert!(!commands(off).contains(&Command::DiscardState));
     assert!(off.unavailable(Command::DiscardState).is_some() && off.unavailable(Command::Suspend).is_some());
+}
+
+#[test]
+fn a_disk_machine_starts_in_the_background_only_where_a_guest_outlives_its_console() {
+    let item = |state: ToolbarState| {
+        let found = state.machine_items().into_iter().find(|item| item.2 == Command::StartBackground);
+        found.expect("listed on every host, so a host without it can say why")
+    };
+    let listed = |state: ToolbarState| state.context_items().any(|(_, command)| command == Command::StartBackground);
+    let off = ToolbarState { available: true, idle: true, disk: true, start: true, ..Default::default() };
+    assert_eq!(item(off).3, BACKGROUND_HOST);
+    assert_eq!(listed(off), BACKGROUND_HOST);
+    assert_eq!(off.unavailable(Command::StartBackground), (!BACKGROUND_HOST).then_some(NO_BACKGROUND_HOST));
+    // Wherever it is on, the ordinary start is on as well: it is a second choice, not a replacement.
+    for state in [off, ToolbarState { media: true, ..off }, ToolbarState { suspended: true, ..off }] {
+        let start = state.machine_items().into_iter().find(|item| item.2 == Command::StartDisk).expect("start");
+        assert!(start.3 || !item(state).3);
+        assert_ne!(state.primary(), Some(Command::StartBackground), "a double click still opens the console");
+    }
+    // The choice names what it gives up before it is taken, and a suspended machine resumes.
+    assert!(item(ToolbarState { no_console: true, ..off }).1.contains("no console"));
+    assert!(!item(off).1.contains("no console"));
+    assert!(item(ToolbarState { suspended: true, ..off }).1.starts_with("Resume"));
+    // Each state that cannot start in the background is off, with its own sentence.
+    let live = ToolbarState { disk: false, media: true, ..off };
+    let empty = ToolbarState { disk: false, ..off };
+    let shown = ToolbarState { available: true, console: true, running: true, disk: true, ..Default::default() };
+    let outside = ToolbarState { available: true, background: true, connect: true, disk: true, ..Default::default() };
+    let busy = ToolbarState { start: false, ..off };
+    assert!(!item(busy).3, "whatever holds the ordinary start holds this one");
+    let mut reasons = Vec::new();
+    for state in [live, empty, shown, outside, ToolbarState::default()] {
+        assert!(!item(state).3 && !listed(state));
+        reasons.push(state.unavailable(Command::StartBackground).expect("a reason"));
+    }
+    if BACKGROUND_HOST {
+        assert!(reasons[0].contains("live ISO"), "{}", reasons[0]);
+        reasons.sort();
+        reasons.dedup();
+        assert_eq!(reasons.len(), 5, "{reasons:?}");
+    }
+    let key = Command::StartBackground.shortcut().expect("a key");
+    assert_eq!(key, craft_keymap::Chord::new(craft_keymap::Mods::CMD, craft_keymap::Key::B));
+    assert!(shortcut_help().contains(&Command::StartBackground.shortcut_text().unwrap()));
 }
 
 #[test]
