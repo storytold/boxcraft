@@ -262,7 +262,8 @@ impl Connected {
             return &[];
         }
         match checked.status.state.as_deref() {
-            Some("off") if checked.status.disk.is_some() && grants.start_from_disk => &[Start],
+            // Starting a suspended guest resumes it.
+            Some("off" | "suspended") if checked.status.disk.is_some() && grants.start_from_disk => &[Start],
             Some("running") if grants.power => &[Pause, Shutdown],
             Some("paused") if grants.power => &[Resume],
             _ => &[],

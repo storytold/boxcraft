@@ -102,6 +102,9 @@ def banner(frame):
     return blue > 140 and green < 20 and red < 20
 
 
+INPUT = {"send_key", "type_text", "click", "drag", "scroll"}
+
+
 def main():
     if not __debug__:
         raise RuntimeError("Run without -O so all checks execute")
@@ -114,7 +117,7 @@ def main():
     active = False
     try:
         with session(cli) as (tool, default):
-            assert {"create_machine", "screenshot", "power", "send_key"}.isdisjoint(default)
+            assert ({"create_machine", "screenshot", "power"} | INPUT).isdisjoint(default)
             assert tool("list_machines") == {"machines": []}
             assert tool("host_capabilities")["status"]["state"] == "available"
             assert tool("installer_catalog")["installers"]
@@ -138,9 +141,9 @@ def main():
             assert sample["state"] == "paused" and sample["read_bytes"] > 0
             assert sample["memory_bytes"] == 256 * 1024 * 1024 and not sample["optical_media"]
             assert banner(tool("screenshot", id=machine))
-            assert "send_key" not in both
+            assert INPUT.isdisjoint(both)
         with session(cli, "--machine", machine, "--allow-input") as (tool, keys):
-            assert keys == default | {"send_key"}
+            assert keys == default | INPUT
             try:
                 tool("send_key", id=machine, key="f2")
             except RuntimeError as error:
@@ -148,7 +151,7 @@ def main():
             else:
                 raise RuntimeError("Guest input was accepted during pause")
         with session(cli, "--machine", machine, "--allow-input", "--allow-capture", "--allow-write") as (tool, all_tools):
-            assert all_tools == (both - {"create_machine"}) | {"send_key"}
+            assert all_tools == (both - {"create_machine"}) | INPUT
             tool("power", id=machine, action="resume")
             wait_for("resumed", lambda: tool("machine_status", id=machine)["state"] == "running")
             assert tool("send_key", id=machine, key="f2")["sent"] == "f2"

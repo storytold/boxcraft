@@ -267,6 +267,11 @@ pub fn pairs_for(architecture: crate::Architecture) -> Result<Vec<Pair>, String>
 
 pub fn missing(secure: SecureBoot) -> String {
     if secure != SecureBoot::Off {
+        if crate::tools::sandboxed() {
+            return "This Flatpak includes no Secure Boot firmware, and its sandbox cannot use the system's. Set Secure \
+                    Boot to off, or use BoxCraft outside Flatpak."
+                .into();
+        }
         return format!(
             "No Secure Boot firmware {} was found. Looked in {} for a QEMU firmware descriptor for x86-64 on Q35 that \
              lists secure-boot and requires-smm{}. Install your distribution's OVMF or edk2-ovmf package{}, or choose \

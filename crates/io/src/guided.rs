@@ -224,7 +224,13 @@ fn run_xorriso(dir: &Path, args: &[&str]) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map_err(|_| "Install xorriso for guided setup.")?;
+        .map_err(|_| {
+            if boxcraft_model::tools::sandboxed() {
+                "Guided setup needs xorriso, which this Flatpak does not include and the sandbox cannot take from the system. Install from the ISO by hand, or use BoxCraft outside Flatpak."
+            } else {
+                "Install xorriso for guided setup."
+            }
+        })?;
     if !status.success() {
         return Err("Cannot prepare installation media. Check temporary storage and xorriso.".into());
     }

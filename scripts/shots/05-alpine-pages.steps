@@ -1,0 +1,48 @@
+click Alpine, Alpine Linux   ·   Powered off
+rclick Alpine, Alpine Linux   ·   Powered off
+shot machine-menu
+click Settings…
+move 990 690
+shot settings-general
+click Hardware
+scroll 600 400 -220
+move 990 690
+shot settings-hardware
+scroll 600 400 3000
+click Display
+move 990 690
+shot settings-display
+click Network
+move 990 690
+shot settings-network
+click Cancel
+rclick Alpine, Alpine Linux   ·   Powered off
+click Snapshots…
+move 990 690
+shot snapshots
+click Back
+rclick Alpine, Alpine Linux   ·   Powered off
+click Port forwarding…
+move 990 690
+shot port-forwarding
+click Cancel
+rclick Alpine, Alpine Linux   ·   Powered off
+click Shared folders…
+move 990 690
+shot shared-folders
+click Cancel
+rclick Alpine, Alpine Linux   ·   Powered off
+click Remote display…
+move 990 690
+shot remote-display
+click Cancel
+rclick Alpine, Alpine Linux   ·   Powered off
+click Disk encryption…
+move 990 690
+shot disk-encryption
+click Back
+click Help
+click About and keyboard shortcuts
+click Third-party software
+move 990 690
+shot third-party

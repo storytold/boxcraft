@@ -42,6 +42,8 @@ pub(super) struct Running {
     info: String,
     /// A floppy change (true) or eject chosen in the Devices menu, for the desktop to carry out.
     pub floppy_request: Option<bool>,
+    /// Console → Suspend was chosen, for the desktop to carry out through the engine.
+    pub suspend_request: bool,
     /// A Devices menu request to start or stop a traffic capture, the capture now recording
     /// and when the captures folder was last read.
     traffic: (Option<bool>, Option<boxcraft_engine::TrafficCapture>, Option<Instant>),
@@ -151,6 +153,7 @@ impl Running {
             exit_after_stop: false,
             info: String::new(),
             floppy_request: None,
+            suspend_request: false,
             resize: None,
             transfer: None,
             sending: None,
@@ -185,6 +188,17 @@ impl Running {
     /// Let the window close without the question. A persistent guest outlives it.
     pub fn keep_running(&mut self) {
         self.exit_after_stop = true;
+    }
+    /// Step back for another guest's console. The guest runs on and its session stays open in this
+    /// window. True when the window was full screen for it.
+    pub fn park(&mut self) -> bool {
+        self.release();
+        self.visible = false;
+        std::mem::take(&mut self.fullscreen)
+    }
+    /// The window was asked to close and this guest still waits for its answer.
+    pub fn asking(&self) -> bool {
+        self.closing
     }
     /// Show the console with its power-off question, as Console → Power off does.
     pub fn ask_power_off(&mut self) {
@@ -402,6 +416,7 @@ impl Running {
                     self.info = "Shutdown requested. Guest support is required.".into();
                 }
             }
+            Command::Suspend => self.suspend_request = true,
             Command::Reset => self.confirm = Some(Control::Reset),
             Command::PowerOff => self.confirm = Some(Control::PowerOff),
         }
@@ -618,6 +633,7 @@ impl Running {
             captured: self.captured,
             frame: self.frame.is_some(),
             fullscreen: self.fullscreen,
+            suspend: persistent && self.session.has_disk() && !self.session.installing(),
             blocked: self.confirm.is_some()
                 || self.closing
                 || self.stopping.is_some()
@@ -711,13 +727,7 @@ impl Running {
                         Icon::new(IconId::new("warning").into()).show(ui);
                         Text::new(label).show(ui);
                     };
-                    if compact {
-                        ui.horizontal(warning);
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if !compact {
-                            warning(ui);
-                        }
+                    let mut buttons = |ui: &mut Ui| {
                         if self.closing && persistent && action(ui, "Keep running", "play", Variant::PRIMARY) {
                             self.closing = false;
                             self.exit_after_stop = true;
@@ -739,7 +749,23 @@ impl Running {
                             self.closing = false;
                             self.confirm = None;
                         }
-                    });
+                    };
+                    if compact {
+                        ui.horizontal(warning);
+                        ui.horizontal_wrapped(buttons);
+                    } else {
+                        // One row as tall as its buttons, so the question sits on their centre line, with
+                        // room between the question and Cancel.
+                        let mut cancel =
+                            Button::new("Cancel").icon(IconId::new("x_circle")).variant(Variant::SECONDARY);
+                        let height = cancel.measure_in(ui, craft_behavior::Proposal::Ideal).y;
+                        let row = egui::vec2(ui.available_width(), height);
+                        ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            warning(ui);
+                            ui.add_space(12.);
+                            buttons(ui);
+                        });
+                    }
                 } else if self.transfer.is_some() {
                     self.transfer_prompt(ui, library);
                 } else if self.typing.is_some() {
@@ -778,7 +804,7 @@ impl Running {
                     } else {
                         "Click or Ctrl+G to send input"
                     };
-                    Text::new(hint).show(ui);
+                    Text::new(commands::host_keys(hint)).show(ui);
                     if let Some(frame) = self.frame.as_ref() {
                         ui.separator();
                         let scale = if view.actual() {
@@ -790,7 +816,10 @@ impl Running {
                         };
                         let engine = if self.session.emulated() {
                             "Software emulation (slow)"
-                        } else if self.session.hypervisor_qemu() {
+                        } else if self.session.hypervisor_qemu()
+                            || (cfg!(target_os = "macos") && self.session.persistent())
+                        {
+                            // A QEMU disk guest on a Mac, started here or reopened from the background.
                             "QEMU, Apple hypervisor"
                         } else if cfg!(target_os = "windows") {
                             "Hyper-V"

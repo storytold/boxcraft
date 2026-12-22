@@ -15,12 +15,13 @@
 # downloads, the CLI's and MCP server's read-only tools.
 #
 # QEMU, its firmware, libslirp and libfdt are modules below, so guests boot in the sandbox with
-# only the KVM device. What still does not work, because nothing below bundles it and the
-# freedesktop runtime has none of it (the app reports each as missing instead of pretending):
+# only the KVM device. docs/HOSTS.md#flatpak has the table of what was tried in the sandbox. What
+# does not work, because nothing below bundles it and the freedesktop runtime has none of it (the
+# app names the Flatpak as the reason):
 #   - the TPM option: no swtpm
-#   - shared folders: QEMU's 9p is built in, but the sandbox grants no host folders to share
-#   - sound: QEMU's PulseAudio module is built, but the sandbox has no --socket=pulseaudio
 #   - guided setup: no xorriso (openssl is in the runtime)
+#   - Secure Boot: no Secure Boot firmware is kept
+#   - USB and GPU passthrough: the sandbox hides /dev/bus/usb, the IOMMU groups and /dev/vfio
 id: ai.storyteller.boxcraft
 runtime: org.freedesktop.Platform
 runtime-version: '25.08'
@@ -40,12 +41,15 @@ finish-args:
   - --device=kvm
   # Verified installer downloads from the catalog, and guest networking once guests run.
   - --share=network
+  # Guest sound playback: QEMU's PulseAudio output, which PipeWire hosts serve too. Flatpak has no
+  # narrower, playback-only socket.
+  - --socket=pulseaudio
   # Deliberately absent: host or home filesystem access, and org.freedesktop.Flatpak
   # (flatpak-spawn --host), which would run the host's QEMU outside the sandbox. The machine
   # library, downloaded media and disks live in the app's own data directory
-  # (~/.var/app/ai.storyteller.boxcraft/data); an ISO the user picks arrives through the
-  # file-chooser portal. BoxCraft has no in-app updater, so the suite's updater permissions
-  # are not requested either.
+  # (~/.var/app/ai.storyteller.boxcraft/data); an ISO, a floppy image or a folder to share that
+  # the user picks arrives through the file-chooser portal. Help → Check for Updates only asks
+  # GitHub, which --share=network covers; the suite's updater permissions are not requested.
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
 modules:
@@ -54,8 +58,8 @@ modules:
   # /app/lib/boxcraft/qemu, beside BoxCraft's own programs, where crates/model's tools lookup
   # finds it; its notices and source offer are in share/doc/boxcraft-qemu there
   # (docs/BUNDLED-SOFTWARE.md). glib, pixman, nettle, zlib, libusb and libpulse come from the
-  # runtime. swtpm, virtiofsd and xorriso are not bundled, so the TPM option, shared folders and
-  # guided setup stay unavailable in the Flatpak.
+  # runtime. swtpm, virtiofsd and xorriso are not bundled, so the TPM option and guided setup stay
+  # unavailable in the Flatpak. Shared folders use QEMU's own 9p server and need none of them.
   - name: libslirp
     buildsystem: meson
     config-opts: [--libdir=lib]

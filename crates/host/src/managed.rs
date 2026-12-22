@@ -307,7 +307,7 @@ impl Instance {
         // The prompt is up within a second. Later presses reach the Windows loader, which ignores them.
         for _ in 0..3 {
             std::thread::sleep(Duration::from_secs(1));
-            self.send_key("enter".parse()?)?;
+            self.send_key(&"enter".parse()?)?;
         }
         Ok(())
     }
@@ -379,7 +379,7 @@ impl Instance {
         }
         Ok(reader)
     }
-    pub fn send_key(&self, key: crate::GuestKey) -> Result<(), String> {
+    pub fn send_key(&self, key: &crate::GuestKey) -> Result<(), String> {
         let _guard = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(text)?;
         if request(&mut stream, "query-status").map_err(text)?["status"] != "running" {
@@ -411,33 +411,59 @@ impl Instance {
         }
         Ok(keys.len())
     }
-    /// Press and release the primary pointer button at a pixel of a display `width` by `height` pixels.
+    /// Replay a pointer gesture on a display `width` by `height` pixels: a click, a drag or the wheel.
     /// Needs the absolute pointer device every QEMU machine BoxCraft starts with a tablet has.
-    pub fn click(&self, x: u32, y: u32, width: u32, height: u32) -> Result<(), String> {
-        if x >= width || y >= height {
-            return Err(format!("The point is outside the guest display of {width} by {height} pixels"));
-        }
+    pub fn pointer(&self, steps: &[crate::PointerStep], width: usize, height: usize) -> Result<(), String> {
+        use crate::{PointerButton, PointerStep};
+        crate::pointer::inside(steps, width, height)?;
         let _guard = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(text)?;
         if request(&mut stream, "query-status").map_err(text)?["status"] != "running" {
             return Err("Guest input requires a running VM".into());
         }
         // QEMU's absolute axes run from 0 to 0x7fff across the display.
-        let axis = |value: u32, size: u32| u64::from(value) * 0x7fff / u64::from(size.saturating_sub(1).max(1));
-        let send = |stream: &mut Monitor, events: Value| {
-            execute(stream, json!({"execute":"input-send-event","arguments":{"events":events}})).map_err(text)
+        let axis = |value: u16, size: usize| u64::from(value) * 0x7fff / (size.saturating_sub(1).max(1) as u64);
+        let button = |name: &str, down: bool| json!({"type":"btn","data":{"down":down,"button":name}});
+        // A button that is down when a step fails is let go, so the guest is not left mid-drag.
+        let mut held = None;
+        let mut replay = || -> Result<(), String> {
+            for (index, step) in steps.iter().enumerate() {
+                if index > 0 {
+                    std::thread::sleep(crate::pointer::STEP_PAUSE);
+                }
+                let events = match *step {
+                    PointerStep::Move(x, y) => json!([
+                        {"type":"abs","data":{"axis":"x","value":axis(x, width)}},
+                        {"type":"abs","data":{"axis":"y","value":axis(y, height)}}
+                    ]),
+                    PointerStep::Button(which, down) => {
+                        let name = match which {
+                            PointerButton::Left => "left",
+                            PointerButton::Middle => "middle",
+                            PointerButton::Right => "right",
+                        };
+                        held = down.then_some(name);
+                        json!([button(name, down)])
+                    }
+                    // The wheel is a button to QEMU: a notch is one press.
+                    PointerStep::Wheel(down) => {
+                        let name = if down { "wheel-down" } else { "wheel-up" };
+                        json!([button(name, true), button(name, false)])
+                    }
+                };
+                execute(&mut stream, json!({"execute":"input-send-event","arguments":{"events":events}}))
+                    .map_err(text)?;
+            }
+            Ok(())
         };
-        send(
-            &mut stream,
-            json!([
-                {"type":"abs","data":{"axis":"x","value":axis(x, width)}},
-                {"type":"abs","data":{"axis":"y","value":axis(y, height)}}
-            ]),
-        )?;
-        send(&mut stream, json!([{"type":"btn","data":{"down":true,"button":"left"}}]))?;
-        std::thread::sleep(Duration::from_millis(60));
-        send(&mut stream, json!([{"type":"btn","data":{"down":false,"button":"left"}}]))?;
-        Ok(())
+        let done = replay();
+        if let (Err(_), Some(name)) = (&done, held) {
+            let _ = execute(
+                &mut stream,
+                json!({"execute":"input-send-event","arguments":{"events":[button(name, false)]}}),
+            );
+        }
+        done
     }
     pub fn control(&self, action: Control) -> Result<(), String> {
         let _lock = lock(&self.dir, "command.lock")?;
@@ -1110,8 +1136,27 @@ fn a_guest_larger_than_available_host_memory_is_refused_unless_allowed() {
 
 // Playback only: the codec has no input and `in.voices=0` keeps QEMU from opening a capture stream.
 // PipeWire hosts serve the same PulseAudio socket through pipewire-pulse.
-const SOUND: [&str; 6] =
-    ["-audiodev", "pa,id=sound,in.voices=0", "-device", "intel-hda", "-device", "hda-output,audiodev=sound"];
+const SOUND: [&str; 4] = ["-device", "intel-hda", "-device", "hda-output,audiodev=sound"];
+
+/// QEMU's PulseAudio output. Unless it is told the server, QEMU refuses to start when
+/// `$XDG_RUNTIME_DIR/pulse/pid` is missing, as it is in a Flatpak sandbox, so `PULSE_SERVER` is passed on.
+fn audiodev(server: Option<&str>) -> String {
+    match server.filter(|server| !server.is_empty()) {
+        Some(server) => format!("pa,id=sound,in.voices=0,server={}", server.replace(',', ",,")),
+        None => "pa,id=sound,in.voices=0".into(),
+    }
+}
+
+#[test]
+fn the_sound_server_of_the_environment_is_named_to_qemu() {
+    assert_eq!(audiodev(None), "pa,id=sound,in.voices=0");
+    assert_eq!(audiodev(Some("")), "pa,id=sound,in.voices=0");
+    assert_eq!(
+        audiodev(Some("unix:/run/flatpak/pulse/native")),
+        "pa,id=sound,in.voices=0,server=unix:/run/flatpak/pulse/native"
+    );
+    assert_eq!(audiodev(Some("a,b")), "pa,id=sound,in.voices=0,server=a,,b");
+}
 
 /// Why a guest with sound cannot start. `drivers` is the output of `qemu-system-x86_64 -audiodev help`.
 fn sound_backend(drivers: &str, server: bool) -> Result<(), String> {
@@ -1143,8 +1188,9 @@ fn floppy_image(path: &Path) -> Result<String, String> {
     Ok(file.to_str().ok_or("Use UTF-8 paths")?.to_owned())
 }
 
-/// `scsi` is the boot index of a disc on the Arm board's SCSI controller. A PC has the disc on IDE.
-fn optical(cmd: &mut Command, path: &Path, index: u8, scsi: Option<u8>) -> Result<(), String> {
+/// `scsi` is the boot index of a disc on the Arm board, with the device that carries it: a drive on the
+/// SCSI controller, or a USB drive for Windows, whose installer has no VirtIO driver. A PC has the disc on IDE.
+fn optical(cmd: &mut Command, path: &Path, index: u8, scsi: Option<(u8, bool)>) -> Result<(), String> {
     let file = path.canonicalize().map_err(text)?;
     regular(&file).map_err(text)?;
     if !file.extension().is_some_and(|s| s.eq_ignore_ascii_case("iso")) {
@@ -1153,15 +1199,21 @@ fn optical(cmd: &mut Command, path: &Path, index: u8, scsi: Option<u8>) -> Resul
     let name = file.to_str().ok_or("Use UTF-8 paths")?.replace(',', ",,");
     // Windows gives the resolved path a prefix QEMU does not take.
     let name = name.strip_prefix(r"\\?\").unwrap_or(&name);
-    if let Some(boot) = scsi {
+    let lock = crate::portal_lock(name);
+    if let Some((boot, usb)) = scsi {
+        let device = if usb {
+            format!("usb-storage,drive=optical{index},bus=pointer.0,removable=on,bootindex={boot}")
+        } else {
+            format!("scsi-cd,drive=optical{index},bus=scsi.0,bootindex={boot}")
+        };
         cmd.arg("-drive")
-            .arg(format!("if=none,id=optical{index},media=cdrom,readonly=on,format=raw,file={name}"))
+            .arg(format!("if=none,id=optical{index},media=cdrom,readonly=on,format=raw,file={name}{lock}"))
             .arg("-device")
-            .arg(format!("scsi-cd,drive=optical{index},bus=scsi.0,bootindex={boot}"));
+            .arg(device);
         return Ok(());
     }
     cmd.arg("-drive")
-        .arg(format!("if=ide,index={index},id=optical{index},media=cdrom,readonly=on,format=raw,file={name}"));
+        .arg(format!("if=ide,index={index},id=optical{index},media=cdrom,readonly=on,format=raw,file={name}{lock}"));
     Ok(())
 }
 
@@ -1171,8 +1223,22 @@ pub mod capture;
 pub mod log;
 pub mod remote;
 pub mod serial;
+pub mod suspend;
 
 pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
+    begin(plan, None)
+}
+
+/// Start a suspended guest from its saved state. It gets the disc it was started with, whatever
+/// `plan` names, and is refused when anything else about its hardware or its disk has changed.
+/// Until the state is loaded and deleted the guest does not run, so a failure leaves both as they were.
+pub fn resume(plan: Boot<'_>) -> Result<LiveSession, String> {
+    let saved = suspend::Saved::load(plan.dir)?;
+    let plan = Boot { optical: saved.launch.optical.as_deref(), installer: saved.launch.installer, ..plan };
+    begin(plan, Some(&saved))
+}
+
+fn begin(plan: Boot<'_>, saved: Option<&suspend::Saved>) -> Result<LiveSession, String> {
     let (dir, cfg) = (plan.dir, plan.config);
     let mut known = vec![plan.image];
     known.extend(plan.data.iter().map(PathBuf::as_path));
@@ -1202,7 +1268,10 @@ pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
         }
     );
     log::record(dir, &known, &summary);
-    let result = launch(plan, &known);
+    if saved.is_some() {
+        log::record(dir, &known, "Resuming from the saved state.");
+    }
+    let result = launch(plan, &known, saved);
     if let Err(error) = &result {
         log::record(dir, &known, &format!("Start failed. {error}"));
     }
@@ -1265,6 +1334,8 @@ fn unavailable_here(plan: &Boot<'_>, run: &Instance) -> Result<(), String> {
 fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     let cfg = plan.config;
     let arm = cfg.architecture.resolved() == Architecture::Aarch64;
+    // Windows on Arm has drivers for NVMe and USB storage and none for VirtIO until the user adds them.
+    let windows_arm = arm && cfg.guest.starts_with("Windows");
     let (mut cmd, accel, cpu, smp) = accelerated(cfg);
     // A disk boot gets the closed remote display, ahead of BoxCraft's own display: QEMU's
     // display-update acts on the display created first. Guided setup never has one.
@@ -1275,6 +1346,11 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     // The legacy PC has the IDE ports. A 64-bit guest that asks for IDE gets it with its own processor and pointer.
     let ide = cfg.legacy_pc();
     cmd.current_dir(plan.dir).args(["-no-user-config", "-nodefaults"]);
+    // A detached QEMU is a forked process that never ran exec. Saving the state of Apple's interrupt
+    // controller there first uses a system class, which the Objective-C runtime answers by ending the
+    // process unless this is set. Without it a suspend to disk would cut the guest's power.
+    #[cfg(target_os = "macos")]
+    cmd.env("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "YES");
     // QEMU for Windows cannot detach. There it stays a child of the client that started it.
     #[cfg(unix)]
     cmd.arg("-daemonize");
@@ -1348,7 +1424,14 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     cmd.arg("-blockdev").arg(system.to_string()).args([
         "-device",
         // The Arm board has no IDE controller. A disc that boots once comes before the disk.
-        if arm { "virtio-blk-pci,drive=system,bootindex=1" } else { "ide-hd,bus=ide.0,unit=0,drive=system" },
+        // Windows brings an NVMe driver and none for VirtIO, so its Setup would find no disk.
+        if windows_arm {
+            "nvme,drive=system,serial=boxcraft-system,bootindex=1"
+        } else if arm {
+            "virtio-blk-pci,drive=system,bootindex=1"
+        } else {
+            "ide-hd,bus=ide.0,unit=0,drive=system"
+        },
     ]);
     // Q35 has six one-drive ports and the optical drives use ports 2 and 3. A legacy PC has two
     // two-drive channels, and the optical drives fill the second.
@@ -1363,7 +1446,9 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
                     .to_string(),
             )
             .arg("-device")
-            .arg(if arm {
+            .arg(if windows_arm {
+                format!("nvme,drive=data{index},serial=boxcraft-data{index}")
+            } else if arm {
                 format!("virtio-blk-pci,drive=data{index}")
             } else {
                 format!("ide-hd,bus=ide.{bus},unit={unit},drive=data{index}")
@@ -1389,17 +1474,19 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         ));
     }
     if let Some(path) = plan.optical {
-        optical(&mut cmd, path, 2, arm.then_some(if plan.installer { 0 } else { 2 }))?;
+        optical(&mut cmd, path, 2, arm.then_some((if plan.installer { 0 } else { 2 }, windows_arm)))?;
     }
     // QEMU's own default is base=utc, so an untouched machine keeps the arguments it always had.
     if cfg.clock == Clock::Local {
         cmd.args(["-rtc", "base=localtime"]);
     }
     if let Some((path, writable)) = plan.floppy.filter(|_| run.floppy) {
+        let image = floppy_image(path)?;
         cmd.arg("-drive").arg(format!(
-            "if=floppy,index=0,id=floppy0,format=raw,readonly={},file={}",
+            "if=floppy,index=0,id=floppy0,format=raw,readonly={},file={}{}",
             if writable { "off" } else { "on" },
-            floppy_image(path)?.replace(',', ",,")
+            image.replace(',', ",,"),
+            crate::portal_lock(&image)
         ));
     }
     if two_monitors(plan) {
@@ -1412,7 +1499,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         cmd.args(TPM);
     }
     if cfg.sound && plan.setup.is_none() {
-        cmd.args(SOUND);
+        cmd.arg("-audiodev").arg(audiodev(std::env::var("PULSE_SERVER").ok().as_deref())).args(SOUND);
     }
     if run.balloon {
         cmd.args(BALLOON);
@@ -1483,7 +1570,7 @@ pub fn preview(plan: &Boot<'_>) -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
+fn launch(plan: Boot<'_>, known: &[&Path], saved: Option<&suspend::Saved>) -> Result<LiveSession, String> {
     let cfg = plan.config;
     preflight(cfg, plan.setup.is_some())?;
     if Instance::load(plan.dir, plan.id).is_ok_and(|run| run.running()) {
@@ -1506,6 +1593,11 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
         unavailable_here(&plan, &run)?;
     }
     let mut cmd = command(&plan, &run)?;
+    let record = suspend::Launch::new(&plan, &run, &cmd);
+    if let Some(saved) = saved {
+        saved.fits(&record, &suspend::written(plan.image, plan.data, plan.efi))?;
+        cmd.args(suspend::INCOMING);
+    }
     if run.guided {
         checked_path(plan.dir, "install.log", false).map_err(text)?;
     }
@@ -1547,6 +1639,20 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
     // Once detached, QEMU closes stderr, so only its startup messages can be kept.
     let warnings = String::from_utf8_lossy(&output.stderr);
     log::record(plan.dir, known, &format!("QEMU started. {}", warnings.trim()));
+    record.record(plan.dir);
+    if let Some(saved) = saved
+        && let Err(error) = saved.restore(&run)
+    {
+        // This QEMU holds the guest stopped. Never leave it behind to be taken for a running guest.
+        let _ = run.quit();
+        for _ in 0..200 {
+            if !run.running() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        return Err(error);
+    }
     if let Some(pipe) = serial_pipe
         && let Err(error) = serial::drain(plan.dir, pipe)
     {
@@ -1717,7 +1823,7 @@ fn start_tpm(dir: &Path) -> Result<(), String> {
         .stdin(Stdio::null())
         .output()
         .map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => crate::NO_SWTPM.to_owned(),
+            io::ErrorKind::NotFound => crate::no_swtpm(),
             _ => format!("Cannot start swtpm ({e})"),
         })?;
     if !output.status.success() {
@@ -2430,7 +2536,10 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     // A host-local clock is asked for by name.
     assert!(has(&disk, "-rtc", "base=localtime"));
     // A disk boot with sound plays through an output-only codec and opens no capture stream. An install has no card.
-    assert!(has(&disk, "-audiodev", "pa,id=sound,in.voices=0") && has(&disk, "-device", "hda-output,audiodev=sound"));
+    assert!(
+        disk.iter().any(|arg| arg.starts_with("pa,id=sound,in.voices=0"))
+            && has(&disk, "-device", "hda-output,audiodev=sound")
+    );
     assert!(!disk.iter().any(|arg| arg.contains("hda-duplex") || arg.contains("hda-micro")));
     assert!(!argv(Network::Nat, Some(true)).iter().any(|arg| arg.contains("audiodev") || arg.contains("hda")));
     // Only a session started with a balloon has the device.
@@ -2582,6 +2691,18 @@ fn an_arm_disk_guest_gets_the_virt_board_with_virtio_drives_and_boot_indexes_and
     assert!(!has(&installer, "ide") && !has(&installer, "-boot") && !has(&installer, "e1000"), "{installer:?}");
     // A saved disc is only inserted: the disk boots first.
     assert!(has(&args(false), "scsi-cd,drive=optical2,bus=scsi.0,bootindex=2"));
+    // Windows has no VirtIO storage driver, so its disk is NVMe and its disc a USB drive.
+    let windows = Definition { guest: "Windows 11".into(), ..config.clone() };
+    let cmd = command(&Boot { config: &windows, ..plan(true) }, &run).unwrap();
+    let windows: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    for part in [
+        "nvme,drive=system,serial=boxcraft-system,bootindex=1",
+        "nvme,drive=data0,serial=boxcraft-data0",
+        "usb-storage,drive=optical2,bus=pointer.0,removable=on,bootindex=0",
+    ] {
+        assert!(has(&windows, part), "{part}");
+    }
+    assert!(!has(&windows, "virtio-blk") && !has(&windows, "scsi-cd"), "{windows:?}");
     if cfg!(target_os = "macos") {
         assert!(has(&installer, "hvf") && !has(&installer, "tcg"));
     }

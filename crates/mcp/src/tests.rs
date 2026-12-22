@@ -142,6 +142,21 @@ fn screenshot_is_a_png_content_block_and_has_no_output_path() {
     assert_eq!(block["type"], "image");
     assert_eq!(block["mimeType"], "image/png");
     assert!(block["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+    // The text beside the image lets a client turn an image position into a display position.
+    let sizes =
+        |reply: &Value| -> Value { serde_json::from_str(reply["content"][1]["text"].as_str().unwrap()).unwrap() };
+    assert_eq!(sizes(&reply), json!({"display":{"width":2,"height":1},"image":{"width":2,"height":1},"scale":1}));
+    let large = Frame { width: 3840, height: 2160, pixels: vec![0; 3840 * 2160 * 4] };
+    let sampled = sizes(&image(large).unwrap());
+    let (scale, wide, high) =
+        (sampled["scale"].as_u64().unwrap(), &sampled["image"]["width"], &sampled["image"]["height"]);
+    assert!(scale > 1);
+    assert_eq!(sampled["display"], json!({"width":3840,"height":2160}));
+    // The last image pixel, scaled up, is still inside the display.
+    for (image, display) in [(wide, 3840), (high, 2160)] {
+        let image = image.as_u64().unwrap();
+        assert!((image - 1) * scale < display && image * scale >= display);
+    }
 }
 
 #[test]
@@ -202,27 +217,53 @@ fn input_requires_a_single_machine_and_a_separate_grant() {
                 assert_eq!(send.is_some(), input);
                 if let Some(definition) = send {
                     assert_eq!(definition["annotations"]["destructiveHint"], true);
-                    let arbitrary = call(&mut server, "send_key", json!({"id":id,"key":"type secret"}));
-                    assert_eq!(arbitrary["error"]["code"], -32602);
+                    // Anything outside the key grammar is refused before the guest is looked up.
+                    for key in ["type secret", "ctrl+", "0x1c", "A"] {
+                        let arbitrary = call(&mut server, "send_key", json!({"id":id,"key":key}));
+                        assert_eq!(arbitrary["result"]["isError"], true, "{key}");
+                        assert!(arbitrary.to_string().contains("shift+"), "{key}: {arbitrary}");
+                    }
+                    assert_eq!(call(&mut server, "send_key", json!({"id":id,"key":7}))["error"]["code"], -32602);
                     let other = boxcraft_engine::MachineId::new_v4();
                     let wrong = call(&mut server, "send_key", json!({"id":other,"key":"enter"}));
                     assert!(wrong.to_string().contains("scope"));
                     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                    assert!(
-                        call(&mut server, "send_key", json!({"id":id,"key":"ctrl-alt-del"}))
-                            .to_string()
-                            .contains("confirm")
-                    );
+                    for restart in ["ctrl-alt-del", "ctrl+alt+delete", "alt+ctrl+delete"] {
+                        let unconfirmed = call(&mut server, "send_key", json!({"id":id,"key":restart}));
+                        assert!(unconfirmed.to_string().contains("confirm"), "{restart}");
+                    }
                 } else {
                     assert!(server.tools().execute("send_key", &denied).unwrap_err().to_string().contains("disabled"));
                 }
-                // Typing and clicking are offered and refused together with the named keys.
-                for (name, args) in
-                    [("type_text", json!({"id":id,"text":"ls"})), ("click", json!({"id":id,"x":1,"y":1}))]
-                {
+                // Typing and every pointer gesture are offered and refused together with the keys.
+                let point = json!({"id":id,"x":1,"y":1});
+                let gestures = [
+                    ("type_text", json!({"id":id,"text":"ls"})),
+                    ("click", point.clone()),
+                    ("click", json!({"id":id,"x":1,"y":1,"button":"right","count":2})),
+                    ("drag", json!({"id":id,"from_x":1,"from_y":1,"to_x":9,"to_y":9})),
+                    ("scroll", json!({"id":id,"x":1,"y":1,"dy":-3})),
+                ];
+                for (name, args) in gestures {
                     assert_eq!(tools.iter().any(|t| t["name"] == name), input, "{name}");
                     let refused = server.tools().execute(name, &args).unwrap_err().to_string();
                     assert_eq!(refused.contains("disabled"), !input, "{name}: {refused}");
+                }
+                if input {
+                    // A gesture that names no real button, count, distance or position never reaches a guest.
+                    for (name, args, reason) in [
+                        ("click", json!({"id":id,"x":1,"y":1,"count":4}), "between 1 and 3"),
+                        ("click", json!({"id":id,"x":1,"y":1,"count":0}), "between 1 and 3"),
+                        ("click", json!({"id":id,"x":70000,"y":1}), "outside"),
+                        ("drag", json!({"id":id,"from_x":4,"from_y":4,"to_x":4,"to_y":4}), "different"),
+                        ("scroll", json!({"id":id,"x":1,"y":1,"dy":0}), "notches"),
+                        ("scroll", json!({"id":id,"x":1,"y":1,"dy":31}), "notches"),
+                    ] {
+                        let refused = server.tools().execute(name, &args).unwrap_err().to_string();
+                        assert!(refused.contains(reason), "{name} {args}: {refused}");
+                    }
+                    let button = call(&mut server, "click", json!({"id":id,"x":1,"y":1,"button":"fourth"}));
+                    assert_eq!(button["error"]["code"], -32602);
                 }
             }
         }

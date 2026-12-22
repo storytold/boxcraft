@@ -1,0 +1,26 @@
+click Download ISO
+until 60000 Find an OS
+click Find an OS
+type freedos
+until 60000 Launch
+click Launch
+until 300000 Create and Preview
+click Create and Preview
+wait 5000
+at 500 250
+key ArrowDown
+key ArrowUp
+move 990 400
+wait 500
+shot guest-freedos
+key Enter
+wait 35000
+keys cls
+key Enter
+keys ver
+key Enter
+keys dir
+key Enter
+wait 1500
+click Screenshot
+wait 2000
