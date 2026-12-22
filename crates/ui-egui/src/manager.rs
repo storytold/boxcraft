@@ -1228,9 +1228,6 @@ impl Desktop {
                     }
                 };
                 run(ui, "Settings", "settings", Variant::SECONDARY, state.idle, Command::Settings);
-                if SHARES_HOST && !emulated {
-                    run(ui, "Shared folders…", "folder", Variant::SECONDARY, state.idle, Command::Shares);
-                }
                 if console && persistent {
                     run(ui, "Detach console", "arrow_left_fixed", Variant::SECONDARY, true, Command::Detach);
                 }
@@ -1400,6 +1397,10 @@ impl Desktop {
         };
         // A click on the preview opens this machine's console, as Show console or Reconnect does.
         let open_console = std::cell::Cell::new(false);
+        // The Shared folders section's own button, acted on once the sections are drawn.
+        let edit_shares = std::cell::Cell::new(false);
+        let shares_state = self.toolbar_state(!self.busy());
+        let shares_on = (shares_state.idle, shares_state.unavailable(Command::Shares));
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(column);
@@ -1499,6 +1500,9 @@ impl Desktop {
                 if let Some(remote) = &remote {
                     group(ui, "Remote display", "monitor", &[("VNC", remote)]);
                 }
+                if SHARES_HOST && !boxcraft_engine::emulates(&cfg) {
+                    edit_shares.set(shares_section(ui, &m.shares, shares_on));
+                }
                 // The engine names QEMU's packages or Hyper-V's daemons for this host. Apple guests have neither.
                 if PERSISTENT_HOST || HYPERV_MANAGED_HOST {
                     guest_tools::show(ui, &cfg.guest, agent.as_ref());
@@ -1563,6 +1567,10 @@ impl Desktop {
         if open_console.get() {
             let command = if running.is_some() { Command::Console } else { Command::Connect };
             self.execute(command);
+            return;
+        }
+        if edit_shares.get() {
+            self.execute(Command::Shares);
             return;
         }
         if running.is_some() {
@@ -1713,6 +1721,33 @@ fn native_layout(state: ToolbarState) -> craft_menu::Layout {
         .role(MenuRole::Help),
     ]);
     mac_layout(&bar, &LayoutOptions::new("BoxCraft"))
+}
+
+/// The host folders the guest may mount, each with its access, and the button that changes them.
+/// The button is on while the machine is powered off, and says why otherwise. Returns whether it was pressed.
+fn shares_section(ui: &mut Ui, shares: &[boxcraft_engine::Share], (on, reason): (bool, Option<&'static str>)) -> bool {
+    let rows: Vec<(String, String)> = shares
+        .iter()
+        .map(|share| {
+            let access = if share.read_only { "Read-only" } else { "Read and write" };
+            // The access first, then the host folder on a line of its own: paths are long.
+            let home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
+            let path = match home.as_deref().and_then(|home| share.path.strip_prefix(home)) {
+                Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+                _ => share.path.clone(),
+            };
+            (share.tag.clone(), format!("{access}\n{path}"))
+        })
+        .collect();
+    let rows: Vec<(&str, &str)> = rows.iter().map(|(tag, what)| (tag.as_str(), what.as_str())).collect();
+    let none = [("Folders", "None shared with the guest")];
+    group(ui, "Shared folders", "folder", if rows.is_empty() { &none } else { &rows });
+    let label = if shares.is_empty() { "Add a folder…" } else { "Change shared folders…" };
+    let mut button = Button::new(label).icon(IconId::new("folder")).variant(Variant::SECONDARY).enabled(on);
+    if let Some(reason) = reason.filter(|_| !on) {
+        button = button.tooltip(TooltipSpec::new(label).disabled_text(reason));
+    }
+    button.show(ui).clicked()
 }
 
 fn group(ui: &mut Ui, name: &'static str, icon: &'static str, items: &[(&str, &str)]) {
