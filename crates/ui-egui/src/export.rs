@@ -2,7 +2,8 @@
 //! chooses the format, the engine does the work in a background job, and its refusals are shown as given.
 use super::*;
 use crate::drives::{Request, Response};
-use boxcraft_engine::{ApplianceExport, DiskEngine};
+use boxcraft_engine::{ApplianceExport, DiskEngine, ExportOptions, export_notes};
+use craft_ui::choice::Checkbox;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Kind {
@@ -16,6 +17,8 @@ pub(super) enum Kind {
 pub(super) struct Target {
     path: PathBuf,
     kind: Kind,
+    /// What the person agreed to leave behind, from the page's tick.
+    options: ExportOptions,
 }
 
 impl Target {
@@ -37,7 +40,7 @@ impl Target {
                 path.display()
             ));
         }
-        Ok(Self { path, kind })
+        Ok(Self { path, kind, options: ExportOptions::default() })
     }
 
     fn describe(&self) -> &'static str {
@@ -54,20 +57,28 @@ impl Target {
     }
 
     fn write(self, manager: &Manager, id: MachineId) -> Result<String, String> {
-        let mode = match self.kind {
-            Kind::Ova => ApplianceExport::Ova,
-            Kind::LooseOvf => ApplianceExport::LooseOvf,
-            Kind::Disk => {
-                let export = manager.export_disk(id, &self.path)?;
-                return Ok(format!(
-                    "Disk exported as {} to {}. Snapshots are not in it.",
-                    export.format.to_uppercase(),
-                    export.image.display()
-                ));
-            }
+        let export = match self.kind {
+            Kind::Ova => manager.export_appliance(id, &self.path, ApplianceExport::Ova, self.options)?,
+            Kind::LooseOvf => manager.export_appliance(id, &self.path, ApplianceExport::LooseOvf, self.options)?,
+            Kind::Disk => manager.export_disk(id, &self.path, self.options)?,
         };
-        let written = manager.export_appliance(id, &self.path, mode)?;
-        Ok(format!("Appliance exported to {}. Snapshots and network settings are not in it.", written.display()))
+        // The page listed what is left out in full. The status line repeats it in short.
+        let config = &manager.get(id).map_err(|error| error.to_string())?.config;
+        let mut left =
+            vec![if self.kind == Kind::Disk { "machine settings, snapshots" } else { "snapshots, network settings" }];
+        if config.firmware == boxcraft_engine::Firmware::Uefi {
+            left.push("the UEFI variables (a copy starts through the fallback loader on the disk only)");
+        }
+        if config.tpm {
+            left.push("the TPM and its state");
+        }
+        Ok(format!(
+            "{} exported as {} to {}. Not in it: {}.",
+            if self.kind == Kind::Disk { "Disk" } else { "Appliance" },
+            export.format.to_uppercase(),
+            export.path.display(),
+            left.join(", ")
+        ))
     }
 }
 
@@ -93,6 +104,8 @@ pub(super) fn dialog(name: &str) -> FileDialog {
 pub(super) struct Form {
     target: Option<Target>,
     error: String,
+    /// The tick that lets a machine with a TPM be exported without the TPM's state.
+    without_tpm: bool,
 }
 
 impl Form {
@@ -121,7 +134,7 @@ impl Form {
         ui.add_space(12.);
         section(ui, "Formats");
         for (extension, about) in [
-            (".ova", "An appliance in one file: the disk and the basic hardware. Needs BIOS firmware."),
+            (".ova", "An appliance in one file: the disk, the architecture, the firmware and the basic hardware."),
             (".ovf", "The same appliance as a new folder holding the descriptor and its disk file."),
             (".vdi  .vhd  .vmdk", "The disk alone, for a machine you set up yourself in the other program."),
         ] {
@@ -133,10 +146,20 @@ impl Form {
                 caption(ui, about);
             });
         }
-        caption(
-            ui,
-            "Not exported: snapshots, network and port forwarding settings, shared folders and TPM state. A machine with data disks, a TPM or an encrypted disk is refused with the reason.",
-        );
+        caption(ui, "A machine with data disks or an encrypted disk is refused with the reason.");
+        ui.add_space(12.);
+        // The engine's own account of this machine, for the format chosen so far.
+        let appliance = self.target.as_ref().is_none_or(|target| target.kind != Kind::Disk);
+        let (carried, left) = export_notes(&machine.config, appliance);
+        section(ui, if appliance { "In an appliance of this machine" } else { "In a disk file of this machine" });
+        for line in carried {
+            Text::new(line).show(ui);
+        }
+        ui.add_space(8.);
+        section(ui, "Not exported");
+        for line in left {
+            Text::new(line).show(ui);
+        }
         ui.add_space(12.);
         section(ui, "Destination");
         let mut result = Response::None;
@@ -159,6 +182,15 @@ impl Form {
         if !self.error.is_empty() {
             Text::new(self.error.clone()).show(ui);
         }
+        let tpm = machine.config.tpm;
+        if tpm {
+            ui.add_space(8.);
+            Checkbox::new(Bind::bound(&mut self.without_tpm)).label("Export without the TPM and its state").show(ui);
+            caption(
+                ui,
+                "TPM state is never exported, so this machine is exported only with this ticked. The copy arrives with the TPM off and its guest loses what is listed above. This machine keeps its TPM.",
+            );
+        }
         ui.add_space(8.);
         ui.horizontal_wrapped(|ui| {
             let choose = if self.target.is_some() { Variant::SECONDARY } else { Variant::PRIMARY };
@@ -168,11 +200,12 @@ impl Form {
             if Button::new("Export")
                 .icon(IconId::new("drive"))
                 .variant(Variant::PRIMARY)
-                .enabled(self.target.is_some())
+                .enabled(self.target.is_some() && (!tpm || self.without_tpm))
                 .show(ui)
                 .clicked()
-                && let Some(target) = self.target.take()
+                && let Some(mut target) = self.target.take()
             {
+                target.options = ExportOptions { without_tpm: tpm && self.without_tpm };
                 result = Response::Run(Request::Export(target));
             }
             if Button::new("Cancel").show(ui).clicked() {

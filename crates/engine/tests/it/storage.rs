@@ -451,7 +451,7 @@ fn a_secure_boot_change_replaces_the_variables_file_only_when_confirmed_and_keep
     drop(copy);
     assert!(owner.snapshot(id, "EFI", Create).unwrap_err().contains("BIOS"));
     // The sectors still export. The variables file is not part of a disk export.
-    owner.export_disk(id, &tmp.path().join("out.vdi")).unwrap();
+    owner.export_disk(id, &tmp.path().join("out.vdi"), Default::default()).unwrap();
 
     // Encryption covers the disk image only, so the change works on an encrypted disk too. Changing back
     // before a start brings the earlier file back.
@@ -858,4 +858,63 @@ fn guided_windows_setup_names_the_checks_it_skips_or_refuses_the_machine() {
         assert_eq!(plain, Ok(Target::Bios));
     }
     assert!(target("small", &|config| config.disk_gib = 32).unwrap_err().contains("64 GiB"));
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires qemu-img and the Arm64 UEFI firmware that ships with QEMU"]
+fn an_arm64_uefi_machine_with_a_tpm_round_trips_without_its_tpm_and_variables_and_keeps_its_guest_label() {
+    use boxcraft_engine::{ApplianceExport, ExportOptions, Network};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut source = Manager::open(Some(tmp.path().join("source.json"))).unwrap();
+    let config = Definition {
+        name: "Windows".into(),
+        guest: "Windows 11".into(),
+        architecture: Architecture::Aarch64,
+        firmware: Firmware::Uefi,
+        cpus: 4,
+        memory_mib: 4096,
+        disk_gib: 1,
+        network: Network::Nat,
+        tpm: true,
+        ..Default::default()
+    };
+    let id = source.create(config.clone()).unwrap();
+    source.allocate_disk(id).unwrap();
+    // Mark the variables file, so a copy of it in the import would be noticed.
+    let variables = source.lease(id).unwrap().efi.unwrap().1;
+    let mut marked = fs::read(&variables).unwrap();
+    *marked.last_mut().unwrap() ^= 1;
+    fs::write(&variables, &marked).unwrap();
+
+    // Nothing is written until the TPM is knowingly left behind, and the source keeps it.
+    let (ova, vmdk) = (tmp.path().join("out.ova"), tmp.path().join("out.vmdk"));
+    assert!(source.export_appliance(id, &ova, ApplianceExport::Ova, ExportOptions::default()).is_err());
+    assert!(source.export_disk(id, &vmdk, ExportOptions::default()).is_err());
+    assert!(!ova.exists() && !vmdk.exists());
+    let agreed = ExportOptions { without_tpm: true };
+    let exported = source.export_appliance(id, &ova, ApplianceExport::Ova, agreed).unwrap();
+    assert!(exported.not_carried.iter().any(|line| line.contains("TPM")), "{:?}", exported.not_carried);
+    source.export_disk(id, &vmdk, agreed).unwrap();
+    assert_eq!(source.get(id).unwrap().config, config);
+    assert_eq!(fs::read(&variables).unwrap(), marked);
+
+    // The appliance answers every question itself. The copy has no TPM, new variables and no network.
+    assert!(boxcraft_engine::inspect(&ova).unwrap().machine.unwrap().tpm_left_out);
+    let mut target = Manager::open(Some(tmp.path().join("target.json"))).unwrap();
+    let copy = target.import_appliance(&ova, None, None, None, None).unwrap();
+    let expected = Definition { tpm: false, network: Network::Disconnected, ..config.clone() };
+    assert_eq!(target.get(copy).unwrap().config, expected);
+    let fresh = target.lease(copy).unwrap().efi.unwrap().1;
+    assert_eq!(fs::read(&fresh).unwrap().len(), marked.len());
+    assert_ne!(fs::read(&fresh).unwrap(), marked);
+
+    // A disk file says nothing, so the label that picks the Arm board's devices is given with it.
+    assert!(target.import_standalone_disk(&vmdk, None, Architecture::Aarch64, Firmware::Bios, None).is_err());
+    assert_eq!(target.machines().len(), 1);
+    let label = Some("Windows 11".to_owned());
+    let disk = target.import_standalone_disk(&vmdk, None, Architecture::Aarch64, Firmware::Uefi, label).unwrap();
+    let machine = target.get(disk).unwrap();
+    assert_eq!((machine.config.guest.as_str(), machine.config.tpm), ("Windows 11", false));
+    assert_eq!(machine.config.network, Network::Disconnected);
 }

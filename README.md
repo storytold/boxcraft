@@ -166,7 +166,12 @@ host; the [Status](#status) table says what Windows and macOS can do.
   OVA metadata. On Linux x86-64, BoxCraft can also import a trusted appliance with one raw or
   stream-optimized VMDK disk. It can import a standalone VDI, VHD or sparse VMDK, or
   a cold VirtualBox or VMware machine with one disk beside its settings file, and export a stopped
-  disk as VDI, VHD or VMDK or a powered-off BIOS machine as OVA or OVF. In the desktop these are
+  disk as VDI, VHD or VMDK or a powered-off machine as OVA or OVF: BIOS or UEFI, x86, x86-64 or
+  Arm64. An appliance carries the firmware, architecture and guest label, so importing it into
+  another BoxCraft library moves the machine. It never carries the UEFI variables or TPM state:
+  the export and the import list what is left out, a copy starts through the fallback loader on
+  its disk only, and a machine with a TPM is exported only when you agree to leave the TPM
+  behind. In the desktop these are
   **File → Add existing machine or disk…**, which shows what the file holds before anything is
   copied, and **Machine → Export…**; the CLI has a command for each. On a Mac and on Windows the
   desktop exports QEMU disks and does not import yet, and says so. The copy is compared with

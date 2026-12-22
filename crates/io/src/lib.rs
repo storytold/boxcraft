@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-pub use appliance::{Appliance, inspect};
+pub use appliance::{Appliance, Declared, inspect};
 use boxcraft_model::{Invalid, Library, MachineId};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
