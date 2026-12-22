@@ -16,8 +16,9 @@ pub use uuid::Uuid as MachineId;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Network {
-    #[default]
     Disconnected,
+    /// A new machine has an Ethernet adapter behind NAT, so the guest is online without any setup.
+    #[default]
     Nat,
     HostOnly,
     Internal,

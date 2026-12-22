@@ -307,7 +307,7 @@ impl Instance {
         // The prompt is up within a second. Later presses reach the Windows loader, which ignores them.
         for _ in 0..3 {
             std::thread::sleep(Duration::from_secs(1));
-            self.send_key("enter".parse()?)?;
+            self.send_key(&"enter".parse()?)?;
         }
         Ok(())
     }
@@ -379,7 +379,7 @@ impl Instance {
         }
         Ok(reader)
     }
-    pub fn send_key(&self, key: crate::GuestKey) -> Result<(), String> {
+    pub fn send_key(&self, key: &crate::GuestKey) -> Result<(), String> {
         let _guard = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(text)?;
         if request(&mut stream, "query-status").map_err(text)?["status"] != "running" {
@@ -388,6 +388,82 @@ impl Instance {
         let keys: Vec<_> = key.codes().iter().map(|code| json!({"type":"qcode","data":code})).collect();
         execute(&mut stream, json!({"execute":"send-key","arguments":{"keys":keys,"hold-time":60}})).map_err(text)?;
         Ok(())
+    }
+    /// Type `text` on a US keyboard, one key after another. Returns how many characters went out.
+    pub fn type_text(&self, typed: &str) -> Result<usize, String> {
+        // Each key is released before the next goes down, so a doubled letter is two presses.
+        const HOLD_MS: u64 = 30;
+        let keys = crate::keys::typed_qcodes(typed)?;
+        let _guard = lock(&self.dir, "command.lock")?;
+        let mut stream = self.monitor("commands").map_err(text)?;
+        if request(&mut stream, "query-status").map_err(text)?["status"] != "running" {
+            return Err("Guest input requires a running VM".into());
+        }
+        for (code, shift) in &keys {
+            let mut held = Vec::new();
+            if *shift {
+                held.push(json!({"type":"qcode","data":"shift"}));
+            }
+            held.push(json!({"type":"qcode","data":code}));
+            execute(&mut stream, json!({"execute":"send-key","arguments":{"keys":held,"hold-time":HOLD_MS}}))
+                .map_err(text)?;
+            std::thread::sleep(Duration::from_millis(HOLD_MS + 20));
+        }
+        Ok(keys.len())
+    }
+    /// Replay a pointer gesture on a display `width` by `height` pixels: a click, a drag or the wheel.
+    /// Needs the absolute pointer device every QEMU machine BoxCraft starts with a tablet has.
+    pub fn pointer(&self, steps: &[crate::PointerStep], width: usize, height: usize) -> Result<(), String> {
+        use crate::{PointerButton, PointerStep};
+        crate::pointer::inside(steps, width, height)?;
+        let _guard = lock(&self.dir, "command.lock")?;
+        let mut stream = self.monitor("commands").map_err(text)?;
+        if request(&mut stream, "query-status").map_err(text)?["status"] != "running" {
+            return Err("Guest input requires a running VM".into());
+        }
+        // QEMU's absolute axes run from 0 to 0x7fff across the display.
+        let axis = |value: u16, size: usize| u64::from(value) * 0x7fff / (size.saturating_sub(1).max(1) as u64);
+        let button = |name: &str, down: bool| json!({"type":"btn","data":{"down":down,"button":name}});
+        // A button that is down when a step fails is let go, so the guest is not left mid-drag.
+        let mut held = None;
+        let mut replay = || -> Result<(), String> {
+            for (index, step) in steps.iter().enumerate() {
+                if index > 0 {
+                    std::thread::sleep(crate::pointer::STEP_PAUSE);
+                }
+                let events = match *step {
+                    PointerStep::Move(x, y) => json!([
+                        {"type":"abs","data":{"axis":"x","value":axis(x, width)}},
+                        {"type":"abs","data":{"axis":"y","value":axis(y, height)}}
+                    ]),
+                    PointerStep::Button(which, down) => {
+                        let name = match which {
+                            PointerButton::Left => "left",
+                            PointerButton::Middle => "middle",
+                            PointerButton::Right => "right",
+                        };
+                        held = down.then_some(name);
+                        json!([button(name, down)])
+                    }
+                    // The wheel is a button to QEMU: a notch is one press.
+                    PointerStep::Wheel(down) => {
+                        let name = if down { "wheel-down" } else { "wheel-up" };
+                        json!([button(name, true), button(name, false)])
+                    }
+                };
+                execute(&mut stream, json!({"execute":"input-send-event","arguments":{"events":events}}))
+                    .map_err(text)?;
+            }
+            Ok(())
+        };
+        let done = replay();
+        if let (Err(_), Some(name)) = (&done, held) {
+            let _ = execute(
+                &mut stream,
+                json!({"execute":"input-send-event","arguments":{"events":[button(name, false)]}}),
+            );
+        }
+        done
     }
     pub fn control(&self, action: Control) -> Result<(), String> {
         let _lock = lock(&self.dir, "command.lock")?;
@@ -1093,8 +1169,9 @@ fn floppy_image(path: &Path) -> Result<String, String> {
     Ok(file.to_str().ok_or("Use UTF-8 paths")?.to_owned())
 }
 
-/// `scsi` is the boot index of a disc on the Arm board's SCSI controller. A PC has the disc on IDE.
-fn optical(cmd: &mut Command, path: &Path, index: u8, scsi: Option<u8>) -> Result<(), String> {
+/// `scsi` is the boot index of a disc on the Arm board, with the device that carries it: a drive on the
+/// SCSI controller, or a USB drive for Windows, whose installer has no VirtIO driver. A PC has the disc on IDE.
+fn optical(cmd: &mut Command, path: &Path, index: u8, scsi: Option<(u8, bool)>) -> Result<(), String> {
     let file = path.canonicalize().map_err(text)?;
     regular(&file).map_err(text)?;
     if !file.extension().is_some_and(|s| s.eq_ignore_ascii_case("iso")) {
@@ -1103,11 +1180,16 @@ fn optical(cmd: &mut Command, path: &Path, index: u8, scsi: Option<u8>) -> Resul
     let name = file.to_str().ok_or("Use UTF-8 paths")?.replace(',', ",,");
     // Windows gives the resolved path a prefix QEMU does not take.
     let name = name.strip_prefix(r"\\?\").unwrap_or(&name);
-    if let Some(boot) = scsi {
+    if let Some((boot, usb)) = scsi {
+        let device = if usb {
+            format!("usb-storage,drive=optical{index},bus=pointer.0,removable=on,bootindex={boot}")
+        } else {
+            format!("scsi-cd,drive=optical{index},bus=scsi.0,bootindex={boot}")
+        };
         cmd.arg("-drive")
             .arg(format!("if=none,id=optical{index},media=cdrom,readonly=on,format=raw,file={name}"))
             .arg("-device")
-            .arg(format!("scsi-cd,drive=optical{index},bus=scsi.0,bootindex={boot}"));
+            .arg(device);
         return Ok(());
     }
     cmd.arg("-drive")
@@ -1215,6 +1297,8 @@ fn unavailable_here(plan: &Boot<'_>, run: &Instance) -> Result<(), String> {
 fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     let cfg = plan.config;
     let arm = cfg.architecture.resolved() == Architecture::Aarch64;
+    // Windows on Arm has drivers for NVMe and USB storage and none for VirtIO until the user adds them.
+    let windows_arm = arm && cfg.guest.starts_with("Windows");
     let (mut cmd, accel, cpu, smp) = accelerated(cfg);
     // A disk boot gets the closed remote display, ahead of BoxCraft's own display: QEMU's
     // display-update acts on the display created first. Guided setup never has one.
@@ -1298,7 +1382,14 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     cmd.arg("-blockdev").arg(system.to_string()).args([
         "-device",
         // The Arm board has no IDE controller. A disc that boots once comes before the disk.
-        if arm { "virtio-blk-pci,drive=system,bootindex=1" } else { "ide-hd,bus=ide.0,unit=0,drive=system" },
+        // Windows brings an NVMe driver and none for VirtIO, so its Setup would find no disk.
+        if windows_arm {
+            "nvme,drive=system,serial=boxcraft-system,bootindex=1"
+        } else if arm {
+            "virtio-blk-pci,drive=system,bootindex=1"
+        } else {
+            "ide-hd,bus=ide.0,unit=0,drive=system"
+        },
     ]);
     // Q35 has six one-drive ports and the optical drives use ports 2 and 3. A legacy PC has two
     // two-drive channels, and the optical drives fill the second.
@@ -1313,7 +1404,9 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
                     .to_string(),
             )
             .arg("-device")
-            .arg(if arm {
+            .arg(if windows_arm {
+                format!("nvme,drive=data{index},serial=boxcraft-data{index}")
+            } else if arm {
                 format!("virtio-blk-pci,drive=data{index}")
             } else {
                 format!("ide-hd,bus=ide.{bus},unit={unit},drive=data{index}")
@@ -1339,7 +1432,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         ));
     }
     if let Some(path) = plan.optical {
-        optical(&mut cmd, path, 2, arm.then_some(if plan.installer { 0 } else { 2 }))?;
+        optical(&mut cmd, path, 2, arm.then_some((if plan.installer { 0 } else { 2 }, windows_arm)))?;
     }
     // QEMU's own default is base=utc, so an untouched machine keeps the arguments it always had.
     if cfg.clock == Clock::Local {
@@ -2532,6 +2625,18 @@ fn an_arm_disk_guest_gets_the_virt_board_with_virtio_drives_and_boot_indexes_and
     assert!(!has(&installer, "ide") && !has(&installer, "-boot") && !has(&installer, "e1000"), "{installer:?}");
     // A saved disc is only inserted: the disk boots first.
     assert!(has(&args(false), "scsi-cd,drive=optical2,bus=scsi.0,bootindex=2"));
+    // Windows has no VirtIO storage driver, so its disk is NVMe and its disc a USB drive.
+    let windows = Definition { guest: "Windows 11".into(), ..config.clone() };
+    let cmd = command(&Boot { config: &windows, ..plan(true) }, &run).unwrap();
+    let windows: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    for part in [
+        "nvme,drive=system,serial=boxcraft-system,bootindex=1",
+        "nvme,drive=data0,serial=boxcraft-data0",
+        "usb-storage,drive=optical2,bus=pointer.0,removable=on,bootindex=0",
+    ] {
+        assert!(has(&windows, part), "{part}");
+    }
+    assert!(!has(&windows, "virtio-blk") && !has(&windows, "scsi-cd"), "{windows:?}");
     if cfg!(target_os = "macos") {
         assert!(has(&installer, "hvf") && !has(&installer, "tcg"));
     }

@@ -751,7 +751,9 @@ impl Desktop {
             Text::new(format!("Version {}   ·   {}", env!("CARGO_PKG_VERSION"), self.host.backend)).show(ui);
             caption(
                 ui,
-                "Click the display or press Ctrl+G to send input. Ctrl+Alt releases it. Press F10 for console shortcuts or F11 for full screen.",
+                &commands::host_keys(
+                    "Click the display or press Ctrl+G to send input. Ctrl+Alt releases it. Press F10 for console shortcuts or F11 for full screen.",
+                ),
             );
             caption(ui, &manager::shortcut_help());
             if let Some(qemu) = &self.host.qemu {

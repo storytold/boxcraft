@@ -290,6 +290,8 @@ impl Manager {
             architecture,
             firmware,
             disk_gib: u32::try_from(raw.bytes.div_ceil(1024 * 1024 * 1024)).map_err(|err| err.to_string())?,
+            // An imported machine is someone else's system. It stays off the network until its owner connects it.
+            network: boxcraft_model::Network::Disconnected,
             ..Definition::default()
         };
         if let Some((cpus, memory_mib)) = resources {
