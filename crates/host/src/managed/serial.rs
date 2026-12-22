@@ -19,9 +19,11 @@ const CAP: u64 = 1024 * 1024;
 const TAIL: usize = 64 * 1024;
 
 // QEMU's file backend has no size limit, so QEMU writes to a FIFO and this detached helper copies
-// it into a file it replaces at 1 MiB. It ends when QEMU closes the FIFO. A background job of a
+// it into a file it replaces at 1 MiB. It ends when QEMU closes the FIFO. Copying one `dd` block
+// at a time flushes each write to `serial.log` while QEMU holds the FIFO open (unlike `head -c`,
+// whose stdio buffer hides output until the FIFO closes or fills). A background job of a
 // non-interactive shell reads /dev/null, hence the spare descriptor.
-const DRAIN: &str = "umask 077; exec 3<&0; (while head -c 1048576 >serial.log && [ \"$(wc -c <serial.log)\" -ge 1048576 ]; do mv -f serial.log serial.log.1; done) <&3 3<&- >/dev/null 2>&1 &";
+const DRAIN: &str = "umask 077; exec 3<&0; (s=0; while :; do b=$((1048576 - s)); if [ \"$b\" -le 0 ]; then mv -f serial.log serial.log.1; s=0; b=1048576; fi; [ \"$b\" -gt 65536 ] && b=65536; dd bs=\"$b\" count=1 >>serial.log 2>/dev/null || break; ns=$(wc -c <serial.log 2>/dev/null || echo 0); [ \"$ns\" -le \"$s\" ] && break; s=$ns; done) <&3 3<&- >/dev/null 2>&1 &";
 
 pub(super) fn args(port: Serial) -> &'static [&'static str] {
     match port {
@@ -163,4 +165,27 @@ fn the_log_is_capped_keeps_the_previous_boot_and_strips_terminal_control() {
     assert!(read(dir).is_err() && prepare(dir, Serial::Log).is_err());
     fs::write(dir.join(FIFO), b"").unwrap();
     assert!(prepare(dir, Serial::Off).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_log_is_readable_while_the_guest_holds_the_pipe_open() {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let pipe = prepare(dir, Serial::Log).unwrap().unwrap();
+    // Keep the writer open, as a running QEMU process does until power-off.
+    let mut guest = File::options().write(true).open(dir.join(FIFO)).unwrap();
+    drain(dir, pipe).unwrap();
+    guest.write_all(b"live line\n").unwrap();
+    let mut seen = false;
+    for _ in 0..250 {
+        if read(dir).unwrap().contains("live line\n") {
+            seen = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(seen, "serial log stayed empty while the FIFO writer remained open");
+    drop(guest);
 }
