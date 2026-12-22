@@ -43,7 +43,7 @@ For example, run `boxcraft-cli mcp --machine UUID --allow-capture` to let a clie
 
 | Tool | Arguments | Effect |
 | --- | --- | --- |
-| `create_machine` | Required `name`. Optional `guest`, `cpus`, `memory_mib`, `disk_gib`, `architecture`, `firmware` | Save a disconnected definition. Disk allocation and boot are separate |
+| `create_machine` | Required `name`. Optional `guest`, `cpus`, `memory_mib`, `disk_gib`, `architecture`, `firmware` | Save a definition with NAT networking. Disk allocation and boot are separate |
 | `allocate_disk` | `id` | Allocate a new empty managed disk for a diskless definition |
 | `start_machine` | `id` | Boot an existing managed disk with the saved network settings and no passthrough |
 | `power` | `id`, `action` | Request `pause`, `resume` or `shutdown`. Forced `off` and `reset` require `"confirm": true`. Poll `machine_status` for the result |

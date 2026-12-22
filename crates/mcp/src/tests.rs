@@ -88,7 +88,7 @@ fn one_library_is_shared_with_the_engine_and_read_resources_refresh() {
     let vm = data(&call(&mut writer, "create_machine", config.clone()));
     let id = vm["id"].clone();
     assert_eq!(vm["config"]["cpus"], 2);
-    assert_eq!(vm["config"]["network"], "disconnected");
+    assert_eq!(vm["config"]["network"], "nat");
     assert!(vm["disk"].is_null());
     assert_eq!(Manager::open(reader.tools().library.clone()).unwrap().machines().len(), 1);
     assert_eq!(call(&mut writer, "create_machine", config)["result"]["isError"], true);

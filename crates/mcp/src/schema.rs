@@ -116,7 +116,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             tool(
                 "create_machine",
                 "Create machine",
-                "Save a disconnected definition. No disk is allocated and no guest starts.",
+                "Save a definition with NAT networking. No disk is allocated and no guest starts.",
                 create,
                 Effect::Files,
             ),
