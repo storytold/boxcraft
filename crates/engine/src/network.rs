@@ -186,7 +186,11 @@ mod tests {
         let path = dir.path().join("lab.json");
         let mut manager = Manager::open(Some(path.clone())).unwrap();
         let id = manager.create(Definition { name: "Lab".into(), ..Default::default() }).unwrap();
-        manager.set_forwards(id, vec!["tcp:2222:22".parse().unwrap()]).unwrap();
+        // Saved as a library from another host would carry it, since set_forwards refuses rules where
+        // nothing applies them. The reload checks below hold on every host.
+        let mut next = manager.library.clone();
+        next.machines.iter_mut().find(|m| m.id == id).unwrap().forwards = vec!["tcp:2222:22".parse().unwrap()];
+        manager.commit(next).unwrap();
         let valid = fs::read_to_string(&path).unwrap();
         let field = "\"host_port\": 2222";
         assert!(valid.contains(field));
