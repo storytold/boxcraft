@@ -1007,10 +1007,13 @@ impl Desktop {
             } else {
                 Text::new("Remove this machine definition?").show(ui);
                 if attached && let Ok(dir) = self.manager.disk_dir(id) {
+                    let size = self.manager.disk_usage(id).map_or(String::new(), |(_, used)| {
+                        format!(" and keep using {} on this computer", activity::bytes(used))
+                    });
                     caption(
                         ui,
                         &format!(
-                            "If you remove only the definition, its disk and snapshots stay at {}.",
+                            "If you remove only the definition, its disk and snapshots stay at {}{size}.",
                             dir.display()
                         ),
                     );
@@ -1022,7 +1025,7 @@ impl Desktop {
                         result = Some(
                             self.manager
                                 .remove(id)
-                                .map(|()| "Machine definition removed. Files were kept.".into())
+                                .map(|kept| format!("Machine definition removed. {}", kept_note(kept)))
                                 .map_err(|err| err.to_string()),
                         );
                     }
@@ -1538,6 +1541,18 @@ impl Desktop {
 }
 
 #[cfg(target_os = "macos")]
+/// What removing a definition left on this computer, for the status line.
+pub(super) fn kept_note(kept: Option<boxcraft_engine::KeptDisk>) -> String {
+    match kept {
+        Some(kept) => format!(
+            "Its folder and disk were kept at {} ({} on this computer). `boxcraft-cli kept-disks` lists kept disks and can move one to BoxCraft Trash.",
+            kept.path.display(),
+            activity::bytes(kept.bytes_on_host)
+        ),
+        None => "It had no disk folder. External ISOs were kept.".into(),
+    }
+}
+
 fn native_command(id: &str, blocked: bool, state: ToolbarState) -> Option<Command> {
     use Command::*;
     match id {

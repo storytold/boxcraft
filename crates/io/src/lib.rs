@@ -124,6 +124,14 @@ pub fn save(path: &Path, previous: &Library, next: &Library) -> Result<(), Error
     save_prepared(path, previous, next, || Ok(()))
 }
 
+/// The lock every save takes. A change beside the inventory holds it so that no save can register
+/// or forget a machine meanwhile.
+fn hold(path: &Path) -> Result<Locked, Error> {
+    let mut lock_name = path.as_os_str().to_owned();
+    lock_name.push(".lock");
+    Locked::wait(File::options().create(true).truncate(false).write(true).open(lock_name)?)
+}
+
 fn save_prepared(
     path: &Path,
     previous: &Library,
@@ -138,10 +146,7 @@ fn save_prepared(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut lock_name = path.as_os_str().to_owned();
-    lock_name.push(".lock");
-    let lock = File::options().create(true).truncate(false).write(true).open(lock_name)?;
-    let _guard = Locked::wait(lock)?;
+    let _guard = hold(path)?;
     if load(path)? != *previous {
         return Err(Error::Conflict);
     }

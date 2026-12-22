@@ -533,6 +533,20 @@ This importer was built from the public `.vmx` key names and checked against han
 
 BoxCraft keeps the complete disk directory as a private sibling ending in `.trash`. This is not the operating system's Trash: the files remain recoverable and the move does not immediately free space. Inspect the reported path before manually discarding the folder. If moving the disk fails after the definition is removed, BoxCraft reports where the files were kept.
 
+### Disks a removed machine left behind
+
+Removing only the definition keeps the machine's folder, so its disk goes on taking space and no longer appears in the machine list. BoxCraft says so when it happens: the desktop's status line and the CLI result name the folder and the space its files take on this computer.
+
+```sh
+"$cli" remove "$id"
+"$cli" kept-disks
+"$cli" kept-disks --trash "$id" --confirm
+```
+
+`remove` prints the folder under `kept`, with `bytes_on_host`, or `"kept": null` for a machine that had no folder. `kept-disks` lists every machine folder of this library that no definition points to, with its ID, path, engine and size. It only reads folder names and file sizes. `--trash UUID --confirm` moves one folder with a QEMU disk, whole, to the same BoxCraft Trash described above: nothing is deleted and no space is freed until you discard the `.trash` folder yourself. A folder that a definition points to, whose disk is in use, that holds a file BoxCraft did not put there, or whose Trash path already exists is not moved. A folder with an Apple or Hyper-V disk is listed and stays where it is.
+
+BoxCraft cannot yet attach a kept disk to a new definition, and the desktop has no list of kept disks.
+
 The CLI uses the same checks: `boxcraft-cli remove ID` removes the definition only; `boxcraft-cli remove ID --trash-disk --confirm` requests both steps. Running or uncertain sessions, links, unknown files and pre-existing Trash paths are refused. A machine is also kept while a live ISO session of it runs, with or without a disk, and while that session gives no status: power it off first. On a Mac a live ISO that Apple's framework runs, which happens only when QEMU is not installed, leaves no session record, so removing its machine is not refused yet.
 
 
