@@ -269,8 +269,15 @@ impl LibraryTools {
             "list_snapshots" => {
                 let manager = open()?;
                 let id = id()?;
-                let snapshots = if manager.get(id)?.disk.is_some() { manager.snapshots(id)? } else { Vec::new() };
-                json!({"id":id, "snapshots":snapshots})
+                let tree = if manager.get(id)?.disk.is_some() {
+                    manager.snapshot_tree(id)?
+                } else {
+                    let current = boxcraft_engine::CurrentState { parent: None, parent_known: true };
+                    boxcraft_engine::SnapshotTree { current, ..Default::default() }
+                };
+                let mut listing = boxcraft_engine::snapshot_listing(&tree);
+                listing["id"] = json!(id);
+                listing
             }
             "screenshot" | "wait_for_display" | "serial_log" if !self.allow_capture => {
                 return Err("Guest capture is disabled".into());
@@ -385,7 +392,12 @@ impl LibraryTools {
                 }
                 let mut manager = open()?;
                 let id = manager.create(serde_json::from_value(config)?)?;
-                json!(manager.get(id)?)
+                let mut machine = json!(manager.get(id)?);
+                // A definition allocates nothing, so it is saved. `allocate_disk` refuses until the capacity fits.
+                if let Some(reason) = manager.disk_space_shortfall(manager.get(id)?.config.disk_gib) {
+                    machine["warning"] = json!(format!("{reason} The definition was saved without a disk."));
+                }
+                machine
             }
             "edit_machine" => {
                 let id = id()?;
@@ -472,7 +484,8 @@ impl LibraryTools {
                 }
                 let mut manager = open()?;
                 manager.set_shares(id, folders)?;
-                let shares: Vec<_> = manager.get(id)?.shares.iter().map(|share| json!({"tag":share.tag, "path":share.path, "read_only":share.read_only, "guest_mount":share.mount_command()})).collect();
+                let virtiofs = manager.shares_over_virtiofs(id);
+                let shares: Vec<_> = manager.get(id)?.shares.iter().map(|share| json!({"tag":share.tag, "path":share.path, "read_only":share.read_only, "guest_mount":share.mount_command(virtiofs)})).collect();
                 json!({"id":id, "shares":shares})
             }
             "allocate_disk" => {
@@ -575,8 +588,12 @@ impl LibraryTools {
                     (false, Some(_)) => "installer",
                     (false, None) => "disk",
                 };
-                let _session = manager.start(id, installer.as_deref(), &Default::default())?;
-                json!({"id":id, "requested":"start", "boot":boot})
+                let session = manager.start(id, installer.as_deref(), &Default::default())?;
+                let mut result = json!({"id":id, "requested":"start", "boot":boot});
+                if let Some(notice) = session.notice() {
+                    result["notice"] = json!(notice);
+                }
+                result
             }
             "start_live" => {
                 let id = id()?;

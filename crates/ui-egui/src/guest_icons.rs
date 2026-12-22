@@ -25,10 +25,15 @@ impl Logo {
                 &image.rgba,
             ));
         }
-        let image = svg_tree::rasterise(bytes, 96, 96)?;
+        let image = svg_tree::rasterise(bytes, ARTWORK_RASTER, ARTWORK_RASTER)?;
         Some(if self.fit_artwork { fit_artwork(image) } else { image })
     }
 }
+
+/// The side an SVG logo is drawn at before it is scaled down to a row. Large enough that the small
+/// parts of a mark, such as Circle Linux's squares, survive on a high-density display, with mipmaps
+/// doing the scaling down.
+const ARTWORK_RASTER: u32 = 256;
 
 /// Remove a generously padded source canvas while retaining a small, transparent margin.
 fn fit_artwork(image: egui::ColorImage) -> egui::ColorImage {
@@ -67,7 +72,8 @@ impl PaintGlyph for Logo {
         let id = egui::Id::unique(("boxcraft-guest-art", self.file, dark));
         let texture = ctx.data(|data| data.get_temp::<TextureHandle>(id)).or_else(|| {
             let image = self.raster(dark)?;
-            let handle = ctx.load_texture(self.file, image, TextureOptions::LINEAR);
+            let options = TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..TextureOptions::LINEAR };
+            let handle = ctx.load_texture(self.file, image, options);
             ctx.data_mut(|data| data.insert_temp(id, handle.clone()));
             Some(handle)
         });
@@ -76,7 +82,7 @@ impl PaintGlyph for Logo {
                 texture.id(),
                 fit_rect(rect, texture.size_vec2()),
                 Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
-                Color32::WHITE,
+                Color32::WHITE, // design: allow(no tint: the artwork is painted in its own colours)
             );
         }
     }
@@ -99,6 +105,16 @@ macro_rules! artwork {
             bytes: include_bytes!(concat!("../../../assets/guest-icons/", $file)),
             dark_bytes: None,
             fit_artwork: false,
+        })
+    };
+    // A mark drawn small on a padded canvas: the margin is trimmed when it is drawn, so the
+    // upstream file stays an unmodified copy.
+    ($file:literal, fit) => {
+        Artwork(&Logo {
+            file: $file,
+            bytes: include_bytes!(concat!("../../../assets/guest-icons/", $file)),
+            dark_bytes: None,
+            fit_artwork: true,
         })
     };
 }
@@ -176,7 +192,8 @@ const FAMILIES: &[(&[&str], Mark, Color)] = &[
     (&["pureos", "pure os"], artwork!("vendor-preview/pureos.png"), VIOLET),
     (&["solus"], artwork!("vendor-preview/solus.svg"), BLUE),
     (&["pop!_os", "pop os", "pop-os", "popos"], artwork!("boxes-preview/PopOS.svg"), TEAL),
-    (&["circlelinux", "circle linux"], artwork!("boxes-preview/circlelinux.svg"), BLUE),
+    // osinfo-db names its releases "Circle 8.5": the alias needs a non-letter after it, so "Circles" is not it.
+    (&["circlelinux", "circle linux", "circle"], artwork!("boxes-preview/circlelinux.svg", fit), BLUE),
     (&["manjaro"], artwork!("boxes-preview/manjaro.svg"), GREEN),
     (&["kde linux", "kde-linux", "kdelinux"], artwork!("vendor-preview/kde-linux.png"), BLUE),
     (&["eurolinux", "euro linux"], artwork!("vendor-preview/eurolinux.png"), BLUE),
@@ -202,6 +219,7 @@ pub(super) fn icon(name: &str) -> IconSpec<'static> {
     spec(badge(name), name)
 }
 
+#[expect(clippy::disallowed_methods, reason = "the colour is data: each guest family's own mark colour")]
 fn spec((mark, (r, g, b)): (Mark, Color), name: &str) -> IconSpec<'static> {
     let icon = match mark {
         Artwork(logo) => return IconSpec::glyph(logo),
@@ -283,14 +301,24 @@ mod tests {
     }
 
     #[test]
+    fn circle_linux_is_known_by_the_name_its_catalog_releases_carry() {
+        let Artwork(logo) = catalog_badge("circle", "Circle 8.5").0 else { panic!("Circle 8.5 has no logo") };
+        assert_eq!(logo.file, "boxes-preview/circlelinux.svg");
+        assert_eq!(badge("Circles of Life").0, Unknown);
+        // Its padded canvas is trimmed, so the mark fills the badge.
+        let fitted = logo.raster(false).unwrap();
+        assert!(fitted.size[0].max(fitted.size[1]) < ARTWORK_RASTER as usize);
+    }
+
+    #[test]
     fn nix_logo_keeps_small_padding_without_resampling_nonblank_pixels() {
         let Artwork(logo) = NIXOS else { panic!("missing NixOS artwork") };
-        let source = svg_tree::rasterise(logo.bytes, 96, 96).unwrap();
+        let source = svg_tree::rasterise(logo.bytes, ARTWORK_RASTER, ARTWORK_RASTER).unwrap();
         let fitted = logo.raster(false).unwrap();
         let nonblank =
             |image: &egui::ColorImage| image.pixels.iter().copied().filter(|pixel| pixel.a() != 0).collect::<Vec<_>>();
         assert_eq!(nonblank(&source), nonblank(&fitted));
-        assert!(fitted.size[0].max(fitted.size[1]) < 96);
+        assert!(fitted.size[0].max(fitted.size[1]) < ARTWORK_RASTER as usize);
         assert_eq!(fitted.pixels[0], Color32::TRANSPARENT);
     }
 

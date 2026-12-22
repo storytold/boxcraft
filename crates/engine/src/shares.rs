@@ -23,6 +23,21 @@ impl Manager {
         machine.shares = shares.into_iter().map(resolve).collect::<Result<_, _>>()?;
         self.commit(next)
     }
+
+    /// Whether this machine's guest mounts its shares over virtiofs, which Apple's framework serves,
+    /// and not over 9p, which QEMU serves. The engine that runs the disk decides. Without a disk,
+    /// the disk the machine would get here by default does.
+    pub fn shares_over_virtiofs(&self, id: MachineId) -> bool {
+        match self.disk_engine(id) {
+            Some(engine) => engine == crate::DiskEngine::Apple,
+            None => {
+                cfg!(target_os = "macos")
+                    && !self.get(id).is_ok_and(|m| {
+                        matches!(crate::storage::new_disk(&m.config, crate::EngineChoice::Automatic), Ok((_, true)))
+                    })
+            }
+        }
+    }
 }
 
 fn resolve(mut share: Share) -> Result<Share, Error> {

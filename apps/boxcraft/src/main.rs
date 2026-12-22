@@ -1,6 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use boxcraft_engine::Manager;
+use boxcraft_engine::PreferenceStore;
 use boxcraft_ui_egui::Desktop;
 use clap::Parser;
 use craft_behavior::placement::{Defaults, Placement};
@@ -50,14 +50,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let args = Args::parse();
     if args.serve_provider {
-        return boxcraft_provider::serve(args.library, args.allow_provider_power);
+        // As the CLI: the library chosen in the preferences unless one is named. Nothing is written.
+        let library = args.library.or_else(|| PreferenceStore::read().0.library());
+        return boxcraft_provider::serve(library, args.allow_provider_power);
     }
-    let manager = Manager::open(args.library)?;
+    let preferences = PreferenceStore::open();
+    let (manager, note) = boxcraft_ui_egui::open_library(args.library, preferences.get())?;
     let spec =
         AppSpec::new("ai.storyteller.boxcraft", "BoxCraft", Defaults::new([1000., 700.], [790., 520.])).icon(APP_ICON);
     start_maximized(&spec);
     run(spec, move |ctx| {
-        let mut desktop = Desktop::new(ctx, manager, args.iso);
+        let mut desktop = Desktop::with_preferences(ctx, manager, args.iso, preferences, note);
         if let Some(path) = args.inspect {
             desktop.preview_appliance(path);
         }

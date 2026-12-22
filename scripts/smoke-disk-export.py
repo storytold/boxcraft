@@ -5,6 +5,10 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+import os
+
+# No preferences file of the person running this decides what a new machine gets.
+os.environ["BOXCRAFT_CONFIG_DIR"] = ""
 
 
 def call(*args):

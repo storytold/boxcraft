@@ -11,3 +11,4 @@ workspace = true
 
 [dependencies]
 craft-xtask.workspace = true
+craft-design-lint.workspace = true

@@ -2,6 +2,7 @@
 use super::*;
 use boxcraft_engine::{Appliance, Architecture, Firmware, import_check, import_notes};
 use craft_ui::choice::Checkbox;
+use craft_ui::display::Elide;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -81,7 +82,7 @@ impl Preview {
 
     pub(super) fn show(&mut self, ui: &mut Ui, library: &Path, idle: bool) -> bool {
         heading(ui, "Appliance preview");
-        caption(ui, &self.path.display().to_string());
+        Text::new(self.path.display().to_string()).shade(Shade::Muted).elide(Elide::Path).show(ui);
         if self.importing() {
             Text::new("Copying the virtual disk…").role(TypeRole::Title).show(ui);
             caption(ui, "Large disks can take a few minutes. The source files will not be changed.");
@@ -211,7 +212,7 @@ impl Preview {
             Text::new(format!("This import is not available here. {reason}")).show(ui);
         }
         if !self.error.is_empty() {
-            Text::new(self.error.clone()).show(ui);
+            problem(ui, &self.error);
         }
         let request = self.form.request(idle && refusal.is_none());
         if Button::new("Import appliance")

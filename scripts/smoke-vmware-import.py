@@ -5,6 +5,10 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+import os
+
+# No preferences file of the person running this decides what a new machine gets.
+os.environ["BOXCRAFT_CONFIG_DIR"] = ""
 
 cli = Path(sys.argv[1]).resolve()
 layout = Path(__file__).with_name("fixtures").joinpath("vmware-single-disk.vmx").read_bytes()

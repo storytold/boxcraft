@@ -7,6 +7,10 @@ import sys
 import tarfile
 import tempfile
 from xml.etree import ElementTree
+import os
+
+# No preferences file of the person running this decides what a new machine gets.
+os.environ["BOXCRAFT_CONFIG_DIR"] = ""
 
 OVF = "{http://schemas.dmtf.org/ovf/envelope/1}"
 RASD = "{http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_ResourceAllocationSettingData}"

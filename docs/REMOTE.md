@@ -44,7 +44,7 @@ requests are refused before sharing that account.
 
 ## View a provider in the desktop
 
-Under **This computer**, choose **Remote Host…**. Enter the host name or alias
+Under **This computer**, choose **Remote host…**. Enter the host name or alias
 from your normal OpenSSH configuration and select **Connect**. A host with no
 BoxCraft provider that answers `pvesh` is shown as a **Remote node**,
 [described below](#a-host-without-boxcraft-that-answers-pvesh). For a provider, the separate
@@ -54,7 +54,7 @@ state. An opted-in Linux x86-64 provider can offer **Start from disk**,
 **Pause**, **Resume**, or **Shut down**, based on its capabilities and the
 selected machine’s last status. Status expires for controls after 15 seconds.
 Check again after a command or connection error: the desktop never assumes a
-new state or retries automatically. **Back to This Computer** restores the
+new state or retries automatically. **Back to this computer** restores the
 local view without waiting, but does not cancel a command already sent.
 The app does not save the host name or any SSH credentials. Remote force-off,
 reset, and console controls are not part of this view.
@@ -85,6 +85,33 @@ an existing server-side disk or `remote boxcraft-lab power ID shutdown` for a
 graceful shutdown request. Off and reset require explicit confirmation. A
 connection loss or 45-second client deadline during a power request has an uncertain outcome; check status
 before trying again.
+
+### When a host cannot be used
+
+Each failure is one plain message in the CLI, the desktop and scripts that read the CLI's error
+line. BoxCraft tells the causes apart from what it already gets back: OpenSSH's exit status 255
+and its own wording for its errors, OpenSSH's report that the host refused the subsystem, and the
+far shell's exit status 127 for a missing command. It makes no network probe of its own.
+
+- **SSH could not connect.** The message names the reason: no host by that name, connection
+  refused, permission denied for the login, a host key that could not be verified, or a timeout.
+  No `pvesh` request follows. Host-key checking is never relaxed:
+  verify the fingerprint and add it to your known hosts yourself.
+- **SSH connected, but the host has neither the provider nor `pvesh`.** The message says the host
+  has no BoxCraft provider and points to [Set up the host](#set-up-the-host). The desktop also
+  offers **Open the setup guide**.
+- Anything else, such as a `pvesh` that answers with something BoxCraft cannot read, keeps its own
+  message.
+
+What SSH and the remote shell wrote to stderr is kept out of the message. Add `--diagnostics`
+before the request to print it after the error:
+
+```sh
+boxcraft-cli remote boxcraft-lab --diagnostics host
+```
+
+The desktop marks the message as an error, reads it out to a screen reader, and shows this
+command for the host you entered.
 
 The current CLI has no remote console, file transfer, installation, guest
 input, device forwarding or discovery. The provider uses a bounded, versioned JSON message, one request

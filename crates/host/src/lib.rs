@@ -3,14 +3,20 @@ use serde::Serialize;
 mod console;
 mod devices;
 mod emulation;
+mod gl;
 #[cfg(target_os = "windows")]
 mod hyperv;
 mod keys;
 mod live;
+mod macos;
 pub mod pointer;
 pub use console::{Console, Control, Frame, Notice};
-pub use devices::{Device, Gpu, GpuReadiness, GroupMember, Passthrough, devices, gpu_readiness};
+pub use devices::{
+    Device, Gpu, GpuReadiness, GroupMember, HostSetup, NOT_CHECKED_ON_HARDWARE, Passthrough, SetupStep, devices,
+    gpu_readiness,
+};
 pub use emulation::{NO_QEMU, boot_emulated, emulates, find_qemu, find_qemu_for, hypervisor_qemu, live_compatibility};
+pub use gl::{GlArgs, QemuGl, Readiness3d, RenderNode, readiness_3d, renderer};
 pub use keys::{GuestKey, TYPE_LIMIT, typed_keys, typed_qcodes};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use live::boot_apple_disk;
@@ -20,6 +26,9 @@ pub use live::boot_headless;
 #[cfg(target_os = "windows")]
 pub use live::boot_hyperv_disk;
 pub use live::{boot_with_devices, compatibility};
+pub use macos::{AppleGuest, MacAccount, RestoreImage};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use macos::{install_macos, restore_image};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 #[path = "native.rs"]
 mod platform;
@@ -188,6 +197,126 @@ impl Host {
             qemu: Qemu::probe(),
             fallback,
         }
+    }
+}
+
+/// The CPUs this computer gives a guest: what the OS lets this process run on. `None` when the OS does not say.
+pub fn cpu_count() -> Option<usize> {
+    std::thread::available_parallelism().ok().map(usize::from)
+}
+
+/// Refuse more virtual CPUs than this computer has. A library can come from a bigger computer, so the model
+/// accepts such a definition and this check runs where one is created, edited or started.
+pub fn cpus_fit(config: &boxcraft_model::Definition) -> Result<(), String> {
+    cpus_within(config.cpus, cpu_count())
+}
+
+/// An unknown host count refuses nothing.
+fn cpus_within(cpus: u16, host: Option<usize>) -> Result<(), String> {
+    match host {
+        Some(host) if usize::from(cpus) > host => {
+            let (has, range) = if host == 1 {
+                ("1 CPU".to_owned(), "1 virtual CPU".to_owned())
+            } else {
+                (format!("{host} CPUs"), format!("1–{host} virtual CPUs"))
+            };
+            Err(format!(
+                "This computer has {has}, so a machine here can have {range}, not {cpus}. Lower Virtual CPUs in Settings → Hardware (edit --cpus)."
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// This computer's memory in MiB: all of it, and what the OS says programs can still be given without
+/// swapping. A figure the OS does not report is absent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Memory {
+    pub total_mib: Option<u64>,
+    pub available_mib: Option<u64>,
+}
+
+/// One reading, taken now.
+pub fn memory() -> Memory {
+    #[cfg(target_os = "linux")]
+    return std::fs::read_to_string("/proc/meminfo").map(|text| meminfo(&text)).unwrap_or_default();
+    #[cfg(not(target_os = "linux"))]
+    {
+        use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+        let system =
+            System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()));
+        let mib = |bytes: u64| Some(bytes / (1024 * 1024)).filter(|&mib| mib > 0);
+        Memory { total_mib: mib(system.total_memory()), available_mib: mib(system.available_memory()) }
+    }
+}
+
+#[cfg(any(target_os = "linux", all(test, qemu_host)))]
+fn meminfo(text: &str) -> Memory {
+    let mib = |name: &str| {
+        let rest = text.lines().find_map(|line| line.strip_prefix(name))?;
+        Some(rest.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()? / 1024)
+    };
+    Memory { total_mib: mib("MemTotal:"), available_mib: mib("MemAvailable:") }
+}
+
+/// Refuse more memory than this computer has. A library can come from a bigger computer, so the model
+/// accepts such a definition and this check runs where one is created, edited or started.
+pub fn memory_exists(config: &boxcraft_model::Definition) -> Result<(), String> {
+    memory_within(config.memory_mib, memory().total_mib)
+}
+
+/// An unknown total refuses nothing.
+fn memory_within(memory_mib: u32, total: Option<u64>) -> Result<(), String> {
+    match total {
+        Some(total) if u64::from(memory_mib) > total => Err(format!(
+            "This computer has {total} MiB of memory, so a machine here can have at most {total} MiB, not {memory_mib}. Lower Memory in Settings → System (edit --memory-mib)."
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Refuse a guest larger than the memory the host says it can hand out without swapping, unless the
+/// machine allows it. An unknown figure refuses nothing.
+#[cfg(qemu_host)]
+pub(crate) fn memory_free(config: &boxcraft_model::Definition, available: Option<u64>) -> Result<(), String> {
+    match available {
+        Some(available) if !config.overcommit && u64::from(config.memory_mib) > available => Err(format!(
+            "This machine is set to {} MiB of memory and this computer has {available} MiB available. Starting it could push the computer into swap or make the kernel stop programs. Lower the memory in Settings → System, close other programs, or allow starting without enough free memory there (edit --overcommit true).",
+            config.memory_mib
+        )),
+        _ => Ok(()),
+    }
+}
+
+#[test]
+fn virtual_cpus_are_bound_by_the_host_count_when_it_is_known() {
+    assert_eq!((cpus_within(8, Some(8)), cpus_within(1, Some(1)), cpus_within(1024, None)), (Ok(()), Ok(()), Ok(())));
+    let refused = cpus_within(9, Some(8)).unwrap_err();
+    assert!(refused.contains("has 8 CPUs") && refused.contains("1–8") && refused.contains("not 9"), "{refused}");
+    assert!(cpus_within(2, Some(1)).unwrap_err().contains("has 1 CPU,"));
+    // The probe is the bound every start uses.
+    let host = cpu_count().and_then(|n| u16::try_from(n).ok()).filter(|&n| n < 1024);
+    if let Some(host) = host {
+        let config = |cpus| boxcraft_model::Definition { cpus, ..Default::default() };
+        assert_eq!(cpus_fit(&config(host)), Ok(()));
+        assert!(cpus_fit(&config(host + 1)).unwrap_err().contains(&format!("not {}", host + 1)));
+    }
+}
+
+#[test]
+fn memory_is_bound_by_what_the_host_has_when_it_is_known() {
+    assert_eq!((memory_within(8192, Some(8192)), memory_within(16_777_216, None)), (Ok(()), Ok(())));
+    let refused = memory_within(8193, Some(8192)).unwrap_err();
+    assert!(refused.contains("has 8192 MiB") && refused.contains("not 8193"), "{refused}");
+    // The probe is the bound every start uses, and a host never has more available than it has.
+    let host = memory();
+    if let (Some(total), Some(available)) = (host.total_mib, host.available_mib) {
+        assert!(available <= total, "{host:?}");
+    }
+    if let Some(total) = host.total_mib.and_then(|mib| u32::try_from(mib).ok()).filter(|&mib| mib < 16_777_216) {
+        let config = |memory_mib| boxcraft_model::Definition { memory_mib, ..Default::default() };
+        assert_eq!(memory_exists(&config(total)), Ok(()));
+        assert!(memory_exists(&config(total + 1)).unwrap_err().contains(&format!("has {total} MiB")));
     }
 }
 

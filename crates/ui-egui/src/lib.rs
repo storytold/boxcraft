@@ -14,9 +14,12 @@ mod guest_icons;
 mod guest_tools;
 mod guests;
 mod install;
+mod macos;
 mod manager;
 mod media_library;
 mod network;
+mod preferences;
+pub use preferences::open_library;
 mod raw;
 mod remote;
 mod remote_display;
@@ -31,21 +34,23 @@ use console::Running;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use boxcraft_engine::{Definition, Host, Machine, MachineId, Manager, Sort, Status, inspect, plan_install};
+use boxcraft_engine::{Definition, Host, Machine, MachineId, Manager, Sort, Status, inspect, plan_install_with};
 use craft_behavior::IconId;
 use craft_dialogs::{Answer, Dialogs, FileDialog, Wake};
 use craft_theme::variant::Tone;
 use craft_theme::{AppDefaults, AppId, ComponentSet, ModeChoice, Size, ThemeId, ThemePair, TypeRole, Variant};
 use craft_ui::buttons::Button;
 use craft_ui::contract::{Bind, PopupKind, Props as _, Show as _, ShowContainer as _, Sizing, Trigger};
-use craft_ui::display::{Badge, Icon, Shade, Text};
+use craft_ui::display::{Badge, Divider, Elide, Icon, Shade, Text};
 use craft_ui::menu::{Menu, MenuItem};
+use craft_ui::notices::Notice;
+use craft_ui::runtime::access::Politeness;
 use craft_ui::runtime::frame::FrameInput;
 use craft_ui::sections::Section;
 use craft_ui::shell::{SuiteFollow, app::ShellApp};
-use craft_ui::text::TextField;
+use craft_ui::text::{SelectableText, TextField};
 use editor::{AfterSave, Editor, Event};
 use egui::{Context, Panel, ScrollArea, Ui};
 
@@ -63,10 +68,14 @@ const BACKGROUND_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST;
 const APPLE_MANAGED_HOST: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 // Hyper-V runs a managed disk in BoxCraft's own console, with NAT on the Default Switch and no forwarding.
 const HYPERV_MANAGED_HOST: bool = cfg!(all(target_os = "windows", target_arch = "x86_64"));
-// QEMU offers host folders over virtio-9p on Linux and Apple's framework over virtiofs. Hyper-V has
-// neither, and neither has a QEMU disk on a Mac: see `drives::shares_supported`.
+// QEMU offers host folders over virtio-9p on Linux and on a Mac, and Apple's framework over virtiofs.
+// Hyper-V has neither.
 const SHARES_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST;
 const MANAGED_DISK_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST || HYPERV_MANAGED_HOST;
+/// The preview of a machine with no picture: an unlit screen. It stands where the guest's own pixels do, so it is
+/// content like them and stays dark in every theme.
+#[expect(clippy::disallowed_methods, reason = "guest display content, not chrome: no theme token names it")]
+const UNLIT_SCREEN: egui::Color32 = egui::Color32::from_gray(13);
 /// What this host's managed disk is, as shown beside its capacity.
 const DISK_FORMAT: &str = if HYPERV_MANAGED_HOST {
     "VHDX"
@@ -118,6 +127,8 @@ enum Pick {
     /// The log text shown when Save was chosen, so the file matches what the user read.
     Log(String),
     SupportBundle,
+    /// The library file chosen on the preferences page, for the next start.
+    Library,
 }
 
 pub struct Desktop {
@@ -129,6 +140,8 @@ pub struct Desktop {
     appearance: SuiteFollow,
     selection: Option<MachineId>,
     editor: Option<Editor>,
+    /// What the editor's footer asked for this frame, handled with the page's own events.
+    editor_action: Option<editor::Event>,
     filter: String,
     /// List order for this window. Not saved.
     sort: Sort,
@@ -137,11 +150,13 @@ pub struct Desktop {
     confirm_remove: bool,
     confirm_disk_trash: Option<MachineId>,
     confirm_power: Option<Control>,
-    /// Remove this machine once its guest in this window has stopped.
-    remove_when_off: Option<MachineId>,
+    /// Remove this machine once its guest has stopped, and move its disk to Trash then if asked.
+    remove_when_off: Option<RemoveWhenOff>,
     /// Samples the selected background guest. Reset it whenever the selection changes.
     meter: activity::Meter,
     message: String,
+    /// The status line as it was last read out, so a new one is announced once.
+    announced: String,
     media: HashMap<MachineId, PathBuf>,
     dialogs: Dialogs<Pick>,
     preview: Option<appliance::Preview>,
@@ -159,6 +174,8 @@ pub struct Desktop {
     devices: Option<Vec<Device>>,
     selected_devices: Passthrough,
     about: bool,
+    /// The application preferences and their page.
+    preferences: preferences::Panel,
     /// Shown in place of About: the keyboard shortcuts.
     shortcuts: bool,
     /// Help → Check for Updates… and its dialogs.
@@ -204,7 +221,19 @@ fn the_autostart_line_names_what_started_and_every_failure() {
 }
 
 impl Desktop {
+    /// A desktop on the default preferences, saved nowhere: what a test or an embedding starts with.
     pub fn new(ctx: &Context, manager: Manager, installer: Option<PathBuf>) -> Self {
+        Self::with_preferences(ctx, manager, installer, boxcraft_engine::PreferenceStore::in_memory(), None)
+    }
+
+    /// A desktop that follows and saves the user's own preferences. `note` is shown with whatever their load found.
+    pub fn with_preferences(
+        ctx: &Context,
+        manager: Manager,
+        installer: Option<PathBuf>,
+        preferences: boxcraft_engine::PreferenceStore,
+        note: Option<String>,
+    ) -> Self {
         let selection = manager.machines().first().map(|m| m.id);
         // shortcut: BoxCraft ships one dark theme, so egui's own panels stay dark on a light
         // system. Only the visuals change: switching the window theme leaves Windows with a
@@ -233,6 +262,7 @@ impl Desktop {
             appearance,
             selection,
             editor: None,
+            editor_action: None,
             filter: String::new(),
             sort: Sort::default(),
             confirm_remove: false,
@@ -241,6 +271,7 @@ impl Desktop {
             remove_when_off: None,
             meter: Default::default(),
             message: String::new(),
+            announced: String::new(),
             media: HashMap::new(),
             dialogs: Dialogs::new(Wake::new(move || ctx.request_repaint())),
             session: None,
@@ -252,6 +283,7 @@ impl Desktop {
             devices: None,
             selected_devices: Passthrough::default(),
             about: false,
+            preferences: preferences::Panel::new(preferences),
             shortcuts: false,
             updates: Default::default(),
             credits: Default::default(),
@@ -288,8 +320,9 @@ impl Desktop {
                 desktop.manager.machines().iter().filter_map(|m| Some((m.id, desktop.manager.optical(m.id).ok()??)));
             desktop.media = saved.collect();
         }
+        desktop.start_with_preferences(note);
         if let Some(iso) = installer {
-            desktop.editor = Some(Editor::new(None, Definition::default()));
+            desktop.editor = Some(Editor::new(None, desktop.new_machine()));
             desktop.attach(None, iso);
         }
         desktop
@@ -297,15 +330,39 @@ impl Desktop {
 
     /// Finish a "Power off and remove" once the guest has stopped.
     fn remove_stopped(&mut self) {
-        let Some(id) = self.remove_when_off.take() else { return };
-        match self.manager.remove(id) {
-            Ok(kept) => {
+        let Some(pending) = self.remove_when_off.take() else { return };
+        let id = pending.id;
+        let message = if pending.trash {
+            match self.manager.remove_with_disk(id) {
+                Ok(outcome) => Ok(format!("Machine powered off and removed. {}", manager::trash_note(outcome))),
+                // QEMU can hold the disk for a moment after its guest has stopped. The engine refuses before it removes
+                // anything, so try again at the next probe, and give up with its reason once the wait is over.
+                Err(_) if pending.waited.is_none_or(|since| since.elapsed() < RELEASE_WAIT) => {
+                    self.remove_when_off =
+                        Some(RemoveWhenOff { waited: pending.waited.or(Some(Instant::now())), ..pending });
+                    self.message =
+                        "Machine powered off. Waiting for QEMU to release the disk before moving it to BoxCraft Trash."
+                            .into();
+                    return;
+                }
+                Err(error) => Err(format!(
+                    "Machine powered off, but it was not removed and its disk was not moved to BoxCraft Trash. {error}"
+                )),
+            }
+        } else {
+            self.manager
+                .remove(id)
+                .map(|kept| format!("Machine powered off and its definition removed. {}", manager::kept_note(kept)))
+                .map_err(|error| format!("Machine powered off, but it was not removed. {error}"))
+        };
+        match message {
+            Ok(message) => {
                 self.media.remove(&id);
                 self.views.remove(&id);
                 self.select(self.manager.machines().first().map(|m| m.id));
-                self.message = format!("Machine powered off and its definition removed. {}", manager::kept_note(kept));
+                self.message = message;
             }
-            Err(error) => self.message = format!("Machine powered off, but it was not removed. {error}"),
+            Err(message) => self.message = message,
         }
     }
 
@@ -327,6 +384,7 @@ impl Desktop {
         self.catalog = None;
         self.files = None;
         self.about = false;
+        self.preferences.open = false;
         self.shortcuts = false;
         self.notices = None;
         self.confirm_remove = false;
@@ -358,7 +416,8 @@ impl Desktop {
         ui.horizontal(|ui| {
             Text::new("Machines").role(TypeRole::Title).show(ui);
             Badge::count(self.manager.machines().len() as u32).show(ui);
-            let button = Button::new("Sort").popup(PopupKind::Menu).variant(Variant::GHOST).show(ui);
+            let button =
+                Button::new("Sort").icon(IconId::new("sort")).popup(PopupKind::Menu).variant(Variant::GHOST).show(ui);
             Menu::new("Sort machines").opened_by(&button.response, Trigger::Click).show(ui, |ui, _| {
                 for &order in Sort::ALL {
                     if MenuItem::new(order.label()).radio_mark(self.sort == order).show(ui).ran {
@@ -385,6 +444,9 @@ impl Desktop {
             .into_iter()
             .filter(|m| m.config.name.to_lowercase().contains(&query) || m.config.guest.to_lowercase().contains(&query))
             .collect();
+        // The status dot takes the theme's status inks, so it follows every theme.
+        let tokens = craft_ui::runtime::env::Env::of(ui).tokens.clone();
+        let dot = |tone: Tone| craft_ui::style::DataColor::new(craft_ui::style::rgba_color(tone.ink(tokens.tokens())));
         ScrollArea::vertical().show(ui, |ui| {
             let mut row = |ui: &mut Ui, machine: &Machine| {
                 let cfg = &machine.config;
@@ -405,10 +467,8 @@ impl Desktop {
                             .icon({
                                 let icon = guest_icons::icon(&cfg.guest);
                                 match status {
-                                    "Running" | "In background" => {
-                                        icon.badge(egui::Color32::from_rgb(102, 151, 56).into())
-                                    }
-                                    "Working" | "Paused" => icon.badge(egui::Color32::from_rgb(214, 148, 65).into()),
+                                    "Running" | "In background" => icon.badge(dot(Tone::Good)),
+                                    "Working" | "Paused" => icon.badge(dot(Tone::Warn)),
                                     _ => icon,
                                 }
                             })
@@ -462,7 +522,7 @@ impl Desktop {
         }
     }
 
-    fn host_info(&mut self, ui: &mut Ui) {
+    fn host_info(&mut self, ui: &mut Ui, short: bool) {
         section(ui, "This computer");
         let platform = match self.host.os {
             "windows" => "Windows",
@@ -470,6 +530,18 @@ impl Desktop {
             "linux" => "Linux",
             os => os,
         };
+        let ready = matches!(self.host.status, Status::Available { .. } | Status::NativeReady);
+        if short && ready && self.host.fallback.is_none() {
+            ui.horizontal(|ui| {
+                Icon::new(IconId::new("check").into()).tone(Tone::Good).show(ui);
+                let qemu =
+                    self.host.qemu.as_ref().map(|qemu| format!("  ·  {}", qemu.status_line())).unwrap_or_default();
+                // The whole line stays the accessible name when it is cut short.
+                Text::new(format!("Ready  ·  {platform}  ·  {}{qemu}", self.host.arch)).elide(Elide::End).show(ui);
+            });
+            self.remote_button(ui);
+            return;
+        }
         ui.horizontal(|ui| {
             crate::guest_icons::show(ui, platform, platform);
             Text::new(format!("{platform}  ·  {}", self.host.arch)).show(ui);
@@ -549,7 +621,23 @@ impl Desktop {
                 self.message = error;
             }
         }
-        if Button::new("Remote Host…")
+        self.remote_button(ui);
+    }
+
+    /// Whether the body shows the machine editor rather than another page, in the order `body` decides.
+    fn editor_page(&self) -> bool {
+        self.page.is_none()
+            && self.job.is_none()
+            && self.files.is_none()
+            && self.catalog.is_none()
+            && !self.about
+            && self.existing.is_none()
+            && self.preview.is_none()
+            && self.editor.is_some()
+    }
+
+    fn remote_button(&mut self, ui: &mut Ui) {
+        if Button::new("Remote host…")
             .variant(Variant::SECONDARY)
             .enabled(!self.busy() && !self.confirm_remove && !self.dialogs.is_open() && self.dialogs.queued() == 0)
             .show(ui)
@@ -566,10 +654,15 @@ impl Desktop {
     }
 
     fn choose_iso(&mut self, machine: Option<MachineId>) {
-        self.dialogs.ask(
-            FileDialog::open().title("Choose a trusted installer image").filter("ISO image", &["iso"]),
-            Pick::Installer(machine),
-        );
+        let dialog = FileDialog::open().title("Choose a trusted installer image").filter("ISO image", &["iso"]);
+        // A new machine on a Mac with Apple silicon may also start from a macOS restore image.
+        let dialog = if APPLE_MANAGED_HOST && machine.is_none() && self.editor.as_ref().is_some_and(|e| e.id.is_none())
+        {
+            dialog.filter("macOS restore image", &["ipsw"])
+        } else {
+            dialog
+        };
+        self.dialogs.ask(dialog, Pick::Installer(machine));
     }
 
     fn choose_floppy(&mut self, machine: Option<MachineId>) {
@@ -630,21 +723,25 @@ impl Desktop {
         {
             // Settings for an existing machine: swap the disc and keep its hardware.
             editor.iso = Some(path);
+        } else if let Some(editor) = &mut self.editor
+            && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ipsw"))
+        {
+            editor.choose_macos(Some(path));
         } else if let Some(editor) = &mut self.editor {
-            match plan_install(&path) {
+            match plan_install_with(&path, &self.preferences.get().new_machine()) {
                 Ok(plan) => editor.suggest(path, plan),
                 Err(err) => self.message = err.to_string(),
             }
         }
     }
 
-    fn save(&mut self) -> Result<(), String> {
+    fn save(&mut self) -> Result<(), editor::Refused> {
         let Some(editor) = &self.editor else { return Ok(()) };
-        let mut config = editor.definition()?;
+        let mut config = editor.checked()?;
         let mut grow = None;
         let id = if let Some(id) = editor.id {
             // An attached disk fixes the saved capacity. Save the rest, then grow it off the frame loop.
-            let saved = &self.manager.get(id).map_err(|err| err.to_string())?.config;
+            let saved = &self.manager.get(id)?.config;
             let (current, secure) = (saved.disk_gib, saved.secure_boot);
             if editor.fixed_disk && config.disk_gib != current {
                 grow = Some(std::mem::replace(&mut config.disk_gib, current));
@@ -653,23 +750,33 @@ impl Desktop {
             let mut secure_boot = None;
             if editor.fixed_disk && config.secure_boot != secure {
                 if !editor.replace_variables {
-                    return Err("Tick \"Replace this machine's UEFI variables file\" under Secure Boot to change it, or set Secure Boot back.".into());
+                    return Err(editor::Refused {
+                        message: "Tick \"Replace this machine's UEFI variables file\" under Secure Boot to change it, or set Secure Boot back.".into(),
+                        field: Some(editor::Field::SecureBoot),
+                    });
                 }
                 secure_boot = Some(std::mem::replace(&mut config.secure_boot, secure));
             }
-            self.manager.update(id, config).map_err(|err| err.to_string())?;
+            self.manager.update(id, config)?;
             if let Some(mode) = secure_boot {
                 self.manager.set_secure_boot(id, mode, true)?;
             }
             id
         } else {
-            self.manager.create(config).map_err(|err| err.to_string())?
+            self.manager.create(config)?
         };
         let iso = editor.iso.clone();
         let floppy = (editor.fixed_disk && PERSISTENT_HOST).then(|| editor.floppy.clone());
         self.filter.clear();
         self.select(Some(id));
         self.message = "Machine definition saved".into();
+        // A definition allocates nothing, so it is saved. Creating the disk refuses until the capacity fits.
+        if let Ok(machine) = self.manager.get(id)
+            && machine.disk.is_none()
+            && let Some(reason) = self.manager.disk_space_shortfall(machine.config.disk_gib)
+        {
+            self.message = format!("Machine definition saved without a disk. {reason}");
+        }
         if iso.as_ref() != self.media.get(&id) {
             self.set_media(id, iso);
         }
@@ -706,8 +813,8 @@ impl Desktop {
             self.shortcuts = false;
             return;
         }
-        for (group, rows) in manager::shortcuts() {
-            ui.add_space(10.);
+        for (group, rows) in manager::shortcuts(self.preferences.get()) {
+            ui.add_space(gaps(ui).item);
             section(ui, group);
             // The keys column is the same width in every group, in control heights, so the groups line up.
             const COLUMNS: &[craft_behavior::ColumnWidth] =
@@ -732,7 +839,7 @@ impl Desktop {
         match &self.host.qemu {
             Some(qemu) => {
                 Text::new(format!("In use: {}", qemu.summary())).show(ui);
-                ui.add(egui::Label::new(egui::RichText::new(qemu.path.display().to_string()).monospace()).wrap());
+                SelectableText::new("QEMU path", &qemu.path.display().to_string()).mono().multiline().show(ui);
             }
             None => {
                 Text::new("In use: no QEMU was found.").show(ui);
@@ -747,7 +854,7 @@ impl Desktop {
             }
         }
         section(ui, "Source code");
-        ui.label(egui::RichText::new(&bundle.source_offer).monospace());
+        SelectableText::new("Source code offer", &bundle.source_offer).mono().multiline().show(ui);
         section(ui, "Licence texts");
         ui.horizontal_wrapped(|ui| {
             for name in &bundle.licenses {
@@ -758,9 +865,9 @@ impl Desktop {
             }
         });
         if let Some((name, text)) = open {
-            ui.separator();
+            Divider::horizontal().show(ui);
             Text::new(name.clone()).show(ui);
-            ui.label(egui::RichText::new(text.as_str()).monospace());
+            SelectableText::new(format!("{name} licence text"), text.as_str()).mono().multiline().show(ui);
         }
     }
 
@@ -783,11 +890,11 @@ impl Desktop {
             save = bundle.is_some() && action(ui, "Save bundle…", "save", Variant::SECONDARY);
             whole = scope.is_some() && action(ui, "Include whole library", "folder", Variant::SECONDARY);
         });
-        ui.separator();
+        Divider::horizontal().show(ui);
         if bundle.is_some() {
-            ui.label(egui::RichText::new(text).monospace());
+            SelectableText::new("Support bundle contents", text).mono().multiline().show(ui);
         } else {
-            Text::new(text.clone()).show(ui);
+            problem(ui, text);
         }
         if back {
             self.about = false;
@@ -821,7 +928,7 @@ impl Desktop {
                 Some(download::Event::Use { path, pinned }) => {
                     self.catalog = None;
                     if self.editor.is_none() {
-                        self.editor = Some(Editor::new(None, Definition::default()));
+                        self.editor = Some(Editor::new(None, self.new_machine()));
                     }
                     self.attach(None, path);
                     self.message = if pinned {
@@ -833,6 +940,8 @@ impl Desktop {
                 }
                 None => {}
             }
+        } else if self.preferences.open {
+            self.preferences_page(ui);
         } else if self.about && self.support.is_some() {
             self.support_page(ui);
         } else if self.about && self.shortcuts {
@@ -847,9 +956,9 @@ impl Desktop {
                 None => self.host.backend.to_string(),
             };
             caption(ui, &engines);
-            ui.add_space(6.);
+            ui.add_space(gaps(ui).inline);
             ui.horizontal_wrapped(|ui| {
-                if action(ui, "Back", "arrow_left_fixed", Variant::SECONDARY) {
+                if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
                     self.about = false;
                 }
                 if action(ui, "Keyboard shortcuts", "keyboard", Variant::SECONDARY) {
@@ -868,9 +977,7 @@ impl Desktop {
                 self.preview = None;
             }
         } else if let Some(editor) = &mut self.editor {
-            let event = ui
-                .push_id(editor.id, |ui| editor.show(ui, &self.host.status, !BACKGROUND_HOST && self.session.is_some()))
-                .inner;
+            let event = ui.push_id(editor.id, |ui| editor.show(ui)).inner.or(self.editor_action.take());
             match event {
                 Some(Event::Catalog) => self.catalog = Some(Default::default()),
                 Some(Event::ChooseIso) => self.choose_iso(None),
@@ -893,7 +1000,13 @@ impl Desktop {
                     }
                 }
                 Some(Event::Save(follow_up)) => match self.save() {
-                    Err(err) => self.message = err,
+                    // Said beside the field it is about, and again in the status line.
+                    Err(refused) => {
+                        self.message.clone_from(&refused.message);
+                        if let Some(editor) = &mut self.editor {
+                            editor.refuse(refused);
+                        }
+                    }
                     Ok(()) => match follow_up {
                         Some(AfterSave::Start) => self.start_selected_live(),
                         Some(AfterSave::ReviewInstall) => {
@@ -961,6 +1074,7 @@ impl ShellApp for Desktop {
                                     };
                                 }
                             }
+                            Pick::Library => self.choose_library(&path),
                             Pick::SharedFolder => {
                                 if let Some(drives::Page::Shares(folders)) = &mut self.page {
                                     folders.add(&path);
@@ -1003,12 +1117,13 @@ impl ShellApp for Desktop {
         self.poll_storage(ctx);
         self.poll_appliance_import(ctx);
         self.poll_existing_import(ctx);
+        self.apply_console_rules();
         self.poll_parked(ctx);
         if let Some(active) = &mut self.session {
             // The saved choice answers the close question before it is asked.
             if ctx.input(|i| i.viewport().close_requested())
                 && active.session.persistent()
-                && self.manager.get(active.id).is_ok_and(|m| m.config.keep_running_on_close)
+                && self.manager.get(active.id).is_ok_and(|m| self.preferences.get().keeps_running_on_close(&m.config))
             {
                 active.keep_running();
             }
@@ -1046,7 +1161,11 @@ impl Desktop {
                         }
                         "Installer finished. Choose Start from disk to check the guest login.".into()
                     } else {
-                        "Installation stopped before completion. The disk has been kept.".into()
+                        // The engine's account of it, which says when completion cannot be reported at all,
+                        // as for Windows on Arm, instead of claiming that setup stopped early.
+                        self.manager
+                            .install_state(active.id)
+                            .unwrap_or_else(|| "Installation stopped before completion. The disk has been kept.".into())
                     }
                 } else if self.manager.is_suspended(active.id) {
                     drives::SUSPENDED.into()
@@ -1067,7 +1186,7 @@ impl Desktop {
         active.finished(ctx);
         let ended = active.id;
         self.next_probe = None;
-        if self.remove_when_off == Some(ended) {
+        if self.remove_when_off.is_some_and(|pending| pending.id == ended) {
             self.remove_stopped();
         }
     }
@@ -1081,6 +1200,7 @@ impl Desktop {
             && !self.confirm_remove
             && self.preview.is_none()
             && !self.about
+            && !self.preferences.open
             && let Some(r) = &mut self.session
             && !r.visible
             && r.session.console().is_some()
@@ -1088,6 +1208,8 @@ impl Desktop {
         {
             r.visible = true;
         }
+        #[cfg(target_os = "macos")]
+        self.console_app_keys(ui.ctx());
         if let Some(running) = &mut self.session
             && running.visible
         {
@@ -1109,6 +1231,13 @@ impl Desktop {
         toolbar_frame.inner_margin.top = 5;
         toolbar_frame.inner_margin.bottom = 5;
         Panel::top("toolbar").resizable(false).frame(toolbar_frame).show(ui, |ui| self.toolbar(ui));
+        // A new status line is read out: it appears away from the keyboard focus.
+        if self.message != self.announced {
+            self.announced.clone_from(&self.message);
+            if !self.message.is_empty() {
+                craft_ui::runtime::access::announce(ui.ctx(), self.message.clone(), Politeness::Polite);
+            }
+        }
         if !self.message.is_empty() {
             Panel::bottom("status").resizable(false).show(ui, |ui| {
                 ui.add_space(4.);
@@ -1117,22 +1246,54 @@ impl Desktop {
             });
         }
         Panel::left("sidebar").exact_size(260.).resizable(false).show(ui, |ui| {
+            // In a short window the machine list keeps the height: a host with nothing to fix takes one line.
+            let short = ui.available_height() < SHORT_SIDEBAR;
             Panel::bottom("host").resizable(false).show(ui, |ui| {
-                egui::Frame::NONE.inner_margin(12).show(ui, |ui| self.host_info(ui));
+                egui::Frame::NONE.inner_margin(12).show(ui, |ui| self.host_info(ui, short));
             });
             egui::Frame::NONE.inner_margin(12).show(ui, |ui| self.library(ui));
         });
         egui::CentralPanel::default().show(ui, |ui| {
+            // The settings page's buttons stay in view however short the window is.
+            if self.editor_page()
+                && let Some(editor) = &mut self.editor
+            {
+                let session_open = !BACKGROUND_HOST && self.session.is_some();
+                let status = &self.host.status;
+                Panel::bottom("editor actions").resizable(false).show(ui, |ui| {
+                    let footer = egui::Margin::symmetric(PAGE_MARGIN, gaps(ui).item.round() as i8);
+                    egui::Frame::NONE.inner_margin(footer).show(ui, |ui| {
+                        self.editor_action = ui.push_id(editor.id, |ui| editor.actions(ui, status, session_open)).inner;
+                    });
+                });
+            }
             ScrollArea::vertical().show(ui, |ui| {
-                egui::Frame::NONE.inner_margin(18).show(ui, |ui| self.body(ui));
+                egui::Frame::NONE.inner_margin(PAGE_MARGIN).show(ui, |ui| self.body(ui));
             });
         });
         self.dialogs.show_pending::<eframe::Frame>(None);
     }
 }
 
+/// Below this height the sidebar's host panel shrinks to one line, when the host has nothing to fix.
+const SHORT_SIDEBAR: f32 = 600.;
+
+/// The room around a page's content, in logical pixels: the scrolling body and the settings footer share it, so the
+/// footer's buttons line up with the fields above them.
+const PAGE_MARGIN: i8 = 18;
+
+/// The theme's gaps between elements, so spacing follows the size set the person chose.
+fn gaps(ui: &Ui) -> craft_theme::Gaps {
+    craft_ui::runtime::env::Env::of(ui).tokens.space.gap
+}
+
 fn caption(ui: &mut Ui, value: &str) {
     Text::new(value.to_owned()).shade(Shade::Muted).show(ui);
+}
+
+/// Something that went wrong, said on the page: the theme's failure mark beside the words, read out as an alert.
+fn problem(ui: &mut Ui, message: &str) {
+    Notice::new(Tone::Bad, message.to_owned()).announce(Politeness::Assertive).show(ui);
 }
 
 fn section(ui: &mut Ui, value: &'static str) {
@@ -1144,6 +1305,18 @@ fn heading(ui: &mut Ui, value: &str) {
     Text::new(value.to_owned()).role(TypeRole::PageTitle).show(ui);
     ui.add_space(4.);
 }
+
+/// A machine to remove once its guest has stopped. With `trash` its disk moves to BoxCraft Trash, once its
+/// QEMU has exited and released it: `waited` is when the first try found the disk still held.
+#[derive(Clone, Copy)]
+struct RemoveWhenOff {
+    id: MachineId,
+    trash: bool,
+    waited: Option<Instant>,
+}
+
+/// How long a disk to be trashed may stay held after its guest has stopped before the removal is given up.
+const RELEASE_WAIT: Duration = Duration::from_secs(30);
 
 fn action(ui: &mut Ui, text: &'static str, icon: &'static str, variant: Variant) -> bool {
     Button::new(text).icon(IconId::new(icon)).variant(variant).show(ui).clicked()

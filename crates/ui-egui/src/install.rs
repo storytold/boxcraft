@@ -58,10 +58,18 @@ pub(super) struct Review {
     /// The engine the new disk will get: the first that can run the machine until the user picks.
     /// None when none can, or none was asked.
     engine: Option<DiskEngine>,
+    /// Why this computer cannot run the recipe, such as an x86-64 image on a Mac, with the image to use.
+    host: Option<String>,
 }
 
 /// What the answer file is rendered for: x86-64 with BIOS, or with UEFI, Secure Boot firmware and a
 /// TPM, or an Arm64 machine, which only an Apple silicon Mac installs.
+/// Whether guided Windows setup attaches the VirtIO driver disc: the machine's network adapter is
+/// VirtIO, which Windows brings no driver for. That is the Arm64 machine, as the engine decides.
+fn wants_drivers(config: &Definition) -> bool {
+    matches!(windows_target(config), windows::Target::Arm { .. })
+}
+
 fn windows_target(config: &Definition) -> windows::Target {
     if config.architecture.resolved() == Architecture::Aarch64 {
         windows::Target::Arm { tpm: config.tpm }
@@ -88,9 +96,9 @@ fn engine_line(engine: DiskEngine, config: &Definition, firmware: Option<Firmwar
     match engine {
         DiskEngine::Qemu => {
             // An offline snapshot covers the disk only, so a UEFI machine, whose variables are a second file, has none.
-            let (gives, lacks) = if firmware == Some(Firmware::Bios) { ("snapshots, ", "") } else { ("", "snapshots, ") };
+            let (gives, lacks) = if firmware == Some(Firmware::Bios) { ("snapshots, ", "") } else { ("", " Lacks snapshots.") };
             format!(
-                "{}   ·   A QCOW2 disk. Gives {gives}clone, resize, export, Trash, suspend, and a guest that keeps running in the background and can be reconnected. Lacks {lacks}shared folders and a shared clipboard.",
+                "{}   ·   A QCOW2 disk. Gives {gives}clone, resize, export, Trash, suspend, shared folders over 9p, clipboard text in the directions you allow, from the console's Devices menu, and a guest that keeps running in the background and can be reconnected.{lacks}",
                 qemu_label(config)
             )
         }
@@ -115,6 +123,20 @@ fn guided_eligibility(config: &Definition, recipe: Option<&guided::Recipe>, wind
         }
         if config.firmware == Firmware::Bios {
             return Err("Guided Windows setup on Arm64 needs UEFI firmware.".into());
+        }
+        if config.memory_mib < memory_mib || config.cpus < cpus || config.disk_gib < disk_gib {
+            return Err(format!("{requirements} Change them in Settings."));
+        }
+        return Ok(());
+    }
+    // An Arm64 recipe runs on the Arm board, which starts with UEFI. A machine labelled Windows gets
+    // the devices Windows has drivers for, which are not the ones the answer file names.
+    if recipe.is_some_and(|recipe| recipe.arch == Architecture::Aarch64) {
+        if config.architecture.resolved() != Architecture::Aarch64
+            || config.firmware == Firmware::Bios
+            || config.guest.starts_with("Windows")
+        {
+            return Err(format!("{requirements} Its guest OS must not be set to Windows."));
         }
         if config.memory_mib < memory_mib || config.cpus < cpus || config.disk_gib < disk_gib {
             return Err(format!("{requirements} Change them in Settings."));
@@ -174,7 +196,13 @@ impl Review {
             });
         // A disk that exists keeps its engine, so only a new one asks.
         let engines = if machine.disk.is_none() { boxcraft_engine::disk_engines(&machine.config) } else { Vec::new() };
-        Self::with_media(machine, iso, recipe, windows, engines)
+        let host = recipe.and_then(guided::Recipe::host_refusal);
+        let mut review = Self { host, ..Self::with_media(machine, iso, recipe, windows, engines) };
+        // Guided setup is only suggested where it can run, and the page then says why not.
+        if review.host.is_some() && review.mode == Mode::Guided {
+            review.mode = Mode::Manual;
+        }
+        review
     }
 
     #[cfg(test)]
@@ -201,6 +229,7 @@ impl Review {
             error: String::new(),
             engines,
             engine,
+            host: None,
         };
         let suggest = machine.disk.is_none() && review.eligibility(&machine.config).is_ok();
         review.mode = match (&review.iso, suggest) {
@@ -213,6 +242,9 @@ impl Review {
 
     /// Whether guided setup can run for this machine with the engine now chosen. Only QEMU starts it.
     fn eligibility(&self, config: &Definition) -> Result<(), String> {
+        if let Some(refusal) = &self.host {
+            return Err(refusal.clone());
+        }
         guided_eligibility(config, self.recipe, self.windows.is_some())?;
         match self.engine {
             Some(engine) if engine != DiskEngine::Qemu => {
@@ -297,20 +329,6 @@ impl Review {
             )
             .show(ui);
         }
-        // A QEMU disk guest on a Mac refuses to start with either of these on.
-        if self.engine == Some(DiskEngine::Qemu) && super::APPLE_MANAGED_HOST {
-            let (clipboard, shares) = (!config.clipboard.is_off(), !machine.shares.is_empty());
-            let what = match (clipboard, shares) {
-                (true, true) => "a shared clipboard and shared folders",
-                (true, false) => "a shared clipboard",
-                (false, true) => "shared folders",
-                (false, false) => return,
-            };
-            Text::new(format!(
-                "This machine has {what}, which QEMU does not offer on a Mac yet. With a QEMU disk it will not start until they are turned off. Apple Virtualization has both."
-            ))
-            .show(ui);
-        }
     }
 
     fn choose(&mut self, mode: Mode) {
@@ -361,7 +379,7 @@ impl Review {
                 Zeroizing::new(windows::autounattend(
                     &answers.answers(account),
                     windows_target(&machine.config),
-                    false,
+                    wants_drivers(&machine.config),
                 )?);
                 self.repeat.zeroize();
                 return Ok(Request::InstallWindows {
@@ -403,8 +421,10 @@ impl Review {
         ui.add_space(5.);
         if !existing && self.iso.is_some() {
             let eligibility = self.eligibility(cfg);
-            // Linux runs every recipe. A Mac runs one: Windows on Arm, through QEMU.
-            let guided_host = super::PERSISTENT_HOST || (super::APPLE_MANAGED_HOST && self.windows.is_some());
+            // Linux runs the x86-64 recipes. A Mac runs the Arm64 ones and Windows on Arm, through QEMU;
+            // an x86-64 recipe there is refused by `eligibility`, which names the image to use.
+            let guided_host = super::PERSISTENT_HOST
+                || (super::APPLE_MANAGED_HOST && (self.windows.is_some() || self.recipe.is_some()));
             ui.horizontal_wrapped(|ui| {
                 for (mode, name) in
                     [(Mode::Guided, "Guided setup"), (Mode::Manual, "Manual install"), (Mode::Blank, "Blank disk")]
@@ -424,7 +444,7 @@ impl Review {
             if !guided_host && super::APPLE_MANAGED_HOST {
                 caption(
                     ui,
-                    "On a Mac, guided setup installs Windows 11 on Arm from Microsoft's English (United States) Arm64 image only. The other guided recipes need a Linux x86-64 host.",
+                    "On a Mac, guided setup installs Windows 11 on Arm from Microsoft's English (United States) Arm64 image and the Arm64 images of Debian, Ubuntu Server and Fedora Server from Download ISO.",
                 );
             } else if !guided_host {
                 caption(ui, "Guided setup is available on Linux x86-64 hosts.");
@@ -447,17 +467,13 @@ impl Review {
                     .label(format!("Download packages from {server} during setup"))
                     .show(ui);
             }
+            section(ui, "Guest agent");
+            Text::new(recipe.agent_notice()).show(ui);
         } else if let Some(answers) = self.windows.as_mut().filter(|_| self.mode == Mode::Guided) {
             caption(
                 ui,
                 "Windows from a file BoxCraft cannot verify. English (United States), one local administrator, the whole new disk.",
             );
-            if cfg.architecture.resolved() == Architecture::Aarch64 {
-                caption(
-                    ui,
-                    "Installed from here, Windows on Arm has no network: it brings no driver for this machine's VirtIO adapter, and the desktop does not add one yet. boxcraft-cli install downloads the VirtIO driver disc and adds its network driver during setup.",
-                );
-            }
             section(ui, "Guest account");
             field(ui, "Username", &mut self.account.user, "Lowercase username", false);
             field(ui, "Computer name", &mut self.account.host, "At most 15 characters", false);
@@ -470,8 +486,10 @@ impl Review {
                 .label("I accept the Microsoft Software License Terms")
                 .show(ui);
             caption(ui, "Left unticked, Setup shows the terms in the console and waits for you.");
-            // The review names the driver disc when a machine with a VirtIO adapter is installed here.
-            Text::new(windows::notice(windows_target(cfg), None)).show(ui);
+            // The driver disc is attached by itself to a machine whose adapter Windows has no driver for,
+            // and the review says where it comes from: this package, or a download.
+            let drivers = wants_drivers(cfg).then(|| boxcraft_engine::bundled_drivers().is_some());
+            Text::new(windows::notice(windows_target(cfg), drivers)).show(ui);
             section(ui, "Installer file");
             if answers.digest.is_none() {
                 match answers.pending.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
@@ -515,7 +533,7 @@ impl Review {
         {
             caption(ui, "Network is disconnected. For a network installer, select NAT in machine settings.");
         }
-        ui.separator();
+        Divider::horizontal().show(ui);
         if !existing {
             self.engine_picker(ui, machine);
         }
@@ -711,8 +729,13 @@ mod tests {
 
     #[test]
     fn an_online_recipe_is_not_requested_until_the_download_is_accepted() {
-        let machine = ubuntu();
         for recipe in guided::RECIPES.iter().filter(|recipe| recipe.online.is_some()) {
+            // A machine each recipe takes: an Arm64 recipe needs the Arm board with UEFI.
+            let mut machine = ubuntu();
+            if recipe.arch == Architecture::Aarch64 {
+                machine.config.architecture = Architecture::Aarch64;
+                machine.config.firmware = Firmware::Uefi;
+            }
             let mut review = Review::with_recipe(&machine, Some("any.iso".into()), Some(recipe));
             let fill = |review: &mut Review| {
                 review.account.user = "student".into();
@@ -933,7 +956,9 @@ mod tests {
         // Guided setup stays off without a recipe for the media, whatever the guest is called.
         assert_eq!(Review::new(&machine, Some("ubuntu.iso".into())).mode, Mode::Manual);
         for recipe in guided::RECIPES {
+            let mut machine = machine.clone();
             machine.config.memory_mib = recipe.memory_mib;
+            machine.config.architecture = recipe.arch;
             assert_eq!(Review::with_recipe(&machine, Some("any.iso".into()), Some(recipe)).mode, Mode::Guided);
         }
         machine.config.firmware = Firmware::Uefi;
@@ -953,5 +978,40 @@ mod tests {
         assert!(guided_eligibility(&config, guided::RECIPES.first().copied(), false).is_err());
         config.secure_boot = boxcraft_engine::SecureBoot::Off;
         assert!(guided_eligibility(&config, None, true).is_err());
+    }
+
+    #[test]
+    fn an_arm64_recipe_needs_an_arm64_uefi_machine_not_labelled_windows() {
+        let arm = guided::RECIPES.iter().copied().find(|recipe| recipe.arch == Architecture::Aarch64);
+        let mut config = ubuntu().config;
+        assert!(guided_eligibility(&config, arm, false).unwrap_err().contains("Arm64 QEMU disk machine"));
+        config.architecture = Architecture::Aarch64;
+        assert_eq!(guided_eligibility(&config, arm, false), Ok(()));
+        config.firmware = Firmware::Bios;
+        assert!(guided_eligibility(&config, arm, false).is_err());
+        config.firmware = Firmware::Uefi;
+        config.guest = "Windows 11".into();
+        assert!(guided_eligibility(&config, arm, false).is_err());
+        // The x86-64 recipes still need a PC.
+        config.guest = "Debian".into();
+        assert!(guided_eligibility(&config, guided::RECIPES.first().copied(), false).is_err());
+    }
+
+    #[test]
+    fn a_recipe_this_computer_cannot_run_is_not_suggested_and_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = ubuntu();
+        for recipe in guided::RECIPES.iter().filter(|recipe| recipe.arch == machine.config.architecture) {
+            let iso = dir.path().join("installer.iso");
+            std::fs::File::create(&iso).unwrap().set_len(recipe.media().unwrap().iso_size).unwrap();
+            let review = Review::new(&machine, Some(iso));
+            match recipe.host_refusal() {
+                Some(refusal) => {
+                    assert_eq!(review.mode, Mode::Manual);
+                    assert_eq!(review.eligibility(&machine.config), Err(refusal));
+                }
+                None => assert!(review.host.is_none()),
+            }
+        }
     }
 }

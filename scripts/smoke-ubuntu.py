@@ -16,6 +16,9 @@ from uuid import UUID
 
 from PIL import Image
 
+# No preferences file of the person running this decides what a new machine gets.
+os.environ["BOXCRAFT_CONFIG_DIR"] = ""
+
 REPO = Path(__file__).resolve().parents[1]
 USER = "fixture"
 HOST = "vmlab" * 3

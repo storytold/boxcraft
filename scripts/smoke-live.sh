@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Explicit hardware test for Linux x86-64. Builds a self-contained BIOS CD.
 set -euo pipefail
+# No preferences file of the person running this decides what a new machine gets.
+export BOXCRAFT_CONFIG_DIR=
 cd "$(dirname "$0")/.."
 for program in as ld xorriso timeout qemu-system-x86_64; do
     command -v "$program" >/dev/null || { echo "Missing $program" >&2; exit 1; }

@@ -15,6 +15,9 @@ import tempfile
 import time
 from uuid import UUID
 
+# No preferences file of the person running this decides what a new machine gets.
+os.environ["BOXCRAFT_CONFIG_DIR"] = ""
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

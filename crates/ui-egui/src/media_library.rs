@@ -1,6 +1,6 @@
 //! Disks and media: every disk and disc of the library in one place, with what uses each and what can go.
 //! The engine lists, checks and deletes. This page only shows its answers and asks before a deletion.
-use crate::{action, activity, caption, heading};
+use crate::{action, activity, caption, gaps, heading};
 use boxcraft_engine::{MachineId, Manager, MediaInventory, MediaItem, MediaKind, MediaPlace, utc_label};
 use craft_behavior::{ColumnKey, ColumnWidth, DisplayOrder, IconId, ItemSource, Selection};
 use craft_theme::Variant;
@@ -248,7 +248,7 @@ impl Page {
             "Every disk and disc this library keeps or points at. BoxCraft deletes only what no machine uses, and \
              only in its own Media folder and Trash.",
         );
-        ui.add_space(8.);
+        ui.add_space(gaps(ui).stack);
         let totals = self.inventory.totals;
         Text::new(format!(
             "Disks {}   ·   Media folder {}   ·   Trash {}   ·   Can be freed {}",
@@ -261,7 +261,7 @@ impl Page {
         for note in &self.inventory.notes {
             caption(ui, note);
         }
-        ui.add_space(8.);
+        ui.add_space(gaps(ui).stack);
         let count = |tab| self.inventory.items.iter().filter(|item| Tab::of(item) == tab).count();
         let tabs = [
             Entry::new(Tab::Disks, format!("Virtual disks ({})", count(Tab::Disks))),
@@ -271,7 +271,7 @@ impl Page {
         let before = self.tab;
         ui.horizontal_wrapped(|ui| {
             Segmented::new("Kind of storage", Bind::bound(&mut self.tab), &tabs).show(ui);
-            ui.add_space(8.);
+            ui.add_space(gaps(ui).stack);
             if action(ui, "Refresh", "refresh", Variant::GHOST) {
                 self.refresh(manager, session);
             }
@@ -283,9 +283,9 @@ impl Page {
             self.selection = Selection::default();
             self.confirm = None;
         }
-        ui.add_space(6.);
+        ui.add_space(gaps(ui).inline);
         self.table(ui);
-        ui.add_space(10.);
+        ui.add_space(gaps(ui).item);
         if let Some(confirm) = self.confirm.clone() {
             if let Some(said) = self.confirmation(ui, manager, session, &confirm) {
                 event = Some(said);
@@ -388,7 +388,7 @@ impl Page {
         let Some(item) = self.selected().cloned() else {
             caption(ui, "Select a row to see where it is and what can be done with it.");
             if self.tab == Tab::Trash && !trash.is_empty() {
-                ui.add_space(6.);
+                ui.add_space(gaps(ui).inline);
                 let reason = "BoxCraft leaves every folder in Trash alone. Select one to see why.";
                 if danger(ui, "Empty Trash…", emptiable > 0, reason) {
                     self.confirm = Some(Confirm::AllTrash);
@@ -406,7 +406,7 @@ impl Page {
         if let Some(reason) = &item.kept_because {
             caption(ui, reason);
         }
-        ui.add_space(6.);
+        ui.add_space(gaps(ui).inline);
         ui.horizontal_wrapped(|ui| {
             if item.exists && action(ui, "Show in file manager", "folder_open", Variant::SECONDARY) {
                 event = Some(Event::Reveal(item.path.clone()));
@@ -545,7 +545,7 @@ impl Page {
         if let Some(item) = self.selected().filter(|_| *confirm != Confirm::AllTrash) {
             path_line(ui, &item.path);
         }
-        ui.add_space(6.);
+        ui.add_space(gaps(ui).inline);
         let (mut go, mut cancel) = (false, false);
         let focus = std::mem::take(&mut self.focus_question);
         ui.horizontal_wrapped(|ui| {
@@ -675,7 +675,7 @@ fn a_disk_in_trash_is_deleted_only_after_the_question_is_answered() {
         std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).expect("private");
     }
     std::fs::write(trash.join("disk.qcow2"), [7; 64]).expect("disk");
-    let app = Rc::new(RefCell::new(Late(None, library)));
+    let app = Rc::new(RefCell::new(Late(None, library, None)));
     let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
     fixture.window(egui::vec2(1000., 700.));
     fixture.settle();

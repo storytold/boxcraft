@@ -4,13 +4,13 @@ mod rpc;
 
 use boxcraft_engine::{
     Architecture, Definition, DisplayAdapter, Firmware, Host, MachineId, Manager, Network, Serial, Sort,
-    check_vm_creation, inspect, plan_install,
+    check_vm_creation, inspect, plan_install_with,
 };
 use boxcraft_engine::{Control, SnapshotAction};
 use boxcraft_provider::pve::{NodePower, VmId};
 use boxcraft_provider::{self as remote, Power};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -272,11 +272,51 @@ enum Command {
         #[arg(long)]
         no_virtio_drivers: bool,
     },
+    /// Describe Apple's latest macOS restore image for this Mac with Apple silicon, or a local .ipsw: its
+    /// version, its download size and the least a guest needs. Nothing is downloaded.
+    MacosImage {
+        #[arg(long)]
+        ipsw: Option<PathBuf>,
+    },
+    /// Download Apple's latest macOS restore image for this Mac into a folder, from Apple's servers.
+    /// macos-image says how large it is first.
+    MacosDownload { directory: PathBuf },
+    /// Install macOS on a machine labelled macOS, onto a new Apple Virtualization disk (a Mac with Apple
+    /// silicon). The guest gets Apple's paravirtualized GPU with Metal. Without --user, start the machine
+    /// afterwards and finish Setup Assistant, which shows Apple's licence, in the desktop's console.
+    InstallMacos {
+        id: MachineId,
+        /// A local restore image (.ipsw).
+        #[arg(long, required_unless_present = "download", conflicts_with = "download")]
+        ipsw: Option<PathBuf>,
+        /// Download Apple's latest restore image for this Mac into this folder first.
+        #[arg(long, value_name = "DIR")]
+        download: Option<PathBuf>,
+        /// Unattended setup, for a macOS 27 or later guest on a macOS 27 or later Mac: the account name the
+        /// first boot makes. Reads the password as one line from a pipe and starts the guest in the background.
+        #[arg(long, requires_all = ["full_name", "password_stdin", "accept_license"])]
+        user: Option<String>,
+        /// Unattended setup: the account's full name.
+        #[arg(long, requires = "user")]
+        full_name: Option<String>,
+        #[arg(long, requires = "user")]
+        password_stdin: bool,
+        /// Unattended setup: log in to the account automatically at startup.
+        #[arg(long, requires = "user")]
+        autologin: bool,
+        /// Unattended setup: turn on Remote Login (SSH) in the guest.
+        #[arg(long, requires = "user")]
+        remote_login: bool,
+        /// Unattended setup: you accept Apple's software licence agreement for macOS, which Setup Assistant
+        /// would otherwise show you on the first boot.
+        #[arg(long, requires = "user")]
+        accept_license: bool,
+    },
     /// Start every powered-off machine marked with --autostart true, in the background, one after another (Linux
     /// x86-64 disk guests). BoxCraft has no service that runs before login: call this from your own login script.
     /// A machine that fails to start is listed under `failed` and the others still start.
     Autostart,
-    /// Set a running disk guest's clock from this computer's, for example after the host slept (Linux x86-64).
+    /// Set a running disk guest's clock from this computer's, for example after the host slept (on a Linux x86-64 or Apple silicon host).
     /// The guest must run qemu-guest-agent. `power UUID resume` does this by itself.
     SyncTime { id: MachineId },
     /// Query the persistent session and last installer state.
@@ -505,8 +545,17 @@ enum Command {
     },
     /// List Linux USB and display devices and reasons for blocked assignments.
     Devices,
-    /// Report what GPU passthrough still needs on this Linux host. Reads only, changes nothing.
-    GpuReadiness,
+    /// Report what GPU passthrough still needs on this Linux host, with the host steps for each adapter and
+    /// what is already done. Reads only and changes nothing: you run the steps. Not yet checked on physical GPUs.
+    GpuReadiness {
+        /// Print only the steps, as text to read and paste, instead of the JSON report.
+        #[arg(long)]
+        steps: bool,
+    },
+    /// Report whether a 3D display (--display virgl or venus) can start on this host: QEMU's 3D adapter and
+    /// offscreen display, the render nodes and the default one. Asks QEMU for its help text and changes nothing.
+    #[command(name = "3d-readiness")]
+    Readiness3d,
     /// List pinned images without contacting the network.
     Catalog {
         /// List HTTPS installer references from the bundled osinfo-db.
@@ -533,6 +582,10 @@ enum Command {
         /// Start with the hardware and OS suggested for this installer.
         #[arg(long)]
         iso: Option<PathBuf>,
+        /// A macOS guest (a Mac with Apple silicon): start with what Apple's latest restore image for this Mac
+        /// needs. Asks Apple's framework about the image and downloads nothing.
+        #[arg(long, conflicts_with = "iso")]
+        macos: bool,
         #[command(flatten)]
         options: Options,
     },
@@ -598,8 +651,18 @@ enum Command {
         /// Allow start and power requests to a pvesh node. A BoxCraft provider is allowed on its server.
         #[arg(long)]
         allow_power: bool,
+        /// After an error, also print what SSH and the remote shell reported.
+        #[arg(long)]
+        diagnostics: bool,
         #[command(subcommand)]
         request: RemoteRequest,
+    },
+    /// Print the application preferences as JSON, with the file they are saved in. They are per user, not
+    /// part of a library: what a new machine starts with, which library opens without --library, and how the
+    /// desktop checks for updates, closes and asks. `set` and `reset` change them, checked as the desktop checks.
+    Preferences {
+        #[command(subcommand)]
+        action: Option<PreferenceAction>,
     },
     /// Serve read-only, line-delimited JSON-RPC on stdin and stdout.
     Rpc,
@@ -646,6 +709,7 @@ struct Options {
     /// is recognized, and is labelled Other otherwise.
     #[arg(long)]
     guest: Option<String>,
+    /// Virtual CPUs, from 1 to the number of CPUs this computer has.
     #[arg(long)]
     cpus: Option<u16>,
     /// Sockets the virtual CPUs are split across evenly, for QEMU guests on Linux. 1 is the default.
@@ -658,6 +722,7 @@ struct Options {
     /// Unset, host passthrough exposes it when the host kernel allows nesting and baseline does not.
     #[arg(long)]
     nested: Option<bool>,
+    /// Memory in MiB, at most what this computer has.
     #[arg(long)]
     memory_mib: Option<u32>,
     #[arg(long)]
@@ -668,9 +733,15 @@ struct Options {
     /// auto, bios or uefi
     #[arg(long)]
     firmware: Option<Firmware>,
-    /// Display adapter for QEMU guests on Linux: auto, vga or virtio. Resize-to-window needs virtio.
+    /// Display adapter for QEMU guests on Linux: auto, vga, virtio, virgl (VirtIO 3D with OpenGL) or venus (VirtIO 3D
+    /// with OpenGL and Vulkan). Resize-to-window needs virtio or 3D. 3D needs a Linux host with a GPU and QEMU's 3D
+    /// modules, has no Windows guest driver and is not yet checked on physical GPUs: see 3d-readiness.
     #[arg(long)]
     display: Option<DisplayAdapter>,
+    /// The host GPU render node a 3D display draws with, such as /dev/dri/renderD129, or auto to let BoxCraft pick
+    /// the boot GPU's when the guest starts.
+    #[arg(long)]
+    render_node: Option<String>,
     /// 1 or 2 guest monitors for a QEMU disk boot on Linux. 2 needs a 64-bit guest on the virtio display adapter.
     #[arg(long)]
     monitors: Option<u8>,
@@ -686,7 +757,7 @@ struct Options {
     #[arg(long)]
     serial: Option<Serial>,
     /// true or false. Let the desktop console send host clipboard text to a guest running spice-vdagent.
-    /// A macOS host shares the clipboard automatically, and only when both directions are true.
+    /// On a Mac an Apple disk shares the clipboard automatically, and only when both directions are true.
     #[arg(long)]
     clipboard_to_guest: Option<bool>,
     /// true or false. Let the desktop console copy clipboard text from a guest running spice-vdagent.
@@ -707,7 +778,7 @@ struct Options {
     /// A guest without the virtio balloon driver ignores it.
     #[arg(long)]
     balloon: Option<bool>,
-    /// true or false. Start a Linux disk guest even when the host has less memory available than the guest is given.
+    /// true or false. Start a disk guest on Linux or a Mac even when the host has less memory available than the guest is given.
     #[arg(long)]
     overcommit: Option<bool>,
     /// true or false. Start this Linux disk guest in the background when the BoxCraft desktop opens or
@@ -743,6 +814,31 @@ struct Options {
     favorite: Option<bool>,
 }
 
+#[derive(Subcommand)]
+enum PreferenceAction {
+    /// Set one preference, such as `set new_machines.network disconnected` or `set updates.check_at_start true`.
+    Set { key: String, value: String },
+    /// Put one preference (`new_machines.cpus`), one section (`new_machines`) or, with no key, all of them back
+    /// to the default.
+    Reset { key: Option<String> },
+}
+
+/// Print the preferences, after the change when there is one. Only a change creates or writes the file.
+fn preferences(action: Option<PreferenceAction>) -> Result<Value, Box<dyn std::error::Error>> {
+    use boxcraft_engine::PreferenceStore;
+    let Some(action) = action else {
+        let (current, notes, file) = PreferenceStore::read();
+        return Ok(json!({"file": file, "preferences": current, "notes": notes}));
+    };
+    let mut store = PreferenceStore::open();
+    let next = match &action {
+        PreferenceAction::Set { key, value } => store.get().with_text(key, value)?,
+        PreferenceAction::Reset { key } => store.get().reset(key.as_deref())?,
+    };
+    store.replace(next)?;
+    Ok(json!({"file": store.file(), "preferences": store.get(), "notes": store.notes()}))
+}
+
 impl Options {
     fn apply(self, current: Definition, name: Option<String>) -> Definition {
         Definition {
@@ -753,6 +849,11 @@ impl Options {
             disk_gib: self.disk_gib.unwrap_or(current.disk_gib),
             firmware: self.firmware.unwrap_or(current.firmware),
             display: self.display.unwrap_or(current.display),
+            render_node: match self.render_node.as_deref() {
+                None => current.render_node,
+                Some("auto") => None,
+                Some(node) => Some(node.to_owned()),
+            },
             monitors: self.monitors.unwrap_or(current.monitors),
             architecture: self.architecture.unwrap_or(current.architecture),
             network: self.network.unwrap_or(current.network),
@@ -787,6 +888,45 @@ impl Options {
     }
 }
 
+/// The passthrough report as text: each adapter, its warnings, and the host steps with what is done.
+fn passthrough_steps(report: &boxcraft_engine::GpuReadiness) -> String {
+    use std::fmt::Write as _;
+    if !report.supported {
+        return "GPU passthrough is offered on Linux x86-64 hosts only.\n".into();
+    }
+    let mut text = format!(
+        "{}\nBoxCraft runs none of these commands. Run them yourself, then run gpu-readiness again.\n",
+        report.note
+    );
+    if report.gpus.is_empty() {
+        text.push_str("\nNo display adapters found.\n");
+    }
+    for gpu in &report.gpus {
+        let _ = writeln!(text, "\n{} {}", gpu.address, gpu.name.as_deref().unwrap_or("Display adapter"));
+        let _ = writeln!(
+            text,
+            "  {}",
+            gpu.blocked.as_deref().map_or("Ready to pass to a guest".into(), |why| format!("Blocked: {why}"))
+        );
+        for warning in &gpu.warnings {
+            let _ = writeln!(text, "  Note: {warning}");
+        }
+        if gpu.guide.is_empty() {
+            for step in &gpu.steps {
+                let _ = writeln!(text, "  - {step}");
+            }
+        }
+        for (n, step) in gpu.guide.iter().enumerate() {
+            let _ = writeln!(text, "  {}. {} [{}]", n + 1, step.title, if step.done { "done" } else { "to do" });
+            let _ = writeln!(text, "     {}", step.detail);
+            for command in &step.commands {
+                let _ = writeln!(text, "     $ {command}");
+            }
+        }
+    }
+    text
+}
+
 /// Read exactly `count` passphrase lines from a pipe, never from a terminal or an argument.
 fn passphrases(count: usize) -> Result<Vec<Zeroizing<String>>, Box<dyn std::error::Error>> {
     if std::io::stdin().is_terminal() {
@@ -809,8 +949,16 @@ fn imported(manager: &Manager, id: MachineId, tpm_left_out: bool) -> Result<Valu
 }
 
 fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
-    let open = || Manager::open(cli.library.clone());
+    // Read only: nothing is created. What is wrong with the file goes to stderr, as every diagnostic does.
+    let (preferred, notes, _) = boxcraft_engine::PreferenceStore::read();
+    if !matches!(cli.command, Command::Preferences { .. }) {
+        notes.iter().for_each(|note| eprintln!("boxcraft-cli: {note}"));
+    }
+    // --library wins over the library chosen in the preferences, which wins over the per-user default.
+    let library = cli.library.clone().or_else(|| preferred.library());
+    let open = || Manager::open(library.clone());
     let value = match cli.command {
+        Command::Preferences { action } => preferences(action)?,
         Command::Mcp {
             automation_read_root,
             automation_write_root,
@@ -830,7 +978,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let input = scope(allow_input, allow_library_input);
             let guest_agent = scope(allow_guest_agent, allow_library_guest_agent);
             boxcraft_mcp::serve(boxcraft_mcp::Session {
-                library: cli.library,
+                library,
                 machine,
                 allow_write,
                 allow_capture,
@@ -846,7 +994,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Licenses { show: Some(name) } => {
             let notices = boxcraft_engine::third_party::third_party();
             let bundle = notices.bundle.ok_or(boxcraft_engine::third_party::NO_BUNDLE)?;
-            print!("{}", boxcraft_engine::third_party::license_text(&bundle, &name)?);
+            emit(&boxcraft_engine::third_party::license_text(&bundle, &name)?)?;
             return Ok(None);
         }
         Command::Credits => json!(boxcraft_engine::credits::credits()),
@@ -854,7 +1002,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             check_vm_creation()?;
             json!({"empty_vm_created_and_released": true})
         }
-        Command::Plan { iso } => json!(plan_install(&iso)?),
+        Command::Plan { iso } => json!(plan_install_with(&iso, &preferred.new_machine())?),
         Command::Inspect { path } if boxcraft_engine::ExistingKind::of(&path).is_some() => {
             json!(boxcraft_engine::inspect_existing(&path)?)
         }
@@ -907,6 +1055,98 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::Catalog { osinfo_dir: None, .. } => json!(boxcraft_engine::catalog::IMAGES),
         Command::Catalog { osinfo_dir: Some(dir), .. } => json!(boxcraft_engine::osinfo::browse(&dir)?),
+        Command::MacosImage { ipsw } => {
+            let image = boxcraft_engine::macos_image(ipsw.as_deref())?;
+            let size = boxcraft_engine::macos_download_size(&image)?;
+            let suggested = boxcraft_engine::suggest_macos(&image, preferred.new_machine());
+            json!({
+                "version": image.version,
+                "build": image.build,
+                "url": image.url,
+                "download_bytes": size,
+                "supported": image.supported,
+                "minimum_cpus": image.cpus,
+                "minimum_memory_mib": image.memory.div_ceil(1 << 20),
+                "suggested": {"cpus": suggested.cpus, "memory_mib": suggested.memory_mib, "disk_gib": suggested.disk_gib},
+                "licence": "Apple's software. It is downloaded from Apple at your request and is never bundled or shared by BoxCraft.",
+            })
+        }
+        Command::MacosDownload { directory } => json!({"ipsw": macos_download(&directory)?}),
+        Command::InstallMacos {
+            id,
+            ipsw,
+            download,
+            user,
+            full_name,
+            password_stdin,
+            autologin,
+            remote_login,
+            accept_license,
+        } => {
+            let mut manager = open()?;
+            // Read the password before anything long starts, so a missing pipe fails at once.
+            let password = match &user {
+                Some(_) => {
+                    if !password_stdin || std::io::stdin().is_terminal() {
+                        return Err("Supply one password line through a pipe with --password-stdin".into());
+                    }
+                    let mut text = Zeroizing::new(String::new());
+                    std::io::stdin().lock().take(131).read_to_string(&mut text)?;
+                    let line = Zeroizing::new(text.lines().next().unwrap_or_default().to_owned());
+                    if text.lines().count() != 1 || line.contains('\r') || line.chars().count() > 128 {
+                        return Err("Supply exactly one password line of at most 128 characters".into());
+                    }
+                    Some(line)
+                }
+                None => None,
+            };
+            let account = match (&user, &full_name, &password) {
+                (Some(user), Some(full_name), Some(password)) => {
+                    Some(boxcraft_engine::MacAccount { user, full_name, password, autologin, remote_login })
+                }
+                _ => None,
+            };
+            if let Some(account) = &account {
+                boxcraft_engine::validate_mac_account(account)?;
+                if !accept_license {
+                    return Err(format!("{} Pass --accept-license.", boxcraft_engine::MACOS_LICENSE).into());
+                }
+            }
+            if let Some(refusal) = boxcraft_engine::macos_refusal(&manager.get(id)?.config, None) {
+                return Err(refusal.into());
+            }
+            let ipsw = match (ipsw, download) {
+                (Some(ipsw), _) => ipsw,
+                (None, Some(directory)) => macos_download(&directory)?,
+                (None, None) => return Err("Pass --ipsw or --download".into()),
+            };
+            let image = boxcraft_engine::macos_image(Some(&ipsw))?;
+            if let Some(refusal) = boxcraft_engine::macos_refusal(&manager.get(id)?.config, Some(&image)) {
+                return Err(refusal.into());
+            }
+            eprintln!("Installing macOS {} ({}) from {}", image.version, image.build, ipsw.display());
+            let mut shown = None;
+            manager.install_macos(id, &ipsw, &mut |percent| {
+                if shown != Some(percent) && percent % 5 == 0 {
+                    eprintln!("Installing macOS: {percent}%");
+                }
+                shown = Some(percent);
+                true
+            })?;
+            let started = match &account {
+                Some(account) => {
+                    let mut session = manager.start_macos_setup(id, account, accept_license, false)?;
+                    session.release_console();
+                    eprintln!("Started the first boot with unattended setup. Watch it in the BoxCraft desktop.");
+                    true
+                }
+                None => {
+                    eprintln!("Start the machine and finish Setup Assistant in the BoxCraft desktop's console.");
+                    false
+                }
+            };
+            json!({"id": id, "installed": true, "version": image.version, "build": image.build, "ipsw": ipsw, "started": started, "unattended": account.is_some()})
+        }
         Command::Download { id, directory } => {
             json!({"iso":boxcraft_engine::catalog::download(&id,&directory,&mut |_,_,_|true).map_err(|e|e.to_string())?})
         }
@@ -970,6 +1210,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             } else {
                 manager.start_foreground(id, installer.as_deref(), &devices)?
             };
+            let notice = session.notice();
             // A Hyper-V guest ends with its session, so stay until VMConnect closes or it powers off.
             // QEMU for Windows cannot detach either: its guest ends with this command.
             if cfg!(target_os = "windows") {
@@ -992,7 +1233,12 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 (false, Some(_)) => "installer",
                 (false, None) => "disk",
             };
-            json!({"id":id,"state":manager.machine_state(id)?,"boot":boot})
+            let mut result = json!({"id":id,"state":manager.machine_state(id)?,"boot":boot});
+            if let Some(notice) = notice {
+                eprintln!("{notice}");
+                result["notice"] = json!(notice);
+            }
+            result
         }
         Command::Install {
             id,
@@ -1062,6 +1308,9 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let mut done = json!({"id":id,"state":manager.machine_state(id)?,"install":manager.install_state(id),"recipe":started.recipe});
             if started.windows {
                 done["virtio_drivers"] = json!(started.virtio_drivers);
+            }
+            if let Some(guest_agent) = started.guest_agent {
+                done["guest_agent"] = json!(guest_agent);
             }
             done
         }
@@ -1165,7 +1414,8 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 }
                 manager.set_shares(id, folder)?;
             }
-            let shares: Vec<_> = manager.get(id)?.shares.iter().map(|share| json!({"tag":share.tag,"path":share.path,"read_only":share.read_only,"guest_mount":share.mount_command()})).collect();
+            let virtiofs = manager.shares_over_virtiofs(id);
+            let shares: Vec<_> = manager.get(id)?.shares.iter().map(|share| json!({"tag":share.tag,"path":share.path,"read_only":share.read_only,"guest_mount":share.mount_command(virtiofs)})).collect();
             json!({"id":id,"shares":shares})
         }
         Command::SendKey { id, key, confirm } => {
@@ -1305,13 +1555,15 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             } else if name.is_some() {
                 return Err("List does not take a snapshot name".into());
             }
-            let snapshots = manager.snapshots(id)?;
-            let automatic: Vec<_> =
-                snapshots.iter().filter(|name| boxcraft_engine::is_automatic_snapshot(name)).collect();
-            json!({"snapshots":snapshots,"automatic":automatic})
+            boxcraft_engine::snapshot_listing(&manager.snapshot_tree(id)?)
         }
         Command::Devices => json!(boxcraft_engine::devices()),
-        Command::GpuReadiness => json!(boxcraft_engine::gpu_readiness()),
+        Command::GpuReadiness { steps: false } => json!(boxcraft_engine::gpu_readiness()),
+        Command::GpuReadiness { steps: true } => {
+            print!("{}", passthrough_steps(&boxcraft_engine::gpu_readiness()));
+            return Ok(None);
+        }
+        Command::Readiness3d => json!(boxcraft_engine::readiness_3d(true)),
         Command::Live { id, iso, usb, gpu, emulate_with } => {
             let manager = open()?;
             let session =
@@ -1356,13 +1608,24 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let guest = &config.guest;
             json!({"id":id,"guest":guest,"packages":boxcraft_engine::GUEST_PACKAGES,"install":boxcraft_engine::guest_tools(guest),"network_driver":boxcraft_engine::network_driver(id, config),"scope":boxcraft_engine::GUEST_TOOLS_SCOPE})
         }
-        Command::Create { name, iso, options } => {
+        Command::Create { name, iso, macos, options } => {
             let mut manager = open()?;
             // Without media or --guest nothing says what will run, so the label claims no system.
-            let unknown = || Definition { guest: "Other".into(), ..Default::default() };
-            let defaults = iso.as_deref().map(plan_install).transpose()?.map_or_else(unknown, |plan| plan.config);
+            // The preferences say what a new machine starts with. An installer's own suggestions and any option win.
+            let new = preferred.new_machine();
+            let plan = iso.as_deref().map(|iso| plan_install_with(iso, &new)).transpose()?;
+            let defaults = if macos {
+                boxcraft_engine::suggest_macos(&boxcraft_engine::macos_image(None)?, new)
+            } else {
+                plan.map_or_else(|| Definition { guest: "Other".into(), ..new }, |plan| plan.config)
+            };
             let id = manager.create(options.apply(defaults, Some(name)))?;
-            json!(manager.get(id)?)
+            let machine = manager.get(id)?;
+            // A definition allocates nothing, so it is saved. `disk` refuses until the capacity fits.
+            if let Some(reason) = manager.disk_space_shortfall(machine.config.disk_gib) {
+                eprintln!("boxcraft-cli: warning: {reason} The definition was saved without a disk.");
+            }
+            json!(machine)
         }
         Command::Edit { id, name, replace_variables, options } => {
             let mut manager = open()?;
@@ -1396,7 +1659,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 std::fs::File::open(file)?.take(65_537).read_to_string(&mut text)?;
                 manager.set_raw_config(id, &text)?;
             }
-            println!("{}", manager.raw_config(id)?);
+            emit(&format!("{}\n", manager.raw_config(id)?))?;
             return Ok(None);
         }
         Command::Remove { id, trash_disk: true, confirm: true } => {
@@ -1455,22 +1718,59 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             return Err("This moves the folder and its disk to BoxCraft Trash. Add --confirm to continue.".into());
         }
         Command::KeptDisks { trash: None, .. } => json!({"kept_disks": open()?.kept_disks()?}),
-        Command::Remote { destination, request, ssh_config, allow_power } => {
+        Command::Remote { destination, request, ssh_config, allow_power, diagnostics } => {
             if cli.library.is_some() {
                 return Err("For remote access, the library is selected on the server.".into());
             }
-            remote_request(&destination, ssh_config.as_deref(), allow_power, request)?
+            remote_request(&destination, ssh_config.as_deref(), allow_power, request).map_err(|error| {
+                let reported = remote::diagnostics(&*error);
+                match (reported.is_empty(), diagnostics) {
+                    (true, _) => error,
+                    (false, true) => format!("{error}\nSSH reported:\n{reported}").into(),
+                    (false, false) => {
+                        format!("{error} Add --diagnostics before the request to see what SSH reported.").into()
+                    }
+                }
+            })?
         }
         Command::Rest { port, token_file, machine, allow_write } => {
-            rest::serve(cli.library, machine, allow_write, port, &token_file)?;
+            rest::serve(library, machine, allow_write, port, &token_file)?;
             return Ok(None);
         }
         Command::Rpc => {
-            rpc::serve(open()?)?;
+            rpc::serve(open()?).map_err(StdoutClosed::or_error)?;
             return Ok(None);
         }
     };
     Ok(Some(value))
+}
+
+/// The reader of standard output went away, as in `boxcraft-cli catalog | head`. Nobody is left to
+/// read the rest, so the CLI stops without a message instead of panicking in `println!`.
+#[derive(Debug)]
+struct StdoutClosed;
+
+impl StdoutClosed {
+    fn or_error(error: std::io::Error) -> Box<dyn std::error::Error> {
+        match error.kind() {
+            std::io::ErrorKind::BrokenPipe => Box::new(Self),
+            _ => Box::new(error),
+        }
+    }
+}
+
+impl std::fmt::Display for StdoutClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("standard output is closed")
+    }
+}
+
+impl std::error::Error for StdoutClosed {}
+
+/// Writes `text` to standard output and flushes it, reporting a closed pipe as [`StdoutClosed`].
+fn emit(text: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut output = std::io::stdout().lock();
+    output.write_all(text.as_bytes()).and_then(|()| output.flush()).map_err(StdoutClosed::or_error)
 }
 
 /// A machine on a remote host: a UUID in a BoxCraft library, or a VM number on a pvesh node.
@@ -1527,15 +1827,11 @@ fn remote_request(
         remote::request(destination, ssh_config, operation)
     };
     let node = || remote::pve::Node::probe(destination, ssh_config);
-    let neither = |first: Box<dyn std::error::Error>, second: Box<dyn std::error::Error>| {
-        format!("No BoxCraft provider answered ({first}), and the host did not answer as a pvesh node ({second})")
-    };
+    let ask = |operation| move || remote::request(destination, ssh_config, operation);
     Ok(match request {
-        RemoteRequest::Host {} => match remote::request(destination, ssh_config, remote::Operation::Host {}) {
-            Ok(value) => value,
-            Err(first) => {
-                let node = node().map_err(|second| neither(first, second))?;
-                json!({
+        RemoteRequest::Host {} => {
+            remote::provider_or_node(destination, ssh_config, ask(remote::Operation::Host {}), |node| {
+                Ok(json!({
                     "kind": "pvesh",
                     "node": node.name.as_str(),
                     "version": node.version,
@@ -1545,13 +1841,14 @@ fn remote_request(
                         "power": allow_power, "interactive_console": false,
                     },
                     "not_offered": remote::pve::NOT_OFFERED,
-                })
-            }
-        },
-        RemoteRequest::List {} => match remote::request(destination, ssh_config, remote::Operation::List {}) {
-            Ok(value) => value,
-            Err(first) => json!(node().and_then(|node| node.list()).map_err(|second| neither(first, second))?),
-        },
+                }))
+            })?
+        }
+        RemoteRequest::List {} => {
+            remote::provider_or_node(destination, ssh_config, ask(remote::Operation::List {}), |node| {
+                Ok(json!(node.list()?))
+            })?
+        }
         RemoteRequest::Status { id: Machine(id) } => provider(remote::Operation::Status { id })?,
         RemoteRequest::Start { id: Machine(id) } => provider(remote::Operation::Start { id })?,
         RemoteRequest::Power { id: Machine(id), action, confirm } => {
@@ -1599,16 +1896,41 @@ fn main() -> std::process::ExitCode {
 }
 
 fn execute() -> std::process::ExitCode {
-    match run(Cli::parse()) {
-        Ok(value) => {
-            if let Some(value) = value {
-                println!("{value}");
-            }
-            std::process::ExitCode::SUCCESS
-        }
+    let result = run(Cli::parse()).and_then(|value| match value {
+        Some(value) => emit(&format!("{value}\n")),
+        None => Ok(()),
+    });
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) if error.is::<StdoutClosed>() => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("boxcraft-cli: {error}");
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// Download Apple's latest restore image for this Mac into `directory`, saying its size first.
+fn macos_download(directory: &std::path::Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let image = boxcraft_engine::macos_image(None)?;
+    if !image.supported {
+        return Err(format!("This Mac cannot run macOS {} ({}).", image.version, image.build).into());
+    }
+    let size = boxcraft_engine::macos_download_size(&image)?.unwrap_or_default();
+    eprintln!(
+        "Downloading macOS {} ({}) from Apple: {:.1} GB into {}",
+        image.version,
+        image.build,
+        size as f64 / 1e9,
+        directory.display()
+    );
+    let mut last = u64::MAX;
+    Ok(boxcraft_engine::download_macos(&image, directory, &mut |phase, done, total| {
+        let percent = done.saturating_mul(100).checked_div(total).unwrap_or(0);
+        if percent != last && percent % 5 == 0 {
+            eprintln!("{phase}: {percent}%");
+            last = percent;
+        }
+        true
+    })?)
 }

@@ -64,7 +64,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
         tool(
             "list_snapshots",
             "List snapshots",
-            "List the disk snapshots of a BIOS guest, running or off.",
+            "List the disk snapshots of a BIOS guest, running or off, as a tree with the snapshot the current state is based on.",
             machine(),
             Effect::ReadOnly,
         ),
@@ -265,8 +265,8 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             json!({
                 "name":string("Unique VM name"),
                 "guest":string("Guest OS label"),
-                "cpus":{"type":"integer","minimum":1},
-                "memory_mib":{"type":"integer","minimum":4},
+                "cpus":{"type":"integer","minimum":1,"description":"Virtual CPUs, at most the number of CPUs the host has"},
+                "memory_mib":{"type":"integer","minimum":4,"description":"Memory in MiB, at most what the host has"},
                 "disk_gib":{"type":"integer","minimum":1,"description":"Size of the disk allocate_disk will make. Use resize_disk for a disk that exists"},
                 "firmware":{"type":"string","enum":["auto","bios","uefi"]},
                 "architecture":{"type":"string","enum":["native","x86","x86_64","aarch64"]},

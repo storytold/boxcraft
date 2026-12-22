@@ -380,7 +380,7 @@ mod tests {
         manager.create(Definition { name: "Keys".into(), ..Default::default() }).unwrap();
         let notes = dir.path().join("notes.txt");
         std::fs::write(&notes, b"not a machine").unwrap();
-        let app = Rc::new(RefCell::new(crate::shots::Late(None, library)));
+        let app = Rc::new(RefCell::new(crate::shots::Late(None, library, None)));
         let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
         fixture.window(egui::vec2(1000., 700.));
         fixture.settle();
