@@ -2599,6 +2599,18 @@ fn an_arm_disk_guest_gets_the_virt_board_with_virtio_drives_and_boot_indexes_and
     assert!(!has(&installer, "ide") && !has(&installer, "-boot") && !has(&installer, "e1000"), "{installer:?}");
     // A saved disc is only inserted: the disk boots first.
     assert!(has(&args(false), "scsi-cd,drive=optical2,bus=scsi.0,bootindex=2"));
+    // Windows has no VirtIO storage driver, so its disk is NVMe and its disc a USB drive.
+    let windows = Definition { guest: "Windows 11".into(), ..config.clone() };
+    let cmd = command(&Boot { config: &windows, ..plan(true) }, &run).unwrap();
+    let windows: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    for part in [
+        "nvme,drive=system,serial=boxcraft-system,bootindex=1",
+        "nvme,drive=data0,serial=boxcraft-data0",
+        "usb-storage,drive=optical2,bus=pointer.0,removable=on,bootindex=0",
+    ] {
+        assert!(has(&windows, part), "{part}");
+    }
+    assert!(!has(&windows, "virtio-blk") && !has(&windows, "scsi-cd"), "{windows:?}");
     if cfg!(target_os = "macos") {
         assert!(has(&installer, "hvf") && !has(&installer, "tcg"));
     }
