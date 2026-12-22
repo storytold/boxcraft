@@ -118,6 +118,8 @@ for exe in "${EXES[@]}" boxcraft-vz; do cp "$WORK/bin/$exe" "$APP/Contents/MacOS
 cp -R "$ROOT/crates/io/assets/osinfo-db" "$APP/Contents/Resources/"
 # QEMU, when BOXCRAFT_QEMU_BUNDLE names a macOS bundle, in Contents/Resources/qemu.
 add_qemu_bundle "$APP/Contents/Resources"
+# The Windows 10 and 11 VirtIO drivers, in Contents/Resources/virtio-win.
+add_virtio_win "$APP/Contents/Resources"
 # The same icon body as the running app, at the standard Finder and Retina sizes.
 ICONSET="$WORK/BoxCraft.iconset"
 mkdir "$ICONSET"

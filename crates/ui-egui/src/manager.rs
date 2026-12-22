@@ -1,5 +1,5 @@
 use super::*;
-use crate::drives::{Request, snapshots_supported};
+use crate::drives::{Request, clone_supported, shares_supported, snapshots_supported};
 use boxcraft_engine::{boot_desktop, live_compatibility, utc_label};
 use craft_behavior::Proposal;
 use craft_ui::contract::{ShowContainer as _, TooltipSpec};
@@ -14,9 +14,12 @@ enum Command {
     Inspect,
     /// Review a machine or disk made elsewhere, then import a copy.
     AddExisting,
+    /// Every disk and disc of the library, with what uses each and what can be deleted.
+    DisksAndMedia,
     Reload,
     Remove,
     About,
+    Shortcuts,
     Updates,
     Start,
     StartDisk,
@@ -93,27 +96,43 @@ impl Command {
     }
 }
 
-/// The About page's line on the manager's shortcuts, in this system's notation.
-pub(super) fn shortcut_help() -> String {
+/// The Keyboard shortcuts page: each group's keys in this system's notation, with what they do.
+pub(super) fn shortcuts() -> Vec<(&'static str, Vec<(String, &'static str)>)> {
     let key = |command: Command| command.shortcut_text().unwrap_or_default();
-    format!(
-        "In the manager, {} creates a machine, {} opens settings, {} downloads an ISO and {} inspects an appliance. \
-         For the selected machine, {} clones it, {} shows its troubleshooting log and {} removes it after a question. \
-         While it runs in the background, {} pauses or resumes it and {} resets it after a question. \
-         {} adds an existing machine or disk and {} exports the selected powered-off machine. \
-         Double-click a machine to start it or open its console.",
-        key(Command::New),
-        key(Command::Settings),
-        key(Command::Download),
-        key(Command::Inspect),
-        key(Command::Clone),
-        key(Command::Log),
-        key(Command::Remove),
-        key(Command::Pause),
-        key(Command::Reset),
-        key(Command::AddExisting),
-        key(Command::Export)
-    )
+    let host = |keys: &str| super::commands::host_keys(keys);
+    vec![
+        (
+            "Manager",
+            vec![
+                (key(Command::New), "New machine"),
+                (key(Command::Settings), "Settings of the selected machine"),
+                (key(Command::Download), "Download an ISO"),
+                (key(Command::Inspect), "Inspect an appliance"),
+                (key(Command::AddExisting), "Add an existing machine or disk"),
+                (key(Command::Export), "Export the selected powered-off machine"),
+            ],
+        ),
+        (
+            "Selected machine",
+            vec![
+                ("Double-click".into(), "Start it, or open its console"),
+                (key(Command::Clone), "Clone"),
+                (key(Command::Log), "Troubleshooting log"),
+                (key(Command::Remove), "Remove, after a question"),
+                (key(Command::Pause), "Pause or resume, while it runs in the background"),
+                (key(Command::Reset), "Reset, after a question"),
+            ],
+        ),
+        (
+            "Console",
+            vec![
+                (host("Click or Ctrl+G"), "Send input to the guest"),
+                (host("Ctrl+Alt"), "Release input"),
+                ("F10".into(), "Console menus"),
+                ("F11".into(), "Full screen"),
+            ],
+        ),
+    ]
 }
 
 #[test]
@@ -158,8 +177,11 @@ fn manager_shortcuts_use_the_command_key_of_each_system() {
     let add = Command::AddExisting.shortcut().unwrap();
     assert!(add.mods.cmd && add.mods.shift && add.key == craft_keymap::Key::A);
     assert_eq!(add.spoken(Platform::Linux), "Ctrl+Shift+A");
-    let expected = if cfg!(target_os = "macos") { "Cmd+N creates" } else { "Ctrl+N creates" };
-    assert!(shortcut_help().contains(expected), "{}", shortcut_help());
+    // The shortcuts page names every key in this system's notation, and no row is left without one.
+    let rows: Vec<_> = shortcuts().into_iter().flat_map(|(_, rows)| rows).collect();
+    let new = if cfg!(target_os = "macos") { "Cmd+N" } else { "Ctrl+N" };
+    assert!(rows.iter().any(|(keys, what)| keys == new && *what == "New machine"), "{rows:?}");
+    assert!(rows.iter().all(|(keys, _)| !keys.is_empty()), "{rows:?}");
 }
 
 pub(super) struct MachineMenuRequest {
@@ -186,6 +208,10 @@ struct ToolbarState {
     start: bool,
     manage: bool,
     snapshots: bool,
+    /// The engine of this machine's disk copies it into a clone.
+    clone: bool,
+    /// Shared folders are offered for this machine, or it has some saved that can be removed.
+    shares: bool,
     /// This machine's guest runs outside this window and takes power requests from here.
     connect: bool,
     /// That guest has a console this window can open.
@@ -224,6 +250,8 @@ impl ToolbarState {
             start,
             manage,
             snapshots,
+            clone,
+            shares,
             connect,
             reconnect,
             paused,
@@ -265,12 +293,12 @@ impl ToolbarState {
             ("boxcraft.media", "Choose ISO…", Media, idle),
             ("boxcraft.eject", "Clear ISO", Eject, idle && media),
             ("boxcraft.forwarding", "Port forwarding…", Forwarding, idle && PERSISTENT_HOST),
-            ("boxcraft.shares", "Shared folders…", Shares, idle && SHARES_HOST),
+            ("boxcraft.shares", "Shared folders…", Shares, idle && shares),
             // Works on a running guest too. Other hosts have no remote display, so they do not list it.
             ("boxcraft.remote-display", "Remote display…", RemoteDisplay, available && disk && PERSISTENT_HOST),
             ("boxcraft.raw-config", "Configuration…", RawConfig, idle),
             ("boxcraft.snapshots", "Snapshots…", Snapshots, (manage || connect) && snapshots),
-            ("boxcraft.clone", "Clone…", Clone, manage && disk && DISK_COPY_HOST),
+            ("boxcraft.clone", "Clone…", Clone, manage && disk && clone),
             // Any powered-off machine with a disk. The engine says which disks and firmware it exports.
             ("boxcraft.export", "Export…", Export, idle && disk),
             ("boxcraft.encryption", "Disk encryption…", Encryption, manage && PERSISTENT_HOST),
@@ -292,7 +320,9 @@ impl ToolbarState {
         let live = background || running || connect;
         Some(match command {
             _ if !available => "Close the open page or wait for the current task first.",
-            Home | Download | Inspect | AddExisting | Reload | About | Updates | Support | Detach => return None,
+            Home | Download | Inspect | AddExisting | DisksAndMedia | Reload | About | Updates | Support | Detach => {
+                return None;
+            }
             Pause | Shutdown | Reset | Connect if running => "This guest runs in this window. Use its console.",
             Pause | Shutdown | Reset | PowerOff | Connect if !live => "Select a machine that runs in the background.",
             Console if !self.console => "No guest runs in this window.",
@@ -310,6 +340,9 @@ impl ToolbarState {
             Start if !media && !disk => "Choose an ISO first.",
             Eject if !media => "No ISO is chosen.",
             StartDisk | Clone | Export if !disk => "Create the machine's disk first.",
+            // A Mac has two engines, and only the machine's own says what its disk can do.
+            Clone if APPLE_MANAGED_HOST && !self.clone => "A disk of Apple Virtualization cannot be cloned.",
+            Shares if APPLE_MANAGED_HOST && !self.shares => "A QEMU disk has no shared folders on a Mac yet.",
             _ => return None,
         })
     }
@@ -360,16 +393,58 @@ impl Desktop {
         }
     }
 
+    /// Open a page of its own from Settings, as its Machine menu item does. Settings stays open under it.
+    pub(super) fn open_linked(&mut self, page: crate::editor::Linked) {
+        self.execute(Self::linked_command(page));
+    }
+
+    fn linked_command(page: crate::editor::Linked) -> Command {
+        use crate::editor::Linked;
+        match page {
+            Linked::Forwarding => Command::Forwarding,
+            Linked::Shares => Command::Shares,
+            Linked::RemoteDisplay => Command::RemoteDisplay,
+            Linked::Snapshots => Command::Snapshots,
+            Linked::Encryption => Command::Encryption,
+        }
+    }
+
+    /// Read again what Settings shows of the pages it links to: when it opens, and when one of them saves or closes.
+    pub(super) fn refresh_settings(&mut self, id: MachineId) {
+        use crate::editor::Linked;
+        if self.editor.as_ref().is_none_or(|editor| editor.id != Some(id)) {
+            return;
+        }
+        // The Machine menu's own rules for a powered-off machine, as if Settings were not in front of it.
+        let offered = self.toolbar_state_for(Some(id), true).machine_items();
+        let open = [Linked::Forwarding, Linked::Shares, Linked::RemoteDisplay, Linked::Snapshots, Linked::Encryption]
+            .into_iter()
+            .filter(|page| {
+                let command = Self::linked_command(*page);
+                offered.iter().any(|item| item.2 == command && item.3)
+            })
+            .collect();
+        let encrypted = (PERSISTENT_HOST && self.manager.get(id).is_ok_and(|machine| machine.disk.is_some()))
+            .then(|| self.manager.disk_encrypted(id).ok())
+            .flatten();
+        if let (Some(editor), Ok(machine)) = (&mut self.editor, self.manager.get(id)) {
+            editor.refresh(machine, encrypted, open);
+        }
+    }
+
     fn execute(&mut self, cmd: Command) {
         let selected = self.selection;
         self.about = false;
+        self.shortcuts = false;
         self.support = None;
         self.preview = None;
         self.confirm_remove = false;
         self.confirm_disk_trash = None;
         self.confirm_power = None;
+        self.files = None;
         self.message.clear();
         match cmd {
+            Command::DisksAndMedia => self.open_media_library(),
             Command::New => self.editor = Some(Editor::new(None, Definition::default())),
             Command::Download => self.catalog = Some(Default::default()),
             Command::Inspect => self.dialogs.ask(
@@ -385,6 +460,10 @@ impl Desktop {
             Command::Home => self.select(None),
             Command::Reload => self.reload(),
             Command::About => self.about = true,
+            Command::Shortcuts => {
+                self.about = true;
+                self.shortcuts = true;
+            }
             Command::Updates => self.updates.check_now(),
             Command::Support => self.show_support(selected),
             Command::Remove => self.confirm_remove = true,
@@ -402,6 +481,7 @@ impl Desktop {
                 {
                     let mut editor = Editor::new(Some(id), m.config.clone());
                     editor.fixed_disk = m.disk.is_some();
+                    editor.qemu_disk = self.manager.disk_engine(id) == Some(boxcraft_engine::DiskEngine::Qemu);
                     editor.disk_usage = self.manager.disk_usage(id).ok();
                     editor.iso = self.media.get(&id).cloned();
                     editor.floppy =
@@ -409,6 +489,7 @@ impl Desktop {
                     editor.data_disks = m.data_disks.clone();
                     editor.data_disk_limit = m.data_disk_limit();
                     self.editor = Some(editor);
+                    self.refresh_settings(id);
                 }
             }
             Command::Media => self.choose_iso(selected),
@@ -514,9 +595,14 @@ impl Desktop {
                 match cmd {
                     Command::Install => self.review(id),
                     Command::Snapshots => self.begin(id, Request::List),
-                    Command::StartDisk => {
-                        self.begin(id, Request::Start { installer: None, devices: self.selected_devices.clone() })
-                    }
+                    Command::StartDisk => self.begin(
+                        id,
+                        Request::Start {
+                            installer: None,
+                            devices: self.selected_devices.clone(),
+                            engine: Default::default(),
+                        },
+                    ),
                     Command::Connect => self.begin(id, Request::Connect),
                     Command::Eject => {
                         self.message = "ISO selection cleared.".into();
@@ -585,9 +671,11 @@ impl Desktop {
         // Only a host whose window holds one guest at a time makes the others wait for it.
         let held = reach.held();
         let start = idle && !held && matches!(self.host.status, Status::Available { .. } | Status::NativeReady);
-        // An emulated machine has no disk engine on this host yet.
-        let emulated = machine.is_some_and(|m| boxcraft_engine::emulates(&m.config));
-        let manage = idle && !held && MANAGED_DISK_HOST && !emulated;
+        // An x86 machine on a Mac has QEMU's emulation or nothing: without QEMU no engine takes its disk.
+        let engine = selection.and_then(|id| self.manager.disk_engine(id));
+        let no_engine =
+            machine.is_some_and(|m| boxcraft_engine::emulates(&m.config)) && boxcraft_engine::find_qemu().is_err();
+        let manage = idle && !held && MANAGED_DISK_HOST && !no_engine;
         // A guest that runs outside this window takes power requests. Only a QEMU session has a console to open.
         let connect = selected && reach.controls();
         let reconnect = selected && reach.reconnect();
@@ -605,7 +693,9 @@ impl Desktop {
             paused: connect && selection.is_some_and(|id| self.paused(id)),
             running: selected && guest.is_some_and(|r| r.session.console().is_some()),
             suspended: idle && selection.is_some_and(|id| self.suspended.contains(&id)),
-            snapshots: DISK_COPY_HOST && machine.is_some_and(snapshots_supported),
+            snapshots: machine.is_some_and(|m| snapshots_supported(m, engine)),
+            clone: clone_supported(engine),
+            shares: shares_supported(engine) || (SHARES_HOST && machine.is_some_and(|m| !m.shares.is_empty())),
         }
     }
 
@@ -739,6 +829,7 @@ impl Desktop {
                             item(ui, "Download ISO…", Download, available);
                             item(ui, "Inspect appliance…", Inspect, available);
                             item(ui, "Add existing machine or disk…", AddExisting, available);
+                            item(ui, "Disks and media…", DisksAndMedia, available);
                             item(ui, "Reload library", Reload, available);
                         }),
                         MenuTitle::new("&Machine", |ui| {
@@ -753,6 +844,7 @@ impl Desktop {
                         }),
                         MenuTitle::new("&Help", |ui| {
                             item(ui, "About BoxCraft", About, available);
+                            item(ui, "Keyboard shortcuts", Shortcuts, available);
                             item(ui, "Check for Updates…", Updates, available);
                             item(ui, "Support bundle…", Support, available);
                         }),
@@ -906,7 +998,9 @@ impl Desktop {
         let data_disks: Vec<_> = m.data_disks.iter().map(|d| format!("{} GiB", d.gib)).collect();
         let cfg = m.config.clone();
         let attached = m.disk.is_some();
-        let snapshots = snapshots_supported(m);
+        let engine = self.manager.disk_engine(id);
+        let snapshots = snapshots_supported(m, engine);
+        let shared = !m.shares.is_empty();
         let background = self.background.contains(&id);
         let reconnect = background && BACKGROUND_HOST && self.outside.reconnectable.contains(&id);
         // Only a QEMU session reports its activity.
@@ -948,7 +1042,9 @@ impl Desktop {
         let fw = firmware.as_ref().map_or(cfg.firmware.label(), |f| f.label());
         if self.confirm_remove {
             use boxcraft_engine::DiskRemoval;
-            let can_trash = cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            // Only a QEMU disk moves to BoxCraft's Trash. The definition of any other can still be removed.
+            let can_trash = (PERSISTENT_HOST || APPLE_MANAGED_HOST)
+                && engine == Some(boxcraft_engine::DiskEngine::Qemu)
                 && attached
                 && !background
                 && running.is_none()
@@ -959,7 +1055,7 @@ impl Desktop {
                 Text::new("Remove this machine and move its disk to BoxCraft Trash?").show(ui);
                 caption(
                     ui,
-                    "The managed disk, snapshots, and EFI state move together. External ISOs are kept. Space is not freed until you delete the folder from BoxCraft's Trash.",
+                    "The managed disk, snapshots, and EFI state move together. External ISOs are kept. Space is not freed until you empty Trash in Disks and media.",
                 );
                 ui.horizontal_wrapped(|ui| {
                     if Button::new("Move disk to Trash")
@@ -1007,10 +1103,13 @@ impl Desktop {
             } else {
                 Text::new("Remove this machine definition?").show(ui);
                 if attached && let Ok(dir) = self.manager.disk_dir(id) {
+                    let size = self.manager.disk_usage(id).map_or(String::new(), |(_, used)| {
+                        format!(" and keep using {} on this computer", activity::bytes(used))
+                    });
                     caption(
                         ui,
                         &format!(
-                            "If you remove only the definition, its disk and snapshots stay at {}.",
+                            "If you remove only the definition, its disk and snapshots stay at {}{size}.",
                             dir.display()
                         ),
                     );
@@ -1022,7 +1121,7 @@ impl Desktop {
                         result = Some(
                             self.manager
                                 .remove(id)
-                                .map(|()| "Machine definition removed. Files were kept.".into())
+                                .map(|kept| format!("Machine definition removed. {}", kept_note(kept)))
                                 .map_err(|err| err.to_string()),
                         );
                     }
@@ -1075,55 +1174,180 @@ impl Desktop {
             });
             return;
         }
-        // Put the start action beside the selected machine, not only in the global toolbar.
-        if running.is_none() && !background && self.selection == Some(id) {
-            let state = self.toolbar_state(!self.busy());
-            if suspended {
-                caption(
-                    ui,
-                    "Suspended: the guest's memory is saved in its folder. Resume continues where it stopped. Settings and disk changes wait until it has been resumed and shut down, or its saved state is discarded.",
-                );
+        // Every action of this page is in one row under the machine's name, in the same order in every state:
+        // the start or console action, Settings, Shared folders, what this state adds, and Remove last.
+        enum Choice {
+            Run(Command),
+            Recover,
+            Devices,
+        }
+        let state = self.toolbar_state(!self.busy());
+        let live = running.is_some() || background;
+        let console = running.is_some_and(|r| r.session.console().is_some());
+        let persistent = running.is_some_and(|r| r.session.persistent());
+        // An x86 machine on a Mac has a disk only through QEMU's emulation: without QEMU no engine takes it.
+        let no_engine = boxcraft_engine::emulates(&cfg) && boxcraft_engine::find_qemu().is_err();
+        // What makes or copies a disk, where this host has a disk engine for the machine and it is free.
+        let disk_actions = !live && MANAGED_DISK_HOST && (BACKGROUND_HOST || self.session.is_none()) && !no_engine;
+        let pending = disk_actions
+            && PERSISTENT_HOST
+            && !attached
+            && self.manager.disk_dir(id).is_ok_and(|dir| dir.join("spec.json").is_file());
+        // Removing a guest that runs asks to power it off first. A suspended machine is not removed.
+        let remove =
+            if live { state.running || (state.available && background) } else { state.idle && !state.suspended };
+        let remove_off = if !state.available {
+            state.unavailable(Command::Remove)
+        } else if state.suspended {
+            Some("Resume the machine and shut it down, or discard its saved state, first.")
+        } else {
+            Some("Power off the machine first.")
+        };
+        if suspended {
+            caption(
+                ui,
+                "Suspended: the guest's memory is saved in its folder. Resume continues where it stopped. Settings and disk changes wait until it has been resumed and shut down, or its saved state is discarded.",
+            );
+        }
+        // A button that is off says why when pointed at.
+        let offer = |ui: &mut Ui,
+                     label: &'static str,
+                     icon: &'static str,
+                     variant: Variant,
+                     on: bool,
+                     off: Option<&'static str>| {
+            let mut button = Button::new(label).icon(IconId::new(icon)).variant(variant).enabled(on);
+            if let Some(reason) = off.filter(|_| !on) {
+                button = button.tooltip(TooltipSpec::new(label).disabled_text(reason));
             }
-            let choice = ui
-                .horizontal_wrapped(|ui| {
-                    let boot = if let Some((label, command, enabled)) = state.boot_action(MANAGED_DISK_HOST) {
-                        Button::new(label)
-                            .icon(IconId::new("play_filled"))
-                            .variant(Variant::PRIMARY)
-                            .enabled(enabled && firmware.is_ok())
-                            .show(ui)
-                            .clicked()
-                            .then_some(command)
+            button.show(ui).clicked()
+        };
+        let choice = ui
+            .horizontal_wrapped(|ui| {
+                let mut choice = None;
+                if console {
+                    if action(ui, "Show console", "monitor", Variant::PRIMARY) {
+                        choice = Some(Choice::Run(Command::Console));
+                    }
+                } else if background {
+                    if BACKGROUND_HOST && reconnect && action(ui, "Reconnect", "monitor", Variant::PRIMARY) {
+                        choice = Some(Choice::Run(Command::Connect));
+                    }
+                } else if running.is_none() {
+                    if let Some((label, command, enabled)) = state.boot_action(MANAGED_DISK_HOST) {
+                        if offer(ui, label, "play_filled", Variant::PRIMARY, enabled && firmware.is_ok(), None) {
+                            choice = Some(Choice::Run(command));
+                        }
                     } else if state.idle && action(ui, "Choose ISO…", "folder_open", Variant::PRIMARY) {
-                        Some(Command::Media)
-                    } else {
-                        None
+                        choice = Some(Choice::Run(Command::Media));
+                    }
+                    if MANAGED_DISK_HOST
+                        && state.disk
+                        && state.media
+                        && offer(
+                            ui,
+                            "Start from disk",
+                            "drive",
+                            Variant::SECONDARY,
+                            state.start && firmware.is_ok(),
+                            None,
+                        )
+                    {
+                        choice = Some(Choice::Run(Command::StartDisk));
+                    }
+                }
+                let mut run = |ui: &mut Ui, label, icon, variant, on, command: Command| {
+                    if offer(ui, label, icon, variant, on, state.unavailable(command)) {
+                        choice = Some(Choice::Run(command));
+                    }
+                };
+                run(ui, "Settings", "settings", Variant::SECONDARY, state.idle, Command::Settings);
+                if console && persistent {
+                    run(ui, "Detach console", "arrow_left_fixed", Variant::SECONDARY, true, Command::Detach);
+                }
+                if background && BACKGROUND_HOST {
+                    let toggle = if paused { ("Resume", "play") } else { ("Pause", "pause") };
+                    run(ui, toggle.0, toggle.1, Variant::SECONDARY, true, Command::Pause);
+                    // A paused guest cannot answer the request.
+                    if offer(ui, "Shut down", "circle", Variant::SECONDARY, !paused, Some("Resume the guest first.")) {
+                        choice = Some(Choice::Run(Command::Shutdown));
+                    }
+                    let mut run = |ui: &mut Ui, label, icon, command: Command| {
+                        if offer(ui, label, icon, Variant::SECONDARY, true, None) {
+                            choice = Some(Choice::Run(command));
+                        }
                     };
-                    let disk = if MANAGED_DISK_HOST && state.disk && state.media {
-                        Button::new("Start from disk")
-                            .icon(IconId::new("drive"))
-                            .variant(Variant::SECONDARY)
-                            .enabled(state.start && firmware.is_ok())
-                            .show(ui)
-                            .clicked()
-                            .then_some(Command::StartDisk)
-                    } else {
-                        None
-                    };
-                    let settings = Button::new("Settings")
-                        .icon(IconId::new("settings"))
-                        .variant(Variant::SECONDARY)
-                        .enabled(state.idle)
-                        .show(ui)
-                        .clicked()
-                        .then_some(Command::Settings);
-                    let discard = (state.suspended
-                        && state.idle
-                        && action(ui, "Discard saved state…", "trash", Variant::SECONDARY))
-                    .then_some(Command::DiscardState);
-                    boot.or(disk).or(settings).or(discard)
-                })
-                .inner;
+                    run(ui, "Reset…", "refresh", Command::Reset);
+                    run(ui, "Power off…", "square", Command::PowerOff);
+                }
+                if disk_actions {
+                    let off = state.unavailable(Command::Install);
+                    if pending {
+                        if offer(ui, "Recover disk", "drive", Variant::SECONDARY, state.manage, off) {
+                            choice = Some(Choice::Recover);
+                        }
+                    } else if !attached {
+                        let title = if has_iso { "Install OS…" } else { "Create disk…" };
+                        if offer(ui, title, "drive", Variant::SECONDARY, state.manage, off) {
+                            choice = Some(Choice::Run(Command::Install));
+                        }
+                    }
+                    if snapshots && offer(ui, "Snapshots", "camera", Variant::SECONDARY, state.manage, off) {
+                        choice = Some(Choice::Run(Command::Snapshots));
+                    }
+                    // A clone copies one disk, so a machine with data disks has no Clone button.
+                    if clone_supported(engine)
+                        && attached
+                        && data_disks.is_empty()
+                        && offer(ui, "Clone…", "cube", Variant::SECONDARY, state.manage, off)
+                    {
+                        choice = Some(Choice::Run(Command::Clone));
+                    }
+                }
+                if !live {
+                    let off = state.unavailable(Command::Forwarding);
+                    if PERSISTENT_HOST && offer(ui, "Port forwarding…", "network", Variant::SECONDARY, state.idle, off)
+                    {
+                        choice = Some(Choice::Run(Command::Forwarding));
+                    }
+                    if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                        && offer(ui, "USB & GPU", "settings", Variant::SECONDARY, state.idle, off)
+                    {
+                        choice = Some(Choice::Devices);
+                    }
+                    if has_iso && offer(ui, "Clear ISO", "x_circle", Variant::GHOST, state.idle, off) {
+                        choice = Some(Choice::Run(Command::Eject));
+                    }
+                    if state.suspended && state.idle && action(ui, "Discard saved state…", "trash", Variant::SECONDARY)
+                    {
+                        choice = Some(Choice::Run(Command::DiscardState));
+                    }
+                }
+                // With the machine's other actions, and red: it is the one that cannot be taken back.
+                if offer(ui, "Remove…", "trash", Variant::DANGER, remove, remove_off) {
+                    choice = Some(Choice::Run(Command::Remove));
+                }
+                choice
+            })
+            .inner;
+        // What the row cannot say in a button's name stays in words under it.
+        if running.is_some() {
+            if !console {
+                if APPLE_MANAGED_HOST && attached {
+                    caption(ui, "The native console opens separately. Shut down the guest from its window.");
+                } else {
+                    caption(ui, "The native console opens separately. Close it to end the session.");
+                }
+            } else if BACKGROUND_HOST && !persistent {
+                caption(ui, NO_DETACH);
+            }
+        } else if background {
+            if !BACKGROUND_HOST {
+                caption(ui, "This machine is running in a separate native console.");
+            } else if !reconnect {
+                caption(ui, NO_CONSOLE);
+            }
+        } else {
             // A start button that is grey says why, in words beside it.
             let offered = state.boot_action(MANAGED_DISK_HOST).is_some();
             if offered
@@ -1132,9 +1356,59 @@ impl Desktop {
             {
                 caption(ui, &why);
             }
-            if let Some(command) = choice {
+            if pending {
+                caption(
+                    ui,
+                    "An earlier disk creation was interrupted. Recover the existing disk to reattach it without starting the machine.",
+                );
+            }
+        }
+        match choice {
+            Some(Choice::Run(command)) => {
                 self.execute(command);
                 return;
+            }
+            Some(Choice::Recover) => {
+                self.begin(id, Request::Recover);
+                return;
+            }
+            Some(Choice::Devices) => self.devices = Some(boxcraft_engine::devices()),
+            None => {}
+        }
+        // The devices USB & GPU lists, under the row that opened them.
+        if !live && let Some(devices) = &self.devices {
+            caption(
+                ui,
+                "Optional for this boot only. Selected devices leave the host and become accessible to the guest.",
+            );
+            if devices.is_empty() {
+                caption(ui, "No devices found.")
+            }
+            for d in devices {
+                let target = if d.gpu { &mut self.selected_devices.gpu } else { &mut self.selected_devices.usb };
+                let chosen = target.as_ref() == Some(&d.id);
+                let label = format!("{}   ·   {}", d.id, d.label);
+                if Button::new(label)
+                    .selected(chosen)
+                    .enabled(d.blocked.is_none())
+                    .variant(if chosen { Variant::PRIMARY } else { Variant::SECONDARY })
+                    .show(ui)
+                    .clicked()
+                {
+                    *target = if chosen { None } else { Some(d.id.clone()) };
+                }
+                if let Some(msg) = &d.blocked {
+                    caption(ui, msg);
+                }
+                for (n, step) in d.steps.iter().enumerate() {
+                    caption(ui, &format!("{}. {step}", n + 1));
+                }
+                if !d.steps.is_empty() {
+                    caption(
+                        ui,
+                        "Run these yourself, then choose USB & GPU again. BoxCraft does not change host drivers.",
+                    );
+                }
             }
         }
         let width = ui.available_width();
@@ -1157,6 +1431,10 @@ impl Desktop {
         };
         // A click on the preview opens this machine's console, as Show console or Reconnect does.
         let open_console = std::cell::Cell::new(false);
+        // The Shared folders section's own button, acted on once the sections are drawn.
+        let edit_shares = std::cell::Cell::new(false);
+        let shares_state = self.toolbar_state(!self.busy());
+        let shares_on = (shares_state.idle, shares_state.unavailable(Command::Shares));
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(column);
@@ -1182,10 +1460,14 @@ impl Desktop {
                 let mut system = vec![("Memory", memory.as_str()), ("Processors", &cpus), ("Firmware", fw)];
                 if boxcraft_engine::emulates(&cfg) {
                     system.push(("Engine", "Software emulation (slow)"));
-                } else if !attached && boxcraft_engine::hypervisor_qemu(&cfg) {
+                } else if cfg!(target_os = "macos")
+                    && (engine == Some(boxcraft_engine::DiskEngine::Qemu)
+                        || (!attached && boxcraft_engine::hypervisor_qemu(&cfg)))
+                {
+                    // A live ISO, and a disk QEMU made. With no disk yet the review page picks the disk's engine.
                     system.push(("Engine", "QEMU, Apple hypervisor"));
                 } else if !cfg!(target_os = "linux")
-                    && let Some(engine) = self.manager.disk_engine(id)
+                    && let Some(engine) = engine
                 {
                     // Linux has one engine. Elsewhere a disk stays with the engine that made it.
                     system.push(("Engine", engine.label()));
@@ -1256,6 +1538,10 @@ impl Desktop {
                 if let Some(remote) = &remote {
                     group(ui, "Remote display", "monitor", &[("VNC", remote)]);
                 }
+                // A machine with folders saved where its engine has none still shows them, to remove them.
+                if (shares_supported(engine) || (SHARES_HOST && shared)) && !boxcraft_engine::emulates(&cfg) {
+                    edit_shares.set(shares_section(ui, &m.shares, shares_on));
+                }
                 // The engine names QEMU's packages or Hyper-V's daemons for this host. Apple guests have neither.
                 if PERSISTENT_HOST || HYPERV_MANAGED_HOST {
                     guest_tools::show(ui, &cfg.guest, agent.as_ref());
@@ -1322,63 +1608,19 @@ impl Desktop {
             self.execute(command);
             return;
         }
-        if let Some(r) = running {
+        if edit_shares.get() {
+            self.execute(Command::Shares);
+            return;
+        }
+        if running.is_some() {
             if width < 570.
                 && let Some(sample) = &sample
             {
                 activity::show(ui, sample);
             }
-            if r.session.console().is_some() {
-                let persistent = r.session.persistent();
-                ui.horizontal_wrapped(|ui| {
-                    if action(ui, "Show console", "monitor", Variant::PRIMARY) {
-                        self.execute(Command::Console);
-                    }
-                    if persistent && action(ui, "Detach console", "arrow_left_fixed", Variant::SECONDARY) {
-                        self.execute(Command::Detach);
-                    }
-                });
-                if BACKGROUND_HOST && !persistent {
-                    caption(ui, NO_DETACH);
-                }
-            } else {
-                if APPLE_MANAGED_HOST && attached {
-                    caption(ui, "The native console opens separately. Shut down the guest from its window.");
-                } else {
-                    caption(ui, "The native console opens separately. Close it to end the session.");
-                }
-            }
             return;
         }
         if background {
-            if !BACKGROUND_HOST {
-                caption(ui, "This machine is running in a separate native console.");
-            } else {
-                let mut pick = None;
-                ui.horizontal_wrapped(|ui| {
-                    if reconnect && action(ui, "Reconnect", "monitor", Variant::PRIMARY) {
-                        pick = Some(Command::Connect);
-                    }
-                    let toggle = if paused { ("Resume", "play") } else { ("Pause", "pause") };
-                    for (label, icon, command, enabled) in [
-                        (toggle.0, toggle.1, Command::Pause, true),
-                        ("Shut down", "circle", Command::Shutdown, !paused),
-                        ("Reset…", "refresh", Command::Reset, true),
-                        ("Power off…", "square", Command::PowerOff, true),
-                    ] {
-                        let button = Button::new(label).icon(IconId::new(icon)).variant(Variant::SECONDARY);
-                        if button.enabled(enabled).show(ui).clicked() {
-                            pick = Some(command);
-                        }
-                    }
-                });
-                if !reconnect {
-                    caption(ui, NO_CONSOLE);
-                }
-                if let Some(command) = pick {
-                    self.execute(command);
-                }
-            }
             return;
         }
         if let Err(reason) = firmware {
@@ -1401,97 +1643,24 @@ impl Desktop {
                 caption(ui, "Live boot has no writable disk or network. Changes are discarded.");
             }
         }
-        if MANAGED_DISK_HOST && (BACKGROUND_HOST || self.session.is_none()) && !boxcraft_engine::emulates(&cfg) {
-            let pending = PERSISTENT_HOST
-                && !attached
-                && self.manager.disk_dir(id).is_ok_and(|dir| dir.join("spec.json").is_file());
-            if pending {
-                caption(
-                    ui,
-                    "An earlier disk creation was interrupted. Recover the existing disk to reattach it without starting the machine.",
-                );
-            }
-            ui.horizontal_wrapped(|ui| {
-                if pending {
-                    if action(ui, "Recover disk", "drive", Variant::PRIMARY) {
-                        self.begin(id, Request::Recover);
-                    }
-                } else if !attached {
-                    let title = if has_iso { "Install OS…" } else { "Create disk…" };
-                    if action(ui, title, "drive", Variant::PRIMARY) {
-                        self.execute(Command::Install);
-                    }
-                }
-                if snapshots && action(ui, "Snapshots", "camera", Variant::SECONDARY) {
-                    self.execute(Command::Snapshots);
-                }
-                // A clone copies one disk, so a machine with data disks has no Clone button.
-                if DISK_COPY_HOST
-                    && attached
-                    && data_disks.is_empty()
-                    && action(ui, "Clone…", "cube", Variant::SECONDARY)
-                {
-                    self.execute(Command::Clone);
-                }
-            });
-            if PERSISTENT_HOST && attached && !snapshots {
-                caption(ui, "Disk snapshots currently require BIOS firmware.");
-            }
-        }
-        ui.horizontal_wrapped(|ui| {
-            if PERSISTENT_HOST && action(ui, "Port forwarding…", "network", Variant::SECONDARY) {
-                self.execute(Command::Forwarding);
-            }
-            if SHARES_HOST
-                && !boxcraft_engine::emulates(&cfg)
-                && action(ui, "Shared folders…", "folder", Variant::SECONDARY)
-            {
-                self.execute(Command::Shares);
-            }
-            if cfg!(all(target_os = "linux", target_arch = "x86_64"))
-                && action(ui, "USB & GPU", "settings", Variant::SECONDARY)
-            {
-                self.devices = Some(boxcraft_engine::devices());
-            }
-            if has_iso && action(ui, "Clear ISO", "x_circle", Variant::GHOST) {
-                self.execute(Command::Eject);
-            }
-            if action(ui, "Remove", "trash", Variant::GHOST) {
-                self.confirm_remove = true;
-            }
-        });
-        if let Some(devices) = &self.devices {
-            caption(
-                ui,
-                "Optional for this boot only. Selected devices leave the host and become accessible to the guest.",
-            );
-            if devices.is_empty() {
-                caption(ui, "No devices found.")
-            }
-            for d in devices {
-                let target = if d.gpu { &mut self.selected_devices.gpu } else { &mut self.selected_devices.usb };
-                let chosen = target.as_ref() == Some(&d.id);
-                let label = format!("{}   ·   {}", d.id, d.label);
-                if Button::new(label)
-                    .selected(chosen)
-                    .enabled(d.blocked.is_none())
-                    .variant(if chosen { Variant::PRIMARY } else { Variant::SECONDARY })
-                    .show(ui)
-                    .clicked()
-                {
-                    *target = if chosen { None } else { Some(d.id.clone()) };
-                }
-                if let Some(msg) = &d.blocked {
-                    caption(ui, msg);
-                }
-                for (n, step) in d.steps.iter().enumerate() {
-                    caption(ui, &format!("{}. {step}", n + 1));
-                }
-                if !d.steps.is_empty() {
-                    caption(
+        if disk_actions && attached && !snapshots && engine == Some(boxcraft_engine::DiskEngine::Qemu) {
+            caption(ui, "Disk snapshots currently require BIOS firmware.");
+            // What the other engine of a Mac would have given, said once where its buttons are missing.
+            if APPLE_MANAGED_HOST && attached && !live {
+                match engine {
+                    Some(boxcraft_engine::DiskEngine::Apple) => caption(
                         ui,
-                        "Run these yourself, then choose USB & GPU again. BoxCraft does not change host drivers.",
-                    );
+                        "This disk belongs to Apple Virtualization: no snapshots, clone, resize, export, suspend or Trash. A disk never changes its engine.",
+                    ),
+                    Some(boxcraft_engine::DiskEngine::Qemu) if shared || !cfg.clipboard.is_off() => caption(
+                        ui,
+                        "This disk belongs to QEMU, which has no shared folders or shared clipboard on a Mac yet. This machine has one of them saved and will not start until it is turned off in Shared folders or Settings.",
+                    ),
+                    Some(boxcraft_engine::DiskEngine::Qemu) => caption(
+                        ui,
+                        "This disk belongs to QEMU: no shared folders or shared clipboard on a Mac yet. A disk never changes its engine.",
+                    ),
+                    _ => {}
                 }
             }
         }
@@ -1537,6 +1706,18 @@ impl Desktop {
     }
 }
 
+/// What removing a definition left on this computer, for the status line.
+pub(super) fn kept_note(kept: Option<boxcraft_engine::KeptDisk>) -> String {
+    match kept {
+        Some(kept) => format!(
+            "Its folder and disk were kept at {} ({} on this computer). File → Disks and media lists kept disks and moves one to BoxCraft Trash, as `boxcraft-cli kept-disks` does.",
+            kept.path.display(),
+            activity::bytes(kept.bytes_on_host)
+        ),
+        None => "It had no disk folder. External ISOs were kept.".into(),
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn native_command(id: &str, blocked: bool, state: ToolbarState) -> Option<Command> {
     use Command::*;
@@ -1546,8 +1727,10 @@ fn native_command(id: &str, blocked: bool, state: ToolbarState) -> Option<Comman
         "boxcraft.home" if !blocked => Some(Home),
         "boxcraft.inspect" if !blocked => Some(Inspect),
         "boxcraft.add-existing" if !blocked => Some(AddExisting),
+        "boxcraft.disks-and-media" if !blocked => Some(DisksAndMedia),
         "boxcraft.reload" if !blocked => Some(Reload),
-        "boxcraft.about" | "boxcraft.help" if !blocked => Some(About),
+        "boxcraft.about" if !blocked => Some(About),
+        "boxcraft.help" if !blocked => Some(Shortcuts),
         "boxcraft.updates" if !blocked => Some(Updates),
         "boxcraft.support" if !blocked => Some(Support),
         id => state
@@ -1576,6 +1759,7 @@ fn native_layout(state: ToolbarState) -> craft_menu::Layout {
                 file("boxcraft.download", "Download ISO…", Command::Download),
                 file("boxcraft.inspect", "Inspect Appliance…", Command::Inspect),
                 file("boxcraft.add-existing", "Add Existing Machine or Disk…", Command::AddExisting),
+                item("boxcraft.disks-and-media", "Disks and Media…"),
                 item("boxcraft.home", "Get Started"),
                 Node::Separator,
                 item("boxcraft.reload", "Reload Library"),
@@ -1608,6 +1792,33 @@ fn native_layout(state: ToolbarState) -> craft_menu::Layout {
         .role(MenuRole::Help),
     ]);
     mac_layout(&bar, &LayoutOptions::new("BoxCraft"))
+}
+
+/// The host folders the guest may mount, each with its access, and the button that changes them.
+/// The button is on while the machine is powered off, and says why otherwise. Returns whether it was pressed.
+fn shares_section(ui: &mut Ui, shares: &[boxcraft_engine::Share], (on, reason): (bool, Option<&'static str>)) -> bool {
+    let rows: Vec<(String, String)> = shares
+        .iter()
+        .map(|share| {
+            let access = if share.read_only { "Read-only" } else { "Read and write" };
+            // The access first, then the host folder on a line of its own: paths are long.
+            let home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
+            let path = match home.as_deref().and_then(|home| share.path.strip_prefix(home)) {
+                Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+                _ => share.path.clone(),
+            };
+            (share.tag.clone(), format!("{access}\n{path}"))
+        })
+        .collect();
+    let rows: Vec<(&str, &str)> = rows.iter().map(|(tag, what)| (tag.as_str(), what.as_str())).collect();
+    let none = [("Folders", "None shared with the guest")];
+    group(ui, "Shared folders", "folder", if rows.is_empty() { &none } else { &rows });
+    let label = if shares.is_empty() { "Add a folder…" } else { "Change shared folders…" };
+    let mut button = Button::new(label).icon(IconId::new("folder")).variant(Variant::SECONDARY).enabled(on);
+    if let Some(reason) = reason.filter(|_| !on) {
+        button = button.tooltip(TooltipSpec::new(label).disabled_text(reason));
+    }
+    button.show(ui).clicked()
 }
 
 fn group(ui: &mut Ui, name: &'static str, icon: &'static str, items: &[(&str, &str)]) {
@@ -1822,4 +2033,19 @@ fn double_click_runs_the_primary_action_and_disabled_commands_say_why() {
     distinct.sort();
     distinct.dedup();
     assert_eq!(distinct.len(), reasons.len(), "each missing thing has its own sentence: {reasons:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn clone_and_shared_folders_follow_the_selected_machines_engine() {
+    let commands = |state: ToolbarState| state.context_items().map(|(_, command)| command).collect::<Vec<_>>();
+    let apple =
+        ToolbarState { available: true, idle: true, manage: true, disk: true, shares: true, ..Default::default() };
+    let qemu = ToolbarState { clone: true, shares: false, ..apple };
+    assert!(commands(qemu).contains(&Command::Clone) && !commands(apple).contains(&Command::Clone));
+    assert!(commands(apple).contains(&Command::Shares) && !commands(qemu).contains(&Command::Shares));
+    // Where a host has both engines, the control that is off says which engine it needs.
+    assert_eq!(apple.unavailable(Command::Clone).is_some(), APPLE_MANAGED_HOST);
+    assert_eq!(qemu.unavailable(Command::Shares).is_some(), APPLE_MANAGED_HOST);
+    assert_eq!(qemu.unavailable(Command::Clone), None);
 }

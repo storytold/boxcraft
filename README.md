@@ -78,7 +78,10 @@ lab between hosts.
   and right-click it for everything else. The manager's keys are the ones VirtualBox users know,
   with Ctrl, or Command on a Mac: N new machine, S settings, I inspect an appliance to import,
   O clone, L troubleshooting log, R remove, and for a guest in the background P pause or resume
-  and T reset. A control that is off says why when you point at it. BoxCraft is an independent
+  and T reset. **File → Disks and media…** lists every disk and disc the library keeps or points
+  at, with its size, the machine that uses it and what can be deleted, and is where Trash is
+  emptied ([storage guide](docs/STORAGE.md#see-every-disk-and-disc)). A control that is off says
+  why when you point at it. BoxCraft is an independent
   clean-room project that works from public behavior and published formats; the rules are in
   [AGENTS.md](AGENTS.md).
 - **Native virtualization.** BoxCraft drives the hypervisor your computer already has and reports
@@ -115,9 +118,12 @@ host; the [Status](#status) table says what Windows and macOS can do.
     amd64 disc1 image offline. Arch Linux 2026.12.01 has no offline installer, so its recipe asks
     first and then downloads packages during setup. Enter a username, hostname and password. When
     setup powers off, choose **Start from disk** and sign in. Guided setup needs a Linux x86-64
-    host, except that `boxcraft-cli install` on an Apple silicon Mac installs Windows 11 on Arm
-    from Microsoft's Arm64 image, with a TPM and with Setup's Secure Boot check skipped, and so
-    far without a network in Windows. It also installs Windows 11 from Microsoft's English (United States) x64 image, which
+    host, except that `boxcraft-cli install` on an Apple silicon Mac, and Guided setup in its
+    desktop, installs Windows 11 on Arm from Microsoft's Arm64 image, with a TPM and with Setup's Secure Boot check skipped. Windows
+    on Arm has no network driver for the machine's adapter, so that install first tells you and
+    then downloads the Fedora Project's VirtIO driver disc, checks it and adds its network driver
+    during setup; `--no-virtio-drivers` declines, and the desktop installs without that disc
+    and says so. It also installs Windows 11 from Microsoft's English (United States) x64 image, which
     BoxCraft cannot verify: the review shows the file's SHA-256 for you to compare with Microsoft's
     value and asks you to confirm it. On a UEFI machine with Secure Boot firmware and a TPM,
     Windows Setup runs its own checks. On a BIOS machine the install skips Setup's TPM and
@@ -299,7 +305,9 @@ Only grant these permissions to a client you trust. See the
 **Use another computer as a provider.** Build the standalone server with
 `cargo build --locked -p boxcraft-server`. The [SSH provider guide](docs/REMOTE.md) explains
 connecting the CLI to another computer, supported controls, Windows setup and host-key
-verification.
+verification. A host without BoxCraft that answers `pvesh`, the command line of Proxmox VE, can be
+[listed and powered over the same SSH setup](docs/REMOTE.md#a-host-without-boxcraft-that-answers-pvesh).
+That part was written from the published documentation and has not been run against a real node.
 
 ## Status
 
@@ -309,7 +317,7 @@ BoxCraft is an experiment. Milestone M1, a first installed guest on Linux x86-64
 | --- | --- | --- | --- |
 | **Linux x86-64** | KVM through QEMU, drawn in BoxCraft's console | Everything under [What works today](#what-works-today). We installed Ubuntu Server unattended and 32-bit Alpine manually, then signed in again after a cold boot. We also booted Debian 13.8 with BIOS and UEFI and reached the FreeDOS 1.4 shell. | USB and spare VFIO GPU assignment need physical hardware tests. Secure Boot, suspend to disk and UEFI snapshots are pending. |
 | **Windows x64** | QEMU with the Windows Hypervisor Platform for live ISOs when both are present, otherwise and for every disk Hyper-V. The desktop draws the guest in BoxCraft's own console. The CLI runs a QEMU guest with no window and shows a Hyper-V guest in VMConnect. | Experimental. Live ISO boot, managed VHDX disks with BIOS or UEFI, snapshots and clones of a powered-off disk, and NAT through the Default Switch. | Guided setup, port forwarding, appliance and disk import and export, device passthrough and background running. The guest runs only while its console is open. No Secure Boot or TPM. |
-| **macOS, Apple silicon** | Apple's Virtualization framework, drawn in BoxCraft's own console in the desktop. With QEMU installed, live ISOs of x86 machines run under software emulation and Arm64 live ISOs on Apple's hypervisor, in the same console. The CLI starts a disk guest in the background with no window. | Arm64 EFI guests from an ISO or a persistent disk, with optional NAT and shared folders. x86 live ISOs under slow software emulation. | Guided setup, snapshots, clones, port forwarding and background running from the desktop. Disks and networking for x86 guests. |
+| **macOS, Apple silicon** | Apple's Virtualization framework, drawn in BoxCraft's own console in the desktop. With QEMU installed, live ISOs of x86 machines run under software emulation and Arm64 live ISOs on Apple's hypervisor, in the same console. The CLI starts a disk guest in the background with no window. With QEMU installed a new disk belongs to QEMU, from the desktop and the CLI, and the desktop's review page or `disk --engine` picks Apple's engine instead. | Arm64 EFI guests from an ISO or a persistent disk, with optional NAT. x86 live ISOs and disks under slow software emulation. A QEMU disk has clone, resize, export, Trash, suspend, a guest that keeps running in the background, snapshots when it is a BIOS disk, and imports of other products' machines and disks. An Apple disk has shared folders and a shared clipboard. Windows 11 on Arm through guided setup on a QEMU disk. | Other guided setup, snapshots of an Arm64 disk, port forwarding. Shared folders and a shared clipboard for a QEMU disk, and everything in the QEMU list for an Apple disk. A disk never changes its engine. |
 | **Linux Arm64** | KVM | Host probe only. | Booting a guest. |
 
 **What's missing everywhere:**

@@ -37,6 +37,10 @@ fn profile(hint: &str) -> Option<(&'static str, u16, u32, u32)> {
         ("archlinux", "Arch Linux", 2, 2048, 30),
         ("alpine", "Alpine Linux", 1, 1024, 8),
         ("freebsd", "FreeBSD", 2, 2048, 30),
+        ("openbsd", "OpenBSD", 2, 2048, 30), // labelled OpenBSD/arm64 or OpenBSD/amd64, then the release
+        ("rocky", "Rocky Linux", 2, 4096, 40),
+        ("almalinux", "AlmaLinux", 2, 4096, 40),
+        ("kdelinux", "KDE Linux", 2, 4096, 40),
         ("rhel", "Red Hat Enterprise Linux", 2, 4096, 40),
     ]
     .into_iter()
@@ -113,6 +117,19 @@ pub fn plan_install(path: &Path) -> Result<SetupPlan, Error> {
         (_, Some("x86")) => Firmware::Bios,
         _ => Firmware::Auto,
     };
+    // On an Apple silicon Mac guided setup installs Windows 11 on Arm through QEMU. Where QEMU can run that
+    // machine from a disk and swtpm was found, plan the TPM, so that Setup checks it instead of skipping it.
+    let arm = Definition {
+        guest: guest.into(),
+        architecture: crate::Architecture::Aarch64,
+        firmware: Firmware::Uefi,
+        ..Definition::default()
+    };
+    let arm_tpm = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && guest == "Windows 11"
+        && architecture == Some("aarch64")
+        && crate::storage::new_disk(&arm, crate::EngineChoice::Qemu).is_ok()
+        && boxcraft_host::tpm_for(&arm).is_ok();
     let config = Definition {
         name,
         guest: guest.into(),
@@ -121,7 +138,7 @@ pub fn plan_install(path: &Path) -> Result<SetupPlan, Error> {
         disk_gib,
         firmware,
         secure_boot,
-        tpm: !secure_boot.is_off(),
+        tpm: !secure_boot.is_off() || arm_tpm,
         architecture: architecture.and_then(|a| a.parse().ok()).unwrap_or_default(),
         ..defaults
     };
