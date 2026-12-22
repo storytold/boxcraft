@@ -983,34 +983,25 @@ mod platform {
         Ok(())
     }
 
-    /// Refuse a machine folder that holds anything but BoxCraft's own entries, so Trash never
-    /// collects arbitrary files or follows a link. A PID file, even a stale one, requires
-    /// separate stopped-state verification. `data` says whether a path is a data disk image.
-    fn only_managed(dir: &Path, efi: bool, data: &dyn Fn(&Path) -> bool) -> Result<(), Error> {
-        let unexpected = || Error::Disk("Expected the original private managed disk directory".into());
-        let parent = dir.parent().ok_or_else(unexpected)?;
-        for path in [parent, dir] {
-            let meta = fs::symlink_metadata(path)?;
-            if !meta.is_dir() || !os::private(&meta) {
-                return Err(unexpected());
-            }
-        }
+    /// Refuse a machine folder that holds anything but what BoxCraft keeps there: the disks, their
+    /// metadata and what a session leaves behind once its QEMU has stopped. Never collect arbitrary
+    /// files or follow a link. A PID file, even a stale one, requires separate stopped-state
+    /// verification, and a saved state is refused by the engine before this.
+    fn session_entries(dir: &Path, efi: bool, data: &[PathBuf]) -> Result<(), Error> {
         for result in fs::read_dir(dir)? {
             let entry = result?;
             let meta = fs::symlink_metadata(entry.path())?;
             let kind_ok = match entry.file_name().to_str() {
                 Some(
-                    IMAGE | SPEC | PENDING_CLONE | "runtime.json" | "install.log" | "startup.lock" | "console.lock"
-                    | "command.lock" | "agent.lock" | "boxcraft.log" | "boxcraft.log.1" | "qemu.err" | "serial.log"
-                    | "serial.log.1"
-                    // What the last start ran with. It stays after the guest stops and says nothing about a session.
-                    | "launch.json"
+                    IMAGE | SPEC | PENDING_CLONE | "runtime.json" | "launch.json" | "install.log" | "startup.lock"
+                    | "console.lock" | "command.lock" | "agent.lock" | "boxcraft.log" | "boxcraft.log.1" | "qemu.err"
+                    | "serial.log" | "serial.log.1"
                     // Whose disk this was, from an earlier stay in Trash.
                     | "trashed.json",
                 ) => meta.is_file(),
                 Some(VARS) if efi => meta.is_file(),
                 Some(name) if efi && KEPT_VARS.iter().any(|(_, kept)| *kept == name) => meta.is_file(),
-                Some(_) if data(&entry.path()) => meta.is_file(),
+                Some(_) if data.contains(&entry.path()) => meta.is_file(),
                 Some("display" | "display2" | "monitor" | "commands" | "agent" | "tpm.sock" | "serial") => {
                     os::is_socket(&meta)
                 }
@@ -1023,7 +1014,10 @@ mod platform {
                 _ => false,
             };
             if !kind_ok || !os::owned(&meta) || (!os::unlinked(&meta) && !meta.is_dir()) {
-                return Err(Error::Disk("Unexpected files or session state. The managed disk was not moved.".into()));
+                return Err(Error::Disk(format!(
+                    "Unexpected entry {:?} in the machine folder. BoxCraft moves only what it keeps there: move it elsewhere and try again. The managed disk was not moved.",
+                    entry.file_name().to_string_lossy()
+                )));
             }
         }
         Ok(())
@@ -1084,12 +1078,27 @@ mod platform {
             return Err(Error::Disk("Disk identity does not match its folder. Nothing was moved.".into()));
         }
         // No definition names the data disks, so they are known by the name BoxCraft gives them.
-        let data = |path: &Path| {
+        let is_data = |path: &Path| {
             let name = path.file_name().and_then(|name| name.to_str());
             name.and_then(|name| name.strip_prefix("data-")?.strip_suffix(".qcow2")?.parse::<MachineId>().ok())
                 .is_some_and(|disk| super::data_image(&dir, disk) == path)
         };
-        only_managed(&dir, spec.disk.firmware == Firmware::Uefi, &data)?;
+        let mut data = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if is_data(&path) {
+                data.push(path);
+            }
+        }
+        let parent =
+            dir.parent().ok_or_else(|| Error::Disk("Expected the original private managed disk directory".into()))?;
+        for folder in [parent, dir.as_path()] {
+            let meta = fs::symlink_metadata(folder)?;
+            if !meta.is_dir() || !os::private(&meta) {
+                return Err(Error::Disk("Expected the original private managed disk directory".into()));
+            }
+        }
+        session_entries(&dir, spec.disk.firmware == Firmware::Uefi, &data)?;
         let trash = free_trash_path(&dir)?;
         // Windows does not rename a folder while a file in it is open, so the lease ends just before the move.
         #[cfg(windows)]
@@ -1118,7 +1127,14 @@ mod platform {
             if self.native.is_some() {
                 return super::qemu_only();
             }
-            only_managed(&self.dir, self.efi.is_some(), &|path| self.data.iter().any(|data| data == path))?;
+            let parent = self.dir.parent().expect("managed disk parent");
+            for path in [parent, self.dir.as_path()] {
+                let meta = fs::symlink_metadata(path)?;
+                if !meta.is_dir() || !os::private(&meta) {
+                    return Err(Error::Disk("Expected the original private managed disk directory".into()));
+                }
+            }
+            session_entries(&self.dir, self.efi.is_some(), &self.data)?;
             recheck(self)?;
             free_trash_path(&self.dir)
         }
@@ -1731,6 +1747,46 @@ mod platform {
             assert_eq!(crate::load(&path).unwrap(), changed);
             assert_eq!(fs::read(published.join("spec.json")).unwrap(), b"pending");
             crate::save(&path, &changed, &changed).unwrap(); // the inventory lock was released
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_folder_a_session_ran_in_can_be_moved_and_a_foreign_entry_is_named() {
+            use super::session_entries;
+            use std::os::unix::net::UnixListener;
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            // What a stopped QEMU session leaves beside the disk, as a start and a power off write it.
+            for name in ["disk.qcow2", "spec.json", "runtime.json", "launch.json", "boxcraft.log"] {
+                fs::write(dir.join(name), b"{}").unwrap();
+            }
+            for name in ["startup.lock", "command.lock", "console.lock", "agent.lock"] {
+                fs::write(dir.join(name), b"").unwrap();
+            }
+            let sockets =
+                ["display", "monitor", "commands", "agent"].map(|name| UnixListener::bind(dir.join(name)).unwrap());
+            session_entries(dir, false, &[]).unwrap();
+            drop(sockets);
+            session_entries(dir, false, &[]).unwrap();
+            let refused = |name: &str| {
+                let Err(Error::Disk(message)) = session_entries(dir, false, &[]) else { panic!("{name} was accepted") };
+                assert!(message.contains(name), "{message}");
+            };
+            // Someone else's file, and BoxCraft's own names in a form it never writes.
+            fs::write(dir.join("notes.txt"), b"mine").unwrap();
+            refused("notes.txt");
+            fs::remove_file(dir.join("notes.txt")).unwrap();
+            let outside = tempfile::NamedTempFile::new().unwrap();
+            fs::remove_file(dir.join("launch.json")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), dir.join("launch.json")).unwrap();
+            refused("launch.json");
+            fs::remove_file(dir.join("launch.json")).unwrap();
+            fs::hard_link(dir.join("runtime.json"), dir.join("launch.json")).unwrap();
+            assert!(session_entries(dir, false, &[]).is_err());
+            fs::remove_file(dir.join("launch.json")).unwrap();
+            fs::remove_file(dir.join("display")).unwrap();
+            fs::write(dir.join("display"), b"not a socket").unwrap();
+            refused("display");
         }
 
         #[cfg(unix)]
