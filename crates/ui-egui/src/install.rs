@@ -177,7 +177,11 @@ impl Review {
                     return Err("Compare the SHA-256 above with Microsoft's value and confirm that you trust this file, or choose Manual install.".into());
                 }
                 // Rendering the answer file is the check of every Windows rule. The text is discarded.
-                Zeroizing::new(windows::autounattend(&answers.answers(account), windows_target(&machine.config))?);
+                Zeroizing::new(windows::autounattend(
+                    &answers.answers(account),
+                    windows_target(&machine.config),
+                    false,
+                )?);
                 self.repeat.zeroize();
                 return Ok(Request::InstallWindows {
                     iso,
@@ -271,7 +275,8 @@ impl Review {
                 .label("I accept the Microsoft Software License Terms")
                 .show(ui);
             caption(ui, "Left unticked, Setup shows the terms in the console and waits for you.");
-            Text::new(windows::notice(windows_target(cfg))).show(ui);
+            // The review names the driver disc when a machine with a VirtIO adapter is installed here.
+            Text::new(windows::notice(windows_target(cfg), false)).show(ui);
             section(ui, "Installer file");
             if answers.digest.is_none() {
                 match answers.pending.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
