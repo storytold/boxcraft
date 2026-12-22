@@ -159,7 +159,7 @@ Restoring such a snapshot into the running guest replaces its disk, memory and d
 
 ### Automatic snapshots
 
-On Linux x86-64 a BIOS disk guest can take a snapshot by itself before each start from disk. It is off by default. Turn it on per machine with the number of automatic snapshots to keep, from 1 to 32, on the desktop Snapshots page or from the CLI:
+On Linux x86-64, and on an Apple silicon Mac for a disk QEMU runs, a BIOS disk guest can take a snapshot by itself before each start from disk. It is off by default. Turn it on per machine with the number of automatic snapshots to keep, from 1 to 32, on the desktop Snapshots page or from the CLI:
 
 ```sh
 "$cli" auto-snapshot "$id" --keep 3
@@ -582,6 +582,8 @@ What the page deletes, each after a question that names what goes and how much i
 
 - **Delete…** removes one file from the `Media` folder for good. It is off, with the reason, while any machine has the file as its disc or floppy, and while a running or suspended guest was started with it.
 - **Move to Trash…** moves a kept disk's whole folder to Trash, as `kept-disks --trash` does. Nothing is deleted by this. Only a QEMU disk moves; an Apple or Hyper-V disk is listed and stays where it is.
+
+A kept disk is listed under the name of the machine it belonged to, or its folder ID when it was kept before BoxCraft saved definitions. **Restore as a machine…** asks for the machine name, filled in with the saved one, and makes the folder a machine again as `kept-disks --restore` does: see [disks a removed machine left behind](#disks-a-removed-machine-left-behind).
 - **Delete for good…** and **Empty Trash…** delete one Trash folder or all of them. **This is the only place BoxCraft deletes a system disk**, and it cannot be undone.
 
 A machine's own disks have no delete button here. Remove the machine to move its disk to Trash, or remove a data disk in its Settings.
@@ -620,12 +622,16 @@ Removing only the definition keeps the machine's folder, so its disk goes on tak
 ```sh
 "$cli" remove "$id"
 "$cli" kept-disks
+"$cli" kept-disks --restore "$id"
+"$cli" kept-disks --restore "$id" --name "Lab again"
 "$cli" kept-disks --trash "$id" --confirm
 ```
 
-`remove` prints the folder under `kept`, with `bytes_on_host`, or `"kept": null` for a machine that had no folder. `kept-disks` lists every machine folder of this library that no definition points to, with its ID, path, engine and size. It only reads folder names and file sizes. `--trash UUID --confirm` moves one folder with a QEMU disk, whole, to the same BoxCraft Trash described above: nothing is deleted and no space is freed until you [empty Trash](#see-every-disk-and-disc). A folder that a definition points to, whose disk is in use, that holds a file BoxCraft did not put there, or whose Trash path already exists is not moved. A folder with an Apple or Hyper-V disk is listed and stays where it is.
+Before the definition goes, `remove` saves it in the folder as `definition.json`, without what belongs to this computer rather than to the guest: shared folders, port forwarding rules, the remote display, the render node and starting at login. `remove` prints the folder under `kept`, with `bytes_on_host`, or `"kept": null` for a machine that had no folder. `kept-disks` lists every machine folder of this library that no definition points to, with its ID, path, engine and size, and the `name`, `guest`, `cpus` and `memory_mib` of the saved definition, which are `null` for a folder kept before BoxCraft saved one. It only reads folder names, file sizes and that small file.
 
-The desktop lists kept disks under **Virtual disks** in [Disks and media](#see-every-disk-and-disc) and moves one to Trash from there. BoxCraft cannot yet attach a kept disk to a new definition.
+`--restore UUID` makes a kept folder a machine again, in place: it is registered with its own ID and nothing is copied, moved or changed on the disk, so the image and its firmware variables stay byte for byte as they were. The saved definition comes back, powered off and disconnected from the network as an import is; the capacity, architecture, firmware and Secure Boot setting come from the disk's own identity file. `--name NAME` renames it. A folder kept before BoxCraft saved definitions has no name, so `--name` is required there, and every setting other than the disk is a new machine's: check CPUs, memory and the guest label in Settings, and add its data disks again if it had any. A name already in the library, a folder a definition points to, a disk another program has open and a disk that no longer matches its identity file are refused, and nothing is registered. The result lists what was left off in `notes`. The desktop does the same from [Disks and media](#see-every-disk-and-disc), and an MCP session with `--allow-write` from `list_kept_disks` and `restore_kept_disk`. `--trash UUID --confirm` moves one folder with a QEMU disk, whole, to the same BoxCraft Trash described above: nothing is deleted and no space is freed until you [empty Trash](#see-every-disk-and-disc). A folder that a definition points to, whose disk is in use, that holds a file BoxCraft did not put there, or whose Trash path already exists is not moved. A folder with an Apple or Hyper-V disk is listed and stays where it is.
+
+The desktop lists kept disks under **Virtual disks** in [Disks and media](#see-every-disk-and-disc), restores one as a machine and moves one to Trash from there. A kept disk cannot yet be attached to a definition that already exists, and a disk in Trash is not restored.
 
 The CLI uses the same checks: `boxcraft-cli remove ID` removes the definition only; `boxcraft-cli remove ID --trash-disk --confirm` requests both steps. Running or uncertain sessions, links, unknown files and pre-existing Trash paths are refused. A machine is also kept while a live ISO session of it runs, with or without a disk, and while that session gives no status: power it off first. A running disk guest is refused the same way before its disk is opened, and so are a change to its settings or shared folders, a clone and an export: settings are not saved for the next start, because a guest suspended later would resume with hardware its saved state does not match. On a Mac a live ISO that Apple's framework runs, which happens only when QEMU is not installed, leaves no session record, so removing its machine is not refused yet.
 

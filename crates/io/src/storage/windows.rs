@@ -27,6 +27,20 @@ pub(super) fn owns(dir: &Path) -> bool {
     dir.join(SPEC).symlink_metadata().is_ok()
 }
 
+/// The disk a machine folder of this engine holds, as its identity file describes it.
+pub(super) fn folder_disk(dir: &Path, id: MachineId) -> Result<Disk, Error> {
+    let mut bytes = Vec::new();
+    owned_file(&dir.join(SPEC))?.take(4097).read_to_end(&mut bytes)?;
+    if bytes.len() > 4096 {
+        return Err(disk_error("Oversized disk metadata"));
+    }
+    let spec: Spec = serde_json::from_slice(&bytes)?;
+    if spec.version != 1 || spec.machine != id {
+        return Err(disk_error("Disk identity does not match its folder"));
+    }
+    Ok(spec.disk)
+}
+
 fn disk_error(message: &str) -> Error {
     Error::Disk(message.into())
 }

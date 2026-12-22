@@ -13,8 +13,9 @@ use craft_ui::contract::{
 use craft_ui::display::Text;
 use craft_ui::list::ListRow;
 use craft_ui::menu::{Menu, MenuItem};
+use craft_ui::runtime::focus::FocusRequest;
 use craft_ui::table::{Table, sort_rows};
-use craft_ui::text::SelectableText;
+use craft_ui::text::{SelectableText, TextField};
 use egui::Ui;
 use std::path::PathBuf;
 
@@ -70,6 +71,8 @@ enum Confirm {
     AllTrash,
     /// Move the folder of a disk without a machine to Trash. Nothing is deleted by this.
     ToTrash(MachineId),
+    /// Make the folder of a disk without a machine a machine again, with the name in the field.
+    Restore(MachineId),
 }
 
 pub(super) enum Event {
@@ -81,6 +84,8 @@ pub(super) enum Event {
     Attach(MachineId, PathBuf),
     /// Something was deleted or refused: say so in the status line.
     Said(String),
+    /// A kept disk is a machine again: select it and say so.
+    Restored(MachineId, String),
 }
 
 pub(super) struct Page {
@@ -91,6 +96,8 @@ pub(super) struct Page {
     confirm: Option<Confirm>,
     /// The question just appeared: the keyboard goes to its Cancel button once.
     focus_question: bool,
+    /// The name a kept disk is restored under: its saved name, or empty when none was saved.
+    restore_name: String,
 }
 
 /// The rows of one tab, in the order shown.
@@ -216,6 +223,7 @@ impl Page {
             selection: Selection::default(),
             confirm: None,
             focus_question: false,
+            restore_name: String::new(),
         }
     }
 
@@ -286,7 +294,11 @@ impl Page {
         ui.add_space(gaps(ui).inline);
         self.table(ui);
         ui.add_space(gaps(ui).item);
-        if let Some(confirm) = self.confirm.clone() {
+        if let Some(Confirm::Restore(id)) = self.confirm {
+            if let Some(said) = self.restoring(ui, manager, session, id) {
+                event = Some(said);
+            }
+        } else if let Some(confirm) = self.confirm.clone() {
             if let Some(said) = self.confirmation(ui, manager, session, &confirm) {
                 event = Some(said);
             }
@@ -450,6 +462,14 @@ impl Page {
                     // Only a QEMU disk moves to Trash. The engine says so for any other, as written above.
                     let movable = item.engine.is_none_or(|engine| engine == "QEMU");
                     if let Some(id) = item.machine
+                        && item.engine.is_some()
+                        && action(ui, "Restore as a machine…", "plus", Variant::SECONDARY)
+                    {
+                        let saved = manager.kept_disks().ok().and_then(|kept| kept.into_iter().find(|k| k.id == id));
+                        self.restore_name = saved.and_then(|kept| kept.name).unwrap_or_default();
+                        self.confirm = Some(Confirm::Restore(id));
+                    }
+                    if let Some(id) = item.machine
                         && danger(ui, "Move to Trash…", movable, kept)
                     {
                         self.confirm = Some(Confirm::ToTrash(id));
@@ -520,6 +540,7 @@ impl Page {
                     "Move to Trash",
                 )
             }
+            Confirm::Restore(_) => return None,
             Confirm::AllTrash => {
                 let names: Vec<_> = trash().map(whose).collect();
                 let bytes = trash().map(|item| item.disk_bytes.unwrap_or(0)).sum();
@@ -570,6 +591,7 @@ impl Page {
                 Ok(removed) => format!("Deleted {name}. {} freed.", activity::bytes(removed.freed_bytes)),
                 Err(error) => error,
             },
+            Confirm::Restore(_) => return None,
             Confirm::ToTrash(id) => match manager.trash_kept_disk(*id) {
                 Ok(path) => format!("Disk moved to BoxCraft Trash at {}. Nothing was deleted.", path.display()),
                 Err(error) => error,
@@ -594,6 +616,57 @@ impl Page {
         };
         self.refresh(manager, session);
         Some(Event::Said(said))
+    }
+}
+
+impl Page {
+    /// The name a kept disk becomes a machine under, before anything changes. The engine checks the
+    /// disk and the name, so a refusal is said in the status line and nothing is registered.
+    fn restoring(
+        &mut self,
+        ui: &mut Ui,
+        manager: &mut Manager,
+        session: &[(MachineId, PathBuf)],
+        id: MachineId,
+    ) -> Option<Event> {
+        Text::new("Make this disk a machine again?").show(ui);
+        caption(
+            ui,
+            "The machine is registered in place, powered off and disconnected from the network. Nothing is \
+             copied and the disk is not changed. A disk kept before BoxCraft saved definitions gets a new \
+             machine's settings and needs a name.",
+        );
+        if let Some(item) = self.selected() {
+            path_line(ui, &item.path);
+        }
+        ui.add_space(gaps(ui).inline);
+        let focus = std::mem::take(&mut self.focus_question);
+        let field = TextField::new("Machine name", Bind::bound(&mut self.restore_name)).placeholder("Machine name");
+        // The keyboard lands in the name, which is what this question asks for. Enter restores.
+        let field = if focus { field.submits().request_focus(FocusRequest::Take) } else { field.submits() };
+        let submitted = field.show(ui).submitted;
+        let (mut go, mut cancel) = (submitted, false);
+        ui.horizontal_wrapped(|ui| {
+            go |= action(ui, "Restore machine", "plus", Variant::PRIMARY);
+            cancel = action(ui, "Cancel", "x_circle", Variant::SECONDARY);
+        });
+        if cancel {
+            self.confirm = None;
+        }
+        if !go {
+            return None;
+        }
+        let name = Some(self.restore_name.trim().to_owned()).filter(|name| !name.is_empty());
+        match manager.restore_kept_disk(id, name) {
+            Ok(restored) => {
+                self.refresh(manager, session);
+                Some(Event::Restored(
+                    restored.id,
+                    format!("{} is a machine again. {}", restored.name, restored.notes.join(" ")),
+                ))
+            }
+            Err(error) => Some(Event::Said(error)),
+        }
     }
 }
 
@@ -642,6 +715,10 @@ impl crate::Desktop {
                 self.message = format!("Shown in the file manager: {}", path.display());
             }
             Some(Event::Said(text)) => self.message = text,
+            Some(Event::Restored(id, text)) => {
+                self.select(Some(id));
+                self.message = text;
+            }
             Some(Event::Attach(id, path)) => {
                 let name = self.manager.get(id).map(|machine| machine.config.name.clone()).unwrap_or_default();
                 let file = path.file_name().map(|file| file.to_string_lossy().into_owned()).unwrap_or_default();

@@ -1,0 +1,36 @@
+name: BoxCraft unsigned nightly
+
+# Enabled for supervised manual runs by the reviewed manual actors only; no schedule yet.
+# The shared producer builds only for an app with a reviewed row in craft-common-actions'
+# nightly-apps.json: until BoxCraft has one, every job after admission skips. A later explicit
+# opt-in adds the cadence, and nightly-dispatch.yml with it, once a manual run has produced
+# every platform below.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unsigned:
+    # Actual context guards only; no inherited/platform secrets.
+    if: >-
+      github.repository == 'storytold/boxcraft' &&
+      github.ref == 'refs/heads/main' && github.ref_type == 'branch' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    # Maximum for the reusable workflow. Its compiler narrows to contents/actions read;
+    # no OIDC, attestation write, release environment or platform secrets in compilation.
+    permissions:
+      contents: read
+      actions: read
+      attestations: write
+      id-token: write
+    uses: storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@main
+    with:
+      tooling-revision: main
+      app-name: boxcraft
+      manual-actors: '["bflatastic","dylanmtaylor","echelon","FredApps","skylartaylor"]'
+      platforms: '["windows-x86_64","linux-x86_64","macos-aarch64","macos-x86_64"]'
+      # The formats packaging/linux/package.sh and flatpak-oci.sh build. No Arch package, as in
+      # release.yml. The shared producer adds the FreeBSD packages to every Linux nightly.
+      linux-package-formats: '["deb","rpm","appimage","flatpak","oci"]'

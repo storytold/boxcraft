@@ -918,8 +918,8 @@ impl Snapshots {
             ui,
             "The snapshot records the current state and becomes its parent. Start with a letter. Use up to 64 letters, numbers, spaces, dots, dashes or underscores.",
         );
-        // Windows snapshots are full disk copies, so the policy is Linux-only.
-        if PERSISTENT_HOST {
+        // Windows snapshots are full disk copies, so the policy is for the QEMU disks of Linux and a Mac.
+        if PERSISTENT_HOST || APPLE_MANAGED_HOST {
             ui.add_space(12.);
             section(ui, "Automatic snapshots");
             ui.horizontal_wrapped(|ui| {

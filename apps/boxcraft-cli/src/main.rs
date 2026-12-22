@@ -375,7 +375,7 @@ enum Command {
         #[arg(long, conflicts_with = "rule")]
         clear: bool,
     },
-    /// Show or set how many automatic snapshots a BIOS disk guest keeps (Linux x86-64). One is taken before each
+    /// Show or set how many automatic snapshots a BIOS disk guest keeps (Linux x86-64, or a QEMU disk on an Apple silicon Mac). One is taken before each
     /// start from disk and the oldest automatic ones are deleted. --keep 0 turns them off.
     AutoSnapshot {
         id: MachineId,
@@ -634,13 +634,20 @@ enum Command {
         action: Option<MediaAction>,
     },
     /// List the machine folders of this library that no definition points to, as `remove` leaves them, with
-    /// the space each takes on this computer. Reads only. --trash UUID --confirm moves one folder, whole,
-    /// to BoxCraft Trash (QEMU disks): nothing is deleted and no space is freed.
+    /// the space each takes on this computer and the name, guest, CPUs and memory of the definition `remove`
+    /// saved there. Reads only. --trash UUID --confirm moves one folder, whole, to BoxCraft Trash (QEMU disks):
+    /// nothing is deleted and no space is freed. --restore UUID makes one a powered-off machine again in place,
+    /// disconnected from the network; nothing is copied. --name renames it, and a folder kept before
+    /// definitions were saved needs one.
     KeptDisks {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "restore")]
         trash: Option<MachineId>,
         #[arg(long, requires = "trash")]
         confirm: bool,
+        #[arg(long)]
+        restore: Option<MachineId>,
+        #[arg(long, requires = "restore")]
+        name: Option<String>,
     },
     /// Use an SSH-configured host instead of this computer: a BoxCraft provider, or a node that
     /// answers pvesh (compatible with Proxmox VE; untested against a real node).
@@ -1677,7 +1684,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             Some(kept) => json!({
                 "removed": id,
                 "kept": kept,
-                "note": "The definition is gone and the machine's folder was kept with its disk. `kept-disks` lists such folders and `kept-disks --trash UUID --confirm` moves one to BoxCraft Trash.",
+                "note": "The definition is gone and the machine's folder was kept with its disk. `kept-disks` lists such folders, `kept-disks --restore UUID` makes one a machine again and `kept-disks --trash UUID --confirm` moves one to BoxCraft Trash.",
             }),
             None => json!({"removed": id, "kept": null}),
         },
@@ -1719,7 +1726,8 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let freed: u64 = outcomes.iter().filter(|outcome| outcome.deleted).map(|outcome| outcome.bytes).sum();
             json!({"freed_bytes": freed, "folders": outcomes})
         }
-        Command::KeptDisks { trash: Some(id), confirm: true } => {
+        Command::KeptDisks { restore: Some(id), name, .. } => json!({"restored": open()?.restore_kept_disk(id, name)?}),
+        Command::KeptDisks { trash: Some(id), confirm: true, .. } => {
             json!({"trashed": id, "path": open()?.trash_kept_disk(id)?})
         }
         Command::KeptDisks { trash: Some(_), .. } => {
