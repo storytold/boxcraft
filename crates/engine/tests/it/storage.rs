@@ -806,7 +806,7 @@ fn windows_installs_unattended_and_the_new_account_signs_in() {
         accept_license: var("BOXCRAFT_WINDOWS_ACCEPT_LICENSE").as_deref() == Some("yes"),
         unverified_media: true,
     };
-    drop(owner.install_windows(id, &iso, &answers).unwrap());
+    drop(owner.install_windows(id, &iso, &answers, None).unwrap());
     let started = std::time::Instant::now();
     while owner.is_running(id) && started.elapsed().as_secs() < 2 * 60 * 60 {
         std::thread::sleep(std::time::Duration::from_secs(10));
@@ -917,4 +917,41 @@ fn an_arm64_uefi_machine_with_a_tpm_round_trips_without_its_tpm_and_variables_an
     let machine = target.get(disk).unwrap();
     assert_eq!((machine.config.guest.as_str(), machine.config.tpm), ("Windows 11", false));
     assert_eq!(machine.config.network, Network::Disconnected);
+}
+
+/// The driver disc goes to the machine whose adapter Windows has no driver for, and only the pinned
+/// disc is ever attached: another file is refused before a disk exists.
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
+#[test]
+fn guided_windows_setup_takes_only_the_pinned_driver_disc_and_only_for_a_virtio_adapter() {
+    use boxcraft_engine::guided::{Account, windows::Answers};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut owner = Manager::open(Some(tmp.path().join("library.json"))).unwrap();
+    let mac = cfg!(target_os = "macos");
+    let id = owner
+        .create(Definition {
+            name: "Windows".into(),
+            guest: "Windows 11".into(),
+            architecture: if mac { Architecture::Aarch64 } else { Architecture::X86_64 },
+            firmware: if mac { Firmware::Uefi } else { Firmware::Bios },
+            cpus: 2,
+            memory_mib: 4096,
+            disk_gib: 64,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(owner.windows_wants_drivers(id), mac);
+    let answers = Answers {
+        account: Account { user: "tester", hostname: "lab", password: "Synthetic test 1!" },
+        edition: None,
+        product_key: None,
+        accept_license: false,
+        unverified_media: true,
+    };
+    let other = tmp.path().join(boxcraft_engine::catalog::virtio_win().filename);
+    std::fs::write(&other, b"not the disc").unwrap();
+    let refused = owner.install_windows(id, &other, &answers, Some(&other)).err().unwrap();
+    assert!(refused.contains(if mac { "not the pinned VirtIO driver disc" } else { "Arm64 machine" }), "{refused}");
+    assert!(owner.get(id).unwrap().disk.is_none());
+    assert_eq!(std::fs::read(&other).unwrap(), b"not the disc");
 }

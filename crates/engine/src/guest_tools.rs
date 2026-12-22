@@ -104,10 +104,47 @@ const FAMILIES: &[(&[&str], GuestTools)] = &[
         GuestTools {
             family: "Windows",
             commands: "Invoke-WebRequest https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/latest-virtio/virtio-win-guest-tools.exe -OutFile virtio-win-guest-tools.exe\n.\\virtio-win-guest-tools.exe",
-            note: "Run in PowerShell inside the guest. The virtio-win guest tools installer adds the QEMU guest agent, the SPICE agent and virtio drivers.",
+            note: "Run in PowerShell inside the guest. The virtio-win guest tools installer adds the QEMU guest agent, the SPICE agent and virtio drivers. A guest with no network yet takes its drivers from the same project's driver disc instead: `boxcraft-cli download virtio-win DIRECTORY` fetches it and checks its SHA-256.",
         },
     ),
 ];
+
+/// How a Windows guest whose adapter is VirtIO gets its network driver from the pinned driver disc.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct NetworkDriver {
+    pub disc: &'static str,
+    pub url: &'static str,
+    pub sha256: &'static str,
+    pub bytes: u64,
+    /// Run on this computer, one command per line, with the machine powered off.
+    pub host_commands: String,
+    /// Typed at an administrator Command Prompt inside the guest.
+    pub guest_command: String,
+    pub note: &'static str,
+}
+
+/// The driver disc steps for an installed Windows guest on an Arm64 machine, whose adapter is VirtIO.
+/// None for every other guest: a PC's adapters are ones Windows knows.
+pub fn network_driver(id: boxcraft_model::MachineId, config: &boxcraft_model::Definition) -> Option<NetworkDriver> {
+    use boxcraft_io::{catalog, guided::windows};
+    let arm = config.architecture.resolved() == boxcraft_model::Architecture::Aarch64;
+    if cfg!(target_os = "windows") || !arm || !config.guest.to_lowercase().contains("windows") {
+        return None;
+    }
+    let disc = catalog::virtio_win();
+    Some(NetworkDriver {
+        disc: disc.name,
+        url: disc.url,
+        sha256: disc.iso_sha256,
+        bytes: disc.iso_size,
+        host_commands: format!(
+            "boxcraft-cli download {} DIRECTORY\nboxcraft-cli start {id} --installer DIRECTORY/{}",
+            disc.id, disc.filename
+        ),
+        guest_command: windows::add_network_driver(windows::Media::Arm64),
+        note: "Guided setup does this by itself for a new machine. For a guest installed without the disc: the disc is not bootable, so the start goes on to the disk with the disc in a USB drive. Sign in, open Command Prompt as administrator and type the guest command. BoxCraft cannot run it for you: a guest without a network driver has no channel to this computer. The disc is the Fedora Project's and is downloaded from it, not included in BoxCraft.",
+    })
+}
 
 /// Commands for the machine's guest label, or None when the label names no family with a known package manager.
 pub fn guest_tools(guest: &str) -> Option<&'static GuestTools> {
@@ -123,6 +160,26 @@ fn tools_from(families: &'static [(&[&str], GuestTools)], guest: &str) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_windows_on_an_arm_machine_is_given_the_network_driver_steps() {
+        use boxcraft_model::{Architecture, Definition, MachineId};
+        let config = |guest: &str, architecture| Definition { guest: guest.into(), architecture, ..Default::default() };
+        let id = MachineId::nil();
+        for (guest, architecture) in
+            [("Windows 11", Architecture::X86_64), ("Debian", Architecture::Aarch64), ("", Architecture::Aarch64)]
+        {
+            assert_eq!(network_driver(id, &config(guest, architecture)), None, "{guest}");
+        }
+        let steps = network_driver(id, &config("Windows 11", Architecture::Aarch64));
+        // A Hyper-V host has no VirtIO adapter to drive.
+        assert_eq!(steps.is_none(), cfg!(target_os = "windows"));
+        let Some(steps) = steps else { return };
+        // The host commands fetch the pinned disc by its catalog ID and attach that same file.
+        assert!(steps.host_commands.contains("download virtio-win") && steps.host_commands.contains(&id.to_string()));
+        assert!(steps.url.ends_with(steps.host_commands.rsplit('/').next().unwrap()));
+        assert!(steps.guest_command.contains("ARM64") && steps.guest_command.contains("pnputil /add-driver"));
+    }
 
     #[test]
     fn labels_map_to_families() {
@@ -155,6 +212,8 @@ mod tests {
         for label in ["Ubuntu Server", "Fedora", "Windows 11"] {
             assert_eq!(tools_from(HYPERV_FAMILIES, label), None, "{label}");
         }
+        // Windows is pointed at the driver disc, which needs no network in the guest.
+        assert!(tools_from(FAMILIES, "Windows 11").unwrap().note.contains("download virtio-win"));
         assert_eq!(
             guest_tools("Debian").is_some_and(|tools| tools.commands.contains("hyperv")),
             cfg!(target_os = "windows")

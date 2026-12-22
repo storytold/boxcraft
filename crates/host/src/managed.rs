@@ -33,6 +33,9 @@ pub struct Setup<'a> {
     pub restarts: bool,
     pub append: &'a str,
     pub seed: Option<&'a Path>,
+    /// A driver disc the installer reads from, attached read-only after the answer disc and never
+    /// booted. Only the Arm board takes one, as a USB drive.
+    pub drivers: Option<&'a Path>,
     /// The recipe downloads packages. Attach NAT with no port forwards for this install only.
     pub online: bool,
     /// Attach the machine's TPM during setup, for an installer that checks for one.
@@ -1278,7 +1281,7 @@ fn begin(plan: Boot<'_>, saved: Option<&suspend::Saved>) -> Result<LiveSession, 
     known.extend(plan.optical);
     known.extend(plan.shares.iter().map(|share| Path::new(&share.path)));
     known.extend(plan.efi.iter().flat_map(|(code, vars)| [code.as_path(), vars.as_path()]));
-    known.extend(plan.setup.iter().flat_map(|s| [s.kernel, s.initrd, s.seed]).flatten());
+    known.extend(plan.setup.iter().flat_map(|s| [s.kernel, s.initrd, s.seed, s.drivers]).flatten());
     if let Ok(run) = Instance::load(dir, plan.id) {
         log::note_stop(dir, &run);
     }
@@ -1574,6 +1577,12 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             // The answer disc is never booted. On the Arm board it comes after the installer and the disk.
             optical(&mut cmd, seed, 3, arm.then_some((3, windows_arm)))?;
         }
+        if let Some(drivers) = setup.drivers {
+            if !windows_arm {
+                return Err("A driver disc is attached only for Windows on an Arm64 machine.".into());
+            }
+            optical(&mut cmd, drivers, 4, Some((4, true)))?;
+        }
         cmd.args(["-serial", "file:install.log"]);
         if let (Some(kernel), Some(initrd)) = (setup.kernel, setup.initrd) {
             cmd.arg("-kernel").arg(kernel).arg("-initrd").arg(initrd).args(["-append", setup.append]);
@@ -1791,7 +1800,16 @@ fn a_second_monitor_gets_its_own_private_socket_on_a_disk_boot_only() {
     let disc = Some(Path::new("/nonexistent.iso"));
     assert!(two_monitors(&Boot { optical: disc, ..boot(&two, None) }));
     assert!(!two_monitors(&Boot { optical: disc, installer: true, ..boot(&two, None) }));
-    let setup = Setup { kernel: None, initrd: None, restarts: true, append: "", seed: None, online: false, tpm: false };
+    let setup = Setup {
+        kernel: None,
+        initrd: None,
+        restarts: true,
+        append: "",
+        seed: None,
+        drivers: None,
+        online: false,
+        tpm: false,
+    };
     assert!(!two_monitors(&boot(&two, Some(setup))));
     let vga = Definition { display: boxcraft_model::DisplayAdapter::Vga, ..two.clone() };
     assert!(!two_monitors(&boot(&vga, None)));
@@ -1898,7 +1916,16 @@ fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
         floppy: None,
         setup,
     };
-    let setup = Setup { kernel: None, initrd: None, restarts: true, append: "", seed: None, online: false, tpm: false };
+    let setup = Setup {
+        kernel: None,
+        initrd: None,
+        restarts: true,
+        append: "",
+        seed: None,
+        drivers: None,
+        online: false,
+        tpm: false,
+    };
     let args = |plan: &Boot<'_>| preview(plan).unwrap().join(" ");
     let with = args(&boot(&cfg, None));
     // The machine has this computer's architecture, which on a Mac is Arm64 with its own TPM device.
@@ -1908,7 +1935,16 @@ fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
     assert!(!args(&boot(&plain, None)).contains("tpm"));
     assert!(wants_tpm(&boot(&cfg, None)) && !wants_tpm(&boot(&cfg, Some(setup))));
     // An installer that checks for a TPM gets the machine's during setup.
-    let checks = Setup { kernel: None, initrd: None, restarts: true, append: "", seed: None, online: false, tpm: true };
+    let checks = Setup {
+        kernel: None,
+        initrd: None,
+        restarts: true,
+        append: "",
+        seed: None,
+        drivers: None,
+        online: false,
+        tpm: true,
+    };
     assert!(wants_tpm(&boot(&cfg, Some(checks))));
     // Secure Boot turns on SMM and write protection of the variables flash, and only when asked for.
     fs::write(dir.join("code.fd"), [0; 64]).unwrap();
@@ -2386,6 +2422,7 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
             restarts,
             append: "quiet ---",
             seed: Some(&seed),
+            drivers: None,
             online: false,
             tpm: false,
         };
@@ -2529,6 +2566,7 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
             restarts: false,
             append: "---",
             seed: None,
+            drivers: None,
             online,
             tpm: false,
         });
@@ -2770,6 +2808,7 @@ fn an_arm_disk_guest_gets_the_virt_board_with_virtio_drives_and_boot_indexes_and
         restarts: true,
         append: "",
         seed: Some(&seed),
+        drivers: None,
         online: false,
         tpm: false,
     };
@@ -2787,7 +2826,24 @@ fn an_arm_disk_guest_gets_the_virt_board_with_virtio_drives_and_boot_indexes_and
         assert!(has(&args, part), "{part}");
     }
     assert!(has(&args, "none") && !has(&args, "netdev"), "{args:?}");
+    assert!(!has(&args, "optical4"), "{args:?}");
     assert_eq!(unavailable_here(&answered, &guided), Ok(()));
+    // The driver disc is a third USB drive after the others, and setup still has no network adapter.
+    let drivers = file("drivers.iso");
+    let with_drivers = || Setup { drivers: Some(&drivers), ..setup() };
+    let cmd = command(&Boot { config: &windows_guest, setup: Some(with_drivers()), ..plan(true) }, &guided).unwrap();
+    let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    for part in [
+        "usb-storage,drive=optical2,bus=pointer.0,removable=on,bootindex=0",
+        "usb-storage,drive=optical3,bus=pointer.0,removable=on,bootindex=3",
+        "usb-storage,drive=optical4,bus=pointer.0,removable=on,bootindex=4",
+        "drivers.iso",
+    ] {
+        assert!(has(&args, part), "{part}");
+    }
+    assert!(has(&args, "none") && !has(&args, "netdev"), "{args:?}");
+    // No other guest takes one: it is refused instead of being left out.
+    assert!(command(&Boot { setup: Some(with_drivers()), ..plan(true) }, &guided).is_err());
     let other = Boot { setup: Some(setup()), ..plan(true) };
     assert!(unavailable_here(&other, &guided).unwrap_err().starts_with("Guided setup for a QEMU disk guest"));
     if cfg!(target_os = "macos") {

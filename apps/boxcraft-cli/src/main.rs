@@ -245,6 +245,9 @@ enum Command {
         /// Windows media: you compared the SHA-256 this command reports with the value Microsoft publishes, and you trust the file.
         #[arg(long)]
         unverified_media: bool,
+        /// Windows on an Arm64 machine: do not download or attach the VirtIO driver disc. Windows then has no network until its driver is added.
+        #[arg(long)]
+        no_virtio_drivers: bool,
     },
     /// Start every powered-off machine marked with --autostart true, in the background, one after another (Linux
     /// x86-64 disk guests). BoxCraft has no service that runs before login: call this from your own login script.
@@ -899,6 +902,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             product_key_stdin,
             accept_license,
             unverified_media,
+            no_virtio_drivers,
         } => {
             use boxcraft_engine::guided::windows;
             let mut manager = open()?;
@@ -936,14 +940,39 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                     accept_license,
                     unverified_media,
                 };
-                eprintln!("{}", windows::notice(manager.windows_target(id)?));
-                let _session = manager.install_windows(id, &iso, &answers)?;
+                let target = manager.windows_target(id)?;
+                let wanted = manager.windows_wants_drivers(id);
+                if no_virtio_drivers && !wanted {
+                    return Err("--no-virtio-drivers applies to an Arm64 machine only. This machine's network adapter needs no added driver.".into());
+                }
+                let drivers = wanted && !no_virtio_drivers;
+                eprintln!("{}", windows::notice(target, drivers));
+                if wanted && !drivers {
+                    eprintln!(
+                        "The VirtIO driver disc is left out, as asked. Windows will have no network until its VirtIO network driver is added: see `boxcraft-cli guest-tools {id}`."
+                    );
+                }
+                // The notice above has said what is fetched and from where, before anything is.
+                let disc = if drivers {
+                    eprintln!("Pass --no-virtio-drivers to install without the disc.");
+                    let mut last = "";
+                    Some(manager.driver_disc(&mut |phase, _, _| {
+                        if phase != last {
+                            eprintln!("VirtIO driver disc: {phase}");
+                            last = phase;
+                        }
+                        true
+                    })?)
+                } else {
+                    None
+                };
+                let _session = manager.install_windows(id, &iso, &answers, disc.as_deref())?;
                 return Ok(Some(
-                    json!({"id":id,"state":manager.machine_state(id)?,"install":manager.install_state(id),"recipe":"Windows 11, unverified media"}),
+                    json!({"id":id,"state":manager.machine_state(id)?,"install":manager.install_state(id),"recipe":"Windows 11, unverified media","virtio_drivers":disc}),
                 ));
             }
-            if edition.is_some() || product_key_stdin || accept_license || unverified_media {
-                return Err("--edition, --product-key-stdin, --accept-license and --unverified-media apply to Windows media only".into());
+            if edition.is_some() || product_key_stdin || accept_license || unverified_media || no_virtio_drivers {
+                return Err("--edition, --product-key-stdin, --accept-license, --unverified-media and --no-virtio-drivers apply to Windows media only".into());
             }
             if let Some(notice) = recipe.and_then(|recipe| recipe.online_notice()).filter(|_| !online) {
                 return Err(format!("{notice} Pass --online to agree.").into());
@@ -1243,8 +1272,9 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::GuestTools { id } => {
             let manager = open()?;
-            let guest = &manager.get(id)?.config.guest;
-            json!({"id":id,"guest":guest,"packages":boxcraft_engine::GUEST_PACKAGES,"install":boxcraft_engine::guest_tools(guest),"scope":boxcraft_engine::GUEST_TOOLS_SCOPE})
+            let config = &manager.get(id)?.config;
+            let guest = &config.guest;
+            json!({"id":id,"guest":guest,"packages":boxcraft_engine::GUEST_PACKAGES,"install":boxcraft_engine::guest_tools(guest),"network_driver":boxcraft_engine::network_driver(id, config),"scope":boxcraft_engine::GUEST_TOOLS_SCOPE})
         }
         Command::Create { name, iso, options } => {
             let mut manager = open()?;
