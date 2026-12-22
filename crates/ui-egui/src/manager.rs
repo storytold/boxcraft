@@ -1075,63 +1075,182 @@ impl Desktop {
             });
             return;
         }
-        // Put the start action beside the selected machine, not only in the global toolbar.
-        if running.is_none() && !background && self.selection == Some(id) {
-            let state = self.toolbar_state(!self.busy());
-            if suspended {
-                caption(
-                    ui,
-                    "Suspended: the guest's memory is saved in its folder. Resume continues where it stopped. Settings and disk changes wait until it has been resumed and shut down, or its saved state is discarded.",
-                );
+        // Every action of this page is in one row under the machine's name, in the same order in every state:
+        // the start or console action, Settings, Shared folders, what this state adds, and Remove last.
+        enum Choice {
+            Run(Command),
+            Recover,
+            Devices,
+        }
+        let state = self.toolbar_state(!self.busy());
+        let live = running.is_some() || background;
+        let console = running.is_some_and(|r| r.session.console().is_some());
+        let persistent = running.is_some_and(|r| r.session.persistent());
+        let emulated = boxcraft_engine::emulates(&cfg);
+        // What makes or copies a disk, where this host has a disk engine for the machine and it is free.
+        let disk_actions = !live && MANAGED_DISK_HOST && (BACKGROUND_HOST || self.session.is_none()) && !emulated;
+        let pending = disk_actions
+            && PERSISTENT_HOST
+            && !attached
+            && self.manager.disk_dir(id).is_ok_and(|dir| dir.join("spec.json").is_file());
+        // Removing a guest that runs asks to power it off first. A suspended machine is not removed.
+        let remove =
+            if live { state.running || (state.available && background) } else { state.idle && !state.suspended };
+        let remove_off = if !state.available {
+            state.unavailable(Command::Remove)
+        } else if state.suspended {
+            Some("Resume the machine and shut it down, or discard its saved state, first.")
+        } else {
+            Some("Power off the machine first.")
+        };
+        if suspended {
+            caption(
+                ui,
+                "Suspended: the guest's memory is saved in its folder. Resume continues where it stopped. Settings and disk changes wait until it has been resumed and shut down, or its saved state is discarded.",
+            );
+        }
+        // A button that is off says why when pointed at.
+        let offer = |ui: &mut Ui,
+                     label: &'static str,
+                     icon: &'static str,
+                     variant: Variant,
+                     on: bool,
+                     off: Option<&'static str>| {
+            let mut button = Button::new(label).icon(IconId::new(icon)).variant(variant).enabled(on);
+            if let Some(reason) = off.filter(|_| !on) {
+                button = button.tooltip(TooltipSpec::new(label).disabled_text(reason));
             }
-            let choice = ui
-                .horizontal_wrapped(|ui| {
-                    let boot = if let Some((label, command, enabled)) = state.boot_action(MANAGED_DISK_HOST) {
-                        Button::new(label)
-                            .icon(IconId::new("play_filled"))
-                            .variant(Variant::PRIMARY)
-                            .enabled(enabled && firmware.is_ok())
-                            .show(ui)
-                            .clicked()
-                            .then_some(command)
+            button.show(ui).clicked()
+        };
+        let choice = ui
+            .horizontal_wrapped(|ui| {
+                let mut choice = None;
+                if console {
+                    if action(ui, "Show console", "monitor", Variant::PRIMARY) {
+                        choice = Some(Choice::Run(Command::Console));
+                    }
+                } else if background {
+                    if BACKGROUND_HOST && reconnect && action(ui, "Reconnect", "monitor", Variant::PRIMARY) {
+                        choice = Some(Choice::Run(Command::Connect));
+                    }
+                } else if running.is_none() {
+                    if let Some((label, command, enabled)) = state.boot_action(MANAGED_DISK_HOST) {
+                        if offer(ui, label, "play_filled", Variant::PRIMARY, enabled && firmware.is_ok(), None) {
+                            choice = Some(Choice::Run(command));
+                        }
                     } else if state.idle && action(ui, "Choose ISO…", "folder_open", Variant::PRIMARY) {
-                        Some(Command::Media)
-                    } else {
-                        None
+                        choice = Some(Choice::Run(Command::Media));
+                    }
+                    if MANAGED_DISK_HOST
+                        && state.disk
+                        && state.media
+                        && offer(
+                            ui,
+                            "Start from disk",
+                            "drive",
+                            Variant::SECONDARY,
+                            state.start && firmware.is_ok(),
+                            None,
+                        )
+                    {
+                        choice = Some(Choice::Run(Command::StartDisk));
+                    }
+                }
+                let mut run = |ui: &mut Ui, label, icon, variant, on, command: Command| {
+                    if offer(ui, label, icon, variant, on, state.unavailable(command)) {
+                        choice = Some(Choice::Run(command));
+                    }
+                };
+                run(ui, "Settings", "settings", Variant::SECONDARY, state.idle, Command::Settings);
+                if SHARES_HOST && !emulated {
+                    run(ui, "Shared folders…", "folder", Variant::SECONDARY, state.idle, Command::Shares);
+                }
+                if console && persistent {
+                    run(ui, "Detach console", "arrow_left_fixed", Variant::SECONDARY, true, Command::Detach);
+                }
+                if background && BACKGROUND_HOST {
+                    let toggle = if paused { ("Resume", "play") } else { ("Pause", "pause") };
+                    run(ui, toggle.0, toggle.1, Variant::SECONDARY, true, Command::Pause);
+                    // A paused guest cannot answer the request.
+                    if offer(ui, "Shut down", "circle", Variant::SECONDARY, !paused, Some("Resume the guest first.")) {
+                        choice = Some(Choice::Run(Command::Shutdown));
+                    }
+                    let mut run = |ui: &mut Ui, label, icon, command: Command| {
+                        if offer(ui, label, icon, Variant::SECONDARY, true, None) {
+                            choice = Some(Choice::Run(command));
+                        }
                     };
-                    let disk = if MANAGED_DISK_HOST && state.disk && state.media {
-                        Button::new("Start from disk")
-                            .icon(IconId::new("drive"))
-                            .variant(Variant::SECONDARY)
-                            .enabled(state.start && firmware.is_ok())
-                            .show(ui)
-                            .clicked()
-                            .then_some(Command::StartDisk)
-                    } else {
-                        None
-                    };
-                    let settings = Button::new("Settings")
-                        .icon(IconId::new("settings"))
-                        .variant(Variant::SECONDARY)
-                        .enabled(state.idle)
-                        .show(ui)
-                        .clicked()
-                        .then_some(Command::Settings);
-                    let discard = (state.suspended
-                        && state.idle
-                        && action(ui, "Discard saved state…", "trash", Variant::SECONDARY))
-                    .then_some(Command::DiscardState);
-                    // With the machine's other actions, and red: it is the one that cannot be taken back.
-                    let remove = Button::new("Remove…")
-                        .icon(IconId::new("trash"))
-                        .variant(Variant::DANGER)
-                        .enabled(state.idle && !state.suspended)
-                        .show(ui)
-                        .clicked()
-                        .then_some(Command::Remove);
-                    boot.or(disk).or(settings).or(discard).or(remove)
-                })
-                .inner;
+                    run(ui, "Reset…", "refresh", Command::Reset);
+                    run(ui, "Power off…", "square", Command::PowerOff);
+                }
+                if disk_actions {
+                    let off = state.unavailable(Command::Install);
+                    if pending {
+                        if offer(ui, "Recover disk", "drive", Variant::SECONDARY, state.manage, off) {
+                            choice = Some(Choice::Recover);
+                        }
+                    } else if !attached {
+                        let title = if has_iso { "Install OS…" } else { "Create disk…" };
+                        if offer(ui, title, "drive", Variant::SECONDARY, state.manage, off) {
+                            choice = Some(Choice::Run(Command::Install));
+                        }
+                    }
+                    if snapshots && offer(ui, "Snapshots", "camera", Variant::SECONDARY, state.manage, off) {
+                        choice = Some(Choice::Run(Command::Snapshots));
+                    }
+                    // A clone copies one disk, so a machine with data disks has no Clone button.
+                    if DISK_COPY_HOST
+                        && attached
+                        && data_disks.is_empty()
+                        && offer(ui, "Clone…", "cube", Variant::SECONDARY, state.manage, off)
+                    {
+                        choice = Some(Choice::Run(Command::Clone));
+                    }
+                }
+                if !live {
+                    let off = state.unavailable(Command::Forwarding);
+                    if PERSISTENT_HOST && offer(ui, "Port forwarding…", "network", Variant::SECONDARY, state.idle, off)
+                    {
+                        choice = Some(Choice::Run(Command::Forwarding));
+                    }
+                    if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                        && offer(ui, "USB & GPU", "settings", Variant::SECONDARY, state.idle, off)
+                    {
+                        choice = Some(Choice::Devices);
+                    }
+                    if has_iso && offer(ui, "Clear ISO", "x_circle", Variant::GHOST, state.idle, off) {
+                        choice = Some(Choice::Run(Command::Eject));
+                    }
+                    if state.suspended && state.idle && action(ui, "Discard saved state…", "trash", Variant::SECONDARY)
+                    {
+                        choice = Some(Choice::Run(Command::DiscardState));
+                    }
+                }
+                // With the machine's other actions, and red: it is the one that cannot be taken back.
+                if offer(ui, "Remove…", "trash", Variant::DANGER, remove, remove_off) {
+                    choice = Some(Choice::Run(Command::Remove));
+                }
+                choice
+            })
+            .inner;
+        // What the row cannot say in a button's name stays in words under it.
+        if running.is_some() {
+            if !console {
+                if APPLE_MANAGED_HOST && attached {
+                    caption(ui, "The native console opens separately. Shut down the guest from its window.");
+                } else {
+                    caption(ui, "The native console opens separately. Close it to end the session.");
+                }
+            } else if BACKGROUND_HOST && !persistent {
+                caption(ui, NO_DETACH);
+            }
+        } else if background {
+            if !BACKGROUND_HOST {
+                caption(ui, "This machine is running in a separate native console.");
+            } else if !reconnect {
+                caption(ui, NO_CONSOLE);
+            }
+        } else {
             // A start button that is grey says why, in words beside it.
             let offered = state.boot_action(MANAGED_DISK_HOST).is_some();
             if offered
@@ -1140,9 +1259,59 @@ impl Desktop {
             {
                 caption(ui, &why);
             }
-            if let Some(command) = choice {
+            if pending {
+                caption(
+                    ui,
+                    "An earlier disk creation was interrupted. Recover the existing disk to reattach it without starting the machine.",
+                );
+            }
+        }
+        match choice {
+            Some(Choice::Run(command)) => {
                 self.execute(command);
                 return;
+            }
+            Some(Choice::Recover) => {
+                self.begin(id, Request::Recover);
+                return;
+            }
+            Some(Choice::Devices) => self.devices = Some(boxcraft_engine::devices()),
+            None => {}
+        }
+        // The devices USB & GPU lists, under the row that opened them.
+        if !live && let Some(devices) = &self.devices {
+            caption(
+                ui,
+                "Optional for this boot only. Selected devices leave the host and become accessible to the guest.",
+            );
+            if devices.is_empty() {
+                caption(ui, "No devices found.")
+            }
+            for d in devices {
+                let target = if d.gpu { &mut self.selected_devices.gpu } else { &mut self.selected_devices.usb };
+                let chosen = target.as_ref() == Some(&d.id);
+                let label = format!("{}   ·   {}", d.id, d.label);
+                if Button::new(label)
+                    .selected(chosen)
+                    .enabled(d.blocked.is_none())
+                    .variant(if chosen { Variant::PRIMARY } else { Variant::SECONDARY })
+                    .show(ui)
+                    .clicked()
+                {
+                    *target = if chosen { None } else { Some(d.id.clone()) };
+                }
+                if let Some(msg) = &d.blocked {
+                    caption(ui, msg);
+                }
+                for (n, step) in d.steps.iter().enumerate() {
+                    caption(ui, &format!("{}. {step}", n + 1));
+                }
+                if !d.steps.is_empty() {
+                    caption(
+                        ui,
+                        "Run these yourself, then choose USB & GPU again. BoxCraft does not change host drivers.",
+                    );
+                }
             }
         }
         let width = ui.available_width();
@@ -1330,63 +1499,15 @@ impl Desktop {
             self.execute(command);
             return;
         }
-        if let Some(r) = running {
+        if running.is_some() {
             if width < 570.
                 && let Some(sample) = &sample
             {
                 activity::show(ui, sample);
             }
-            if r.session.console().is_some() {
-                let persistent = r.session.persistent();
-                ui.horizontal_wrapped(|ui| {
-                    if action(ui, "Show console", "monitor", Variant::PRIMARY) {
-                        self.execute(Command::Console);
-                    }
-                    if persistent && action(ui, "Detach console", "arrow_left_fixed", Variant::SECONDARY) {
-                        self.execute(Command::Detach);
-                    }
-                });
-                if BACKGROUND_HOST && !persistent {
-                    caption(ui, NO_DETACH);
-                }
-            } else {
-                if APPLE_MANAGED_HOST && attached {
-                    caption(ui, "The native console opens separately. Shut down the guest from its window.");
-                } else {
-                    caption(ui, "The native console opens separately. Close it to end the session.");
-                }
-            }
             return;
         }
         if background {
-            if !BACKGROUND_HOST {
-                caption(ui, "This machine is running in a separate native console.");
-            } else {
-                let mut pick = None;
-                ui.horizontal_wrapped(|ui| {
-                    if reconnect && action(ui, "Reconnect", "monitor", Variant::PRIMARY) {
-                        pick = Some(Command::Connect);
-                    }
-                    let toggle = if paused { ("Resume", "play") } else { ("Pause", "pause") };
-                    for (label, icon, command, enabled) in [
-                        (toggle.0, toggle.1, Command::Pause, true),
-                        ("Shut down", "circle", Command::Shutdown, !paused),
-                        ("Reset…", "refresh", Command::Reset, true),
-                        ("Power off…", "square", Command::PowerOff, true),
-                    ] {
-                        let button = Button::new(label).icon(IconId::new(icon)).variant(Variant::SECONDARY);
-                        if button.enabled(enabled).show(ui).clicked() {
-                            pick = Some(command);
-                        }
-                    }
-                });
-                if !reconnect {
-                    caption(ui, NO_CONSOLE);
-                }
-                if let Some(command) = pick {
-                    self.execute(command);
-                }
-            }
             return;
         }
         if let Err(reason) = firmware {
@@ -1409,96 +1530,8 @@ impl Desktop {
                 caption(ui, "Live boot has no writable disk or network. Changes are discarded.");
             }
         }
-        if MANAGED_DISK_HOST && (BACKGROUND_HOST || self.session.is_none()) && !boxcraft_engine::emulates(&cfg) {
-            let pending = PERSISTENT_HOST
-                && !attached
-                && self.manager.disk_dir(id).is_ok_and(|dir| dir.join("spec.json").is_file());
-            if pending {
-                caption(
-                    ui,
-                    "An earlier disk creation was interrupted. Recover the existing disk to reattach it without starting the machine.",
-                );
-            }
-            ui.horizontal_wrapped(|ui| {
-                if pending {
-                    if action(ui, "Recover disk", "drive", Variant::PRIMARY) {
-                        self.begin(id, Request::Recover);
-                    }
-                } else if !attached {
-                    let title = if has_iso { "Install OS…" } else { "Create disk…" };
-                    if action(ui, title, "drive", Variant::PRIMARY) {
-                        self.execute(Command::Install);
-                    }
-                }
-                if snapshots && action(ui, "Snapshots", "camera", Variant::SECONDARY) {
-                    self.execute(Command::Snapshots);
-                }
-                // A clone copies one disk, so a machine with data disks has no Clone button.
-                if DISK_COPY_HOST
-                    && attached
-                    && data_disks.is_empty()
-                    && action(ui, "Clone…", "cube", Variant::SECONDARY)
-                {
-                    self.execute(Command::Clone);
-                }
-            });
-            if PERSISTENT_HOST && attached && !snapshots {
-                caption(ui, "Disk snapshots currently require BIOS firmware.");
-            }
-        }
-        ui.horizontal_wrapped(|ui| {
-            if PERSISTENT_HOST && action(ui, "Port forwarding…", "network", Variant::SECONDARY) {
-                self.execute(Command::Forwarding);
-            }
-            if SHARES_HOST
-                && !boxcraft_engine::emulates(&cfg)
-                && action(ui, "Shared folders…", "folder", Variant::SECONDARY)
-            {
-                self.execute(Command::Shares);
-            }
-            if cfg!(all(target_os = "linux", target_arch = "x86_64"))
-                && action(ui, "USB & GPU", "settings", Variant::SECONDARY)
-            {
-                self.devices = Some(boxcraft_engine::devices());
-            }
-            if has_iso && action(ui, "Clear ISO", "x_circle", Variant::GHOST) {
-                self.execute(Command::Eject);
-            }
-        });
-        if let Some(devices) = &self.devices {
-            caption(
-                ui,
-                "Optional for this boot only. Selected devices leave the host and become accessible to the guest.",
-            );
-            if devices.is_empty() {
-                caption(ui, "No devices found.")
-            }
-            for d in devices {
-                let target = if d.gpu { &mut self.selected_devices.gpu } else { &mut self.selected_devices.usb };
-                let chosen = target.as_ref() == Some(&d.id);
-                let label = format!("{}   ·   {}", d.id, d.label);
-                if Button::new(label)
-                    .selected(chosen)
-                    .enabled(d.blocked.is_none())
-                    .variant(if chosen { Variant::PRIMARY } else { Variant::SECONDARY })
-                    .show(ui)
-                    .clicked()
-                {
-                    *target = if chosen { None } else { Some(d.id.clone()) };
-                }
-                if let Some(msg) = &d.blocked {
-                    caption(ui, msg);
-                }
-                for (n, step) in d.steps.iter().enumerate() {
-                    caption(ui, &format!("{}. {step}", n + 1));
-                }
-                if !d.steps.is_empty() {
-                    caption(
-                        ui,
-                        "Run these yourself, then choose USB & GPU again. BoxCraft does not change host drivers.",
-                    );
-                }
-            }
+        if disk_actions && PERSISTENT_HOST && attached && !snapshots {
+            caption(ui, "Disk snapshots currently require BIOS firmware.");
         }
     }
 }
