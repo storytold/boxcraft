@@ -30,6 +30,46 @@ impl Engine {
     }
 }
 
+/// A machine folder in the library's machines folder that no definition points to. Removing a
+/// definition keeps its folder, so this is where such a disk is found again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unlisted {
+    pub id: MachineId,
+    pub path: PathBuf,
+    /// None when the folder holds no disk identity file.
+    pub engine: Option<Engine>,
+}
+
+/// The machine folders beside this library that none of its definitions points to, by ID. Reads
+/// names and file types only: nothing is opened, locked or changed. Trash folders, live session
+/// folders and unfinished allocations have other names and are not listed.
+pub fn unlisted(path: &Path, library: &Library) -> Result<Vec<Unlisted>, Error> {
+    let probe = directory(path, MachineId::nil())?;
+    let Some(root) = probe.parent() else { return Ok(Vec::new()) };
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        // Only the exact name BoxCraft gives a machine folder. A link is never followed.
+        let Some(id) =
+            name.to_str().and_then(|name| name.parse::<MachineId>().ok().filter(|id| id.to_string() == name))
+        else {
+            continue;
+        };
+        if library.machines.iter().any(|m| m.id == id) || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        found.push(Unlisted { id, path: entry.path(), engine: engine(path, id).ok().flatten() });
+    }
+    found.sort_by_key(|folder| folder.id);
+    Ok(found)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotAction {
     Create,
@@ -255,7 +295,7 @@ pub use platform::free_space;
 pub use platform::{add_data_disk, allocate_encrypted, grow, is_encrypted, recrypt, set_secure_boot};
 pub use platform::{
     allocate, copy_disk, directory, engine, import_disk, lease, open_raw_appliance, open_standalone_disk,
-    open_virtualbox, open_vmware, pending_clone,
+    open_virtualbox, open_vmware, pending_clone, trash_unlisted,
 };
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -303,6 +343,9 @@ mod platform {
         unsupported()
     }
     pub fn pending_clone(_: &Path, _: MachineId) -> Result<(Machine, DiskLease), Error> {
+        unsupported()
+    }
+    pub fn trash_unlisted(_: &Path, _: &Library, _: MachineId) -> Result<PathBuf, Error> {
         unsupported()
     }
     impl DiskLease {
@@ -959,7 +1002,9 @@ mod platform {
                 Some(
                     IMAGE | SPEC | PENDING_CLONE | "runtime.json" | "launch.json" | "install.log" | "startup.lock"
                     | "console.lock" | "command.lock" | "agent.lock" | "boxcraft.log" | "boxcraft.log.1" | "qemu.err"
-                    | "serial.log" | "serial.log.1",
+                    | "serial.log" | "serial.log.1"
+                    // Whose disk this was, from an earlier stay in Trash.
+                    | "trashed.json",
                 ) => meta.is_file(),
                 Some(VARS) if efi => meta.is_file(),
                 Some(name) if efi && KEPT_VARS.iter().any(|(_, kept)| *kept == name) => meta.is_file(),
@@ -983,6 +1028,90 @@ mod platform {
             }
         }
         Ok(())
+    }
+
+    /// The Trash name of a machine folder: its sibling ending in `.trash`, which must not exist yet.
+    fn free_trash_path(dir: &Path) -> Result<PathBuf, Error> {
+        let trash = dir.with_extension("trash");
+        match fs::symlink_metadata(&trash) {
+            Ok(_) => Err(Error::Disk(format!("The Trash destination already exists: {}", trash.display()))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(trash),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Move a machine folder that no definition points to into the library's Trash, under the
+    /// same rules as a registered disk: a private folder with only BoxCraft's own entries, a disk
+    /// nobody has open, an atomic rename that replaces nothing. Nothing is deleted. The inventory
+    /// lock is held throughout, so no clone, import or recovery can register the folder meanwhile.
+    /// The image is not opened: a folder whose firmware or image is damaged can still be put away.
+    pub fn trash_unlisted(path: &Path, library: &Library, id: MachineId) -> Result<PathBuf, Error> {
+        let _inventory = crate::hold(path)?;
+        if crate::load(path)? != *library {
+            return Err(Error::Conflict);
+        }
+        if library.machines.iter().any(|m| m.id == id) {
+            return Err(Error::Disk("A machine definition still uses this folder. Nothing was moved.".into()));
+        }
+        let dir = directory(path, id)?;
+        if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+            return Err(Error::Disk(format!("No machine folder with ID {id} is beside this library.")));
+        }
+        #[cfg(not(target_os = "linux"))]
+        if super::native::owns(&dir) {
+            return super::qemu_only();
+        }
+        let identity = match private_file(&dir.join(SPEC)) {
+            Err(Error::File(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::Disk(format!(
+                    "The folder {} holds no BoxCraft disk identity. Nothing was moved.",
+                    dir.display()
+                )));
+            }
+            file => file?,
+        };
+        let lock = crate::Locked::try_new(identity).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                Error::Disk("This disk is already in use".into())
+            } else {
+                Error::File(e)
+            }
+        })?;
+        if lock.0.metadata()?.len() > 4096 {
+            return Err(Error::Disk("Oversized disk metadata".into()));
+        }
+        let spec: Spec = serde_json::from_reader(&lock.0)?;
+        if spec.version != 1 || spec.machine != id {
+            return Err(Error::Disk("Disk identity does not match its folder. Nothing was moved.".into()));
+        }
+        // No definition names the data disks, so they are known by the name BoxCraft gives them.
+        let is_data = |path: &Path| {
+            let name = path.file_name().and_then(|name| name.to_str());
+            name.and_then(|name| name.strip_prefix("data-")?.strip_suffix(".qcow2")?.parse::<MachineId>().ok())
+                .is_some_and(|disk| super::data_image(&dir, disk) == path)
+        };
+        let mut data = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if is_data(&path) {
+                data.push(path);
+            }
+        }
+        let parent =
+            dir.parent().ok_or_else(|| Error::Disk("Expected the original private managed disk directory".into()))?;
+        for folder in [parent, dir.as_path()] {
+            let meta = fs::symlink_metadata(folder)?;
+            if !meta.is_dir() || !os::private(&meta) {
+                return Err(Error::Disk("Expected the original private managed disk directory".into()));
+            }
+        }
+        session_entries(&dir, spec.disk.firmware == Firmware::Uefi, &data)?;
+        let trash = free_trash_path(&dir)?;
+        // Windows does not rename a folder while a file in it is open, so the lease ends just before the move.
+        #[cfg(windows)]
+        drop(lock);
+        os::rename_new(&dir, &trash)?;
+        Ok(trash)
     }
 
     impl DiskLease {
@@ -1014,12 +1143,7 @@ mod platform {
             }
             session_entries(&self.dir, self.efi.is_some(), &self.data)?;
             recheck(self)?;
-            let trash = self.dir.with_extension("trash");
-            match fs::symlink_metadata(&trash) {
-                Ok(_) => Err(Error::Disk(format!("The Trash destination already exists: {}", trash.display()))),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(trash),
-                Err(error) => Err(error.into()),
-            }
+            free_trash_path(&self.dir)
         }
 
         /// Move existing files by an atomic, non-replacing rename. The disk
@@ -1757,6 +1881,60 @@ mod tests {
         };
         assert_eq!(engine(&path, id).unwrap(), Some(native));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), if native == Engine::Qemu { 1 } else { 2 }, "read only");
+    }
+
+    /// What `remove` leaves behind: a folder with a disk identity and no definition. The image is
+    /// never opened, so stand-in bytes do.
+    #[cfg(qcow_store)]
+    #[test]
+    fn a_folder_without_a_definition_is_listed_and_moves_to_trash_whole_or_not_at_all() {
+        use super::{Library, MachineId, os, trash_unlisted, unlisted};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lab.json");
+        let (registered, _, id) = fixture(&path);
+        let root = super::directory(&path, id).unwrap().parent().unwrap().to_path_buf();
+        os::create_dir(&root).unwrap();
+        let folder = |id: MachineId| {
+            let dir = root.join(id.to_string());
+            os::create_dir(&dir).unwrap();
+            let disk = MachineId::new_v4();
+            let spec = format!(
+                r#"{{"version":1,"machine":"{id}","disk":{{"id":"{disk}","gib":1,"architecture":"x86_64","firmware":"bios"}},"code":null}}"#
+            );
+            for (name, bytes) in [("spec.json", spec.as_bytes()), ("disk.qcow2", b"sectors".as_slice())] {
+                std::io::Write::write_all(&mut os::create_new(&dir.join(name)).unwrap(), bytes).unwrap();
+            }
+            dir
+        };
+        let (kept, other) = (MachineId::new_v4(), MachineId::new_v4());
+        let (used, dir, second) = (folder(id), folder(kept), folder(other));
+        // Names that are not a machine folder's are left out, as is the folder a definition points to.
+        os::create_dir(&root.join(format!("{}.trash", MachineId::new_v4()))).unwrap();
+        os::create_dir(&root.join("allocating-x")).unwrap();
+        let listed: Vec<_> = unlisted(&path, &registered).unwrap().into_iter().map(|f| (f.id, f.path)).collect();
+        let mut expected = vec![(kept, dir.clone()), (other, second.clone())];
+        expected.sort();
+        assert_eq!(listed, expected);
+        assert_eq!(unlisted(&path, &Library::default()).unwrap().len(), 3, "without the definition all three");
+
+        // A registered folder, a stale view of the library and a stranger's file are each refused.
+        assert!(trash_unlisted(&path, &registered, id).is_err());
+        assert!(matches!(trash_unlisted(&path, &Library::default(), kept), Err(super::Error::Conflict)));
+        std::fs::write(second.join("notes.txt"), b"mine").unwrap();
+        assert!(trash_unlisted(&path, &registered, other).is_err());
+        assert!(used.join("disk.qcow2").is_file() && second.join("notes.txt").is_file() && dir.is_dir());
+
+        let data = super::data_image(&dir, MachineId::new_v4());
+        std::fs::write(&data, b"more").unwrap();
+        let trash = trash_unlisted(&path, &registered, kept).unwrap();
+        assert!(!dir.exists() && trash.parent() == Some(root.as_path()));
+        assert_eq!(std::fs::read(trash.join("disk.qcow2")).unwrap(), b"sectors");
+        assert_eq!(std::fs::read(trash.join(data.file_name().unwrap())).unwrap(), b"more");
+        assert_eq!(unlisted(&path, &registered).unwrap().len(), 1, "only the refused folder is left");
+        // A second folder of the same ID never replaces what is already in Trash.
+        folder(kept);
+        assert!(trash_unlisted(&path, &registered, kept).is_err());
+        assert!(dir.join("disk.qcow2").is_file() && trash.join("disk.qcow2").is_file());
     }
 
     /// The QCOW2 disk operations with the real qemu-img, on every host that keeps such disks.

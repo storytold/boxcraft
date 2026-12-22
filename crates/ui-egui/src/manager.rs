@@ -14,6 +14,8 @@ enum Command {
     Inspect,
     /// Review a machine or disk made elsewhere, then import a copy.
     AddExisting,
+    /// Every disk and disc of the library, with what uses each and what can be deleted.
+    DisksAndMedia,
     Reload,
     Remove,
     About,
@@ -318,7 +320,9 @@ impl ToolbarState {
         let live = background || running || connect;
         Some(match command {
             _ if !available => "Close the open page or wait for the current task first.",
-            Home | Download | Inspect | AddExisting | Reload | About | Updates | Support | Detach => return None,
+            Home | Download | Inspect | AddExisting | DisksAndMedia | Reload | About | Updates | Support | Detach => {
+                return None;
+            }
             Pause | Shutdown | Reset | Connect if running => "This guest runs in this window. Use its console.",
             Pause | Shutdown | Reset | PowerOff | Connect if !live => "Select a machine that runs in the background.",
             Console if !self.console => "No guest runs in this window.",
@@ -437,8 +441,10 @@ impl Desktop {
         self.confirm_remove = false;
         self.confirm_disk_trash = None;
         self.confirm_power = None;
+        self.files = None;
         self.message.clear();
         match cmd {
+            Command::DisksAndMedia => self.open_media_library(),
             Command::New => self.editor = Some(Editor::new(None, Definition::default())),
             Command::Download => self.catalog = Some(Default::default()),
             Command::Inspect => self.dialogs.ask(
@@ -823,6 +829,7 @@ impl Desktop {
                             item(ui, "Download ISO…", Download, available);
                             item(ui, "Inspect appliance…", Inspect, available);
                             item(ui, "Add existing machine or disk…", AddExisting, available);
+                            item(ui, "Disks and media…", DisksAndMedia, available);
                             item(ui, "Reload library", Reload, available);
                         }),
                         MenuTitle::new("&Machine", |ui| {
@@ -1048,7 +1055,7 @@ impl Desktop {
                 Text::new("Remove this machine and move its disk to BoxCraft Trash?").show(ui);
                 caption(
                     ui,
-                    "The managed disk, snapshots, and EFI state move together. External ISOs are kept. Space is not freed until you delete the folder from BoxCraft's Trash.",
+                    "The managed disk, snapshots, and EFI state move together. External ISOs are kept. Space is not freed until you empty Trash in Disks and media.",
                 );
                 ui.horizontal_wrapped(|ui| {
                     if Button::new("Move disk to Trash")
@@ -1096,10 +1103,13 @@ impl Desktop {
             } else {
                 Text::new("Remove this machine definition?").show(ui);
                 if attached && let Ok(dir) = self.manager.disk_dir(id) {
+                    let size = self.manager.disk_usage(id).map_or(String::new(), |(_, used)| {
+                        format!(" and keep using {} on this computer", activity::bytes(used))
+                    });
                     caption(
                         ui,
                         &format!(
-                            "If you remove only the definition, its disk and snapshots stay at {}.",
+                            "If you remove only the definition, its disk and snapshots stay at {}{size}.",
                             dir.display()
                         ),
                     );
@@ -1111,7 +1121,7 @@ impl Desktop {
                         result = Some(
                             self.manager
                                 .remove(id)
-                                .map(|()| "Machine definition removed. Files were kept.".into())
+                                .map(|kept| format!("Machine definition removed. {}", kept_note(kept)))
                                 .map_err(|err| err.to_string()),
                         );
                     }
@@ -1696,6 +1706,18 @@ impl Desktop {
     }
 }
 
+/// What removing a definition left on this computer, for the status line.
+pub(super) fn kept_note(kept: Option<boxcraft_engine::KeptDisk>) -> String {
+    match kept {
+        Some(kept) => format!(
+            "Its folder and disk were kept at {} ({} on this computer). File → Disks and media lists kept disks and moves one to BoxCraft Trash, as `boxcraft-cli kept-disks` does.",
+            kept.path.display(),
+            activity::bytes(kept.bytes_on_host)
+        ),
+        None => "It had no disk folder. External ISOs were kept.".into(),
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn native_command(id: &str, blocked: bool, state: ToolbarState) -> Option<Command> {
     use Command::*;
@@ -1705,6 +1727,7 @@ fn native_command(id: &str, blocked: bool, state: ToolbarState) -> Option<Comman
         "boxcraft.home" if !blocked => Some(Home),
         "boxcraft.inspect" if !blocked => Some(Inspect),
         "boxcraft.add-existing" if !blocked => Some(AddExisting),
+        "boxcraft.disks-and-media" if !blocked => Some(DisksAndMedia),
         "boxcraft.reload" if !blocked => Some(Reload),
         "boxcraft.about" if !blocked => Some(About),
         "boxcraft.help" if !blocked => Some(Shortcuts),
@@ -1736,6 +1759,7 @@ fn native_layout(state: ToolbarState) -> craft_menu::Layout {
                 file("boxcraft.download", "Download ISO…", Command::Download),
                 file("boxcraft.inspect", "Inspect Appliance…", Command::Inspect),
                 file("boxcraft.add-existing", "Add Existing Machine or Disk…", Command::AddExisting),
+                item("boxcraft.disks-and-media", "Disks and Media…"),
                 item("boxcraft.home", "Get Started"),
                 Node::Separator,
                 item("boxcraft.reload", "Reload Library"),

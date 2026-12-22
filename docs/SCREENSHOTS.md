@@ -48,6 +48,7 @@ With `--ubuntu` the script installs Ubuntu Server 24.04.5 with [Guided setup](GU
 | settings-general.png, settings-system.png, settings-display.png, settings-storage.png, settings-network.png | The category named is selected in the list on the left, its sections are in view, and no row is cut at the right edge. |
 | snapshots.png, port-forwarding.png, shared-folders.png, disk-encryption.png, remote-display.png | The page shows its populated state: one snapshot, two rules, one folder. Encryption and remote display show their warnings and stay off. |
 | traffic-capture.png, traffic-captures.png | The header shows **Capturing traffic** with a size, and the page lists the file. |
+| disks-and-media.png | The **Discs and floppies** section with a disc a machine uses selected: its path, the reason it is kept and **Delete…** switched off. Taken with the offscreen walk on a Mac, so the row where Linux and Windows draw the menu is empty. |
 | guest-info.png | **Guest agent Detected** with the reported OS, hostname and addresses. |
 | third-party.png | The page for a build without a bundled QEMU. A packaged build lists the bundle instead. |
 | debian-installer.png, freedos-shell.png | The app's Screenshot action captured only guest pixels. Check the installer language picker and the output of ver and dir. |

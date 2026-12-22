@@ -168,7 +168,77 @@ pub enum DiskRemoval {
     Kept { path: PathBuf, reason: String },
 }
 
+/// A machine folder beside the library that no definition points to, with everything in it:
+/// the disk, its snapshots, firmware variables and logs. Removing a definition keeps this folder.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct KeptDisk {
+    pub id: MachineId,
+    pub path: PathBuf,
+    /// Host space the files in the folder occupy now, not the disk's capacity.
+    pub bytes_on_host: u64,
+    /// "QEMU", "Apple Virtualization" or "Hyper-V". None when the folder holds no disk identity.
+    pub engine: Option<&'static str>,
+}
+
+fn allocated(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    return std::os::unix::fs::MetadataExt::blocks(meta) * 512;
+    #[cfg(not(unix))]
+    meta.len()
+}
+
+/// Host space of the regular files in a machine folder and the folders BoxCraft keeps in it.
+/// Reads metadata only and follows no link.
+fn folder_bytes(dir: &Path, deeper: u8) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let meta = entry.metadata().ok()?;
+            Some(match (meta.is_file(), meta.is_dir() && deeper > 0) {
+                (true, _) => allocated(&meta),
+                (_, true) => folder_bytes(&entry.path(), deeper - 1),
+                _ => 0,
+            })
+        })
+        .sum()
+}
+
 impl Manager {
+    /// The folder a machine's files are in, if there is one. A definition without a disk has none.
+    pub(super) fn kept(&self, id: MachineId) -> Option<KeptDisk> {
+        let path = storage::directory(&self.path, id).ok()?;
+        std::fs::symlink_metadata(&path).ok().filter(std::fs::Metadata::is_dir)?;
+        let engine = storage::engine(&self.path, id).ok().flatten().map(storage::Engine::label);
+        Some(KeptDisk { id, bytes_on_host: folder_bytes(&path, 4), path, engine })
+    }
+
+    /// Machine folders beside this library that no definition points to, as `remove` leaves them
+    /// when it keeps the disk. Read-only: the library is read again and folder metadata is summed.
+    pub fn kept_disks(&self) -> Result<Vec<KeptDisk>, String> {
+        let library = boxcraft_io::load(&self.path).map_err(|e| e.to_string())?;
+        Ok(storage::unlisted(&self.path, &library)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|folder| KeptDisk {
+                id: folder.id,
+                bytes_on_host: folder_bytes(&folder.path, 4),
+                path: folder.path,
+                engine: folder.engine.map(storage::Engine::label),
+            })
+            .collect())
+    }
+
+    /// Move one such folder to the library's Trash, whole, and return where it is now. Nothing is
+    /// deleted and no space is freed. A folder a definition points to is refused.
+    pub fn trash_kept_disk(&self, id: MachineId) -> Result<PathBuf, String> {
+        let library = boxcraft_io::load(&self.path).map_err(|e| e.to_string())?;
+        let trash = storage::trash_unlisted(&self.path, &library, id).map_err(|e| e.to_string())?;
+        // When it went, for the list of Trash. The machine's name left with its definition.
+        crate::media_library::note_trashed(&trash, None);
+        Ok(trash)
+    }
+
     /// Which engine this machine's disk belongs to: QEMU for a QCOW2 disk, or the host's own for an Apple
     /// raw disk or a Hyper-V VHDX. It is read from the machine folder and never converted. None without a disk.
     pub fn disk_engine(&self, id: MachineId) -> Option<storage::Engine> {
@@ -187,18 +257,12 @@ impl Manager {
             return Err("No disk attached".into());
         }
         let dir = self.disk_dir(id)?;
-        let allocated = |meta: std::fs::Metadata| {
-            #[cfg(unix)]
-            return std::os::unix::fs::MetadataExt::blocks(&meta) * 512;
-            #[cfg(not(unix))]
-            meta.len()
-        };
         // DirEntry metadata does not follow links, so a stray link adds nothing.
         let bytes = std::fs::read_dir(&dir)
             .map_err(|e| e.to_string())?
             .filter_map(|entry| entry.ok()?.metadata().ok())
             .filter(std::fs::Metadata::is_file)
-            .map(allocated)
+            .map(|meta| allocated(&meta))
             .sum();
         Ok((dir, bytes))
     }
@@ -450,6 +514,7 @@ impl Manager {
         let lease = self.lease(id)?;
         lease.trash_destination().map_err(|e| e.to_string())?;
         self.end_live(id);
+        let owner = self.get(id).map(|machine| (machine.config.name.clone(), machine.config.guest.clone()));
         let mut next = self.library.clone();
         next.machines.retain(|m| m.id != id);
         // Publish the removal first. A stale library or failed save cannot
@@ -457,7 +522,13 @@ impl Manager {
         self.commit(next).map_err(|e| e.to_string())?;
         let path = lease.dir.clone();
         match lease.move_to_trash() {
-            Ok(path) => Ok(DiskRemoval::MovedToTrash { path }),
+            Ok(path) => {
+                // So the list of Trash can say whose disk this was.
+                if let Ok((name, guest)) = &owner {
+                    crate::media_library::note_trashed(&path, Some((name, guest)));
+                }
+                Ok(DiskRemoval::MovedToTrash { path })
+            }
             Err(err) => Ok(DiskRemoval::Kept { path, reason: err.to_string() }),
         }
     }
@@ -827,6 +898,39 @@ mod tests {
         }
         assert_eq!(manager.optical(id).unwrap(), None);
         assert_eq!(std::fs::read(&path).unwrap(), before, "the portable inventory holds no media path");
+    }
+
+    /// The folder stands in for a QEMU disk: its identity file and some image bytes. Nothing opens the image.
+    #[cfg(qemu_host)]
+    #[test]
+    fn a_removed_definition_reports_the_folder_it_keeps_which_is_then_listed_and_can_go_to_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+        let named = |name: &str| Definition { name: name.into(), ..Default::default() };
+        let (id, plain) = (manager.create(named("Lab")).unwrap(), manager.create(named("Plain")).unwrap());
+        let folder = manager.disk_dir(id).unwrap();
+        let mut private = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+        private.recursive(true).create(&folder).unwrap();
+        let spec = format!(
+            r#"{{"version":1,"machine":"{id}","disk":{{"id":"{plain}","gib":1,"architecture":"x86_64","firmware":"bios"}},"code":null}}"#
+        );
+        std::fs::write(folder.join("spec.json"), spec).unwrap();
+        std::fs::write(folder.join("disk.qcow2"), vec![7; 1 << 16]).unwrap();
+
+        assert!(manager.kept_disks().unwrap().is_empty(), "a definition points to the only folder");
+        assert!(manager.trash_kept_disk(id).is_err(), "and that folder is not moved");
+        assert_eq!(manager.remove(plain).unwrap(), None, "no folder, nothing kept");
+        let kept = manager.remove(id).unwrap().expect("the kept folder is reported");
+        assert_eq!((kept.id, &kept.path, kept.engine), (id, &folder, Some("QEMU")));
+        assert!(kept.bytes_on_host >= 1 << 16, "{kept:?}");
+        assert!(folder.join("disk.qcow2").is_file());
+        assert_eq!(manager.kept_disks().unwrap(), [kept]);
+
+        let trash = manager.trash_kept_disk(id).unwrap();
+        assert_eq!(std::fs::read(trash.join("disk.qcow2")).unwrap(), vec![7; 1 << 16]);
+        assert!(!folder.exists() && manager.kept_disks().unwrap().is_empty());
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

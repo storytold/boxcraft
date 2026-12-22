@@ -15,6 +15,7 @@ mod guest_tools;
 mod guests;
 mod install;
 mod manager;
+mod media_library;
 mod network;
 mod raw;
 mod remote;
@@ -153,6 +154,8 @@ pub struct Desktop {
     outside: guests::Outside,
     views: HashMap<MachineId, viewer::View>,
     catalog: Option<download::Catalog>,
+    /// The Disks and media page, shown in place of the selected machine.
+    files: Option<media_library::Page>,
     devices: Option<Vec<Device>>,
     selected_devices: Passthrough,
     about: bool,
@@ -245,6 +248,7 @@ impl Desktop {
             outside: Default::default(),
             views: HashMap::new(),
             catalog: None,
+            files: None,
             devices: None,
             selected_devices: Passthrough::default(),
             about: false,
@@ -295,11 +299,11 @@ impl Desktop {
     fn remove_stopped(&mut self) {
         let Some(id) = self.remove_when_off.take() else { return };
         match self.manager.remove(id) {
-            Ok(()) => {
+            Ok(kept) => {
                 self.media.remove(&id);
                 self.views.remove(&id);
                 self.select(self.manager.machines().first().map(|m| m.id));
-                self.message = "Machine powered off and its definition removed. Files were kept.".into();
+                self.message = format!("Machine powered off and its definition removed. {}", manager::kept_note(kept));
             }
             Err(error) => self.message = format!("Machine powered off, but it was not removed. {error}"),
         }
@@ -321,6 +325,7 @@ impl Desktop {
         self.devices = None;
         self.selected_devices = Passthrough::default();
         self.catalog = None;
+        self.files = None;
         self.about = false;
         self.shortcuts = false;
         self.notices = None;
@@ -808,6 +813,8 @@ impl Desktop {
         ui.spacing_mut().item_spacing.y = 7.;
         if self.page.is_some() || self.job.is_some() {
             self.storage_page(ui);
+        } else if self.files.is_some() {
+            self.media_library_page(ui);
         } else if let Some(catalog) = &mut self.catalog {
             match catalog.show(ui, self.manager.path().with_file_name("Media")) {
                 Some(download::Event::Close) => self.catalog = None,

@@ -527,11 +527,68 @@ This importer was built from the public `.vmx` key names and checked against han
 
 [VirtualBox's storage guide](https://docs.oracle.com/en/virtualization/virtualbox/7.2/user/storage.html) distinguishes the VDI, VMDK, VHD and legacy HDD containers. A successful disk copy does not prove a guest will boot: Apple silicon already supports persistent native raw disks, but cannot import managed appliances yet. Windows has persistent VHDX disks, but cannot import or export yet. Migrated guests may require firmware, drivers or security devices not provided by the target host.
 
+## See every disk and disc
+
+**File → Disks and media…** is one page for everything the library keeps on this computer or points at, across all machines. It has three sections, each a table you can sort by any heading:
+
+![The Discs and floppies section of Disks and media on a Mac: four files with their sizes and the machine that uses each, and below them the selected disc's path, the reason it is kept and Delete switched off](disks-and-media.png)
+
+| Section | Rows |
+| --- | --- |
+| **Virtual disks** | Each machine's system disk and data disks, and every kept disk: a machine folder whose definition was removed without its disk |
+| **Discs and floppies** | The files in the library's `Media` folder, and the disc or floppy image each machine points at elsewhere, such as an ISO in your Downloads folder |
+| **Trash** | Each folder a removed machine's disk was moved to |
+
+Every row shows what the guest sees (a disk's capacity, a disc's length), the space the file really takes on this computer, which for a sparse image is far less, its format and engine, and the machines that use it. A disc with the file name and length of a pinned [catalog](CATALOG.md) image is said to be named like it. The page does not read a disc, so it never calls one verified: `boxcraft-cli download ID FOLDER` checks the contents. The pinned driver disc for Windows guests is listed as a driver disc. The line above the table adds up the disks, the Media folder and Trash, and what deleting everything deletable would free.
+
+Select a row to see its full path and what can be done with it. **Show in file manager** opens its folder, **Go to** selects the machine that uses it, and **Choose for a machine** gives a disc to a machine as **Choose ISO…** does. A file outside the library is listed with whether it still exists and is never offered for deletion.
+
+What the page deletes, each after a question that names what goes and how much it frees:
+
+- **Delete…** removes one file from the `Media` folder for good. It is off, with the reason, while any machine has the file as its disc or floppy, and while a running or suspended guest was started with it.
+- **Move to Trash…** moves a kept disk's whole folder to Trash, as `kept-disks --trash` does. Nothing is deleted by this. Only a QEMU disk moves; an Apple or Hyper-V disk is listed and stays where it is.
+- **Delete for good…** and **Empty Trash…** delete one Trash folder or all of them. **This is the only place BoxCraft deletes a system disk**, and it cannot be undone.
+
+A machine's own disks have no delete button here. Remove the machine to move its disk to Trash, or remove a data disk in its Settings.
+
+```sh
+"$cli" media
+"$cli" media remove old-installer.iso --confirm
+"$cli" media empty-trash MACHINE_ID --confirm
+"$cli" media empty-trash --confirm
+```
+
+`media` prints the same list as JSON: `kind`, `place` (`library` or `outside`), `path`, `exists`, `logical_bytes`, `disk_bytes`, `format`, `engine`, `used_by` with each machine's ID, name, state and role, `catalog`, `trashed` and `kept_because`, which is the reason a row cannot be deleted and is `null` for one that can. `media remove` takes a file name in the Media folder, never a path. Both deleting commands refuse without `--confirm`. `empty-trash` without an ID reports each folder it deleted and each it kept with the reason, and fails when it could delete none.
+
+### What is checked before anything is deleted
+
+- The listing reads file names, sizes and BoxCraft's own small records. It opens no disk image and no disc, enters no folder inside `Media`, follows no link, and stops after 2,048 entries of a folder with a note saying so.
+- A link in `Media` or in Trash is listed as a link and never followed or deleted, so a link that points outside the library cannot make BoxCraft delete something there.
+- A Trash folder is checked completely before its first file goes: it must be a real folder directly inside the library's machine folder, hold no link, nothing that belongs to another account or filesystem and no folder this account cannot change, hold at most 20,000 entries, belong to no machine that is in the library, and not be locked by another BoxCraft. One that fails is kept whole and named with the reason.
+- The disk image and its identity file are deleted last. If deleting stops partway, for example on an I/O error, the message names where it stopped and what is left stays in the Trash folder.
+- A machine removed since this version leaves a small `trashed.json` in its Trash folder with its name and the time, which is how the list says whose disk it was. A folder trashed earlier shows its machine ID instead.
+
+Not there yet: restoring a disk from Trash as a machine, a checksum check from the page, moving, renaming or compacting a disk, snapshot copies on Windows as rows of their own, and an MCP tool. On macOS and Windows the desktop keeps a machine's chosen ISO only while the window is open, so the CLI there lists an outside disc only while a QEMU guest runs with it or is suspended. A disc given to an Apple-framework guest at start is not recorded and is not seen as in use.
+
 ## Remove a machine
 
 **Remove definition only** leaves all disk files where they were. On Linux x86-64, a stopped machine with a BoxCraft-managed disk also offers **Remove and trash disk…**. Confirm the next step to move its disk, data disks, internal snapshots, EFI variables, TPM state and BoxCraft session files together. Attached or downloaded ISOs outside the managed disk directory are never moved. A machine that has run moves like one that never started: what its last session left in the folder (the control sockets, `runtime.json`, `launch.json`, the logs and lock files) goes along. A folder that holds anything else, or one of these names as a link or another kind of file, is not moved, and the message names the entry so you can move it elsewhere first.
 
-BoxCraft keeps the complete disk directory as a private sibling ending in `.trash`. This is not the operating system's Trash: the files remain recoverable and the move does not immediately free space. Inspect the reported path before manually discarding the folder. If moving the disk fails after the definition is removed, BoxCraft reports where the files were kept.
+BoxCraft keeps the complete disk directory as a private sibling ending in `.trash`. This is not the operating system's Trash: the files remain recoverable and the move does not immediately free space. [Disks and media](#see-every-disk-and-disc) lists what is in Trash and empties it. If moving the disk fails after the definition is removed, BoxCraft reports where the files were kept.
+
+### Disks a removed machine left behind
+
+Removing only the definition keeps the machine's folder, so its disk goes on taking space and no longer appears in the machine list. BoxCraft says so when it happens: the desktop's status line and the CLI result name the folder and the space its files take on this computer.
+
+```sh
+"$cli" remove "$id"
+"$cli" kept-disks
+"$cli" kept-disks --trash "$id" --confirm
+```
+
+`remove` prints the folder under `kept`, with `bytes_on_host`, or `"kept": null` for a machine that had no folder. `kept-disks` lists every machine folder of this library that no definition points to, with its ID, path, engine and size. It only reads folder names and file sizes. `--trash UUID --confirm` moves one folder with a QEMU disk, whole, to the same BoxCraft Trash described above: nothing is deleted and no space is freed until you [empty Trash](#see-every-disk-and-disc). A folder that a definition points to, whose disk is in use, that holds a file BoxCraft did not put there, or whose Trash path already exists is not moved. A folder with an Apple or Hyper-V disk is listed and stays where it is.
+
+The desktop lists kept disks under **Virtual disks** in [Disks and media](#see-every-disk-and-disc) and moves one to Trash from there. BoxCraft cannot yet attach a kept disk to a new definition.
 
 The CLI uses the same checks: `boxcraft-cli remove ID` removes the definition only; `boxcraft-cli remove ID --trash-disk --confirm` requests both steps. Running or uncertain sessions, links, unknown files and pre-existing Trash paths are refused. A machine is also kept while a live ISO session of it runs, with or without a disk, and while that session gives no status: power it off first. A running disk guest is refused the same way before its disk is opened, and so are a change to its settings or shared folders, a clone and an export: settings are not saved for the next start, because a guest suspended later would resume with hardware its saved state does not match. On a Mac a live ISO that Apple's framework runs, which happens only when QEMU is not installed, leaves no session record, so removing its machine is not refused yet.
 
