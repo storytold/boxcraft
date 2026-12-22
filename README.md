@@ -290,7 +290,10 @@ booting a disk, an installer or a live ISO, power and snapshot operations.
 Each grant covers the selected library unless you limit the server to one VM with
 `--machine UUID`. To operate a guest, combine `--machine UUID` with `--allow-input` for keys,
 typed text, clicks, drags and the wheel, or pass `--allow-library-input` to operate every machine
-of the library, including one the session just created. Only grant these permissions to a client you trust. See the
+of the library, including one the session just created. `wait_for_display`, under `--allow-capture`, waits for a guest's screen to change or settle in
+place of polling screenshots. `--allow-guest-agent`, or `--allow-library-guest-agent` for the
+whole library, lets a client run commands and copy files in a guest that runs `qemu-guest-agent`.
+Only grant these permissions to a client you trust. See the
 [client configuration and tool list](docs/MCP.md).
 
 **Use another computer as a provider.** Build the standalone server with

@@ -76,6 +76,13 @@ enum Command {
         /// machines the session creates. With --machine it covers that machine only.
         #[arg(long, conflicts_with = "allow_input")]
         allow_library_input: bool,
+        /// Allow guest information, commands and file copies through the QEMU guest agent in the selected
+        /// machine. Requires --machine. Commands run as the agent's user, usually root.
+        #[arg(long, requires = "machine")]
+        allow_guest_agent: bool,
+        /// Allow the guest agent tools in every machine of the library. With --machine it covers that machine only.
+        #[arg(long, conflicts_with = "allow_guest_agent")]
+        allow_library_guest_agent: bool,
     },
     /// Report the native virtualization backend and its availability, and which QEMU is in use.
     Host,
@@ -434,6 +441,24 @@ enum Command {
     },
     /// Save a guest-only PNG without interrupting the desktop console.
     Capture { id: MachineId, file: PathBuf },
+    /// Wait until a running guest's display changes, or until it has stopped changing, and say which
+    /// happened. `reached` is false when the timeout passed first.
+    WaitDisplay {
+        id: MachineId,
+        /// change: the display differs from how it looked at the start. settle: it stayed the same for --quiet-ms.
+        #[arg(long, default_value = "settle")]
+        until: boxcraft_engine::DisplayWait,
+        /// Seconds to wait at most, up to 120.
+        #[arg(long, default_value_t = 30)]
+        timeout: u64,
+        /// For settle: how long the display must stay the same, in milliseconds, up to 30000.
+        #[arg(long, default_value_t = 2000)]
+        quiet_ms: u64,
+        /// Pixels that must differ for two frames to count as different. By default a thousandth of the
+        /// display, which a blinking text cursor stays under. 1 counts any pixel.
+        #[arg(long)]
+        threshold: Option<usize>,
+    },
     /// Record a running disk guest's network traffic as a pcap file for tcpdump or Wireshark (Linux x86-64).
     /// Files go to the captures folder inside the machine's private folder and stop at 256 MiB.
     /// They hold everything the guest sent and received, including passwords and personal data
@@ -746,18 +771,23 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             allow_capture,
             allow_input,
             allow_library_input,
+            allow_guest_agent,
+            allow_library_guest_agent,
         } => {
-            let input = match (allow_input, allow_library_input) {
-                (_, true) => boxcraft_mcp::Input::Library,
-                (true, false) => boxcraft_mcp::Input::Machine,
-                (false, false) => boxcraft_mcp::Input::Off,
+            let scope = |machine: bool, library: bool| match (machine, library) {
+                (_, true) => boxcraft_mcp::Scope::Library,
+                (true, false) => boxcraft_mcp::Scope::Machine,
+                (false, false) => boxcraft_mcp::Scope::Off,
             };
+            let input = scope(allow_input, allow_library_input);
+            let guest_agent = scope(allow_guest_agent, allow_library_guest_agent);
             boxcraft_mcp::serve(boxcraft_mcp::Session {
                 library: cli.library,
                 machine,
                 allow_write,
                 allow_capture,
                 input,
+                guest_agent,
                 read_roots: automation_read_root,
                 write_roots: automation_write_root.into_iter().collect(),
             })?;
@@ -1169,6 +1199,14 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 &frame.pixels,
             )?;
             json!({"file":file,"width":frame.width,"height":frame.height})
+        }
+        Command::WaitDisplay { id, until, timeout, quiet_ms, threshold } => {
+            let (timeout, quiet) =
+                (std::time::Duration::from_secs(timeout), std::time::Duration::from_millis(quiet_ms));
+            let waited = open()?.wait_display(id, until, timeout, quiet, threshold)?;
+            let mut value = json!(waited);
+            value["id"] = json!(id);
+            value
         }
         Command::CaptureTraffic { id, action, name } => {
             let manager = open()?;

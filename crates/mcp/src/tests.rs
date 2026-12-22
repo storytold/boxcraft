@@ -1,12 +1,12 @@
 use super::{
-    Access, CATALOG, Frame, INFO, INVENTORY, Input, LibraryTools, Manager, Roots, Server, Session, Tools, image,
+    Access, CATALOG, Frame, INFO, INVENTORY, LibraryTools, Manager, Roots, Scope, Server, Session, Tools, image,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 fn library(dir: &TempDir, allow_write: bool, allow_capture: bool) -> LibraryTools {
     let inventory = Some(dir.path().join("inventory.json"));
-    LibraryTools::new(inventory, None, allow_write, allow_capture, Input::Off, Roots::default())
+    LibraryTools::new(inventory, None, allow_write, allow_capture, Scope::Off, Roots::default())
 }
 
 /// A write session whose read root is `in` and whose write root is `out`, beside a folder outside both.
@@ -350,7 +350,7 @@ fn input_requires_a_single_machine_and_a_separate_grant() {
         for capture in [true, false] {
             for input in [true, false] {
                 let mut adapter = library(&dir, write, capture);
-                adapter.input = if input { Input::Machine } else { Input::Off };
+                adapter.input = if input { Scope::Machine } else { Scope::Off };
                 assert!(adapter.execute("send_key", &denied).unwrap_err().to_string().contains("disabled"));
                 adapter.machine = Some(id);
                 let mut server = Server::new(INFO, adapter);
@@ -417,7 +417,7 @@ fn input_requires_a_single_machine_and_a_separate_grant() {
 fn library_input_reaches_a_machine_the_session_created_and_keeps_the_single_machine_scope() {
     let dir = tempfile::tempdir().unwrap();
     let mut adapter = library(&dir, true, false);
-    adapter.input = Input::Library;
+    adapter.input = Scope::Library;
     let mut server = Server::new(INFO, adapter);
     let list = server.handle(request("tools/list", json!({}))).unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
@@ -438,14 +438,14 @@ fn library_input_reaches_a_machine_the_session_created_and_keeps_the_single_mach
     assert!(call(&mut server, "send_key", json!({"id":created,"key":"0x1c"})).to_string().contains("shift+"));
     // A session restricted to one machine stays restricted to it under the wider grant.
     let mut scoped = library(&dir, false, false);
-    scoped.input = Input::Library;
+    scoped.input = Scope::Library;
     scoped.machine = Some(created.as_str().unwrap().parse().unwrap());
     let refused = scoped.execute("send_key", &json!({"id":other,"key":"enter"})).unwrap_err().to_string();
     assert!(refused.contains("scope"), "{refused}");
     assert!(!scoped.instructions().contains("every VM"));
     // The single-machine grant never widens to a library.
     let mut narrow = library(&dir, true, false);
-    narrow.input = Input::Machine;
+    narrow.input = Scope::Machine;
     assert!(
         narrow.execute("send_key", &json!({"id":other,"key":"enter"})).unwrap_err().to_string().contains("disabled")
     );
@@ -558,4 +558,107 @@ fn a_read_only_session_reads_the_log_and_settings_and_changes_nothing() {
         assert!(server.tools().execute(name, &args).unwrap_err().to_string().contains("read-only"), "{name}");
     }
     assert_eq!(std::fs::read(dir.path().join("inventory.json")).unwrap(), before);
+}
+
+#[test]
+fn the_guest_agent_has_its_own_grant_and_stays_inside_the_roots_and_the_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut made = rooted(&dir);
+    let create = |tools: &LibraryTools, name: &str| -> boxcraft_engine::MachineId {
+        let result = tools.execute("create_machine", &json!({"name":name})).unwrap();
+        let vm: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        vm["id"].as_str().unwrap().parse().unwrap()
+    };
+    let (id, other) = (create(&made, "Agent"), create(&made, "Other"));
+    std::fs::write(dir.path().join("in/notes.txt"), b"synthetic").unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let calls = |id: boxcraft_engine::MachineId| {
+        [
+            ("guest_info", json!({"id":id})),
+            ("guest_exec", json!({"id":id,"command":["uname","-a"],"as_agent_user":true})),
+            ("send_file", json!({"id":id,"file":path("in/notes.txt"),"guest_path":"/tmp/notes.txt"})),
+            ("fetch_file", json!({"id":id,"guest_path":"/etc/hostname","file":path("out/hostname")})),
+        ]
+    };
+    // Every other grant together does not reach the agent.
+    (made.allow_capture, made.input) = (true, Scope::Library);
+    for (scope, machine, granted) in [
+        (Scope::Off, None, false),
+        (Scope::Machine, None, false),
+        (Scope::Machine, Some(id), true),
+        (Scope::Library, None, true),
+        (Scope::Library, Some(id), true),
+    ] {
+        (made.guest_agent, made.machine) = (scope, machine);
+        let listed = made.list();
+        for (name, args) in calls(id) {
+            assert_eq!(listed.iter().any(|tool| tool["name"] == name), granted, "{name} {scope:?}");
+            // With the grant the engine answers for a guest that is not running. Without it nothing is asked.
+            let refused = made.execute(name, &args).unwrap_err().to_string();
+            assert_eq!(refused.contains("disabled"), !granted, "{name} {scope:?}: {refused}");
+        }
+        assert_eq!(made.instructions().contains("guest_exec"), granted);
+        if machine.is_some() {
+            for (name, args) in calls(other) {
+                assert!(made.execute(name, &args).unwrap_err().to_string().contains("scope"), "{name}");
+            }
+        }
+    }
+    assert!(!dir.path().join("out/hostname").exists());
+    (made.guest_agent, made.machine) = (Scope::Library, None);
+    let mut server = Server::new(INFO, made);
+    // A command needs the acknowledgement and at least a program.
+    for args in [
+        json!({"id":id,"command":["id"],"as_agent_user":false}),
+        json!({"id":id,"command":[],"as_agent_user":true}),
+        json!({"id":id,"command":["id", 7],"as_agent_user":true}),
+    ] {
+        let refused = call(&mut server, "guest_exec", args.clone());
+        assert_eq!(refused["result"]["isError"], true, "{args}");
+        assert!(refused.to_string().contains("command") || refused.to_string().contains("as_agent_user"), "{refused}");
+    }
+    assert_eq!(call(&mut server, "guest_exec", json!({"id":id,"command":["id"]}))["error"]["code"], -32602);
+    // Host files for the agent come from the read root and go to the write root, and nowhere else.
+    for (name, args, kind) in [
+        ("send_file", json!({"id":id,"file":path("outside/secret"),"guest_path":"/tmp/x"}), "read"),
+        ("send_file", json!({"id":id,"file":path("out/notes.txt"),"guest_path":"/tmp/x"}), "read"),
+        ("fetch_file", json!({"id":id,"guest_path":"/etc/hostname","file":path("in/hostname")}), "write"),
+        ("fetch_file", json!({"id":id,"guest_path":"/etc/hostname","file":path("out/../outside/hostname")}), "write"),
+    ] {
+        let refused = call(&mut server, name, args);
+        assert!(refused.to_string().contains(&format!("outside the {kind} roots")), "{name}: {refused}");
+    }
+    assert_eq!(dir.path().join("outside").read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn waiting_and_the_serial_log_come_with_the_capture_grant_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let id =
+        data(&call(&mut Server::new(INFO, library(&dir, true, false)), "create_machine", json!({"name":"Lab"})))["id"]
+            .clone();
+    for capture in [false, true] {
+        let mut server = Server::new(INFO, library(&dir, false, capture));
+        let list = server.handle(request("tools/list", json!({}))).unwrap().to_string();
+        for (name, args) in [
+            ("wait_for_display", json!({"id":id,"until":"change","timeout_seconds":1})),
+            ("serial_log", json!({"id":id})),
+        ] {
+            assert_eq!(list.contains(name), capture, "{name}");
+            // With the grant the engine refuses a guest that is not running. Without it nothing is asked.
+            let refused = server.tools().execute(name, &args).unwrap_err().to_string();
+            assert_eq!(refused.contains("disabled"), !capture, "{name}: {refused}");
+        }
+        if capture {
+            let unknown = call(&mut server, "wait_for_display", json!({"id":id,"until":"forever"}));
+            assert_eq!(unknown["error"]["code"], -32602);
+            // A wait is bounded, so a call always answers.
+            for args in
+                [json!({"id":id,"timeout_seconds":100_000}), json!({"id":id,"timeout_seconds":1,"quiet_ms":5000})]
+            {
+                let refused = call(&mut server, "wait_for_display", args);
+                assert!(refused.to_string().contains("at most"), "{refused}");
+            }
+        }
+    }
 }
