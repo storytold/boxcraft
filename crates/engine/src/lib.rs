@@ -11,7 +11,7 @@ pub use guest_tools::{
 mod autosnap;
 pub mod credits;
 mod describe;
-pub use describe::{Place, Setting, describe};
+pub use describe::{Here, Place, Runner, Setting, describe, describe_for};
 mod macos;
 pub use macos::{
     MACOS, MACOS_DISK_GIB, MACOS_HOST, MACOS_LICENSE, MACOS_MIN_DISK_GIB, MACOS_SETUP_NOTE, MacAccount, RestoreImage,

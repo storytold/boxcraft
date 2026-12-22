@@ -238,6 +238,41 @@ fn is_timeout(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
 }
 
+const REFUSED: &str = "The guest's control channel did not answer: QEMU refused the connection, so nothing was sent. Another BoxCraft window or command may be using the channel, or QEMU is still starting or has stopped. Try again in a moment. If it keeps happening, read the machine's log.";
+const NO_CHANNEL: &str = "The guest's control channel did not answer: its socket is missing from the machine's folder, so nothing was sent. QEMU has most likely stopped. Wait for the machine to show as off, then start it again.";
+const NO_DISPLAY: &str = "The guest's display did not answer, so no picture was taken. Another BoxCraft window or command may be using it, or QEMU is still starting or has stopped. Try again in a moment.";
+const CLOSED: &str = "The guest's control channel closed before QEMU answered, so the request may not have taken effect. QEMU may be shutting down. Check the machine's state, then try again.";
+
+/// What a failed connection or request on QEMU's control channel is called for the user: what happened and
+/// what to try, instead of the operating system's words for it ("Connection refused (os error 61)").
+/// QEMU's own answer to a command it turned down is passed on as it is.
+fn channel(err: io::Error) -> String {
+    use io::ErrorKind::*;
+    match err.kind() {
+        ConnectionRefused => REFUSED.into(),
+        NotFound => NO_CHANNEL.into(),
+        WouldBlock | TimedOut => SLOW.into(),
+        ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof => CLOSED.into(),
+        _ => err.to_string(),
+    }
+}
+
+#[test]
+fn a_control_channel_that_does_not_answer_is_described_without_the_bare_os_error() {
+    use io::ErrorKind::*;
+    let told = |kind: io::ErrorKind| channel(io::Error::from(kind));
+    for kind in [ConnectionRefused, NotFound, WouldBlock, TimedOut, ConnectionReset, BrokenPipe, UnexpectedEof] {
+        let text = told(kind);
+        assert!(!text.contains("os error") && text != io::Error::from(kind).to_string(), "{kind:?}: {text}");
+        assert!(text.contains("QEMU"), "{kind:?}: {text}");
+    }
+    // The kinds read differently.
+    assert_ne!(told(ConnectionRefused), told(NotFound));
+    assert_ne!(told(ConnectionRefused), told(TimedOut));
+    // QEMU's answer to a command is not replaced.
+    assert_eq!(channel(io::Error::other("Device 'net0' not found")), "Device 'net0' not found");
+}
+
 fn read_message(reader: &mut Monitor) -> io::Result<Value> {
     read_limited(reader, 1024 * 1024)
 }
@@ -495,6 +530,13 @@ impl Instance {
         let code = u32::from(interrupted);
         Ok(Some(ExitStatus::from_raw(code)))
     }
+    /// The user's words for a control channel that could not be opened. The cause goes to the machine's log.
+    fn unanswered(&self, err: io::Error) -> String {
+        if err.kind() != io::ErrorKind::Other {
+            log::record(&self.dir, &[], &format!("QEMU's control channel could not be opened: {err}."));
+        }
+        channel(err)
+    }
     fn monitor(&self, channel: &str) -> io::Result<Monitor> {
         if !self.running() {
             return Err(io::Error::other("Machine is not running"));
@@ -533,20 +575,21 @@ impl Instance {
     }
     pub fn send_key(&self, key: &crate::GuestKey) -> Result<(), String> {
         let _guard = lock(&self.dir, "command.lock")?;
-        let mut stream = self.monitor("commands").map_err(text)?;
-        if request(&mut stream, "query-status").map_err(text)?["status"] != "running" {
+        let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
+        if request(&mut stream, "query-status").map_err(channel)?["status"] != "running" {
             return Err("Guest input requires a running VM".into());
         }
         let keys: Vec<_> = key.codes().iter().map(|code| json!({"type":"qcode","data":code})).collect();
-        execute(&mut stream, json!({"execute":"send-key","arguments":{"keys":keys,"hold-time":60}})).map_err(text)?;
+        execute(&mut stream, json!({"execute":"send-key","arguments":{"keys":keys,"hold-time":60}}))
+            .map_err(channel)?;
         Ok(())
     }
     /// Type `text` on a US keyboard, one key after another. Returns how many characters went out.
     pub fn type_text(&self, typed: &str) -> Result<usize, String> {
         let keys = crate::keys::typed_qcodes(typed)?;
         let _guard = lock(&self.dir, "command.lock")?;
-        let mut stream = self.monitor("commands").map_err(text)?;
-        if request(&mut stream, "query-status").map_err(text)?["status"] != "running" {
+        let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
+        if request(&mut stream, "query-status").map_err(channel)?["status"] != "running" {
             return Err("Guest input requires a running VM".into());
         }
         type_keys(&mut stream, &keys, KEY_EVENT_GAP)
@@ -557,8 +600,8 @@ impl Instance {
         use crate::{PointerButton, PointerStep};
         crate::pointer::inside(steps, width, height)?;
         let _guard = lock(&self.dir, "command.lock")?;
-        let mut stream = self.monitor("commands").map_err(text)?;
-        if request(&mut stream, "query-status").map_err(text)?["status"] != "running" {
+        let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
+        if request(&mut stream, "query-status").map_err(channel)?["status"] != "running" {
             return Err("Guest input requires a running VM".into());
         }
         // QEMU's absolute axes run from 0 to 0x7fff across the display.
@@ -592,7 +635,7 @@ impl Instance {
                     }
                 };
                 execute(&mut stream, json!({"execute":"input-send-event","arguments":{"events":events}}))
-                    .map_err(text)?;
+                    .map_err(channel)?;
             }
             Ok(())
         };
@@ -607,7 +650,7 @@ impl Instance {
     }
     pub fn control(&self, action: Control) -> Result<(), String> {
         let _lock = lock(&self.dir, "command.lock")?;
-        let mut stream = self.monitor("commands").map_err(text)?;
+        let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
         let value = match action {
             Control::Link(up) if self.network => qemu::link(up),
             Control::Eject if self.optical && !self.guided => qemu::eject(),
@@ -626,7 +669,7 @@ impl Instance {
                 json!({"execute":name})
             }
         };
-        execute(&mut stream, value).map_err(text)?;
+        execute(&mut stream, value).map_err(channel)?;
         if matches!(action, Control::Shutdown | Control::Reset | Control::PowerOff) {
             log::record(&self.dir, &[], &format!("{action:?} requested."));
         }
@@ -638,14 +681,14 @@ impl Instance {
             return Err("This device is not available in the current session".into());
         }
         let _lock = lock(&self.dir, "command.lock")?;
-        let mut stream = self.monitor("commands").map_err(text)?;
+        let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
         // Removing the filter releases what it holds. A session without one is not an error.
         match execute(&mut stream, json!({"execute":"object-del","arguments":{"id":"delay0"}})) {
             Err(e) if !e.to_string().contains("not found") => return Err(text(e)),
             _ => {}
         }
         if ms > 0 {
-            execute(&mut stream, json!({"execute":"object-add","arguments":delay(ms)})).map_err(text)?;
+            execute(&mut stream, json!({"execute":"object-add","arguments":delay(ms)})).map_err(channel)?;
         }
         Ok(())
     }
@@ -662,14 +705,14 @@ impl Instance {
             None => qemu::eject_floppy(),
         };
         let _lock = lock(&self.dir, "command.lock")?;
-        let mut stream = self.monitor("commands").map_err(text)?;
-        execute(&mut stream, value).map_err(text)?;
+        let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
+        execute(&mut stream, value).map_err(channel)?;
         Ok(())
     }
     pub fn activity(&self) -> Result<crate::Activity, String> {
         let _lock = lock(&self.dir, "command.lock")?;
-        let mut stream = self.monitor("commands").map_err(text)?;
-        let mut query = |name| request(&mut stream, name).map_err(text);
+        let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
+        let mut query = |name| request(&mut stream, name).map_err(channel);
         let status = query("query-status")?;
         let cpus = query("query-cpus-fast")?;
         let memory = query("query-memory-size-summary")?;
@@ -678,7 +721,7 @@ impl Instance {
         let remote = query("query-vnc-servers").ok().and_then(|servers| remote::listening(&servers));
         let balloon = if self.balloon {
             let stats = json!({"execute":"qom-get","arguments":{"path":BALLOON_PATH,"property":"guest-stats"}});
-            Some((query("query-balloon")?, execute(&mut stream, stats).map_err(text)?))
+            Some((query("query-balloon")?, execute(&mut stream, stats).map_err(channel)?))
         } else {
             None
         };
@@ -693,8 +736,8 @@ impl Instance {
             return Err("This session has no memory balloon. Turn on the memory balloon in Settings → System (edit --balloon true), then start the machine from disk again.".into());
         }
         let _lock = lock(&self.dir, "command.lock")?;
-        let mut stream = self.monitor("commands").map_err(text)?;
-        let size = request(&mut stream, "query-memory-size-summary").map_err(text)?["base-memory"]
+        let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
+        let size = request(&mut stream, "query-memory-size-summary").map_err(channel)?["base-memory"]
             .as_u64()
             .ok_or("QEMU did not report the guest's memory size")?
             >> 20;
@@ -702,22 +745,23 @@ impl Instance {
         if !(u64::from(floor)..=size).contains(&u64::from(mib)) {
             return Err(format!("Choose a memory target of {floor}–{size} MiB for this guest."));
         }
-        execute(&mut stream, json!({"execute":"balloon","arguments":{"value":u64::from(mib) << 20}})).map_err(text)?;
-        let actual = request(&mut stream, "query-balloon").map_err(text)?["actual"].as_u64();
+        execute(&mut stream, json!({"execute":"balloon","arguments":{"value":u64::from(mib) << 20}}))
+            .map_err(channel)?;
+        let actual = request(&mut stream, "query-balloon").map_err(channel)?["actual"].as_u64();
         Ok(actual.ok_or("QEMU did not report the balloon size")? >> 20)
     }
     /// Snapshots on the running guest's system disk, and whether each also holds memory.
     pub fn snapshots(&self) -> Result<Vec<(String, bool)>, String> {
         let _lock = lock(&self.dir, "command.lock")?;
-        let mut stream = self.monitor("commands").map_err(text)?;
-        snapshot_list(&request(&mut stream, "query-named-block-nodes").map_err(text)?)
+        let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
+        snapshot_list(&request(&mut stream, "query-named-block-nodes").map_err(channel)?)
     }
     /// Run `snapshot-save`, `snapshot-load` or `snapshot-delete` on the system disk and wait for the job.
     /// Save and load include memory and device state. Only the system disk is covered, so the
     /// caller must refuse guests with other writable state such as EFI variables.
     pub fn snapshot_job(&self, command: &str, tag: &str) -> Result<(), String> {
         let _lock = lock(&self.dir, "command.lock")?;
-        let mut stream = self.monitor("commands").map_err(text)?;
+        let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
         // QEMU answers nothing while it writes memory, which can outlast the usual timeout.
         stream.get_ref().set_read_timeout(None).map_err(text)?;
         // A fresh ID each time: a job left by an interrupted client must not block the next one.
@@ -726,9 +770,9 @@ impl Instance {
         if command != "snapshot-delete" {
             arguments["vmstate"] = json!("system");
         }
-        execute(&mut stream, json!({"execute":command,"arguments":arguments})).map_err(text)?;
+        execute(&mut stream, json!({"execute":command,"arguments":arguments})).map_err(channel)?;
         loop {
-            let jobs = request(&mut stream, "query-jobs").map_err(text)?;
+            let jobs = request(&mut stream, "query-jobs").map_err(channel)?;
             let state = jobs
                 .as_array()
                 .and_then(|jobs| jobs.iter().find(|j| j["id"] == job.as_str()))
@@ -774,7 +818,7 @@ impl Instance {
                 std::thread::sleep(Duration::from_millis(25));
             }
         }
-        self.stopped_state()?.ok_or_else(|| text(error))
+        self.stopped_state()?.ok_or_else(|| channel(error))
     }
     pub fn quit(&self) -> io::Result<()> {
         self.control(Control::PowerOff).map_err(io::Error::other)
@@ -783,7 +827,11 @@ impl Instance {
         if !self.running() {
             return Err("Machine is not running".into());
         }
-        let display = socket(&self.dir, "display").map_err(text)?;
+        // The same plain words when the display socket is the one that does not answer.
+        let display = socket(&self.dir, "display").map_err(|e| match e.kind() {
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound => NO_DISPLAY.into(),
+            _ => text(e),
+        })?;
         qemu::capture(display).map_err(text)
     }
     /// Copies one host file to a new guest path through the QEMU guest agent.
@@ -858,8 +906,8 @@ impl Instance {
     }
     pub fn attach(self) -> Result<LiveSession, String> {
         let guard = lock(&self.dir, "console.lock")?;
-        let mut stream = self.monitor("monitor").map_err(text)?;
-        let status = request(&mut stream, "query-status").map_err(text)?;
+        let mut stream = self.monitor("monitor").map_err(|e| self.unanswered(e))?;
+        let status = request(&mut stream, "query-status").map_err(channel)?;
         let notice = match status["status"].as_str() {
             Some("running") => Notice::Running,
             Some("paused") => Notice::Paused,
@@ -1544,7 +1592,8 @@ fn unavailable_here(plan: &Boot<'_>, run: &Instance) -> Result<(), String> {
         (plan.key.is_some(), "Disk encryption"),
         (!plan.shares.is_empty() && !guided && cfg!(not(target_os = "macos")), SHARES),
         (!plan.devices.is_empty(), "Device passthrough"),
-        (run.floppy, "A floppy drive"),
+        // A Mac has the PC's floppy controller. QEMU for Windows has not been checked.
+        (run.floppy && !cfg!(target_os = "macos"), "A floppy drive"),
         // Guided setup starts without most saved settings. These it keeps.
         (guided && wants_tpm(plan) && crate::tpm_for(cfg).is_err(), "A TPM"),
         (guided && run.network && cfg.network == Network::Internal, "The Internal network"),
@@ -1576,6 +1625,195 @@ const SHARES: &str = "Shared folders";
 /// Windows on Arm has drivers for NVMe and USB storage and none for VirtIO until the user adds them.
 fn windows_arm(cfg: &Definition) -> bool {
     cfg.architecture.resolved() == Architecture::Aarch64 && cfg.guest.starts_with("Windows")
+}
+
+/// Where a QEMU disk guest finds its disks. The Arm board has no IDE or SATA ports, so there the board and
+/// the guest decide and the saved disk controller is not read. The arguments and the configuration page
+/// both ask here.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiskBus {
+    /// Windows brings an NVMe driver and none for VirtIO, so its Setup would find no disk.
+    Nvme,
+    VirtioBlock,
+    Sata,
+    Ide,
+}
+
+impl DiskBus {
+    pub fn of(cfg: &Definition) -> Self {
+        if windows_arm(cfg) {
+            Self::Nvme
+        } else if cfg.architecture.resolved() == Architecture::Aarch64 {
+            Self::VirtioBlock
+        } else if cfg.legacy_pc() {
+            Self::Ide
+        } else {
+            Self::Sata
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nvme => "NVMe",
+            Self::VirtioBlock => "VirtIO block",
+            Self::Sata => "SATA",
+            Self::Ide => "IDE",
+        }
+    }
+
+    /// The device of the system disk. A disc that boots once comes before it on the Arm board.
+    fn system(self) -> &'static str {
+        match self {
+            Self::Nvme => "nvme,drive=system,serial=boxcraft-system,bootindex=1",
+            Self::VirtioBlock => "virtio-blk-pci,drive=system,bootindex=1",
+            Self::Sata | Self::Ide => "ide-hd,bus=ide.0,unit=0,drive=system",
+        }
+    }
+
+    /// The device of data disk `index`, on the PC in the drive slot `(bus, unit)`.
+    fn data(self, index: usize, (bus, unit): (u8, u8)) -> String {
+        match self {
+            Self::Nvme => format!("nvme,drive=data{index},serial=boxcraft-data{index}"),
+            Self::VirtioBlock => format!("virtio-blk-pci,drive=data{index}"),
+            Self::Sata | Self::Ide => format!("ide-hd,bus=ide.{bus},unit={unit},drive=data{index}"),
+        }
+    }
+}
+
+/// The network card of a QEMU disk guest as (QEMU device, name for people). The Arm board's guests bring a
+/// VirtIO network driver, not always one for the PC's e1000, so there the saved network card is not read.
+/// Windows on Arm brings neither, nor one for e1000e, igb or the USB adapter, which it takes for a serial
+/// port: it has a network only after its VirtIO driver is installed.
+pub fn network_card(cfg: &Definition) -> (&'static str, &'static str) {
+    if cfg.architecture.resolved() == Architecture::Aarch64 {
+        ("virtio-net-pci", "VirtIO")
+    } else {
+        (cfg.network_card.device(), cfg.network_card.label())
+    }
+}
+
+/// Whether a QEMU disk guest on this host gets the saved CPU model and nesting, and the saved sockets. A Mac
+/// gives an Arm64 guest its own processor in one socket and an x86 guest QEMU's emulated one, see `accelerated`.
+pub fn processor_read(cfg: &Definition) -> (bool, bool) {
+    let mac = cfg!(target_os = "macos");
+    (!mac, !(mac && cfg.architecture.resolved() == Architecture::Aarch64))
+}
+
+/// A setting that a QEMU disk guest has on a Linux x86-64 host only so far. Off Linux, a start from disk is
+/// refused while the definition asks for one, by `unavailable_here` or by `preflight`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinuxOnly {
+    SecondMonitor,
+    Tpm,
+    Clipboard,
+    Balloon,
+    RemoteDisplay,
+    Serial,
+    InternalNetwork,
+    NetworkDelay,
+    Sound,
+    SecureBoot,
+}
+
+impl LinuxOnly {
+    pub const ALL: [Self; 10] = [
+        Self::SecondMonitor,
+        Self::Tpm,
+        Self::Clipboard,
+        Self::Balloon,
+        Self::RemoteDisplay,
+        Self::Serial,
+        Self::InternalNetwork,
+        Self::NetworkDelay,
+        Self::Sound,
+        Self::SecureBoot,
+    ];
+
+    /// Its name at the start of a refusal.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SecondMonitor => "A second monitor",
+            Self::Tpm => "A TPM",
+            Self::Clipboard => "Clipboard sharing",
+            Self::Balloon => "The memory balloon",
+            Self::RemoteDisplay => "The remote display",
+            Self::Serial => "A serial port",
+            Self::InternalNetwork => "The Internal network",
+            Self::NetworkDelay => "A network delay",
+            Self::Sound => "Sound",
+            Self::SecureBoot => "Secure Boot",
+        }
+    }
+
+    /// The member of the machine's JSON definition that asks for it.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::SecondMonitor => "config.monitors",
+            Self::Tpm => "config.tpm",
+            Self::Clipboard => "config.clipboard",
+            Self::Balloon => "config.balloon",
+            Self::RemoteDisplay => "config.remote_display",
+            Self::Serial => "config.serial",
+            Self::InternalNetwork => "config.network",
+            Self::NetworkDelay => "config.network_delay_ms",
+            Self::Sound => "config.sound",
+            Self::SecureBoot => "config.secure_boot",
+        }
+    }
+
+    /// Whether this host could give a QEMU disk guest of this definition the feature at all: a start that
+    /// asks for it is not refused by `unsupported`, the list `create`, `edit` and `start` share. An Arm64
+    /// guest on a Mac gets a TPM from swtpm, and a Mac's QEMU shares the clipboard as Linux does.
+    pub fn offered(self, cfg: &Definition) -> bool {
+        match self {
+            _ if cfg!(target_os = "linux") => true,
+            Self::Tpm => crate::tpm_for(cfg).is_ok(),
+            Self::SecureBoot => false,
+            _ => {
+                let member = self.key().trim_start_matches("config.");
+                !unsupported(&self.asking(cfg)).iter().any(|(setting, _)| *setting == member)
+            }
+        }
+    }
+
+    /// The definition with this feature asked for, and the rest as saved.
+    fn asking(self, cfg: &Definition) -> Definition {
+        let mut asking = cfg.clone();
+        match self {
+            Self::SecondMonitor => {
+                asking.monitors = 2;
+                asking.display = boxcraft_model::DisplayAdapter::Virtio;
+            }
+            Self::Tpm => asking.tpm = true,
+            Self::Clipboard => asking.clipboard.to_guest = true,
+            Self::Balloon => asking.balloon = true,
+            Self::RemoteDisplay if asking.remote_display.is_none() => {
+                asking.remote_display = Some(boxcraft_model::RemoteDisplay { port: 5901, address: None });
+            }
+            Self::Serial if asking.serial == Default::default() => asking.serial = boxcraft_model::Serial::Log,
+            Self::InternalNetwork => asking.network = Network::Internal,
+            Self::NetworkDelay if asking.network_delay_ms == 0 => asking.network_delay_ms = 20,
+            Self::Sound => asking.sound = true,
+            _ => {}
+        }
+        asking
+    }
+
+    /// Whether the saved definition asks for it.
+    pub fn asked(self, cfg: &Definition) -> bool {
+        match self {
+            Self::SecondMonitor => second_monitor(cfg),
+            Self::Tpm => cfg.tpm,
+            Self::Clipboard => !cfg.clipboard.is_off(),
+            Self::Balloon => cfg.balloon,
+            Self::RemoteDisplay => cfg.remote_display.is_some(),
+            Self::Serial => cfg.serial != Default::default(),
+            Self::InternalNetwork => cfg.network == Network::Internal,
+            Self::NetworkDelay => cfg.network_delay_ms > 0,
+            Self::Sound => cfg.sound,
+            Self::SecureBoot => !cfg.secure_boot.is_off(),
+        }
+    }
 }
 
 /// The QEMU invocation for a plan. Building it starts nothing and writes nothing.
@@ -1680,38 +1918,22 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         cmd.args(["-object", "secret,id=disk-key,file=/dev/stdin"]);
         system["encrypt"] = json!({"format":"luks","key-secret":"disk-key"});
     }
-    cmd.arg("-blockdev").arg(system.to_string()).args([
-        "-device",
-        // The Arm board has no IDE controller. A disc that boots once comes before the disk.
-        // Windows brings an NVMe driver and none for VirtIO, so its Setup would find no disk.
-        if windows_arm {
-            "nvme,drive=system,serial=boxcraft-system,bootindex=1"
-        } else if arm {
-            "virtio-blk-pci,drive=system,bootindex=1"
-        } else {
-            "ide-hd,bus=ide.0,unit=0,drive=system"
-        },
-    ]);
+    let bus = DiskBus::of(cfg);
+    cmd.arg("-blockdev").arg(system.to_string()).args(["-device", bus.system()]);
     // Q35 has six one-drive ports and the optical drives use ports 2 and 3. A legacy PC has two
     // two-drive channels, and the optical drives fill the second.
     let slots: &[(u8, u8)] = if ide { &[(0, 1)] } else { &[(1, 0), (4, 0), (5, 0)] };
     if plan.data.len() > slots.len() {
         return Err("This machine has more data disks than free drive slots".into());
     }
-    for (index, (image, (bus, unit))) in plan.data.iter().zip(slots).enumerate() {
+    for (index, (image, &slot)) in plan.data.iter().zip(slots).enumerate() {
         cmd.arg("-blockdev")
             .arg(
                 json!({"driver":"qcow2","node-name":format!("data{index}"),"backing":null,"file":file(image)?})
                     .to_string(),
             )
             .arg("-device")
-            .arg(if windows_arm {
-                format!("nvme,drive=data{index},serial=boxcraft-data{index}")
-            } else if arm {
-                format!("virtio-blk-pci,drive=data{index}")
-            } else {
-                format!("ide-hd,bus=ide.{bus},unit={unit},drive=data{index}")
-            });
+            .arg(bus.data(index, slot));
     }
     if arm {
         cmd.args(["-device", "qemu-xhci,id=pointer", "-device", "usb-kbd,bus=pointer.0"]);
@@ -1771,10 +1993,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             (false, Network::HostOnly) => nat(plan.forwards, true)?,
             (false, _) => return Err(BRIDGED.into()),
         };
-        // The Arm board's guests bring a VirtIO network driver, not always one for the PC's e1000.
-        // Windows on Arm brings neither, nor one for e1000e, igb or the USB adapter, which it takes
-        // for a serial port: it has a network only after its VirtIO driver is installed.
-        let model = if arm { "virtio-net-pci" } else { cfg.network_card.device() };
+        let (model, _) = network_card(cfg);
         cmd.args(["-netdev", &netdev, "-device"])
             .arg(format!("{model},id=nic0,netdev=nat0,mac={}", super::live::mac(run.id)));
         if plan.setup.is_none() && cfg.network_delay_ms > 0 {
@@ -1988,11 +2207,84 @@ const TWO_HEADS: &str = "virtio-vga,id=video0,max_outputs=2";
 
 /// A second monitor is for a disk boot on the VirtIO adapter. Guided setup and a start from the installer
 /// disc keep one: an installer mirrors its picture, and the pointer mapping assumes an extended desktop.
+#[test]
+fn every_linux_only_setting_the_definition_asks_for_is_refused_off_linux_under_its_name() {
+    use boxcraft_model::{Clipboard, RemoteDisplay, Serial};
+    let (dir, devices) = (Path::new("/nonexistent"), Passthrough::default());
+    let x86 = || Definition { architecture: Architecture::X86_64, ..Default::default() };
+    let asking = [
+        (
+            LinuxOnly::SecondMonitor,
+            Definition { monitors: 2, display: boxcraft_model::DisplayAdapter::Virtio, ..x86() },
+        ),
+        (LinuxOnly::Clipboard, Definition { clipboard: Clipboard { to_guest: true, to_host: false }, ..x86() }),
+        (LinuxOnly::Balloon, Definition { balloon: true, ..x86() }),
+        (
+            LinuxOnly::RemoteDisplay,
+            Definition { remote_display: Some(RemoteDisplay { port: 5901, address: None }), ..x86() },
+        ),
+        (LinuxOnly::Serial, Definition { serial: Serial::Log, ..x86() }),
+        (LinuxOnly::InternalNetwork, Definition { network: Network::Internal, ..x86() }),
+        (LinuxOnly::NetworkDelay, Definition { network_delay_ms: 20, ..x86() }),
+    ];
+    for (feature, config) in &asking {
+        let plan = Boot {
+            id: MachineId::nil(),
+            config,
+            dir,
+            image: dir,
+            data: &[],
+            forwards: &[],
+            shares: &[],
+            efi: None,
+            devices: &devices,
+            optical: None,
+            installer: false,
+            setup: None,
+            key: None,
+            floppy: None,
+            disc_prompt: false,
+        };
+        let run = Instance {
+            dir: dir.into(),
+            token: MachineId::nil(),
+            id: MachineId::nil(),
+            guided: false,
+            optical: false,
+            floppy: false,
+            network: wants_network(config, None),
+            clipboard: config.clipboard,
+            live: false,
+            emulated: false,
+            balloon: config.balloon,
+        };
+        assert!(feature.asked(config) && !feature.asked(&x86()), "{feature:?}");
+        // What this host offers, such as the clipboard on a Mac, starts. The rest is refused by name.
+        if feature.offered(config) {
+            assert_eq!(unavailable_here(&plan, &run), Ok(()), "{feature:?}");
+            continue;
+        }
+        let refusal = unavailable_here(&plan, &run).unwrap_err();
+        assert!(refusal.starts_with(feature.name()), "{feature:?}: {refusal}");
+    }
+    // The untouched machine asks for nothing and starts.
+    assert!(LinuxOnly::ALL.iter().all(|feature| !feature.asked(&x86())));
+    // The Arm board gives its guests VirtIO or NVMe whatever the PC's settings say.
+    let arm =
+        |guest: &str| Definition { architecture: Architecture::Aarch64, guest: guest.into(), ..Default::default() };
+    assert_eq!((DiskBus::of(&arm("Alpine")), DiskBus::of(&arm("Windows 11"))), (DiskBus::VirtioBlock, DiskBus::Nvme));
+    assert_eq!(DiskBus::of(&x86()).label(), x86().disk_controller.label());
+    assert_ne!(network_card(&arm("Alpine")).1, arm("Alpine").network_card.label());
+    assert_eq!(network_card(&x86()), (x86().network_card.device(), x86().network_card.label()));
+}
+
+/// Whether the definition asks for a second screen: two monitors on the VirtIO adapter, which has the heads.
+fn second_monitor(cfg: &Definition) -> bool {
+    cfg.monitors == 2 && super::live::display_device(cfg) == "virtio-vga"
+}
+
 fn two_monitors(plan: &Boot<'_>) -> bool {
-    plan.config.monitors == 2
-        && super::live::display_device(plan.config) == "virtio-vga"
-        && plan.setup.is_none()
-        && !(plan.installer && plan.optical.is_some())
+    second_monitor(plan.config) && plan.setup.is_none() && !(plan.installer && plan.optical.is_some())
 }
 
 // The definitions here take this computer's architecture and check the PC's devices.

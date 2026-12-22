@@ -101,9 +101,73 @@ fn check(pair: &Pair) -> Result<(), String> {
     Ok(())
 }
 
+/// The variables flash of a 4 MiB edk2 build for x86-64: 528 KiB, of which the first 256 KiB hold the variables.
+const BLANK_VARS: usize = 0x84000;
+const BLANK_STORE: u32 = 0x40000;
+const BLANK_NAME: &str = "edk2-x86_64-vars-blank-4m.fd";
+
+/// An empty variables flash for a 4 MiB edk2 build: erased flash that starts with the firmware volume header
+/// and the header of an empty variable store, as the UEFI Platform Initialization specification and edk2's
+/// public variable format lay them out. The firmware prepares the rest of the flash itself at first boot.
+/// Erased flash alone is not enough: the build QEMU 11.2 ships stops at an assertion on it.
+pub fn blank_vars() -> Vec<u8> {
+    const HEADER: usize = 0x48;
+    const BLOCK: u32 = 0x1000;
+    let mut image = vec![0xff; BLANK_VARS];
+    let header = &mut image[..HEADER];
+    header.fill(0);
+    // EFI_SYSTEM_NV_DATA_FV_GUID, the volume length, "_FVH", the attributes every OVMF template states,
+    // the header length, its checksum (below), revision 2 and one run of 4 KiB blocks.
+    header[16..32].copy_from_slice(&[
+        0x8d, 0x2b, 0xf1, 0xff, 0x96, 0x76, 0x8b, 0x4c, 0xa9, 0x85, 0x27, 0x47, 0x07, 0x5b, 0x4f, 0x50,
+    ]);
+    header[32..40].copy_from_slice(&(BLANK_VARS as u64).to_le_bytes());
+    header[40..44].copy_from_slice(b"_FVH");
+    header[44..48].copy_from_slice(&0x0004_feff_u32.to_le_bytes());
+    header[48..50].copy_from_slice(&(HEADER as u16).to_le_bytes());
+    header[55] = 2;
+    header[56..60].copy_from_slice(&(BLANK_VARS as u32 / BLOCK).to_le_bytes());
+    header[60..64].copy_from_slice(&BLOCK.to_le_bytes());
+    // The 16-bit words of a valid header add up to zero.
+    let sum = header.chunks(2).fold(0u16, |sum, word| sum.wrapping_add(u16::from_le_bytes([word[0], word[1]])));
+    header[50..52].copy_from_slice(&sum.wrapping_neg().to_le_bytes());
+    // The authenticated variable store: its GUID, its size, then "formatted" and "healthy".
+    let store = &mut image[HEADER..HEADER + 28];
+    store.fill(0);
+    store[..16].copy_from_slice(&[
+        0x78, 0x2c, 0xf3, 0xaa, 0x7b, 0x94, 0x9a, 0x43, 0xa1, 0x80, 0x2e, 0x14, 0x4e, 0xc3, 0x77, 0x92,
+    ]);
+    store[16..20].copy_from_slice(&(BLANK_STORE - HEADER as u32).to_le_bytes());
+    store[20] = 0x5a;
+    store[21] = 0xfe;
+    image
+}
+
+/// A blank variables template in `made` for a raw 4 MiB build's `code`, written when it is not there already or
+/// does not hold exactly [`blank_vars`]. `None` for any other build: its layout is not known here.
+fn blank_template(code: &Path, made: &Path) -> Option<PathBuf> {
+    let fits = |(format, size): (Format, u64)| format == Format::Raw && size + BLANK_VARS as u64 == 4 << 20;
+    if !image(code).is_ok_and(fits) {
+        return None;
+    }
+    let (path, blank) = (made.join(BLANK_NAME), blank_vars());
+    if fs::read(&path).is_ok_and(|found| found == blank) {
+        return Some(path);
+    }
+    fs::create_dir_all(made).ok()?;
+    // Another BoxCraft may be writing the same file: each writes its own and renames it into place.
+    let stage = made.join(format!("{BLANK_NAME}.{}", std::process::id()));
+    let done = fs::write(&stage, &blank).and_then(|()| fs::rename(&stage, &path));
+    if done.is_err() {
+        let _ = fs::remove_file(&stage);
+    }
+    done.ok().map(|()| path)
+}
+
 /// `share` is set for a descriptor from BoxCraft's bundled QEMU: its files sit beside the
-/// descriptor folder whatever install prefix the descriptor names.
-fn descriptor(root: &Path, share: Option<&Path>, file: &Path) -> Option<Pair> {
+/// descriptor folder whatever install prefix the descriptor names. `made` is where a blank variables
+/// template goes when the descriptor names one its package did not install.
+fn descriptor(root: &Path, share: Option<&Path>, made: Option<&Path>, file: &Path) -> Option<Pair> {
     if fs::metadata(file).ok()?.len() > 1 << 20 {
         return None;
     }
@@ -128,9 +192,9 @@ fn descriptor(root: &Path, share: Option<&Path>, file: &Path) -> Option<Pair> {
         [true, true, true] => SecureBoot::Enforcing,
         _ => return None,
     };
-    let part = |key: &str| {
+    let named = |key: &str| {
         let named = mapping[key]["filename"].as_str()?;
-        let path = match share {
+        Some(match share {
             Some(share) => share.join(Path::new(named).file_name()?),
             None => {
                 let stated = under(root, named);
@@ -140,11 +204,24 @@ fn descriptor(root: &Path, share: Option<&Path>, file: &Path) -> Option<Pair> {
                 let same = beside.canonicalize().is_ok_and(|real| stated.canonicalize().is_ok_and(|s| s == real));
                 if same { beside } else { stated }
             }
-        };
+        })
+    };
+    let part = |key: &str| {
+        let path = named(key)?;
         // A descriptor that misstates the format is not trusted for anything else.
         (image(&path).ok()?.0.name() == mapping[key]["format"].as_str()?).then_some(path)
     };
-    Some(Pair { code: part("executable")?, vars: part("nvram-template")?, secure })
+    let code = part("executable")?;
+    // QEMU 11.2 installs its x86-64 code files and descriptors that name `edk2-i386-vars.fd`, but not that
+    // file, as Homebrew packages it. The template of a build without enrolled keys holds no
+    // variables, so an empty store of the same layout stands in for it. A template that is there is never replaced.
+    let absent = |key: &str| {
+        let raw = mapping[key]["format"] == "raw";
+        (raw && secure != SecureBoot::Enforcing && !named(key)?.exists()).then_some(())
+    };
+    let vars =
+        part("nvram-template").or_else(|| absent("nvram-template").and_then(|()| blank_template(&code, made?)))?;
+    Some(Pair { code, vars, secure })
 }
 
 fn under(root: &Path, path: &str) -> PathBuf {
@@ -152,11 +229,13 @@ fn under(root: &Path, path: &str) -> PathBuf {
 }
 
 /// Every usable pair, best first. `root` stands for `/`, `config` for the user's
-/// configuration folder and `bundled` for the bundled QEMU's data folder, so tests can use a synthetic tree.
+/// configuration folder, `bundled` for the bundled QEMU's data folder and `made` for the folder that takes
+/// a blank variables template, so tests can use a synthetic tree.
 pub fn pairs_in(
     root: &Path,
     config: Option<&Path>,
     bundled: Option<&Path>,
+    made: Option<&Path>,
     code: Option<OsString>,
     vars: Option<OsString>,
 ) -> Result<Vec<Pair>, String> {
@@ -191,7 +270,7 @@ pub fn pairs_in(
         }
     }
     files.sort_by(|(a, _), (b, _)| a.file_name().cmp(&b.file_name()));
-    let described = files.iter().filter_map(|(file, share)| descriptor(root, *share, file));
+    let described = files.iter().filter_map(|(file, share)| descriptor(root, *share, made, file));
     let known =
         KNOWN.iter().map(|(code, vars)| Pair { code: under(root, code), vars: under(root, vars), ..Pair::default() });
     for pair in described.chain(known) {
@@ -210,7 +289,20 @@ pub fn pairs() -> Result<Vec<Pair>, String> {
         .map(PathBuf::from)
         .or_else(|| var("HOME").map(|home| Path::new(&home).join(".config")));
     let bundled = crate::tools::bundle_share();
-    pairs_in(Path::new("/"), config.as_deref(), bundled.as_deref(), var(CODE_ENV), var(VARS_ENV))
+    // The user's cache folder: a blank template is small and is written again when it is gone.
+    let home =
+        |under: &str| var("HOME").filter(|home| Path::new(home).is_absolute()).map(|home| Path::new(&home).join(under));
+    let made = if cfg!(target_os = "macos") {
+        home("Library/Caches/ai.storyteller.BoxCraft/firmware")
+    } else if cfg!(target_os = "windows") {
+        None
+    } else {
+        var("XDG_CACHE_HOME")
+            .filter(|dir| Path::new(dir).is_absolute())
+            .map(|dir| Path::new(&dir).join("boxcraft/firmware"))
+            .or_else(|| home(".cache/boxcraft/firmware"))
+    };
+    pairs_in(Path::new("/"), config.as_deref(), bundled.as_deref(), made.as_deref(), var(CODE_ENV), var(VARS_ENV))
 }
 
 /// The pair a new UEFI guest uses, or where BoxCraft looked and how to point it elsewhere.
@@ -265,6 +357,15 @@ pub fn pairs_for(architecture: crate::Architecture) -> Result<Vec<Pair>, String>
     if architecture.resolved() == crate::Architecture::Aarch64 { Ok(vec![arm_pair()?]) } else { pairs() }
 }
 
+/// What to install for UEFI firmware. A Mac has no distribution package: its firmware comes with QEMU.
+fn install(mac: bool) -> &'static str {
+    if mac {
+        "Install or reinstall QEMU with Homebrew (brew install qemu), which brings the x86-64 UEFI build"
+    } else {
+        "Install your distribution's OVMF or edk2-ovmf package"
+    }
+}
+
 pub fn missing(secure: SecureBoot) -> String {
     if secure != SecureBoot::Off {
         if crate::tools::sandboxed() {
@@ -274,12 +375,13 @@ pub fn missing(secure: SecureBoot) -> String {
         }
         return format!(
             "No Secure Boot firmware {} was found. Looked in {} for a QEMU firmware descriptor for x86-64 on Q35 that \
-             lists secure-boot and requires-smm{}. Install your distribution's OVMF or edk2-ovmf package{}, or choose \
+             lists secure-boot and requires-smm{}. {}{}, or choose \
              another Secure Boot setting.",
             if secure == SecureBoot::Enforcing { "with enrolled keys" } else { "without enrolled keys" },
             DESCRIPTORS[1..].join(", "),
             if secure == SecureBoot::Enforcing { " and enrolled-keys" } else { " but not enrolled-keys" },
-            if secure == SecureBoot::Enforcing {
+            install(cfg!(target_os = "macos")),
+            if secure == SecureBoot::Enforcing && !cfg!(target_os = "macos") {
                 ", which ships such a variables file on Fedora and Debian"
             } else {
                 ""
@@ -295,16 +397,16 @@ pub fn missing(secure: SecureBoot) -> String {
     }
     format!(
         "No UEFI firmware without Secure Boot was found. Looked for QEMU firmware descriptors in {} and for a code \
-         and variables pair in {}. Install your distribution's OVMF or edk2-ovmf package, or set {CODE_ENV} and \
-         {VARS_ENV} to a matching code and variables file.",
+         and variables pair in {}. {}, or set {CODE_ENV} and {VARS_ENV} to a matching code and variables file.",
         DESCRIPTORS[1..].join(", "),
-        dirs.join(", ")
+        dirs.join(", "),
+        install(cfg!(target_os = "macos"))
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CODE_ENV, Format, Pair, SecureBoot, image, missing, pairs_in};
+    use super::{CODE_ENV, Format, Pair, SecureBoot, blank_vars, image, install, missing, pairs_in};
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -339,7 +441,7 @@ mod tests {
 
     // Folder names here differ by more than case: macOS and Windows would merge OVMF and ovmf.
     fn find(root: &Path) -> Vec<Pair> {
-        pairs_in(root, None, None, None, None).unwrap()
+        pairs_in(root, None, None, None, None, None).unwrap()
     }
 
     #[test]
@@ -365,6 +467,56 @@ mod tests {
             "targets":[{"architecture":"x86_64","machines":["pc-i440fx-*","pc-q35-*"]}],"features":[]}"#;
         put(root, "opt/homebrew/share/qemu/firmware/60-edk2-x86_64.json", text.as_bytes());
         assert_eq!(find(root).len(), usize::from(cfg!(target_os = "macos")));
+    }
+
+    #[test]
+    fn a_template_the_package_left_out_is_replaced_by_a_blank_one_for_a_four_mebibyte_build_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, made) = (tmp.path().join("root"), tmp.path().join("made"));
+        let find = |made: Option<&Path>| pairs_in(&root, None, None, made, None, None).unwrap();
+        let code = raw(&root, "fw/code.fd", 3568);
+        raw(&root, "fw/secure-code.fd", 3568);
+        raw(&root, "fw/small-code.fd", 1920);
+        describe(&root, "50-secure.json", "fw/secure-code.fd", "fw/gone.fd", "raw", r#""requires-smm","secure-boot""#);
+        describe(&root, "60-plain.json", "fw/code.fd", "fw/gone.fd", "raw", "");
+        // Not made up: a template with enrolled keys, and one for a build of another size.
+        describe(
+            &root,
+            "40-enrolled.json",
+            "fw/secure-code.fd",
+            "fw/gone.fd",
+            "raw",
+            r#""enrolled-keys","requires-smm","secure-boot""#,
+        );
+        describe(&root, "61-small.json", "fw/small-code.fd", "fw/gone.fd", "raw", "");
+        // Nowhere to put one: the descriptor stays unusable, as before.
+        assert!(find(None).is_empty());
+        let found = find(Some(&made));
+        assert_eq!(found.iter().map(|pair| pair.secure).collect::<Vec<_>>(), [SecureBoot::Capable, SecureBoot::Off]);
+        assert_eq!(found[1].code, code);
+        assert!(found[1].vars.starts_with(&made));
+        // The pair is one whole flash image, and the blank file is put back when something else is in its place.
+        let whole = |pair: &Pair| image(&pair.code).unwrap().1 + image(&pair.vars).unwrap().1;
+        assert!(whole(&found[1]).is_power_of_two());
+        fs::write(&found[1].vars, b"changed").unwrap();
+        assert_eq!(find(Some(&made)), found);
+        assert_eq!(fs::read(&found[1].vars).unwrap(), blank_vars());
+        // The firmware checks that the 16-bit words of the volume header add up to zero.
+        let words =
+            blank_vars()[..0x48].chunks(2).fold(0u16, |sum, w| sum.wrapping_add(u16::from_le_bytes([w[0], w[1]])));
+        assert_eq!(words, 0);
+        // A template the package did install is used as it is.
+        let vars = raw(&root, "fw/gone.fd", 528);
+        assert_eq!(find(Some(&made))[2].vars, vars);
+    }
+
+    #[test]
+    fn the_message_names_what_a_mac_can_install_instead_of_a_distribution_package() {
+        assert!(install(true).contains("Homebrew") && !install(true).contains("distribution"));
+        assert!(install(false).contains("distribution"));
+        let message = missing(SecureBoot::Off);
+        assert_eq!(message.contains("Homebrew"), cfg!(target_os = "macos"), "{message}");
+        assert_eq!(message.contains("OVMF or edk2-ovmf package"), !cfg!(target_os = "macos"), "{message}");
     }
 
     #[test]
@@ -476,7 +628,7 @@ mod tests {
         let code = raw(root, "mine/code.fd", 3568);
         let vars = raw(root, "mine/vars.fd", 528);
         let find = |code: Option<&Path>, vars: Option<&Path>| {
-            pairs_in(root, None, None, code.map(Into::into), vars.map(Into::into))
+            pairs_in(root, None, None, None, code.map(Into::into), vars.map(Into::into))
         };
         let found = find(Some(&code), Some(&vars)).unwrap();
         assert_eq!(found.len(), 2);
@@ -501,7 +653,10 @@ mod tests {
         fs::create_dir_all(config.join("qemu")).unwrap();
         fs::rename(root.join("usr/share/qemu/firmware"), config.join("qemu/firmware")).unwrap();
         assert!(find(&root).is_empty());
-        assert_eq!(pairs_in(&root, Some(&config), None, None, None).unwrap(), [Pair { code, vars, ..Pair::default() }]);
+        assert_eq!(
+            pairs_in(&root, Some(&config), None, None, None, None).unwrap(),
+            [Pair { code, vars, ..Pair::default() }]
+        );
     }
 
     #[test]
@@ -525,7 +680,7 @@ mod tests {
             "firmware/60-edk2-x86_64.json",
             text.replace("/fw/vars.fd", "/usr/local/share/qemu/edk2-i386-vars.fd").as_bytes(),
         );
-        let found = pairs_in(&root, None, Some(&share), None, None).unwrap();
+        let found = pairs_in(&root, None, Some(&share), None, None, None).unwrap();
         assert_eq!(found[0], Pair { code, vars, ..Pair::default() });
         assert_eq!(found[1].code, root.join("fw/code.fd"));
         assert_eq!(found.len(), 2);

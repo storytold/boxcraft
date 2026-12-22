@@ -231,7 +231,8 @@ pub(super) fn take_shortcut(ctx: &Context, options: Options) -> Option<Command> 
 }
 
 pub(super) fn return_to_console(ctx: &Context) -> bool {
-    if craft_ui::menu::bar::is_open(ctx) {
+    // Not while a menu is open or a text field has the keys, as for the manager's own command keys.
+    if craft_ui::menu::bar::is_open(ctx) || ctx.text_edit_focused() {
         return false;
     }
     ctx.input_mut(|i| {

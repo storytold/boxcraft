@@ -564,6 +564,8 @@ impl Desktop {
                     editor.runs_on_qemu = self.manager.runs_on_qemu(id);
                     editor.no_serial_port = self.manager.serial_port(id).err();
                     editor.no_data_disks = self.manager.data_disks(id).err();
+                    editor.no_floppy = self.manager.floppy_drive(id).err();
+                    editor.kept_disc = self.manager.kept_disc(id).is_ok();
                     editor.disk_usage = self.manager.disk_usage(id).ok();
                     editor.iso = self.media.get(&id).cloned();
                     editor.floppy =
@@ -905,6 +907,10 @@ impl Desktop {
             state.boot_action(MANAGED_DISK_HOST).unwrap_or(("Start from ISO", Start, false))
         };
         let pick = std::cell::Cell::new(None);
+        // A command key is the manager's only while nothing else has the keys: not an open menu, not a dialog,
+        // and not a text field, where Ctrl+P or Ctrl+R pressed by habit must not pause or remove a machine.
+        let keys_free =
+            !craft_ui::menu::bar::is_open(ui.ctx()) && !ui.ctx().text_edit_focused() && !self.dialogs.is_open();
         let show_window_menu = {
             #[cfg(target_os = "macos")]
             {
@@ -1006,7 +1012,7 @@ impl Desktop {
                     button.show(ui).clicked()
                 };
                 let pressed = enabled
-                    && !craft_ui::menu::bar::is_open(ui.ctx())
+                    && keys_free
                     && cmd
                         .shortcut()
                         .is_some_and(|chord| ui.input_mut(|i| i.consume_shortcut(&chord.to_egui_shortcut())));
@@ -1025,7 +1031,7 @@ impl Desktop {
                 pick.set(Some(primary_action));
             }
             // The menus' keys, for the commands with no toolbar button. On a Mac the system menu runs them.
-            if show_window_menu && !craft_ui::menu::bar::is_open(ui.ctx()) {
+            if show_window_menu && keys_free {
                 let others = [(Command::AddExisting, available), (Command::Preferences, available)];
                 for (cmd, enabled) in state.machine_items().into_iter().map(|item| (item.2, item.3)).chain(others) {
                     if enabled
@@ -1747,8 +1753,13 @@ impl Desktop {
                 ui.vertical(|ui| {
                     section(ui, "Preview");
                     let size = egui::vec2(ui.available_width(), ui.available_width() * 0.60);
-                    let preview = if let Some(t) = running.and_then(|r| r.texture.as_ref()).or(picture.as_ref()) {
-                        ui.image((t.id(), t.size_vec2() * (size.x / t.size_vec2().x).min(size.y / t.size_vec2().y)))
+                    // What a screen reader is told the picture is: the machine and its state, which the
+                    // placeholder shows as text and a frame of the guest does not show at all.
+                    let pictured = format!("Preview of {}: {}", cfg.name, self.status(id));
+                    let frame = running.and_then(|r| r.texture.as_ref()).or(picture.as_ref());
+                    let preview = if let Some(t) = frame {
+                        let fit = t.size_vec2() * (size.x / t.size_vec2().x).min(size.y / t.size_vec2().y);
+                        ui.add(egui::Image::new((t.id(), fit)).alt_text(pictured.as_str()))
                     } else {
                         let radius = craft_ui::runtime::env::Env::of(ui).tokens.shape.radius.surface;
                         let frame = egui::Frame::NONE.fill(UNLIT_SCREEN).corner_radius(radius);
@@ -1765,16 +1776,23 @@ impl Desktop {
                     };
                     // Only while there is a console to open. The buttons below do the same by keyboard.
                     let reachable = running.is_some_and(|r| r.session.console().is_some()) || reconnect;
+                    let region = ui.scope_id().with("preview");
                     if reachable {
+                        // A button by role and name, so a screen reader and a click by name reach it.
                         #[expect(
                             clippy::disallowed_methods,
                             reason = "the preview is drawn here, not a craft-ui component yet, so it has no tooltip prop"
                         )]
                         let preview = ui
-                            .interact(preview.rect, ui.scope_id().with("preview"), egui::Sense::click())
+                            .interact(preview.rect, region, egui::Sense::click())
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text("Open the console");
+                        preview.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Open the console"));
                         open_console.set(preview.clicked());
+                    } else if frame.is_none() {
+                        // The drawn placeholder is a picture too. A frame or a saved picture is named above.
+                        ui.interact(preview.rect, region, egui::Sense::hover())
+                            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &pictured));
                     }
                     ui.add_space(10.);
                     if attached && (APPLE_MANAGED_HOST || running.is_none_or(|r| r.session.has_disk())) {

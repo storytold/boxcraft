@@ -265,6 +265,10 @@ pub struct Editor {
     pub no_serial_port: Option<String>,
     /// Why this machine cannot have data disks here, read when Settings opens. None where it can.
     pub no_data_disks: Option<String>,
+    /// Why this machine has no floppy drive here, read when Settings opens. None where it has one.
+    pub no_floppy: Option<String>,
+    /// Whether this computer keeps the chosen disc for the next starts, read when Settings opens.
+    pub kept_disc: bool,
     /// Folder and host bytes of the attached disk, read when Settings opens.
     pub disk_usage: Option<(PathBuf, u64)>,
     /// Data disks as the library holds them. Adding and removing one is its own operation, not part of Save.
@@ -374,6 +378,10 @@ impl Editor {
             no_data_disks: (!super::PERSISTENT_HOST).then(|| {
                 "Data disks are offered for QEMU disk guests on Linux x86-64 and on an Apple silicon Mac.".into()
             }),
+            no_floppy: (!super::PERSISTENT_HOST).then(|| {
+                "A floppy drive is offered for x86 QEMU disk guests on Linux x86-64 and on an Apple silicon Mac.".into()
+            }),
+            kept_disc: super::PERSISTENT_HOST,
             disk_usage: None,
             data_disks: Vec::new(),
             data_disk_limit: 0,
@@ -1430,10 +1438,7 @@ impl Editor {
             Some(why) => caption(ui, why),
         }
         if !super::PERSISTENT_HOST {
-            caption(
-                ui,
-                "The disk controller choice and the floppy drive are offered for QEMU disk guests on Linux x86-64.",
-            );
+            caption(ui, "The disk controller choice is offered for QEMU disk guests on Linux x86-64.");
         }
         ui.add_space(14.);
         super::section(ui, "Optical drive");
@@ -1449,15 +1454,21 @@ impl Editor {
         });
         caption(
             ui,
-            if super::PERSISTENT_HOST {
+            if self.kept_disc {
                 "Read-only. The disc applies when you save and is remembered on this computer until you remove it. Start from disk inserts it and boots the disk. Boot installer boots the disc once."
             } else {
                 "Read-only. The disc applies when you save and stays selected until you close BoxCraft."
             },
         );
-        // Only QEMU disk guests on Linux have the drive. Hyper-V and Apple guests are not offered one.
-        if self.fixed_disk && super::PERSISTENT_HOST {
-            self.floppy_rows(ui, event);
+        // Only x86 QEMU disk guests on Linux and on a Mac have the drive. Hyper-V and Apple guests are not offered one.
+        match &self.no_floppy {
+            None if self.fixed_disk => self.floppy_rows(ui, event),
+            Some(why) if !super::PERSISTENT_HOST => {
+                ui.add_space(super::gaps(ui).section);
+                super::section(ui, "Floppy drive");
+                caption(ui, why);
+            }
+            _ => {}
         }
         ui.add_space(14.);
         super::section(ui, "Snapshots");

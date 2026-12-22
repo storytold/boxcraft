@@ -52,8 +52,132 @@ pub struct Setting {
     pub value: String,
     pub about: &'static str,
     pub place: Place,
-    /// Only a QEMU disk guest on a Linux host reads it. Other hosts keep the saved value and ignore it.
+    /// Only a QEMU disk guest reads it, and on a Linux host every one does. What this computer does with it for
+    /// this machine is `here`.
     pub linux_only: bool,
+    pub here: Here,
+}
+
+/// What runs a machine from its disk on this computer. It decides which saved settings are read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Runner {
+    /// QEMU on a Linux host, which reads every setting.
+    Linux,
+    /// QEMU on a Mac or on Windows.
+    Qemu,
+    /// Apple's Virtualization.framework or Hyper-V.
+    Native,
+}
+
+impl Runner {
+    /// The runner of a machine by its definition alone: what a new disk for it would get here.
+    pub fn of(config: &boxcraft_model::Definition) -> Self {
+        if cfg!(target_os = "linux") {
+            return Self::Linux;
+        }
+        #[cfg(qemu_host)]
+        if boxcraft_host::qemu_disk(config).is_ok() {
+            return Self::Qemu;
+        }
+        let _ = config;
+        Self::Native
+    }
+}
+
+impl crate::Manager {
+    /// The runner of a saved machine: the engine its disk belongs to, or without a disk what a new one would get.
+    pub fn runner(&self, id: boxcraft_model::MachineId) -> Runner {
+        match self.disk_engine(id) {
+            _ if cfg!(target_os = "linux") => Runner::Linux,
+            Some(crate::DiskEngine::Qemu) => Runner::Qemu,
+            Some(_) => Runner::Native,
+            None => self.get(id).map_or(Runner::Native, |machine| Runner::of(&machine.config)),
+        }
+    }
+}
+
+/// What this computer does with one saved setting for this machine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Here {
+    /// The guest gets what is saved.
+    Used,
+    /// The guest gets this instead, whatever is saved: the virtual board decides, not the setting.
+    Instead(&'static str),
+    /// The machine does not start from its disk here while this is on.
+    Refused,
+    /// Kept as saved and not read here.
+    Unused,
+}
+
+impl Here {
+    /// One word for the command line's JSON.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Used => "used",
+            Self::Instead(_) => "replaced",
+            Self::Refused => "refused",
+            Self::Unused => "unused",
+        }
+    }
+
+    /// A sentence for the row, where the saved value alone would mislead.
+    pub fn note(self) -> Option<String> {
+        match self {
+            Self::Used | Self::Unused => None,
+            Self::Instead(given) => {
+                Some(format!("On this computer this machine gets {given}, whatever is saved here."))
+            }
+            Self::Refused => Some(
+                "This computer cannot give a QEMU guest this yet, and the machine does not start from its disk while it is on."
+                    .into(),
+            ),
+        }
+    }
+}
+
+/// What a QEMU guest of this machine does with the setting `key`, asked of the code that builds QEMU's arguments.
+#[cfg(qemu_host)]
+fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
+    use boxcraft_host::managed::{DiskBus, LinuxOnly, network_card, processor_read};
+    let c = &machine.config;
+    let given = |board: &'static str, saved: &str| if board == saved { Here::Used } else { Here::Instead(board) };
+    match key {
+        "config.disk_controller" => return given(DiskBus::of(c).label(), c.disk_controller.label()),
+        "config.network_card" => return given(network_card(c).1, c.network_card.label()),
+        _ if linux => return Here::Used,
+        _ => {}
+    }
+    let holds = |feature: &&LinuxOnly| {
+        key.strip_prefix(feature.key()).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    };
+    if let Some(feature) = LinuxOnly::ALL.iter().find(holds) {
+        return match (feature.offered(c), feature.asked(c)) {
+            (true, _) => Here::Used,
+            (false, true) => Here::Refused,
+            // The network mode itself is read: only Internal is missing here.
+            (false, false) if *feature == LinuxOnly::InternalNetwork => Here::Used,
+            (false, false) => Here::Unused,
+        };
+    }
+    let (model, sockets) = processor_read(c);
+    let unused = match key {
+        "config.processor.model" | "config.processor.nested" => !model,
+        "config.processor.sockets" => !sockets,
+        // The desktop starts marked machines, and checks free memory before a start, on Linux only.
+        "config.autostart" | "config.overcommit" => true,
+        "data_disks" => machine.data_disks.is_empty(),
+        _ => false,
+    };
+    if unused { Here::Unused } else { Here::Used }
+}
+
+fn reads(machine: &Machine, runner: Runner, key: &str, linux_only: bool) -> Here {
+    #[cfg(qemu_host)]
+    if runner != Runner::Native {
+        return qemu_reads(machine, runner == Runner::Linux, key);
+    }
+    let _ = (machine, key);
+    if linux_only && runner != Runner::Linux { Here::Unused } else { Here::Used }
 }
 
 impl Setting {
@@ -87,12 +211,25 @@ fn list(items: Vec<String>) -> String {
     if items.is_empty() { "None".into() } else { items.join(", ") }
 }
 
-/// Every setting of the definition, grouped by the place that changes it and in the order that place shows it.
+/// Every setting of the definition, grouped by the place that changes it and in the order that place shows it,
+/// for the runner a new disk of this machine would get here. A saved machine has [`describe_for`] its own.
 pub fn describe(machine: &Machine) -> Vec<Setting> {
+    describe_for(machine, Runner::of(&machine.config))
+}
+
+/// The same, with what `runner` does with each setting for this machine on this computer.
+pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
     use Place::*;
     let c = &machine.config;
-    let row =
-        |key, label, value: String, about, place, linux_only| Setting { key, label, value, about, place, linux_only };
+    let row = |key, label, value: String, about, place, linux_only| Setting {
+        key,
+        label,
+        value,
+        about,
+        place,
+        linux_only,
+        here: reads(machine, runner, key, linux_only),
+    };
     let sockets = match c.cpus.checked_div(c.processor.sockets) {
         Some(cores) if c.processor.sockets > 1 => format!("{}, with {cores} cores each", c.processor.sockets),
         _ => c.processor.sockets.to_string(),
@@ -511,6 +648,53 @@ mod tests {
                 == serde_json::to_value(&full).unwrap().pointer(&format!("/{}", path.replace('.', "/")));
             assert_eq!(full_rows[at].value == plain_rows[at].value, same, "{path}");
         }
+    }
+
+    /// The page says what the guest gets, not which host BoxCraft runs on: the Arm board decides the disk and
+    /// network devices, QEMU reads the agent channel on every host, and another engine reads none of them.
+    #[cfg(qemu_host)]
+    #[test]
+    fn a_setting_is_called_unused_only_where_this_machine_does_not_get_it() {
+        let here = |machine: &Machine, runner, key: &str| {
+            describe_for(machine, runner).into_iter().find(|row| row.key == key).unwrap().here
+        };
+        let arm = machine(json!({"architecture": "aarch64", "guest": "Alpine Linux"}));
+        let windows = machine(json!({"architecture": "aarch64", "guest": "Windows 11"}));
+        let pc = machine(json!({"architecture": "x86_64"}));
+        let old = machine(json!({"architecture": "x86"}));
+        for runner in [Runner::Linux, Runner::Qemu] {
+            let disk = |machine| here(machine, runner, "config.disk_controller");
+            assert!(matches!(disk(&arm), Here::Instead(given) if given != arm.config.disk_controller.label()));
+            assert!(matches!(disk(&windows), Here::Instead(given) if Here::Instead(given) != disk(&arm)));
+            assert_eq!(disk(&pc), Here::Used);
+            // A 32-bit PC has IDE ports whatever is saved.
+            assert!(matches!(disk(&old), Here::Instead(_)));
+            assert!(matches!(here(&arm, runner, "config.network_card"), Here::Instead(_)));
+            assert_eq!(here(&pc, runner, "config.network_card"), Here::Used);
+            for key in ["config.guest_agent", "config.clock", "config.display", "forwards", "config.name"] {
+                assert_eq!(here(&arm, runner, key), Here::Used, "{key}");
+            }
+        }
+        // Another engine reads none of QEMU's settings, and the board's devices are not claimed for it.
+        for key in ["config.guest_agent", "config.disk_controller", "config.network_card", "config.balloon"] {
+            assert_eq!(here(&arm, Runner::Native, key), Here::Unused, "{key}");
+        }
+        assert_eq!(here(&arm, Runner::Native, "config.name"), Here::Used);
+        // What only Linux gives a QEMU guest so far: unused while off, and in the way of a start while on.
+        let balloon = machine(json!({"architecture": "x86_64", "balloon": true}));
+        assert_eq!(here(&balloon, Runner::Linux, "config.balloon"), Here::Used);
+        if cfg!(not(target_os = "linux")) {
+            assert_eq!(here(&balloon, Runner::Qemu, "config.balloon"), Here::Refused);
+            assert_eq!(here(&pc, Runner::Qemu, "config.balloon"), Here::Unused);
+            // Both clipboard members belong to the one feature, which a Mac's QEMU also gives.
+            let shared = machine(json!({"clipboard": {"to_guest": true, "to_host": false}}));
+            let clipboard = if cfg!(target_os = "macos") { Here::Used } else { Here::Refused };
+            assert_eq!(here(&shared, Runner::Qemu, "config.clipboard.to_host"), clipboard);
+            // NAT is read. Only the Internal network is missing.
+            assert_eq!(here(&pc, Runner::Qemu, "config.network"), Here::Used);
+            assert_eq!(here(&machine(json!({"network": "internal"})), Runner::Qemu, "config.network"), Here::Refused);
+        }
+        assert!(Here::Refused.note().is_some() && Here::Instead("x").note().is_some() && Here::Used.note().is_none());
     }
 
     #[test]

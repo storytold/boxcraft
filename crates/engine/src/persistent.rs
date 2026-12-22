@@ -39,6 +39,24 @@ impl Manager {
         self.qemu_disk_feature(id, "Data disks are")
     }
 
+    /// Whether this machine has a floppy drive here, and if not, why. QEMU gives one to the PC board of an x86
+    /// machine whose disk it runs on Linux x86-64 or on an Apple silicon Mac. The Arm board has no floppy controller.
+    pub fn floppy_drive(&self, id: MachineId) -> Result<(), String> {
+        self.qemu_disk_feature(id, "A floppy drive is")?;
+        let arm =
+            self.get(id).map_err(|e| e.to_string())?.config.architecture.resolved() == crate::Architecture::Aarch64;
+        if arm {
+            return Err("A floppy drive needs an x86 or x86-64 machine. The Arm board has no floppy controller.".into());
+        }
+        Ok(())
+    }
+
+    /// Whether this computer keeps a disc in this machine's optical drive between starts, and if not, why. Only a
+    /// start from a disk QEMU runs inserts it.
+    pub fn kept_disc(&self, id: MachineId) -> Result<(), String> {
+        self.qemu_disk_feature(id, "Keeping a disc in the optical drive is")
+    }
+
     /// A feature QEMU gives the disk guests it runs on Linux x86-64 and on an Apple silicon Mac, and the host's own
     /// engines do not. `subject` starts the reason, as "Data disks are".
     pub(crate) fn qemu_disk_feature(&self, id: MachineId, subject: &str) -> Result<(), String> {

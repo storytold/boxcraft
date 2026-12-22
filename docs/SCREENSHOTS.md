@@ -73,6 +73,7 @@ Always name a scratch library. The walk reads and saves no preferences, so yours
 | --- | --- |
 | `shot NAME` | Save NAME.png at 1000 × 700, and NAME.txt with the accessible role and name of every widget. |
 | `click LABEL`, `rclick LABEL` | Click or right-click the widget with that accessible name, such as `click New` or `rclick Alpine, Alpine Linux   ·   Powered off`. An open menu's item wins over a button of the same name. A name that is not on screen is listed in log.txt: `NOT FOUND` when no widget has it, and `OFF SCREEN` when the widget lies outside the window, such as a button below the fold of a long page, and nothing is clicked. Make the window taller with `size`, or `scroll` it into view first. |
+| `focus-on LABEL` | Move keyboard focus to that widget, as a screen reader does. `key Enter` or `key Space` then presses it, which checks a control without the pointer. |
 | `double LABEL` | Double-click that widget. On a machine row this starts the machine or opens its console, so it starts a real guest where `click Start VM` would. |
 | `at X Y`, `move X Y`, `scroll X Y DY` | Click a point, move the pointer there, or turn the wheel there by DY points (negative scrolls down). |
 | `type TEXT`, `key NAME`, `keys TEXT` | Type into the focused host field, press a key such as `Escape`, or press the keys of a US keyboard one by one, which is what a guest with input reads. |

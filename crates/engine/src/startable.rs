@@ -47,7 +47,7 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn a_serial_port_and_data_disks_are_offered_only_for_a_disk_qemu_runs() {
+    fn a_serial_port_data_disks_a_floppy_and_a_kept_disc_are_offered_only_for_a_disk_qemu_runs() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lab.json");
         let mut manager = Manager::open(Some(path.clone())).unwrap();
@@ -70,6 +70,10 @@ mod tests {
         let qemu = manager.disk_engine(id) == Some(crate::DiskEngine::Qemu);
         assert_eq!(manager.serial_port(id).is_ok(), host && qemu);
         assert_eq!(manager.data_disks(id).is_ok(), host && qemu);
+        assert_eq!(manager.kept_disc(id).is_ok(), host && qemu);
+        // The Arm board has no floppy controller.
+        let arm = config.architecture.resolved() == crate::Architecture::Aarch64;
+        assert_eq!(manager.floppy_drive(id).is_ok(), host && qemu && !arm);
         // The host's own engine keeps the disk it made, and gives it neither.
         let native = if cfg!(target_os = "macos") {
             "apple-disk.json"
@@ -80,7 +84,9 @@ mod tests {
         };
         fs::write(folder.join(native), b"{}").unwrap();
         assert!(manager.disk_engine(id).is_some_and(|engine| engine != crate::DiskEngine::Qemu));
-        for why in [manager.serial_port(id).unwrap_err(), manager.data_disks(id).unwrap_err()] {
+        let refused =
+            [manager.serial_port(id), manager.data_disks(id), manager.kept_disc(id), manager.floppy_drive(id)];
+        for why in refused.into_iter().map(Result::unwrap_err) {
             assert!(why.contains("runs this machine's disk"), "{why}");
         }
         // A machine saved with data disks is not leased, so never started, where they would be left out.

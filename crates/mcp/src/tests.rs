@@ -795,10 +795,14 @@ fn media_disks_and_bundles_stay_inside_the_roots_and_deletion_needs_confirm() {
         assert!(refused.to_string().contains(reason), "{name} {args}: {refused}");
     }
     // Inside the roots the engine decides, as for the CLI: a disc or floppy where the host keeps one.
+    let machine: boxcraft_engine::MachineId = id.as_str().unwrap().parse().unwrap();
+    let engine = Manager::open(server.tools().library.clone()).unwrap();
     let kept = call(&mut server, "set_optical", json!({"id":id,"iso":path("in/disc.iso")}));
-    assert_eq!(kept["result"]["isError"] == true, !cfg!(all(target_os = "linux", target_arch = "x86_64")), "{kept}");
-    // A data disk needs a system disk, and nothing is deleted without one to delete.
-    assert!(call(&mut server, "add_data_disk", json!({"id":id,"gib":1})).to_string().contains("system disk"));
+    assert_eq!(kept["result"]["isError"] == true, engine.kept_disc(machine).is_err(), "{kept}");
+    // A data disk needs a system disk where the host has data disks, and nothing is deleted without one to delete.
+    let added = call(&mut server, "add_data_disk", json!({"id":id,"gib":1}));
+    assert_eq!(added["result"]["isError"], true, "{added}");
+    assert!(engine.data_disks(machine).is_err() || added.to_string().contains("system disk"), "{added}");
     let missing = call(&mut server, "remove_data_disk", json!({"id":id,"disk":id,"confirm":true}));
     assert!(missing.to_string().contains("no data disk"), "{missing}");
     // A bundle is written once, inside the write root, and never replaces a file.

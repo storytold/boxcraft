@@ -221,7 +221,7 @@ enum Command {
         #[arg(long, requires = "remove")]
         confirm: bool,
     },
-    /// Show the ISO kept in a machine's optical drive on this computer, save one or clear it (Linux x86-64).
+    /// Show the ISO kept in a machine's optical drive on this computer, save one or clear it (Linux x86-64, or a QEMU disk on an Apple silicon Mac).
     /// A start from disk inserts it and still boots the disk. The path is not stored in the library.
     Optical {
         id: MachineId,
@@ -391,7 +391,7 @@ enum Command {
         #[arg(long, conflicts_with = "folder")]
         clear: bool,
     },
-    /// Show the floppy image kept in a machine's drive A: on this computer, save one or clear it (Linux x86-64 disk guests).
+    /// Show the floppy image kept in a machine's drive A: on this computer, save one or clear it (x86 QEMU disk guests on Linux x86-64 or an Apple silicon Mac).
     /// A start from disk boots the floppy first. A guest running with a floppy drive gets the new disk, or an empty
     /// drive, at once: use this to swap disks during an installation. Write-protected unless --writable.
     Floppy {
@@ -613,7 +613,9 @@ enum Command {
         #[arg(long)]
         qemu: bool,
         /// List every setting with its label, value, a short explanation and where to change it, as the
-        /// desktop's Configuration page shows them.
+        /// desktop's Configuration page shows them. `here` says what this computer does with the setting for
+        /// this machine: used, replaced (with `gets`, what the guest has instead), refused (the machine does
+        /// not start from its disk while it is on) or unused.
         #[arg(long, conflicts_with_all = ["qemu", "set"])]
         explain: bool,
     },
@@ -1661,9 +1663,20 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!({"id": id, "preview": true, "excludes": "installer media, passthrough devices and the per-start session token", "argv": open()?.qemu_preview(id)?})
         }
         Command::Config { id, explain: true, .. } => {
-            let settings: Vec<_> = boxcraft_engine::describe(open()?.get(id)?)
+            let manager = open()?;
+            // `here` is what this computer does with the setting for this machine, and `gets` what the guest has instead.
+            let settings: Vec<_> = boxcraft_engine::describe_for(manager.get(id)?, manager.runner(id))
                 .into_iter()
-                .map(|s| json!({"setting": s.key, "label": s.label, "value": s.value, "about": s.about, "change": s.place.label(), "linux_only": s.linux_only}))
+                .map(|s| {
+                    let mut row = json!({"setting": s.key, "label": s.label, "value": s.value, "about": s.about, "change": s.place.label(), "linux_only": s.linux_only, "here": s.here.word()});
+                    if let boxcraft_engine::Here::Instead(given) = s.here {
+                        row["gets"] = json!(given);
+                    }
+                    if let Some(note) = s.here.note() {
+                        row["note"] = json!(note);
+                    }
+                    row
+                })
                 .collect();
             json!({"id": id, "settings": settings})
         }
