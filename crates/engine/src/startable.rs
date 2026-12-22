@@ -40,3 +40,45 @@ fn unsupported(config: &Definition) -> Vec<(&'static str, String)> {
         Vec::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{Definition, Disk, Manager};
+    use std::fs;
+
+    #[test]
+    fn a_serial_port_is_offered_only_for_a_disk_qemu_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lab.json");
+        let mut manager = Manager::open(Some(path.clone())).unwrap();
+        let id = manager.create(Definition { name: "Lab".into(), ..Default::default() }).unwrap();
+        let config = manager.get(id).unwrap().config.clone();
+        let disk = Disk { id, gib: 1, architecture: config.architecture, firmware: config.firmware };
+        manager.library.machines.iter_mut().find(|m| m.id == id).unwrap().disk = Some(disk);
+        let Ok(folder) = boxcraft_io::storage::directory(&path, id) else { return };
+        for part in [folder.parent().unwrap(), &folder] {
+            fs::create_dir(part).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(part, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        }
+        fs::write(folder.join("spec.json"), b"{}").unwrap();
+        // Linux x86-64 and an Apple silicon Mac give a QEMU disk guest its serial port.
+        let host = cfg!(any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        ));
+        assert_eq!(manager.serial_port(id).is_ok(), host && manager.disk_engine(id) == Some(crate::DiskEngine::Qemu));
+        // The host's own engine keeps the disk it made, and gives it no serial port.
+        let native = if cfg!(target_os = "macos") {
+            "apple-disk.json"
+        } else if cfg!(target_os = "windows") {
+            "hyperv-disk.json"
+        } else {
+            return;
+        };
+        fs::write(folder.join(native), b"{}").unwrap();
+        assert!(manager.disk_engine(id).is_some_and(|engine| engine != crate::DiskEngine::Qemu));
+        let why = manager.serial_port(id).unwrap_err();
+        assert!(why.contains("runs this machine's disk"), "{why}");
+    }
+}

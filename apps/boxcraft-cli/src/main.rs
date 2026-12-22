@@ -335,10 +335,10 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Print the last 64 KiB a disk guest wrote to its serial port (Linux x86-64, serial set to log).
+    /// Print the last 64 KiB a disk guest wrote to its serial port (Linux x86-64 or a QEMU disk on an Apple silicon Mac, serial set to log).
     /// The guest chooses this text. It can contain secrets.
     SerialLog { id: MachineId },
-    /// Print the private Unix socket of a disk guest's serial port (Linux x86-64, serial set to socket).
+    /// Print the private Unix socket of a disk guest's serial port (Linux x86-64 or a QEMU disk on an Apple silicon Mac, serial set to socket).
     /// Connect a local tool to it while the guest runs. One client at a time.
     SerialSocket { id: MachineId },
     /// Read CPU count, memory, disk I/O counters and device presence for the current boot.
@@ -753,7 +753,7 @@ struct Options {
     /// Linux disk guests, from the next start. It adds a varying delay and slows transfers; it is not a bandwidth limit.
     #[arg(long)]
     network_delay_ms: Option<u16>,
-    /// Guest serial port for a QEMU disk boot on Linux: off, log (a capped file) or socket (a private Unix socket).
+    /// Guest serial port for a QEMU disk boot on Linux or an Apple silicon Mac: off, log (a capped file) or socket (a private Unix socket).
     #[arg(long)]
     serial: Option<Serial>,
     /// true or false. Let the desktop console send host clipboard text to a guest running spice-vdagent.

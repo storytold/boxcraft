@@ -291,7 +291,7 @@ fn a_setting_a_disk_start_refuses_here_is_refused_when_saved_and_one_saved_befor
     let path = dir.path().join("library.json");
     let mut manager = Manager::open(Some(path.clone())).unwrap();
     let id = manager.create(sample("Lab")).unwrap();
-    // QEMU has sound and a serial port for a disk guest on Linux only so far.
+    // QEMU has sound and the memory balloon for a disk guest on Linux only so far.
     let refuses = manager.runs_on_qemu(id) && !cfg!(target_os = "linux");
     let sound = |name: &str| Definition { sound: true, ..sample(name) };
     let names = |refused: String, what: &str| assert!(refused.starts_with(what), "{refused}");
@@ -301,15 +301,15 @@ fn a_setting_a_disk_start_refuses_here_is_refused_when_saved_and_one_saved_befor
     let edited = manager.update(id, sound("Lab"));
     assert_eq!(edited.is_err(), refuses);
     let mut raw: serde_json::Value = serde_json::from_str(&manager.raw_config(id).unwrap()).unwrap();
-    raw["config"]["serial"] = serde_json::to_value(Serial::Log).unwrap();
+    raw["config"]["balloon"] = true.into();
     let raw = manager.check_raw_config(id, &raw.to_string());
     assert_eq!(raw.is_err(), refuses);
     if refuses {
         names(created.unwrap_err().to_string(), "Sound for a QEMU disk guest");
         names(edited.unwrap_err().to_string(), "Sound for a QEMU disk guest");
         let raw = raw.unwrap_err();
-        assert_eq!(raw.setting.as_deref(), Some("config.serial"));
-        names(raw.message, "A serial port for a QEMU disk guest");
+        assert_eq!(raw.setting.as_deref(), Some("config.balloon"));
+        names(raw.message, "The memory balloon for a QEMU disk guest");
         assert!(!manager.get(id).unwrap().config.sound);
     }
 
@@ -323,8 +323,11 @@ fn a_setting_a_disk_start_refuses_here_is_refused_when_saved_and_one_saved_befor
     assert!(manager.get(id).unwrap().config.sound);
     manager.update(id, sound("Renamed")).unwrap();
     assert_eq!(manager.get(id).unwrap().config.name, "Renamed");
+    let balloon = manager.update(id, Definition { balloon: true, ..sound("Renamed") });
+    assert_eq!(balloon.is_err(), refuses);
+    // A Mac gives a QEMU disk guest a serial port as Linux does, so it is saved there.
     let serial = manager.update(id, Definition { serial: Serial::Log, ..sound("Renamed") });
-    assert_eq!(serial.is_err(), refuses);
+    assert_eq!(serial.is_err(), refuses && !cfg!(target_os = "macos"), "{serial:?}");
 }
 
 #[test]
