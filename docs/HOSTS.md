@@ -230,6 +230,25 @@ QEMU never opens a window: it runs with `-display none` and with no console wind
 
 On the test computer (Xeon E3-1245 v5, Windows 11 Pro, QEMU 11.2.0 from the 2026-12-18 installer) the console path showed 28.8 changed frames a second while FreeDOS 1.4 scrolled a directory listing, against 8.4 through Hyper-V, and a key reached the screen in 83 ms at the median of 20 presses (79 to 104 ms), against 284 ms (125 to 479 ms) through Hyper-V. Both used the same harness reading the console's frames, with FreeDOS 1.4 at its prompt. QEMU's display server slows its updates while the screen is idle, which sets most of the 83 ms.
 
+### Hyper-V GPU partitioning
+
+Not yet run on hardware. A Windows 10 or 11 guest on a Hyper-V disk can get a share of this computer's GPU through Hyper-V GPU partitioning (GPU paravirtualization), which gives it Direct3D and OpenGL on the host's GPU. Microsoft supports this only on [Windows Server 2025 hosts with the GPUs it lists](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/gpu-partitioning). On Windows 10 and 11 Pro, Enterprise and Education it is not supported by Microsoft, though it often works with current Intel, NVIDIA and AMD drivers. BoxCraft says so beside the setting and in `gpu-readiness`.
+
+1. Run `boxcraft-cli gpu-readiness`. On Windows its `partitioning` member lists each GPU Hyper-V can partition (`Msvm_PartitionableGpu`), its Windows adapter name, driver version, driver store folder, partition count and video memory, or `blocked` with the reason there is none. It only reads.
+2. Turn on **Settings → Devices → GPU partition**, or `boxcraft-cli edit <id> --gpu-partition true`. Start the machine from disk. Before the temporary VM starts, BoxCraft sets, through the Hyper-V WMI provider in `root\virtualization\v2`:
+   - write-combining under guest control (`GuestControlledCacheTypes`), 3072 MB of memory-mapped I/O space below 4 GB and 33280 MB above, the values of Microsoft's [Discrete Device Assignment guide](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/deploy/deploying-graphics-devices-using-dda), with `ModifySystemSettings`;
+   - static memory and the Guest Service Interface, with `ModifyResourceSettings`;
+   - one GPU partition from Hyper-V's default `Msvm_GpuPartitionSettingData`, its minimum, maximum and optimal video memory, encode, decode and compute set to what the GPU reports per partition, with `AddResourceSettings`.
+   The temporary VM already stops by turning off and has no checkpoints. If any step fails, the VM is removed and the disk is untouched. Hyper-V picks which GPU a partition comes from: BoxCraft does not choose among several yet.
+3. In the running guest, Windows sees the GPU but needs the host's user-mode driver files under `C:\Windows\System32\HostDriverStore\FileRepository\<driver folder>` ([GPU paravirtualization](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/gpu-paravirtualization#driverstore-in-the-vm)). Choose **Copy GPU driver to guest** on the machine overview, or `boxcraft-cli gpu-drivers <id>`. BoxCraft finds the VM that has the machine's VHDX attached, turns on its Guest Service Interface, and sends every file of the host driver's store folder with `Msvm_GuestFileService.CopyFilesToGuest`, replacing older copies. Nothing runs in the guest and nothing is installed on the host. It copies only that folder: files a vendor puts elsewhere, such as NVIDIA's `nvapi64.dll` in `System32`, are not copied.
+4. Restart the guest. Device Manager then lists the host's GPU under **Display adapters**, and `dxdiag` shows it on the Display tab. Copy the driver again after each host driver update.
+
+A Linux guest is refused: it needs Microsoft's `dxgkrnl` kernel driver, which is not in the upstream Linux kernel. A BIOS (Generation 1) machine, a Windows older than 10 and any host other than Windows are refused with the reason. The host's partition count (`Set-VMHostPartitionableGpu`) is never changed by BoxCraft.
+
+Microsoft's pages say to run the GPU partitioning cmdlets as an Administrator. Its [security group reference](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/understand-security-groups#hyper-v-administrators) says members of Hyper-V Administrators "have complete and unrestricted access to all the features in Hyper-V". Whether that membership is enough for these WMI calls without elevation is untested. If Hyper-V refuses, BoxCraft says which account right is missing. It never elevates itself.
+
+The new code starts no script host: it uses WMI through the `wmi` crate. The existing Hyper-V adapter is still a PowerShell script; it only announces the new VM's ID and waits for BoxCraft to answer before starting the VM.
+
 ## Cross-architecture software emulation
 
 The default providers stay hardware accelerated. [QEMU's TCG accelerator](https://www.qemu.org/docs/master/system/introduction.html#virtualisation-accelerators) can instead emulate the CPU in software. It is slower than native virtualization, but can run a 32-bit or 64-bit x86 guest on an Arm host. It is not a fallback when a native VM fails.

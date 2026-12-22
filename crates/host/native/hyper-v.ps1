@@ -82,6 +82,11 @@ try {
         if ($env:BOXCRAFT_ISO) { $boot = Add-VMDvdDrive -VM $machine -Path $env:BOXCRAFT_ISO -Passthru }
         Set-VMFirmware -VM $machine -FirstBootDevice $boot -EnableSecureBoot Off
     }
+    # A GPU partition is added by BoxCraft itself through WMI, not by this script, while the VM is still off.
+    if ($env:BOXCRAFT_GPU -eq '1') {
+        [Console]::Out.WriteLine('V ' + $machine.Id.Guid.ToUpper())
+        if ([Console]::In.ReadLine() -ne 'go') { throw 'The GPU partition was not added.' }
+    }
     Start-VM -VM $machine | Out-Null
     if ($env:BOXCRAFT_ACTION -eq 'live') {
         $console = Start-Process -FilePath "$env:SystemRoot\System32\vmconnect.exe" -ArgumentList @('localhost',$name) -PassThru

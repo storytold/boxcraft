@@ -292,6 +292,8 @@ pub struct RawAppliance {
     source_stamp: os::FileStamp,
 }
 
+#[cfg(target_os = "windows")]
+pub use native::IMAGE as HYPERV_IMAGE;
 /// Create the disk of the host's own engine: a raw image for Apple's framework, a VHDX for Hyper-V.
 #[cfg(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64")))]
 pub use native::allocate as allocate_native;

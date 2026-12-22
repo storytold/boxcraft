@@ -246,6 +246,28 @@ impl Manager {
         storage::engine(&self.path, id).ok().flatten()
     }
 
+    /// Copy the host's GPU driver files into this machine's running Hyper-V guest, which has a GPU partition.
+    /// Only an explicit request does this: Copy GPU driver in the desktop or `boxcraft-cli gpu-drivers`.
+    pub fn copy_gpu_drivers(&self, id: MachineId) -> Result<boxcraft_host::gpu_partition::Copied, String> {
+        let machine = self.get(id).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "windows")]
+        {
+            if !machine.config.gpu_partition {
+                return Err("This machine has no GPU partition. Turn on GPU partition in Settings → Devices (edit --gpu-partition true), then start it from disk.".into());
+            }
+            if self.disk_engine(id) != Some(storage::Engine::HyperV) {
+                return Err("Only a Hyper-V disk guest can have a GPU partition.".into());
+            }
+            boxcraft_host::gpu_partition::copy_to_guest(&self.disk_dir(id)?.join(storage::HYPERV_IMAGE))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = machine;
+            Err("Copying a GPU driver into a guest is part of Hyper-V GPU partitioning, which needs a Windows host."
+                .into())
+        }
+    }
+
     pub fn disk_dir(&self, id: MachineId) -> Result<PathBuf, String> {
         self.get(id).map_err(|e| e.to_string())?;
         storage::directory(&self.path, id).map_err(|e| e.to_string())

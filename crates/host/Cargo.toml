@@ -30,6 +30,8 @@ tempfile.workspace = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 uds_windows = "1.2"
 win32job = "2.1"
+# The Hyper-V WMI provider for GPU partitioning, through a safe API and no script host. MIT OR Apache-2.0.
+wmi = { version = "0.18", default-features = false }
 
 # Tests on every host use temporary folders; the Linux build also needs it at run time.
 [dev-dependencies]

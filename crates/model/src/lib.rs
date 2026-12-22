@@ -338,6 +338,9 @@ pub struct Definition {
     /// Whether a QEMU disk guest has the guest agent channel. Left out to follow the guest label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_agent: Option<bool>,
+    /// A partition of this computer's GPU for a Windows guest on a Windows host's Hyper-V. Left out while off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gpu_partition: bool,
 }
 
 /// The least memory a balloon may leave a guest configured with `memory_mib`: a quarter, and never under 256 MiB.
@@ -394,6 +397,7 @@ impl Default for Definition {
             network_card: NetworkCard::default(),
             disk_controller: DiskController::default(),
             guest_agent: None,
+            gpu_partition: false,
         }
     }
 }

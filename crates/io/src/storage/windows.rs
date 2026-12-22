@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 
-const IMAGE: &str = "disk.vhdx";
+/// The machine folder's VHDX, which the temporary Hyper-V VM attaches.
+pub const IMAGE: &str = "disk.vhdx";
 const SPEC: &str = "hyperv-disk.json";
 const STAGE: &str = "staging.tmp";
 const SIGNATURE: &[u8; 8] = b"vhdxfile";

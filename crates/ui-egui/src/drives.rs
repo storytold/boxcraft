@@ -81,6 +81,8 @@ pub(super) enum Request {
     },
     /// Write an appliance or a standalone disk at the chosen destination.
     Export(crate::export::Target),
+    /// Copy the host's GPU driver into the running Hyper-V guest.
+    GpuDrivers,
 }
 
 enum Outcome {
@@ -102,6 +104,8 @@ enum Outcome {
     Snapshots(SnapshotTree),
     /// What was written and where.
     Exported(String),
+    /// A finished request, in words.
+    Done(String),
 }
 
 type ResultOfJob = Result<Outcome, String>;
@@ -136,6 +140,7 @@ impl Job {
             Request::AddDataDisk(_) => "Creating a data disk…",
             Request::RemoveDataDisk(_) => "Removing the data disk…",
             Request::Export(_) => "Exporting the virtual disk. Large disks may take a few minutes.",
+            Request::GpuDrivers => "Copying the GPU driver into the guest. This may take a few minutes.",
         };
         let phase = Arc::new(Mutex::new(text.to_owned()));
         // A Windows install may first download the driver disc, which can be cancelled like a recipe's preparation.
@@ -292,6 +297,14 @@ fn run(
             manager.remove_data_disk(id, disk).map(|()| Outcome::DataDisks("Data disk removed and its file deleted."))
         }
         Request::Export(target) => target.run(&manager, id).map(Outcome::Exported),
+        Request::GpuDrivers => manager.copy_gpu_drivers(id).map(|copied| {
+            Outcome::Done(format!(
+                "Copied {} driver files ({} MiB) to {} in the guest. Restart the guest: Device Manager then lists the GPU under Display adapters.",
+                copied.files,
+                copied.bytes >> 20,
+                copied.guest_folder
+            ))
+        }),
         Request::List => manager.snapshot_tree(id).map(Outcome::Snapshots),
         Request::Snapshot(operation, name) => {
             manager.snapshot(id, &name, operation)?;
@@ -386,7 +399,8 @@ impl Desktop {
             return;
         }
         // A suspend stops the guest of the open console itself, so it does not wait for that session to end.
-        let own = matches!(request, Request::Suspend) && self.session.as_ref().is_some_and(|r| r.id == id);
+        let own = matches!(request, Request::Suspend | Request::GpuDrivers)
+            && self.session.as_ref().is_some_and(|r| r.id == id);
         if !BACKGROUND_HOST && self.session.is_some() && !own {
             self.message = "Finish or detach the current session first.".into();
             return;
@@ -593,7 +607,7 @@ impl Desktop {
                     format!("Disk resized to {gib} GiB. Extend the partitions and filesystems inside the guest.")
                 }
                 Ok(Outcome::DataDisks(text) | Outcome::Encryption(text)) => text.into(),
-                Ok(Outcome::Exported(text)) => text,
+                Ok(Outcome::Exported(text) | Outcome::Done(text)) => text,
                 Ok(Outcome::Cloned(copy)) => {
                     if self.manager.get(copy).is_ok() {
                         self.filter.clear();

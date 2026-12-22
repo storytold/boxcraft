@@ -380,8 +380,19 @@ pub fn boot_hyperv_disk(
         boxcraft_model::Network::Nat => true,
         _ => return Err("Hyper-V disks support disconnected or NAT networking".into()),
     };
+    let gpu = config.gpu_partition;
+    if gpu {
+        if let Some(reason) = crate::gpu_partition::refusal(&config.guest, firmware) {
+            return Err(reason);
+        }
+        let report = crate::gpu_partition::host_report();
+        if report.gpus.is_empty() {
+            return Err(report.blocked.unwrap_or_else(|| "Hyper-V lists no GPU it can partition.".into()));
+        }
+    }
     let mut command = super::platform::command(if embedded { "console" } else { "live" })?;
     command
+        .env("BOXCRAFT_GPU", if gpu { "1" } else { "0" })
         .env("BOXCRAFT_FIRMWARE", firmware.label())
         .env("BOXCRAFT_NAT", if nat { "1" } else { "0" })
         .env("BOXCRAFT_MAC", mac(id).replace(':', ""))
@@ -405,6 +416,9 @@ pub fn boot_hyperv_disk(
             .stdout(Stdio::piped())
             .spawn()
             .map_err(|e| format!("Cannot start the Hyper-V console ({e})"))?;
+        if gpu {
+            add_gpu_partition(&mut child)?;
+        }
         let console = super::hyperv::attach(&mut child)?;
         return Ok(LiveSession {
             process: Process::Local(child),
@@ -415,11 +429,17 @@ pub fn boot_hyperv_disk(
             _disk_lock: Some(lock),
         });
     }
-    let child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Cannot open the Hyper-V console ({e})"))?;
+    let piped = || if gpu { Stdio::piped() } else { Stdio::null() };
+    let mut child =
+        command.stdin(piped()).stdout(piped()).spawn().map_err(|e| format!("Cannot open the Hyper-V console ({e})"))?;
+    if gpu {
+        add_gpu_partition(&mut child)?;
+        // The script reads nothing more and writes nothing more there. Its input closes with this handle.
+        drop(child.stdin.take());
+        if let Some(mut rest) = child.stdout.take() {
+            std::thread::spawn(move || std::io::copy(&mut rest, &mut std::io::sink()));
+        }
+    }
     Ok(LiveSession {
         process: Process::Local(child),
         console: None,
@@ -428,6 +448,30 @@ pub fn boot_hyperv_disk(
         hypervisor: false,
         _disk_lock: Some(lock),
     })
+}
+
+/// Wait for the script to define the VM, add its GPU partition through WMI while it is off, then let the
+/// script start it. On failure the script removes the VM it created and the disk is left as it was.
+#[cfg(target_os = "windows")]
+fn add_gpu_partition(child: &mut std::process::Child) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let mut stdout = child.stdout.take().ok_or("The Hyper-V script has no output")?;
+    // One line, read a byte at a time so nothing after it is taken from the console's reader.
+    let mut line = Vec::new();
+    let mut byte = [0];
+    while line.len() < 512 && stdout.read(&mut byte).map_err(|e| e.to_string())? == 1 && byte[0] != b'\n' {
+        line.push(byte[0]);
+    }
+    child.stdout = Some(stdout);
+    let added =
+        crate::gpu_partition::announced(&String::from_utf8_lossy(&line)).and_then(crate::gpu_partition::assign_to);
+    if let Some(stdin) = child.stdin.as_mut() {
+        let _ = writeln!(stdin, "{}", if added.is_ok() { "go" } else { "stop" }).and_then(|()| stdin.flush());
+    }
+    if added.is_err() {
+        let _ = child.wait();
+    }
+    added
 }
 
 /// Each saved folder as the helper reads it: `tag=/folder`, or `tag:rw=/folder` when writable.

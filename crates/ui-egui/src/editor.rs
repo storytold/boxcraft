@@ -207,6 +207,9 @@ pub struct Editor {
     disk_controller: DiskController,
     /// None follows the guest label, as the saved definition does.
     guest_agent: Option<bool>,
+    gpu_partition: bool,
+    /// What Hyper-V reports about GPU partitioning, read once when the settings open on Windows.
+    gpu_report: Option<boxcraft_engine::gpu_partition::GpuPartitioning>,
 }
 
 pub enum Event {
@@ -291,6 +294,8 @@ impl Editor {
             network_card: config.network_card,
             disk_controller: config.disk_controller,
             guest_agent: config.guest_agent,
+            gpu_partition: config.gpu_partition,
+            gpu_report: super::HYPERV_MANAGED_HOST.then(boxcraft_engine::gpu_partition::host_report),
             keep_running_on_close: config.keep_running_on_close,
         }
     }
@@ -415,6 +420,7 @@ impl Editor {
             disk_controller: self.disk_controller,
             // A choice that matches the label's default is not saved, so it follows a later change of label.
             guest_agent: self.guest_agent.filter(|&on| on != agent_by_default(self.guest.trim())),
+            gpu_partition: self.gpu_partition,
         };
         definition.validate().map_err(|err| err.to_string())?;
         Ok(definition)
@@ -906,6 +912,49 @@ impl Editor {
                 "Handing a USB device or a GPU of this computer to the guest is offered for QEMU disk guests on Linux x86-64."
             },
         );
+        ui.add_space(super::gaps(ui).section);
+        super::section(ui, "GPU partition");
+        self.gpu_partition_section(ui);
+    }
+
+    /// Hyper-V GPU partitioning: a share of this computer's GPU for a Windows guest, saved with the machine.
+    fn gpu_partition_section(&mut self, ui: &mut Ui) {
+        use boxcraft_engine::gpu_partition;
+        let Some(report) = &self.gpu_report else {
+            if self.gpu_partition {
+                readout(ui, "Saved GPU partition", "On");
+            }
+            caption(
+                ui,
+                &format!("GPU partitioning is a Hyper-V feature for Windows guests on a Windows host. {ELSEWHERE}"),
+            );
+            return;
+        };
+        Checkbox::new(Bind::bound(&mut self.gpu_partition))
+            .label("Give the guest a partition of this computer's GPU")
+            .show(ui);
+        // Auto is UEFI for a 64-bit guest on Windows. A 32-bit guest always has BIOS.
+        let firmware = match (self.architecture.resolved(), self.firmware) {
+            (Architecture::X86, _) | (_, Firmware::Bios) => Firmware::Bios,
+            _ => Firmware::Uefi,
+        };
+        if let Some(reason) = gpu_partition::refusal(self.guest.trim(), firmware) {
+            caption(ui, &format!("This machine cannot start with it: {reason}"));
+        }
+        match (&report.blocked, report.gpus.as_slice()) {
+            (Some(reason), _) => caption(ui, reason),
+            (None, gpus) => {
+                for gpu in gpus {
+                    let name = gpu.name.as_deref().unwrap_or(&gpu.instance_path);
+                    let driver = gpu.driver_version.as_deref().map_or(String::new(), |v| format!(", driver {v}"));
+                    readout(ui, "Partitionable GPU", &format!("{name}{driver}"));
+                }
+            }
+        }
+        caption(ui, gpu_partition::SUPPORT);
+        for (n, step) in report.steps.iter().enumerate() {
+            caption(ui, &format!("{}. {step}", n + 1));
+        }
     }
 
     fn security_page(&mut self, ui: &mut Ui, event: &mut Option<Event>) {

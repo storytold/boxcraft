@@ -3,6 +3,7 @@ use serde::Serialize;
 mod console;
 mod devices;
 mod emulation;
+pub mod gpu_partition;
 #[cfg(target_os = "windows")]
 mod hyperv;
 mod keys;

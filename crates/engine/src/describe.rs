@@ -159,6 +159,14 @@ pub fn describe(machine: &Machine) -> Vec<Setting> {
             true,
         ),
         row(
+            "config.gpu_partition",
+            "GPU partition",
+            on(c.gpu_partition),
+            "A share of this computer's GPU for a Windows 10 or 11 guest, through Hyper-V GPU partitioning. Windows hosts only.",
+            Devices,
+            false,
+        ),
+        row(
             "config.autostart",
             "Start when BoxCraft opens",
             on(c.autostart),

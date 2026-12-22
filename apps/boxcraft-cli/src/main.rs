@@ -473,8 +473,13 @@ enum Command {
     },
     /// List Linux USB and display devices and reasons for blocked assignments.
     Devices,
-    /// Report what GPU passthrough still needs on this Linux host. Reads only, changes nothing.
+    /// Report what GPU passthrough still needs on this Linux host, or on Windows which GPUs Hyper-V can
+    /// partition for a guest. Reads only, changes nothing.
     GpuReadiness,
+    /// Copy this computer's GPU driver into a running Windows guest that has a Hyper-V GPU partition, through
+    /// the Guest Service Interface, into C:\Windows\System32\HostDriverStore\FileRepository. Restart the
+    /// guest afterwards. Windows hosts only; nothing runs in the guest and nothing is installed on the host.
+    GpuDrivers { id: MachineId },
     /// List pinned images without contacting the network.
     Catalog {
         /// List HTTPS installer references from the bundled osinfo-db.
@@ -707,6 +712,11 @@ struct Options {
     /// those labelled DOS, OS/2, ReactOS or a Windows before 10, which would ask for a driver for it.
     #[arg(long)]
     guest_agent: Option<bool>,
+    /// true or false. Give a Windows 10 or 11 disk guest on a Windows host a partition of this computer's GPU
+    /// through Hyper-V GPU partitioning, from the next start. Run `gpu-readiness` first. Microsoft supports it
+    /// only on Windows Server 2025 with listed GPUs. Linux guests are refused.
+    #[arg(long)]
+    gpu_partition: Option<bool>,
     /// Free-text description of up to 2000 characters. Pass an empty string to clear it.
     #[arg(long)]
     notes: Option<String>,
@@ -783,6 +793,7 @@ impl Options {
             network_card: self.network_card.unwrap_or(current.network_card),
             disk_controller: self.disk_controller.unwrap_or(current.disk_controller),
             guest_agent: self.guest_agent.or(current.guest_agent),
+            gpu_partition: self.gpu_partition.unwrap_or(current.gpu_partition),
         }
     }
 }
@@ -1297,6 +1308,10 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::Devices => json!(boxcraft_engine::devices()),
         Command::GpuReadiness => json!(boxcraft_engine::gpu_readiness()),
+        Command::GpuDrivers { id } => {
+            let copied = open()?.copy_gpu_drivers(id)?;
+            json!({"copied": copied, "next": "Restart the guest. Device Manager then lists the GPU under Display adapters."})
+        }
         Command::Live { id, iso, usb, gpu, emulate_with } => {
             let manager = open()?;
             let session =

@@ -142,12 +142,17 @@ pub struct GpuReadiness {
     /// "loaded", "available" (installed, not loaded) or "missing".
     pub vfio_pci: &'static str,
     pub gpus: Vec<Gpu>,
+    /// Hyper-V GPU partitioning, reported on a Windows host only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partitioning: Option<crate::gpu_partition::GpuPartitioning>,
 }
 
 /// Read-only report of what GPU passthrough still needs on this host.
 pub fn gpu_readiness() -> GpuReadiness {
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         gpu_readiness_at(std::path::Path::new("/"))
+    } else if cfg!(target_os = "windows") {
+        GpuReadiness { partitioning: Some(crate::gpu_partition::host_report()), ..Default::default() }
     } else {
         GpuReadiness::default()
     }
@@ -333,7 +338,7 @@ fn gpu_readiness_at(root: &std::path::Path) -> GpuReadiness {
             steps,
         });
     }
-    GpuReadiness { supported: true, iommu_enabled, iommu_parameters, vfio_pci, gpus }
+    GpuReadiness { supported: true, iommu_enabled, iommu_parameters, vfio_pci, gpus, partitioning: None }
 }
 
 #[test]
