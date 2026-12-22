@@ -1,4 +1,5 @@
 use super::Error;
+use boxcraft_model::{Architecture, Firmware};
 use craft_xml::{Canonical, Doctype, Limits, Options};
 use serde::Serialize;
 use std::fs::File;
@@ -22,9 +23,21 @@ pub(crate) mod vmx;
 pub(crate) mod export;
 
 const MAX_DESCRIPTOR: usize = 4 * 1024 * 1024;
+/// The namespace of BoxCraft's own optional section. Other products skip a section marked
+/// `ovf:required="false"`, as DSP0243 asks of them.
+const BOXCRAFT_NS: &str = "https://github.com/storytold/boxcraft/ovf/1";
+/// The namespace of the `Config` extension VMware's OVF Tool documents. Its `firmware` key is the
+/// one widely read way to say that an OVF machine starts with EFI.
+const VMW_NS: &str = "http://www.vmware.com/schema/ovf";
+const RASD_NS: &str = "http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_ResourceAllocationSettingData";
+/// What `boxcraft:Tpm` holds when the source machine had a TPM and its state was left out.
+const TPM_LEFT_OUT: &str = "state-not-exported";
 const OVF: Canonical<'static> = Canonical::new(&[
     ("ovf", "http://schemas.dmtf.org/ovf/envelope/1"),
     ("ovf", "http://schemas.dmtf.org/ovf/envelope/2"),
+    ("rasd", RASD_NS),
+    ("vmw", VMW_NS),
+    ("boxcraft", BOXCRAFT_NS),
 ]);
 
 #[derive(Debug, Serialize)]
@@ -32,6 +45,71 @@ pub struct Appliance {
     pub systems: Vec<String>,
     pub disks: usize,
     pub networks: usize,
+    /// What the descriptor says about its machine, when it holds exactly one.
+    pub machine: Option<Declared>,
+}
+
+/// What a descriptor says about its one machine beyond the disk. Each is `None` when the descriptor
+/// does not say or says something BoxCraft cannot use, and an import then asks for it.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct Declared {
+    /// From BoxCraft's own section. OVF itself has no architecture field.
+    pub architecture: Option<Architecture>,
+    /// From BoxCraft's own section, or from VMware's `firmware` key.
+    pub firmware: Option<Firmware>,
+    /// The guest label of a BoxCraft export, which decides the devices of some machines.
+    pub guest: Option<String>,
+    pub cpus: Option<u16>,
+    pub memory_mib: Option<u32>,
+    /// The source machine had a TPM, and the export left its state out.
+    pub tpm_left_out: bool,
+}
+
+fn declared(system: &craft_xml::El) -> Declared {
+    let section = system.child("boxcraft:MachineSection");
+    let own = |name: &'static str| section.and_then(|s| s.child_text(name)).map(|text| text.trim().to_owned());
+    let hardware = system.child("ovf:VirtualHardwareSection");
+    // A resource the descriptor lists once. Two processors or memory items mean alternatives
+    // (`ovf:configuration`) or a sum, which only a full OVF reader could resolve.
+    let quantity = |kind: &str| {
+        let mut items = hardware
+            .into_iter()
+            .flat_map(|h| h.children("ovf:Item"))
+            .filter(|item| item.child_text("rasd:ResourceType").is_some_and(|t| t.trim() == kind));
+        let item = items.next().filter(|_| items.next().is_none())?;
+        let count = item.child_text("rasd:VirtualQuantity")?.trim().parse::<u64>().ok()?;
+        Some((count, item.child_text("rasd:AllocationUnits").map(|u| u.trim().to_owned())))
+    };
+    let architecture = own("boxcraft:Architecture")
+        .and_then(|text| text.parse().ok())
+        .filter(|architecture| *architecture != Architecture::Native);
+    let vmware = || {
+        let mut keys = hardware.into_iter().flat_map(|h| h.children("vmw:Config"));
+        let value = keys.find(|c| c.attr("vmw:key") == Some("firmware"))?.attr("vmw:value")?;
+        if value.eq_ignore_ascii_case("efi") { Some("uefi".to_owned()) } else { Some(value.to_owned()) }
+    };
+    let firmware = own("boxcraft:Firmware")
+        .or_else(vmware)
+        .and_then(|text| text.parse().ok())
+        .filter(|firmware| *firmware != Firmware::Auto);
+    let guest = own("boxcraft:Guest")
+        .filter(|guest| !guest.is_empty() && guest.chars().count() <= 80 && !guest.chars().any(char::is_control));
+    let cpus = quantity("3").and_then(|(count, _)| u16::try_from(count).ok()).filter(|n| (1..=1024).contains(n));
+    let memory_mib = quantity("4")
+        .and_then(|(count, units)| {
+            // OVF 1.1 writes programmatic units. OVF 1.0 examples and older exporters name them.
+            let bytes: u64 = match units.as_deref()? {
+                "byte" | "bytes" => 1,
+                "byte * 2^10" | "KiloBytes" => 1 << 10,
+                "byte * 2^20" | "MegaBytes" => 1 << 20,
+                "byte * 2^30" | "GigaBytes" => 1 << 30,
+                _ => return None,
+            };
+            u32::try_from(count.checked_mul(bytes)? >> 20).ok()
+        })
+        .filter(|mib| (4..=16_777_216).contains(mib));
+    let tpm_left_out = own("boxcraft:Tpm").as_deref() == Some(TPM_LEFT_OUT);
+    Declared { architecture, firmware, guest, cpus, memory_mib, tpm_left_out }
 }
 
 /// Read only the prefix needed for an OVF-first OVA. A preview makes no
@@ -100,5 +178,6 @@ fn descriptor(bytes: &[u8]) -> Result<Appliance, Error> {
     // Only declarations inside their respective sections describe resources.
     let disks = root.children("ovf:DiskSection").map(|section| section.children("ovf:Disk").count()).sum();
     let networks = root.children("ovf:NetworkSection").map(|section| section.children("ovf:Network").count()).sum();
-    Ok(Appliance { systems, disks, networks })
+    let machine = root.find_all("ovf:VirtualSystem").next().filter(|_| systems.len() == 1).map(declared);
+    Ok(Appliance { systems, disks, networks, machine })
 }

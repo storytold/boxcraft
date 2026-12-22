@@ -135,6 +135,7 @@ pub(super) fn export_appliance(
     config: &boxcraft_model::Definition,
     destination: &Path,
     mode: ApplianceExport,
+    tpm_left_out: bool,
 ) -> Result<PathBuf, Error> {
     use crate::appliance::{export as appliance, vmdk};
     use boxcraft_model::{Architecture, Firmware};
@@ -142,10 +143,16 @@ pub(super) fn export_appliance(
     if mode == ApplianceExport::Ova && !destination.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ova")) {
         return Err(Error::Appliance("Choose an OVA destination ending in .ova"));
     }
-    if lease.disk.firmware != Firmware::Bios
-        || !matches!(lease.disk.architecture, Architecture::X86 | Architecture::X86_64)
-    {
-        return Err(Error::Appliance("Appliance export currently requires an x86 or x86-64 BIOS disk"));
+    // Every profile a managed disk can have. The UEFI variables file is not part of an appliance.
+    if !matches!(
+        (lease.disk.architecture, lease.disk.firmware),
+        (Architecture::X86, Firmware::Bios)
+            | (Architecture::X86_64, Firmware::Bios | Firmware::Uefi)
+            | (Architecture::Aarch64, Firmware::Uefi)
+    ) {
+        return Err(Error::Appliance(
+            "Appliance export needs an x86 BIOS disk, an x86-64 BIOS or UEFI disk or an Arm64 UEFI disk",
+        ));
     }
     let (destination, stage, virtual_bytes) = prepare(lease, destination)?;
     let output = if mode == ApplianceExport::LooseOvf {
@@ -183,7 +190,7 @@ pub(super) fn export_appliance(
             .arg(&lease.image)
             .arg(&image),
     )?;
-    let ovf = appliance::descriptor(config, lease.disk.architecture, virtual_bytes, length)?;
+    let ovf = appliance::descriptor(config, &lease.disk, virtual_bytes, length, tpm_left_out)?;
     if mode == ApplianceExport::LooseOvf {
         os::restrict(&image)?;
         let mut descriptor = os::create_new(&output.join(appliance::DESCRIPTOR_NAME))?;
