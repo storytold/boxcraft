@@ -8,7 +8,7 @@ use craft_theme::Variant;
 use craft_ui::buttons::Button;
 use craft_ui::choice::{Checkbox, Segmented};
 use craft_ui::contract::{Bind, Entry, Props as _, Show as _, Sizing};
-use craft_ui::display::Text;
+use craft_ui::display::{Divider, Text};
 use craft_ui::pickers::ComboBox;
 use craft_ui::text::TextField;
 use egui::Ui;
@@ -476,7 +476,7 @@ impl Editor {
             sections.insert(2, Entry::new(SettingsPage::Display, "Display"));
         }
         Segmented::new("Settings section", Bind::bound(&mut self.settings_page), &sections).show(ui);
-        ui.separator();
+        Divider::horizontal().show(ui);
         ui.add_space(8.);
         match self.settings_page {
             SettingsPage::General => {

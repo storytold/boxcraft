@@ -66,7 +66,7 @@ impl Folders {
             ui,
             "Folders are read-only unless you clear the box. A writable folder lets the guest create, change and delete files there as your host account.",
         );
-        ui.separator();
+        Divider::horizontal().show(ui);
         let mut remove = None;
         for (i, row) in self.rows.iter_mut().enumerate() {
             if ui.push_id(row.id, |ui| row.show(ui)).inner {
@@ -97,7 +97,7 @@ impl Folders {
             }
             caption(ui, &format!("{} of {} folders", self.rows.len(), Share::MAX));
         });
-        ui.separator();
+        Divider::horizontal().show(ui);
         if !self.error.is_empty() {
             Text::new(self.error.clone()).show(ui);
         }

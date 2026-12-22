@@ -23,6 +23,7 @@ craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "a982bf79891
 craft-update = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd", features = ["ui"] }
 craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 craft-xtask = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd", features = ["layers"] }
+craft-design-lint = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 craft-dialogs = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 craft-behavior = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
@@ -56,6 +57,9 @@ unsafe_code = "forbid"
 dbg_macro = "warn"
 todo = "warn"
 wildcard_imports = "deny"
+# The suite's design-system lints: clippy.toml names the stock egui widgets and raw colours they refuse.
+disallowed_methods = "deny"
+disallowed_types = "deny"
 
 [profile.dev]
 debug = 0

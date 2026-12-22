@@ -690,7 +690,7 @@ impl Snapshots {
                 result = Response::Run(Request::List);
             }
         });
-        ui.separator();
+        Divider::horizontal().show(ui);
         section(ui, "New snapshot");
         ui.horizontal_wrapped(|ui| {
             ui.allocate_ui(egui::vec2((ui.available_width() - 140.).max(190.), 32.), |ui| {
@@ -736,7 +736,7 @@ impl Snapshots {
             caption(ui, "No snapshots yet.");
         }
         for name in &self.names {
-            ui.separator();
+            Divider::horizontal().show(ui);
             ui.push_id(name, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.vertical(|ui| {
@@ -797,13 +797,16 @@ fn log_view(ui: &mut Ui, log: &Result<String, String>, machine: &str, serial: Op
             result = Response::SerialLog;
         }
     });
-    ui.separator();
+    Divider::horizontal().show(ui);
     match log {
         Ok(text) if text.is_empty() && serial.is_none() => {
             caption(ui, "The guest has written nothing to its serial port yet.")
         }
         Ok(text) if text.is_empty() => caption(ui, "Nothing recorded yet. Entries appear after the next start."),
-        Ok(text) => drop(ui.label(egui::RichText::new(text).monospace())),
+        Ok(text) => {
+            let label = if serial.is_some() { "Troubleshooting log" } else { "Serial log" };
+            drop(SelectableText::new(label, text).mono().multiline().show(ui))
+        }
         Err(error) => drop(Text::new(error.clone()).show(ui)),
     }
     result
@@ -836,7 +839,7 @@ fn captures_view(
             result = Response::RevealCaptures;
         }
     });
-    ui.separator();
+    Divider::horizontal().show(ui);
     match list {
         Ok(list) if list.is_empty() => caption(ui, "No captures yet."),
         Ok(list) => {

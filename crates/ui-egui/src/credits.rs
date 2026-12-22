@@ -4,11 +4,14 @@ use super::{caption, section};
 use boxcraft_engine::credits::{
     CONTRIBUTORS, Contributor, MODELS, NameMode, SortKey, TOTAL_COMMITS, day, grouped, sorted,
 };
+use craft_behavior::ColumnWidth;
 use craft_theme::Variant;
-use craft_ui::buttons::Button;
+use craft_ui::buttons::{Button, Link};
 use craft_ui::choice::Segmented;
-use craft_ui::contract::{Bind, Entry, Props as _, Show as _, Sizing};
+use craft_ui::contract::{Bind, Entry, Gap, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft_ui::display::Text;
+use craft_ui::layout::GridFit;
+use craft_ui::layout_components::Grid;
 use craft_ui::pickers::ComboBox;
 use egui::Ui;
 
@@ -75,17 +78,15 @@ impl View {
             }
         });
         ui.add_space(4.);
-        egui::Grid::new("Contributors").striped(true).num_columns(7).spacing([18., 6.]).show(ui, |ui| {
+        table(7).show(ui, |ui, _| {
             for title in
                 ["Name", "Merged PRs", "Commits", "Lines added", "Lines deleted", "First commit", "Last commit"]
             {
                 caption(ui, title);
             }
-            ui.end_row();
             for person in sorted(all, self.names, self.key, self.ascending) {
-                if ui.link(person.name(self.names)).on_hover_text(person.summary()).clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(person.profile_url()));
-                }
+                // The link opens the profile itself and tells assistive technology where it leads.
+                Link::new(person.name(self.names)).url(person.profile_url()).tooltip(person.summary()).show(ui);
                 for cell in [
                     grouped(person.prs),
                     grouped(person.commits),
@@ -96,10 +97,14 @@ impl View {
                 ] {
                     Text::new(cell).show(ui);
                 }
-                ui.end_row();
             }
         });
     }
+}
+
+/// A table of `columns` columns, each as wide as its widest cell, that keeps its columns in a narrow window.
+fn table(columns: usize) -> Grid {
+    Grid::of_columns(vec![ColumnWidth::Content; columns]).fit(GridFit::Fixed).gap(Gap::Item)
 }
 
 fn models(ui: &mut Ui) {
@@ -109,11 +114,10 @@ fn models(ui: &mut Ui) {
         return;
     }
     caption(ui, "Named in the Co-Authored-By lines of commits.");
-    egui::Grid::new("AI models").striped(true).num_columns(5).spacing([18., 6.]).show(ui, |ui| {
+    table(5).show(ui, |ui, _| {
         for title in ["Company", "Model", "Version", "Commits", "Share of commits"] {
             caption(ui, title);
         }
-        ui.end_row();
         for model in MODELS {
             for cell in [
                 model.company.to_owned(),
@@ -124,7 +128,6 @@ fn models(ui: &mut Ui) {
             ] {
                 Text::new(cell).show(ui);
             }
-            ui.end_row();
         }
     });
 }

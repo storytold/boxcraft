@@ -6,7 +6,7 @@ Use [storytold/craft-libs at the workspace revision](https://github.com/storytol
 
 | Component | BoxCraft use |
 | --- | --- |
-| craft-ui | Native shell, fonts, widget contracts, text and search fields, buttons, icons, badges, accessible names and theme follow |
+| craft-ui | Native shell, fonts, widget contracts, text and search fields, selectable and monospace text, buttons, links, dividers, grids, icons, badges, accessible names and theme follow |
 | craft-theme, craft-behavior | Suite appearance, type roles, variants, icon identifiers and window size defaults |
 | craft-dialogs | Queued native ISO chooser with asynchronous answers |
 | craft-atomic | Durable replacement for the versioned inventory after validation and conflict checks |
@@ -17,6 +17,7 @@ Use [storytold/craft-libs at the workspace revision](https://github.com/storytol
 | craft-zip | Read the named ISO from the verified FreeDOS archive with an output size limit. Write the support bundle |
 | craft-png | Save a guest framebuffer as a full-resolution RGBA screenshot |
 | craft-xtask | Workspace metadata, layer checks and shared tooling conventions |
+| craft-design-lint | `cargo xtask widgets`: the suite's `clippy.toml` list of stock egui widgets, tooltips and raw colours, and the count of literal sizes, colour constants and style changes in the desktop, held at a baseline |
 | craft-update | Help → **Check for Updates…**: the release check against GitHub, its dialogs on a craft-ui dialog host, and the self-update helper. Only on request, never at start. It needs ureq 3.5, whose `_ring` feature 3.6 dropped, so the lockfile holds ureq there |
 | craft-menu, craft-keymap | The macOS system menu bar. The manager's shortcuts are craft-keymap chords: Ctrl on Linux and Windows, Command on a Mac, where the menu items carry them |
 

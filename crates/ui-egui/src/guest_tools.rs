@@ -20,7 +20,7 @@ fn agent_rows(agent: Option<&activity::Guest>) -> Vec<(&'static str, String)> {
 }
 
 pub(super) fn show(ui: &mut Ui, guest: &str, agent: Option<&activity::Guest>) {
-    ui.separator();
+    Divider::horizontal().show(ui);
     ui.horizontal(|ui| {
         Icon::new(IconId::new("cube").into()).show(ui);
         Text::new("Guest tools").role(TypeRole::Title).show(ui);
@@ -40,7 +40,7 @@ pub(super) fn show(ui: &mut Ui, guest: &str, agent: Option<&activity::Guest>) {
     match guest_tools(guest) {
         Some(tools) => {
             Text::new(format!("Install inside the {} guest:", tools.family)).show(ui);
-            ui.label(egui::RichText::new(tools.commands).monospace());
+            SelectableText::new("Guest tools commands", tools.commands).mono().multiline().show(ui);
             if !tools.note.is_empty() {
                 caption(ui, tools.note);
             }

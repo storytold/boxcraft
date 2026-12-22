@@ -39,12 +39,12 @@ use craft_theme::variant::Tone;
 use craft_theme::{AppDefaults, AppId, ComponentSet, ModeChoice, Size, ThemeId, ThemePair, TypeRole, Variant};
 use craft_ui::buttons::Button;
 use craft_ui::contract::{Bind, PopupKind, Props as _, Show as _, ShowContainer as _, Sizing, Trigger};
-use craft_ui::display::{Badge, Icon, Shade, Text};
+use craft_ui::display::{Badge, Divider, Icon, Shade, Text};
 use craft_ui::menu::{Menu, MenuItem};
 use craft_ui::runtime::frame::FrameInput;
 use craft_ui::sections::Section;
 use craft_ui::shell::{SuiteFollow, app::ShellApp};
-use craft_ui::text::TextField;
+use craft_ui::text::{SelectableText, TextField};
 use editor::{AfterSave, Editor, Event};
 use egui::{Context, Panel, ScrollArea, Ui};
 
@@ -64,6 +64,10 @@ const HYPERV_MANAGED_HOST: bool = cfg!(all(target_os = "windows", target_arch = 
 // QEMU offers host folders over virtio-9p and Apple's framework over virtiofs. Hyper-V has neither.
 const SHARES_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST;
 const MANAGED_DISK_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST || HYPERV_MANAGED_HOST;
+/// The preview of a machine with no picture: an unlit screen. It stands where the guest's own pixels do, so it is
+/// content like them and stays dark in every theme.
+#[expect(clippy::disallowed_methods, reason = "guest display content, not chrome: no theme token names it")]
+const UNLIT_SCREEN: egui::Color32 = egui::Color32::from_gray(13);
 /// What this host's managed disk is, as shown beside its capacity.
 const DISK_FORMAT: &str = if HYPERV_MANAGED_HOST {
     "VHDX"
@@ -372,6 +376,9 @@ impl Desktop {
             .into_iter()
             .filter(|m| m.config.name.to_lowercase().contains(&query) || m.config.guest.to_lowercase().contains(&query))
             .collect();
+        // The status dot takes the theme's status inks, so it follows every theme.
+        let tokens = craft_ui::runtime::env::Env::of(ui).tokens.clone();
+        let dot = |tone: Tone| craft_ui::style::DataColor::new(craft_ui::style::rgba_color(tone.ink(tokens.tokens())));
         ScrollArea::vertical().show(ui, |ui| {
             let mut row = |ui: &mut Ui, machine: &Machine| {
                 let cfg = &machine.config;
@@ -392,10 +399,8 @@ impl Desktop {
                             .icon({
                                 let icon = guest_icons::icon(&cfg.guest);
                                 match status {
-                                    "Running" | "In background" => {
-                                        icon.badge(egui::Color32::from_rgb(102, 151, 56).into())
-                                    }
-                                    "Working" | "Paused" => icon.badge(egui::Color32::from_rgb(214, 148, 65).into()),
+                                    "Running" | "In background" => icon.badge(dot(Tone::Good)),
+                                    "Working" | "Paused" => icon.badge(dot(Tone::Warn)),
                                     _ => icon,
                                 }
                             })
@@ -698,7 +703,7 @@ impl Desktop {
         match &self.host.qemu {
             Some(qemu) => {
                 Text::new(format!("In use: {}", qemu.summary())).show(ui);
-                ui.add(egui::Label::new(egui::RichText::new(qemu.path.display().to_string()).monospace()).wrap());
+                SelectableText::new("QEMU path", &qemu.path.display().to_string()).mono().multiline().show(ui);
             }
             None => {
                 Text::new("In use: no QEMU was found.").show(ui);
@@ -713,7 +718,7 @@ impl Desktop {
             }
         }
         section(ui, "Source code");
-        ui.label(egui::RichText::new(&bundle.source_offer).monospace());
+        SelectableText::new("Source code offer", &bundle.source_offer).mono().multiline().show(ui);
         section(ui, "Licence texts");
         ui.horizontal_wrapped(|ui| {
             for name in &bundle.licenses {
@@ -724,9 +729,9 @@ impl Desktop {
             }
         });
         if let Some((name, text)) = open {
-            ui.separator();
+            Divider::horizontal().show(ui);
             Text::new(name.clone()).show(ui);
-            ui.label(egui::RichText::new(text.as_str()).monospace());
+            SelectableText::new(format!("{name} licence text"), text.as_str()).mono().multiline().show(ui);
         }
     }
 
@@ -749,9 +754,9 @@ impl Desktop {
             save = bundle.is_some() && action(ui, "Save bundle…", "save", Variant::SECONDARY);
             whole = scope.is_some() && action(ui, "Include whole library", "folder", Variant::SECONDARY);
         });
-        ui.separator();
+        Divider::horizontal().show(ui);
         if bundle.is_some() {
-            ui.label(egui::RichText::new(text).monospace());
+            SelectableText::new("Support bundle contents", text).mono().multiline().show(ui);
         } else {
             Text::new(text.clone()).show(ui);
         }

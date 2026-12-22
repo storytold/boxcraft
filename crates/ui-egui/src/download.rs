@@ -5,7 +5,6 @@ use boxcraft_engine::catalog::{self, IMAGES, Image};
 use boxcraft_engine::osinfo::{self, Reference};
 use craft_behavior::Proposal;
 use craft_ui::contract::{PopupKind, ShowContainer as _, Trigger};
-use craft_ui::display::Divider;
 use craft_ui::menu::{Menu, MenuItem};
 use std::collections::HashMap;
 use std::path::Path;
@@ -557,7 +556,7 @@ fn installer_rows<T>(ui: &mut Ui, entries: &[T], columns: usize, mut row: impl F
 }
 
 fn installer_row<R>(ui: &mut Ui, distro: &str, name: &str, details: &str, button: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.separator();
+    Divider::horizontal().show(ui);
     ui.horizontal(|ui| {
         crate::guest_icons::show_sized(ui, distro, name, 36.);
         ui.vertical(|ui| {

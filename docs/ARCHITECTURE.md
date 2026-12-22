@@ -14,7 +14,7 @@ Follow the workspace, command and dependency boundaries used by [CADCraft](https
 | boxcraft-cli | L3, headless client | Commands, JSON, read-only JSON-RPC and the MCP server entry point |
 | boxcraft-ui-egui | L4, desktop interaction | Manager, settings, catalog, install review, worker jobs, snapshots, forwarding and guest controls |
 | boxcraft | L5, app entry | Native window, library and optional setup media |
-| xtask | Build tooling | Layer rules and scope ledger checks |
+| xtask | Build tooling | Layer rules, scope ledger checks and the shared-widget check |
 
 All packages forbid unsafe code. Native calls cross dependency APIs. The UI never builds a hypervisor command. Keep the headless dependency tree free of UI toolkits. `cargo xtask layers` uses craft-xtask to enforce those boundaries and permits the CLI to invoke the MCP adapter at the same layer.
 

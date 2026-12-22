@@ -49,6 +49,7 @@ cargo test --locked -p boxcraft-engine --test it managed_disk_trash_preserves_ow
 cargo build --locked --workspace
 cargo xtask layers
 cargo xtask parity
+cargo xtask widgets
 
 step 'Verify standalone sparse VMDK import'
 python3 scripts/smoke-vmdk-import.py "$cli"

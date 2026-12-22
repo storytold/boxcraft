@@ -1,8 +1,9 @@
 //! Disk encryption page. Passphrases live in this form until a request takes them, and nowhere else.
-use super::{Passthrough, PathBuf, Ui, Variant, action, caption, heading, section};
+use super::{Divider, Passthrough, PathBuf, Ui, Variant, action, caption, heading, section};
 use crate::drives::{Request, Response};
 use crate::install::entry;
 use boxcraft_engine::Machine;
+use craft_ui::contract::Show as _;
 use zeroize::Zeroizing;
 
 pub(super) const LIMITS: &str = "Encryption covers the contents of this machine's system disk file, using LUKS inside QCOW2. It does not cover the guest's memory while it runs, the EFI variables file, TPM state, the serial log, screenshots or the machine's name and settings. BoxCraft never saves the passphrase and asks for it at every start. A lost passphrase cannot be recovered. Encrypting an existing disk writes a new file and frees the old unencrypted one without wiping it. While a disk is encrypted, snapshots, clones, resizing, export and data disks are unavailable.";
@@ -67,7 +68,7 @@ impl Form {
         if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
             result = Response::Back;
         }
-        ui.separator();
+        Divider::horizontal().show(ui);
         let mut choice = None;
         // The page's first field takes the keyboard once, and Enter in a field runs the action under it.
         let focus = !std::mem::replace(&mut self.focused, true);

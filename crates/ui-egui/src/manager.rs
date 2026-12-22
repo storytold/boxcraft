@@ -639,14 +639,14 @@ impl Desktop {
             let mut last = None;
             for (label, command) in state.context_items() {
                 if last.is_some_and(|group| group != command.group()) {
-                    ui.separator();
+                    Divider::horizontal().show(ui);
                 }
                 last = Some(command.group());
                 if MenuItem::new(label).show(ui).ran {
                     picked = Some(MenuPick::Command(command));
                 }
             }
-            ui.separator();
+            Divider::horizontal().show(ui);
             let favorite = if cfg.favorite { "Remove from favorites" } else { "Add to favorites" };
             if MenuItem::new(favorite).show(ui).ran {
                 picked = Some(MenuPick::Favorite(!cfg.favorite));
@@ -735,7 +735,7 @@ impl Desktop {
                     vec![
                         MenuTitle::new("&File", |ui| {
                             item(ui, "Get started", Home, available);
-                            ui.separator();
+                            Divider::horizontal().show(ui);
                             item(ui, "Download ISO…", Download, available);
                             item(ui, "Inspect appliance…", Inspect, available);
                             item(ui, "Add existing machine or disk…", AddExisting, available);
@@ -745,7 +745,7 @@ impl Desktop {
                             let mut last = None;
                             for (_, label, command, enabled) in state.machine_items() {
                                 if last.is_some_and(|group| group != command.group()) {
-                                    ui.separator();
+                                    Divider::horizontal().show(ui);
                                 }
                                 last = Some(command.group());
                                 item(ui, label, command, enabled);
@@ -760,7 +760,7 @@ impl Desktop {
                 )
                 .show(ui);
             });
-            ui.separator();
+            Divider::horizontal().show(ui);
         }
         ui.horizontal_wrapped(|ui| {
             let width = ui.available_width();
@@ -895,7 +895,7 @@ impl Desktop {
         }
         if !self.manager.machines().is_empty() {
             ui.add_space(12.);
-            ui.separator();
+            Divider::horizontal().show(ui);
             caption(ui, "Select a machine in the list to see its details and start it.");
         }
     }
@@ -1276,7 +1276,8 @@ impl Desktop {
                     let preview = if let Some(t) = running.and_then(|r| r.texture.as_ref()).or(picture.as_ref()) {
                         ui.image((t.id(), t.size_vec2() * (size.x / t.size_vec2().x).min(size.y / t.size_vec2().y)))
                     } else {
-                        let frame = egui::Frame::NONE.fill(egui::Color32::from_gray(13)).corner_radius(6.);
+                        let radius = craft_ui::runtime::env::Env::of(ui).tokens.shape.radius.surface;
+                        let frame = egui::Frame::NONE.fill(UNLIT_SCREEN).corner_radius(radius);
                         frame
                             .show(ui, |ui| {
                                 ui.set_min_size(size);
@@ -1291,6 +1292,10 @@ impl Desktop {
                     // Only while there is a console to open. The buttons below do the same by keyboard.
                     let reachable = running.is_some_and(|r| r.session.console().is_some()) || reconnect;
                     if reachable {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "the preview is drawn here, not a craft-ui component yet, so it has no tooltip prop"
+                        )]
                         let preview = ui
                             .interact(preview.rect, ui.scope_id().with("preview"), egui::Sense::click())
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1616,7 +1621,7 @@ fn native_layout(state: ToolbarState) -> craft_menu::Layout {
 }
 
 fn group(ui: &mut Ui, name: &'static str, icon: &'static str, items: &[(&str, &str)]) {
-    ui.separator();
+    Divider::horizontal().show(ui);
     ui.horizontal(|ui| {
         Icon::new(IconId::new(icon).into()).show(ui);
         Text::new(name).role(TypeRole::Title).show(ui);

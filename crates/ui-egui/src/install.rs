@@ -319,7 +319,7 @@ impl Review {
         {
             caption(ui, "Network is disconnected. For a network installer, select NAT in machine settings.");
         }
-        ui.separator();
+        Divider::horizontal().show(ui);
         section(ui, if existing { "Existing disk" } else { "New virtual disk" });
         let firmware = compatibility(cfg).unwrap_or(cfg.firmware);
         let network = match recipe {
