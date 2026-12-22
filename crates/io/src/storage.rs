@@ -431,6 +431,9 @@ mod platform {
         feed(cmd, None)
     }
 
+    const IN_USE: &str =
+        "This disk is in use, most likely by its running guest. Power the guest off first, then try again.";
+
     /// Run qemu-img with a passphrase on its standard input, read there by a secret object
     /// (`file=/dev/stdin`). It is never an argument, an environment variable or a file.
     fn feed(cmd: &mut Command, key: Option<&str>) -> Result<Vec<u8>, Error> {
@@ -449,6 +452,10 @@ mod platform {
             let detail = String::from_utf8_lossy(&out.stderr);
             if detail.contains("Invalid password") {
                 return Err(Error::Disk("Wrong passphrase. Nothing was changed.".into()));
+            }
+            // QEMU locks an image it has open. Its own wording does not say what to do.
+            if detail.contains("Failed to get") && detail.contains("lock") {
+                return Err(Error::Disk(IN_USE.into()));
             }
             return Err(Error::Disk(format!(
                 "Disk busy or unavailable. {}",

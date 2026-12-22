@@ -9,11 +9,8 @@ impl Manager {
     pub fn export_disk(&self, id: MachineId, destination: &Path) -> Result<DiskExport, String> {
         self.without_tpm(id, "A disk export")?;
         self.without_encryption(id, "A disk export")?;
+        self.stopped(id, "Shut down the machine before exporting its disk")?;
         let lease = self.lease(id)?;
-        self.not_suspended(id)?;
-        if self.machine_state(id)? != "off" {
-            return Err("Shut down the machine before exporting its disk".into());
-        }
         lease.export_disk(destination).map_err(|err| err.to_string())
     }
 
@@ -27,11 +24,8 @@ impl Manager {
     ) -> Result<PathBuf, String> {
         self.without_tpm(id, "An appliance export")?;
         self.without_encryption(id, "An appliance export")?;
+        self.stopped(id, "Shut down the machine before exporting its appliance")?;
         let lease = self.lease(id)?;
-        self.not_suspended(id)?;
-        if self.machine_state(id)? != "off" {
-            return Err("Shut down the machine before exporting its appliance".into());
-        }
         let machine = self.get(id).map_err(|e| e.to_string())?;
         if !machine.data_disks.is_empty() {
             return Err("Appliance export holds one disk. A machine with data disks cannot be exported.".into());

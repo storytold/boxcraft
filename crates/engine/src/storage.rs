@@ -194,6 +194,10 @@ impl Manager {
             return Err("Cloning a machine with data disks is not supported. Clone copies the system disk only.".into());
         }
         self.without_encryption(id, "A clone")?;
+        // A running guest holds its image open. Say so here, before a disk tool reports the lock.
+        if self.is_running(id) {
+            return Err("Shut down the machine before cloning it".into());
+        }
         let source = self.lease(id)?;
         let mut machine = self.get(id).map_err(|e| e.to_string())?.clone();
         let new_id = MachineId::new_v4();
@@ -321,11 +325,8 @@ impl Manager {
     /// the library's Trash. External media are not part of that directory.
     #[cfg(qemu_host)]
     pub fn remove_with_disk(&mut self, id: MachineId) -> Result<DiskRemoval, String> {
+        self.stopped(id, "Shut down the machine before moving its disk to Trash")?;
         let lease = self.lease(id)?;
-        self.not_suspended(id)?;
-        if self.machine_state(id)? != "off" {
-            return Err("Shut down the machine before moving its disk to Trash".into());
-        }
         lease.trash_destination().map_err(|e| e.to_string())?;
         self.end_live(id);
         let mut next = self.library.clone();
@@ -534,12 +535,24 @@ impl Manager {
         if self.get(id)?.disk.is_none() {
             return if running { Err(refused()) } else { Ok(None) };
         }
-        let lease = self.lease(id).map_err(Error::ManagedDisk)?;
+        // The running guest holds the image open, so the lease would fail with the disk tool's lock error.
         if running {
             return Err(refused());
         }
+        let lease = self.lease(id).map_err(Error::ManagedDisk)?;
         lease.registered()?;
         Ok(Some(lease))
+    }
+
+    /// Refuse with `refusal` unless the guest is powered off, before any disk tool opens its image. A
+    /// running guest counts even when it gives no status, as while another client holds its command channel.
+    #[cfg(qemu_host)]
+    pub(super) fn stopped(&self, id: MachineId, refusal: &str) -> Result<(), String> {
+        self.not_suspended(id)?;
+        if self.is_running(id) || self.machine_state(id)? != "off" {
+            return Err(refusal.into());
+        }
+        Ok(())
     }
 
     /// TPM state lives beside the disk and is neither rolled back by a snapshot nor written to
