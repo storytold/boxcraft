@@ -49,6 +49,8 @@ pub(super) enum Request {
     Snapshot(SnapshotAction, String),
     Rename(String, String),
     Power(Control),
+    /// Save the running guest's memory to its folder and stop it.
+    Suspend,
     Resize(u32),
     AddDataDisk(u32),
     RemoveDataDisk(MachineId),
@@ -69,6 +71,7 @@ pub(super) enum Request {
 enum Outcome {
     /// The request and, after a resume, what happened to the guest clock.
     Power(Control, String),
+    Suspended,
     Allocated,
     Recovered,
     Resized(u32),
@@ -105,6 +108,7 @@ impl Job {
             Request::List => "Reading disk snapshots…",
             Request::Snapshot(..) | Request::Rename(..) => "Updating disk snapshots…",
             Request::Power(_) => "Sending the power request…",
+            Request::Suspend => "Saving the guest's memory to disk…",
             Request::Resize(_) => "Resizing the virtual disk. Large disks may take a few minutes.",
             Request::AddDataDisk(_) => "Creating a data disk…",
             Request::RemoveDataDisk(_) => "Removing the data disk…",
@@ -218,6 +222,7 @@ fn run(
             };
             Outcome::Power(action, clock)
         }),
+        Request::Suspend => manager.suspend(id).map(|()| Outcome::Suspended),
         Request::Resize(gib) => manager.resize_disk(id, gib).map(|disk| Outcome::Resized(disk.gib)),
         Request::AddDataDisk(gib) => manager
             .add_data_disk(id, gib)
@@ -237,6 +242,9 @@ fn run(
     }
 }
 
+/// What the manager says once a guest's memory is saved and its QEMU has stopped.
+pub(super) const SUSPENDED: &str = "Machine suspended. Start it to resume where it stopped.";
+
 impl Desktop {
     pub(super) fn busy(&self) -> bool {
         self.editor.is_some()
@@ -254,7 +262,7 @@ impl Desktop {
             return "Working";
         }
         if !self.background.contains(&id) {
-            "Powered off"
+            if self.suspended.contains(&id) { "Suspended" } else { "Powered off" }
         } else if self.selection == Some(id) && self.meter.paused() {
             "Paused"
         } else {
@@ -270,7 +278,9 @@ impl Desktop {
     }
 
     pub(super) fn begin(&mut self, id: MachineId, request: Request) {
-        if self.session.is_some() || self.job.is_some() {
+        // A suspend stops the guest of the open console itself, so it does not wait for that session to end.
+        let own = matches!(request, Request::Suspend) && self.session.as_ref().is_some_and(|r| r.id == id);
+        if (self.session.is_some() && !own) || self.job.is_some() {
             self.message = "Finish or detach the current session first.".into();
             return;
         }
@@ -421,6 +431,14 @@ impl Desktop {
     }
 
     pub(super) fn poll_storage(&mut self, ctx: &Context) {
+        // Console → Suspend. The manager shows the progress and then the suspended machine.
+        if let Some(active) = &mut self.session
+            && std::mem::take(&mut active.suspend_request)
+        {
+            let id = active.id;
+            active.visible = false;
+            self.begin(id, Request::Suspend);
+        }
         if let Some(job) = self.job.as_ref() {
             ctx.request_repaint_after(Duration::from_millis(100));
             if ctx.input(|i| i.viewport().close_requested()) {
@@ -480,9 +498,17 @@ impl Desktop {
                     self.page = Some(Page::Snapshots(Snapshots { names, ..Default::default() }));
                     String::new()
                 }
+                Ok(Outcome::Suspended) => {
+                    self.meter = Default::default();
+                    self.suspended.insert(id);
+                    SUSPENDED.into()
+                }
                 Ok(Outcome::Power(action, clock)) => {
                     self.meter = Default::default();
+                    // Cutting the power of a suspended guest discards its saved state.
+                    let discarded = action == Control::PowerOff && self.suspended.remove(&id);
                     let done = match action {
+                        _ if discarded => "Saved state discarded. The machine starts from its disk.",
                         Control::Pause => "Machine paused. It keeps its memory and its disk open.",
                         Control::Resume => "Machine resumed.",
                         Control::Shutdown => "Shutdown requested. The guest decides when to power off.",
@@ -515,8 +541,12 @@ impl Desktop {
         }
         if self.next_probe.is_none_or(|when| Instant::now() >= when) {
             self.background.clear();
+            self.suspended.clear();
             // A live guest started by the CLI has no disk and is reconnected the same way.
             for m in self.manager.machines() {
+                if self.manager.is_suspended(m.id) {
+                    self.suspended.insert(m.id);
+                }
                 if !self.session.as_ref().is_some_and(|r| r.id == m.id) && self.manager.is_running(m.id) {
                     self.background.insert(m.id);
                 }

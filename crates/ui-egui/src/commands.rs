@@ -11,6 +11,8 @@ pub(super) struct Options {
     pub frame: bool,
     pub fullscreen: bool,
     pub blocked: bool,
+    /// The guest runs from a disk in a session that outlives this window, so it can be suspended to disk.
+    pub suspend: bool,
     pub optical: bool,
     /// The guest has a floppy drive whose disk can be changed.
     pub floppy: bool,
@@ -44,13 +46,16 @@ pub(super) enum Command {
     /// Switch to the other guest monitor. Offered in the toolbar of a session with two.
     Monitor,
     Shutdown,
+    /// Save the guest's memory to its folder and stop it. Offered in the Console menu of a disk guest.
+    Suspend,
     Reset,
     PowerOff,
 }
 
 use Command::*;
 const TOOLBAR: &[Command] = &[Pause, SecureAttention, Screenshot, FullScreen, Monitor, Shutdown, Reset, PowerOff];
-const MENU: &[Command] = &[Manager, Capture, Pause, SecureAttention, Screenshot, FullScreen, Shutdown, Reset, PowerOff];
+const MENU: &[Command] =
+    &[Manager, Capture, Pause, SecureAttention, Screenshot, FullScreen, Shutdown, Suspend, Reset, PowerOff];
 
 impl Command {
     fn label(self, options: Options) -> &'static str {
@@ -66,6 +71,7 @@ impl Command {
             Monitor if options.monitor == Some(1) => "Show monitor 1",
             Monitor => "Show monitor 2",
             Shutdown => "Shut down",
+            Suspend => "Suspend",
             Reset => "Reset",
             PowerOff => "Power off",
         }
@@ -80,6 +86,7 @@ impl Command {
             Screenshot => "camera",
             FullScreen | Monitor => "monitor",
             Shutdown => "circle",
+            Suspend => "drive",
             Reset => "refresh",
             PowerOff => "square",
         }
@@ -91,6 +98,8 @@ impl Command {
                 Manager | FullScreen | PowerOff => true,
                 Monitor => options.monitor.is_some(),
                 Pause => options.active || options.paused,
+                // A paused guest is saved as it stands.
+                Suspend => options.suspend && (options.active || options.paused),
                 Screenshot => options.frame,
                 Capture => options.active && options.frame,
                 SecureAttention | Shutdown | Reset => options.active,
@@ -106,7 +115,7 @@ impl Command {
             Screenshot => Some((Key::S, "Ctrl+Shift+S")),
             FullScreen => Some((Key::F11, "F11")),
             Reset => Some((Key::R, "Ctrl+R")),
-            Monitor | Shutdown | PowerOff => None,
+            Monitor | Shutdown | Suspend | PowerOff => None,
         }
     }
 
@@ -262,6 +271,9 @@ mod tests {
         for &cmd in MENU {
             assert_eq!(cmd.enabled(paused), matches!(cmd, Manager | Pause | Screenshot | FullScreen | PowerOff));
         }
+        // Only a disk guest can be suspended to disk, and a paused one is saved as it stands.
+        assert!(Suspend.enabled(Options { suspend: true, ..paused }));
+        assert!(!Suspend.enabled(Options { active: true, ..Default::default() }));
         let mut event = key(Key::P, Modifiers::CTRL);
         if let Event::Key { repeat, .. } = &mut event {
             *repeat = true;

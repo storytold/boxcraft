@@ -340,6 +340,14 @@ enum Command {
         #[arg(long)]
         confirm: bool,
     },
+    /// Suspend a running QEMU disk guest to disk: save its memory and devices in its folder and stop it.
+    /// `start UUID` resumes it where it was. --discard deletes the saved state of a suspended guest
+    /// instead, which then starts from its disk as after a power cut. Not for Apple or Hyper-V disks.
+    Suspend {
+        id: MachineId,
+        #[arg(long)]
+        discard: bool,
+    },
     /// Make an independent, powered-off copy of a disk guest without snapshot history.
     Clone { id: MachineId, name: String },
     /// Export a stopped QEMU disk as VDI, VHD or VMDK, selected by the filename extension.
@@ -766,6 +774,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Start { id, installer, usb, gpu, passphrase_stdin } => {
             let manager = open()?;
             let devices = boxcraft_engine::Passthrough { usb, gpu };
+            let resumed = manager.is_suspended(id);
             let session = if passphrase_stdin {
                 manager.start_encrypted(id, installer.as_deref(), &devices, &passphrases(1)?[0])?
             } else {
@@ -788,7 +797,12 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                      `boxcraft-cli power {id} shutdown` or `boxcraft-cli power {id} off --confirm`."
                 );
             }
-            json!({"id":id,"state":manager.machine_state(id)?,"boot":if installer.is_some(){"installer"}else{"disk"}})
+            let boot = match (resumed, &installer) {
+                (true, _) => "saved state",
+                (false, Some(_)) => "installer",
+                (false, None) => "disk",
+            };
+            json!({"id":id,"state":manager.machine_state(id)?,"boot":boot})
         }
         Command::Install {
             id,
@@ -997,6 +1011,15 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 done["time_sync"] = json!(manager.sync_time(id).map_or_else(|reason| reason, |()| "set".into()));
             }
             done
+        }
+        Command::Suspend { id, discard } => {
+            let manager = open()?;
+            if discard {
+                manager.discard_suspend(id)?;
+            } else {
+                manager.suspend(id)?;
+            }
+            json!({"id":id,"state":manager.machine_state(id)?,"requested":if discard {"discard"} else {"suspend"}})
         }
         Command::ExportDisk { id, destination } => {
             json!(open()?.export_disk(id, &destination)?)

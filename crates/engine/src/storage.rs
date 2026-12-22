@@ -153,6 +153,7 @@ impl Manager {
         machine.data_disks.push(disk.clone());
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
+            self.not_suspended(id)?;
             if self.machine_state(id)? != "off" {
                 return Err("Shut down the machine before adding a disk".into());
             }
@@ -174,6 +175,7 @@ impl Manager {
         if machine.data_disks.len() == before {
             return Err(format!("This machine has no data disk {disk}"));
         }
+        self.not_suspended(id)?;
         if self.machine_state(id)? != "off" {
             return Err("Shut down the machine before removing a disk".into());
         }
@@ -318,6 +320,7 @@ impl Manager {
     #[cfg(qemu_host)]
     pub fn remove_with_disk(&mut self, id: MachineId) -> Result<DiskRemoval, String> {
         let lease = self.lease(id)?;
+        self.not_suspended(id)?;
         if self.machine_state(id)? != "off" {
             return Err("Shut down the machine before moving its disk to Trash".into());
         }
@@ -355,6 +358,7 @@ impl Manager {
         let disk = disk.clone();
         #[cfg(qemu_host)]
         {
+            self.not_suspended(id)?;
             if self.machine_state(id)? != "off" {
                 return Err("Shut down the machine before resizing its disk".into());
             }
@@ -382,6 +386,7 @@ impl Manager {
             let config = machine.config.clone();
             return self.update(id, config).map_err(|e| e.to_string());
         }
+        self.not_suspended(id)?;
         if self.machine_state(id)? != "off" {
             return Err("Shut down the machine before changing Secure Boot".into());
         }
@@ -424,6 +429,7 @@ impl Manager {
     pub fn set_disk_passphrase(&self, id: MachineId, old: Option<&str>, new: Option<&str>) -> Result<(), String> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
+            self.not_suspended(id)?;
             if self.machine_state(id)? != "off" {
                 return Err("Shut down the machine before changing its disk encryption".into());
             }
@@ -521,6 +527,7 @@ impl Manager {
         // A live guest started by the CLI holds no disk lease to protect its definition, with or without
         // a disk. Asked before taking the lease, which on some hosts is itself what marks a disk as in use.
         let running = self.is_running(id);
+        self.not_suspended(id).map_err(Error::ManagedDisk)?;
         let refused = || Error::ManagedDisk("This machine is running. Power it off first.".into());
         if self.get(id)?.disk.is_none() {
             return if running { Err(refused()) } else { Ok(None) };
@@ -566,6 +573,7 @@ impl Manager {
         if action == SnapshotAction::Create {
             super::autosnap::user_name(name)?;
         }
+        self.not_suspended(id)?;
         // A snapshot holds the system disk only. Restoring one would leave the data disks out of step.
         if action != SnapshotAction::Delete && self.get(id).is_ok_and(|m| !m.data_disks.is_empty()) {
             return Err(
@@ -589,6 +597,7 @@ impl Manager {
         if self.is_running(id) {
             return Err("Power off the guest to rename a snapshot.".into());
         }
+        self.not_suspended(id)?;
         super::autosnap::user_name(to)?;
         self.lease(id)?.rename_snapshot(from, to).map_err(|e| e.to_string())
     }

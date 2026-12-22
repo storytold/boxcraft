@@ -125,6 +125,8 @@ pub struct Desktop {
     page: Option<drives::Page>,
     job: Option<drives::Job>,
     background: std::collections::HashSet<MachineId>,
+    /// Machines whose saved state waits for the next start, refreshed with `background`.
+    suspended: std::collections::HashSet<MachineId>,
     next_probe: Option<std::time::Instant>,
     /// Results of the starts made when the window opened, then the names started and the failures so far.
     autostart: Option<(AutostartResults, Vec<String>, Vec<String>)>,
@@ -207,6 +209,7 @@ impl Desktop {
             page: None,
             job: None,
             background: Default::default(),
+            suspended: Default::default(),
             next_probe: None,
             preview: None,
             autostart: None,
@@ -922,6 +925,8 @@ impl ShellApp for Desktop {
                         } else {
                             "Installation stopped before completion. The disk has been kept.".into()
                         }
+                    } else if self.manager.is_suspended(active.id) {
+                        drives::SUSPENDED.into()
                     } else if active.session.has_disk() {
                         "Machine powered off. Changes are saved on the virtual disk.".into()
                     } else {

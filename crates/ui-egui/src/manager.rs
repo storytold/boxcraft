@@ -34,8 +34,12 @@ enum Command {
     /// Pause, or resume when the selected background guest is paused.
     Pause,
     Shutdown,
+    /// Save the running guest's memory to its folder and stop it. The next start resumes it.
+    Suspend,
     Reset,
     PowerOff,
+    /// Drop a suspended guest's saved memory, after a question.
+    DiscardState,
     Reveal,
     Log,
     Captures,
@@ -47,7 +51,8 @@ impl Command {
     fn group(self) -> u8 {
         use Command::*;
         match self {
-            Start | StartDisk | Install | Connect | Console | Pause | Shutdown | Reset | PowerOff => 1,
+            Start | StartDisk | Install | Connect | Console | Pause | Shutdown | Suspend | Reset | PowerOff
+            | DiscardState => 1,
             Settings | Media | Eject | Forwarding | Shares | RemoteDisplay | RawConfig => 2,
             Snapshots | Clone | Encryption | Reveal | Log | Captures => 3,
             Remove => 4,
@@ -139,11 +144,15 @@ struct ToolbarState {
     paused: bool,
     /// This machine's guest runs in this window's console.
     running: bool,
+    /// The machine is off with its memory saved. Starting it resumes.
+    suspended: bool,
 }
 
 impl ToolbarState {
     fn boot_action(self, persistent_host: bool) -> Option<(&'static str, Command, bool)> {
-        if self.disk && self.media && persistent_host {
+        if self.suspended {
+            Some(("Resume", Command::StartDisk, self.start))
+        } else if self.disk && self.media && persistent_host {
             Some(("Boot installer…", Command::Install, self.start))
         } else if self.disk {
             Some(("Start VM", Command::StartDisk, self.start && persistent_host))
@@ -169,11 +178,17 @@ impl ToolbarState {
             connect,
             paused,
             running,
+            suspended,
         } = self;
         [
             ("boxcraft.new", "New…", New, available),
             ("boxcraft.start-live", "Start from ISO", Start, start && media && !disk),
-            ("boxcraft.start-disk", "Start VM", StartDisk, start && disk && MANAGED_DISK_HOST),
+            (
+                "boxcraft.start-disk",
+                if suspended { "Resume VM" } else { "Start VM" },
+                StartDisk,
+                start && disk && MANAGED_DISK_HOST,
+            ),
             (
                 "boxcraft.install",
                 if disk {
@@ -184,15 +199,18 @@ impl ToolbarState {
                     "Create disk…"
                 },
                 Install,
-                manage && (!disk || media),
+                manage && (!disk || media) && !suspended,
             ),
             ("boxcraft.connect", "Reconnect", Connect, connect),
             ("boxcraft.console", "Show console", Console, console),
             ("boxcraft.pause", if paused { "Resume" } else { "Pause" }, Pause, connect),
             // A paused guest cannot answer the ACPI button.
             ("boxcraft.shutdown", "Shut down", Shutdown, connect && !paused),
+            // The engine saves the memory of a QEMU disk guest and says why for any other.
+            ("boxcraft.suspend", "Suspend", Suspend, (connect || running) && disk),
             ("boxcraft.reset", "Reset…", Reset, connect),
             ("boxcraft.power-off", "Power off…", PowerOff, connect || running),
+            ("boxcraft.discard-state", "Discard saved state…", DiscardState, idle && suspended),
             ("boxcraft.settings", "Settings…", Settings, idle),
             ("boxcraft.media", "Choose ISO…", Media, idle),
             ("boxcraft.eject", "Clear ISO", Eject, idle && media),
@@ -294,6 +312,13 @@ impl Desktop {
                 };
                 self.begin(id, Request::Power(action));
             }
+            Command::Suspend => {
+                if let Some(id) = selected {
+                    self.begin(id, Request::Suspend);
+                }
+            }
+            // Cutting the power of a suspended guest is dropping its saved memory. The question comes first.
+            Command::DiscardState => self.confirm_power = Some(Control::PowerOff),
             Command::Reset => self.confirm_power = Some(Control::Reset),
             Command::PowerOff => match self.session.as_mut().filter(|r| Some(r.id) == selected) {
                 // The console asks before it cuts power, so the question is the same from either place.
@@ -439,6 +464,7 @@ impl Desktop {
             connect,
             paused: connect && selection == self.selection && self.meter.paused(),
             running: selected && active && self.session.as_ref().is_some_and(|r| r.session.console().is_some()),
+            suspended: idle && selection.is_some_and(|id| self.suspended.contains(&id)),
             snapshots: DISK_COPY_HOST && machine.is_some_and(snapshots_supported),
         }
     }
@@ -837,18 +863,26 @@ impl Desktop {
             }
             return;
         }
-        if let Some(control) = self.confirm_power.filter(|_| background) {
+        let suspended = !background && running.is_none() && self.suspended.contains(&id);
+        if let Some(control) = self.confirm_power.filter(|_| background || suspended) {
             let reset = control == Control::Reset;
-            Text::new(if reset {
+            Text::new(if suspended {
+                "Discard the saved state? The guest loses its unsaved work and starts from its disk, as after a power cut."
+            } else if reset {
                 "Reset the guest now? Unsaved work will be lost."
             } else {
                 "Cut power? Unsaved work will be lost and the guest disk may be damaged."
             })
             .show(ui);
+            let confirm = match (suspended, reset) {
+                (true, _) => "Discard saved state",
+                (false, true) => "Reset now",
+                (false, false) => "Power off now",
+            };
             ui.horizontal(|ui| {
                 if action(ui, "Cancel", "x_circle", Variant::SECONDARY) {
                     self.confirm_power = None;
-                } else if action(ui, if reset { "Reset now" } else { "Power off now" }, "square", Variant::DANGER) {
+                } else if action(ui, confirm, "square", Variant::DANGER) {
                     self.confirm_power = None;
                     self.begin(id, Request::Power(control));
                 }
@@ -858,6 +892,12 @@ impl Desktop {
         // Put the start action beside the selected machine, not only in the global toolbar.
         if running.is_none() && !background && self.selection == Some(id) {
             let state = self.toolbar_state(!self.busy());
+            if suspended {
+                caption(
+                    ui,
+                    "Suspended: the guest's memory is saved in its folder. Resume continues where it stopped. Settings and disk changes wait until it has been resumed and shut down, or its saved state is discarded.",
+                );
+            }
             let choice = ui
                 .horizontal_wrapped(|ui| {
                     let boot = if let Some((label, command, enabled)) = state.boot_action(MANAGED_DISK_HOST) {
@@ -891,7 +931,11 @@ impl Desktop {
                         .show(ui)
                         .clicked()
                         .then_some(Command::Settings);
-                    boot.or(disk).or(settings)
+                    let discard = (state.suspended
+                        && state.idle
+                        && action(ui, "Discard saved state…", "trash", Variant::SECONDARY))
+                    .then_some(Command::DiscardState);
+                    boot.or(disk).or(settings).or(discard)
                 })
                 .inner;
             if let Some(command) = choice {

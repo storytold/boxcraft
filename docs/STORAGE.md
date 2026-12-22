@@ -138,6 +138,27 @@ On Linux x86-64 a BIOS disk guest can take a snapshot by itself before each star
 - **No timed snapshots.** Nothing is saved while the guest runs. That needs a supervisor that outlives the app and the CLI, and BoxCraft has none. A guest left running for days gets no automatic snapshot until its next start.
 - A clone copies the setting with the other machine settings and starts with no snapshots. The setting is unavailable for UEFI disks, on Windows, where each snapshot is a full copy of the disk, and on Apple silicon.
 
+## Suspend a guest to disk
+
+Suspending saves a running QEMU disk guest's memory and device state to its machine folder and stops QEMU. The next start resumes the guest where it was, with its programs still open. Nothing runs and no memory is used in between, and the saved state survives a restart of the host.
+
+```sh
+"$cli" suspend "$id"            # status reports suspended
+"$cli" start "$id"              # resumes; "boot" reads "saved state"
+"$cli" suspend "$id" --discard  # or: power "$id" off --confirm
+```
+
+In the desktop choose **Console → Suspend** while the guest is shown, or **Machine → Suspend**. The machine then reads **Suspended** and its start button reads **Resume**. **Discard saved state…** deletes the saved memory after a question: the guest then starts from its disk as after a power cut and loses unsaved work. The MCP and REST `power` action `suspend` does the same as the command, and a confirmed `off` discards.
+
+- The state is a file of about the guest's memory size, `suspend.state`. BoxCraft checks for that much free space plus 1 GiB first. It is not written into `disk.qcow2`, so the snapshot list is unchanged and UEFI guests work.
+- A resume starts QEMU with the arguments of the suspended session, including the installer disc it was started from, loads the state and deletes it before the guest runs again. A saved state is therefore never loaded twice.
+- **A failed suspend leaves the guest running.** Once the state is complete QEMU stops, and only then does the machine count as suspended.
+- **A failed resume starts nothing.** The disk is unchanged and the state is kept, so start again to retry or discard it.
+- While suspended, changes to the settings, port rules, shared folders, snapshots, disk size, encryption and Secure Boot, and export and removal, are refused: resume and shut down first, or discard the state. As a second guard a resume is refused when the QEMU arguments, the size or modification time of the disk, a data disk or the UEFI variables, or the QEMU version differ from the suspend.
+- Refused, with the reason: guided setup, live ISO sessions, encrypted disks (the saved memory would not be encrypted), a machine with a TPM, a guest with host USB or display devices, a guest whose floppy was swapped while it ran, a guest started by an older BoxCraft, and disks of Apple's Virtualization framework or Hyper-V. QEMU refuses a guest that has a shared folder mounted, and that guest keeps running.
+- The guest's clock stands still while suspended. After a resume BoxCraft sets it through qemu-guest-agent when the guest runs it. Otherwise the guest corrects it by its own time service, or you set it.
+- The saved state holds everything in the guest's memory, including keys and passwords. It stays in the private machine folder and is not part of an export or a clone. See [security](../SECURITY.md) before copying a machine folder.
+
 ## Make an independent copy
 
 ```sh
@@ -355,6 +376,8 @@ For an inventory called `lab.json`, storage lives under `lab.json.machines/<mach
 | `spec.json` | Machine and disk identity, boot profile, firmware choice and the advisory lock used during setup and offline operations |
 | `clone.pending.json` | Temporary definition for an independent clone awaiting inventory registration |
 | `runtime.json`, `qemu.pid` and local sockets | Session metadata and control channels for reconnecting to QEMU |
+| `launch.json` | The QEMU arguments and disc of the last start, which a [suspended guest](#suspend-a-guest-to-disk) is resumed with |
+| `suspend.state`, `suspend.json` | A suspended guest's memory and devices, and the record that makes them count. Both are deleted on resume or discard |
 | `qemu.err` | On Windows, what QEMU printed in its last run. Elsewhere its startup messages go to the troubleshooting log |
 | `tpm/`, `tpm.sock` | State of the machine's [TPM](#add-a-tpm) and the socket swtpm serves it on while the guest runs |
 | `boxcraft.log`, `boxcraft.log.1` | Troubleshooting log of recent launches, at most 64 KiB each |
@@ -379,6 +402,7 @@ Snapshot edits try a filesystem reflink first. Without reflink support, BoxCraft
 - **Serial output** is off until you choose **Settings → Hardware → Serial** or `"$cli" edit UUID --serial log`. It applies to the next start from disk on Linux x86-64, never to guided setup. `"$cli" serial-log UUID` prints the last 64 KiB, with the end of the previous boot first. A new start moves the current file to `serial.log.1`. With `--serial socket`, `"$cli" serial-socket UUID` prints the socket path and whether the guest is running, and a local tool such as `socat - UNIX-CONNECT:serial` run inside the machine folder talks to the port. One client is served at a time. The guest must use its first serial port itself, for example with `console=ttyS0` on a Linux kernel command line. See [security](../SECURITY.md) before sharing serial output.
 - **Traffic captures** record a running Linux disk guest's network adapter into a pcap file for Wireshark or `tcpdump -r`. `"$cli" capture-traffic UUID start` begins one in the machine folder's `captures` folder and `stop` ends it; `list` prints names, sizes and the folder, and `delete NAME` removes a finished one. A capture also ends when the guest stops or the file reaches 256 MiB, a machine keeps at most 16, and a start needs 256 MiB plus 1 GiB free. Packet times in a capture started long after power-on run ahead by the guest's running time. A capture holds everything the guest sent and received, see [security](../SECURITY.md) before sharing one.
 - **A guest that will not start or stopped unexpectedly** leaves lines in its troubleshooting log. Read it with `"$cli" log UUID` or choose Troubleshooting log from the machine menu, where Copy log puts the text on the clipboard. Each entry has a UTC time. The log records start requests with CPU count, memory, firmware and network mode, start failures with the messages QEMU printed while starting, shutdown, reset and power-off requests, and an exit noticed at the next start or read. Host paths outside the machine folder are replaced with `<host path>`. The command line, guest screen, serial output, keystrokes and passwords are not recorded. QEMU detaches after startup, so later QEMU messages are not captured. When the file reaches 64 KiB it becomes `boxcraft.log.1` and replaces the previous one. To hand the log and a description of the host to someone else, choose **Support bundle** from the Help menu or run `"$cli" support-bundle FILE.zip`, with `--machine UUID` for one machine. Both show every entry first (`--dry-run` in the CLI) and replace your home, library and shared-folder paths and MAC addresses. See [what a bundle holds](../SECURITY.md).
+- **A suspended guest that will not resume** keeps its saved state and its disk. The message names the cause: a changed setting or disc, a changed disk file, another QEMU version or a state file QEMU cannot read. Undo the change and start again, or discard the saved state with `"$cli" suspend "$id" --discard` and start from the disk. A `suspend.state` without `suspend.json` is what an interrupted suspend or discard leaves: it is never loaded and the next suspend replaces it.
 - **Disk busy** means another operation may hold the metadata lease or QEMU may still own the image. Check the machine status and reconnect or shut down the guest. The OS releases a process’s locks on exit. Keep lock files in place.
 - **Interrupted allocation** can leave a complete disk directory next to a definition that still has no disk. Choose **File → Reload library**, select that machine and choose **Recover disk**. The equivalent CLI command is `"$cli" disk "$id" --recover`. Recovery checks the saved identity, boot settings, firmware and image before attaching it. It leaves the machine powered off.
 - **Interrupted clone** can leave a new disk without a library entry. Reload first. If the copy is absent, run `"$cli" disk "$id" --recover` against the same library with the **new clone UUID** from the error. If the app exited before reporting it, use the UUID of the directory containing `clone.pending.json`. The CLI verifies that pending definition and the disk before registering the copy. A conflicting name or identity prevents registration and keeps the pending files. Reload the desktop to see the recovered copy. No command runs the installer again.
