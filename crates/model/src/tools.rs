@@ -64,6 +64,31 @@ pub struct Found {
     pub origin: Origin,
 }
 
+/// Whether BoxCraft runs in a Flatpak sandbox, where nothing can be installed beside it and most of the host is hidden.
+pub fn sandboxed() -> bool {
+    Path::new("/.flatpak-info").exists()
+}
+
+/// Whether `path` is a file the user picked in a Flatpak: it arrives through the document portal, a
+/// FUSE mount at `/run/flatpak/doc` (`/run/user/UID/doc` before it is resolved) that has no file locks.
+pub fn on_document_portal(path: &str) -> bool {
+    let mut parts = path.split('/').skip(1);
+    matches!(
+        [parts.next(), parts.next(), parts.next(), parts.next()],
+        [Some("run"), Some("flatpak"), Some("doc"), Some(_)] | [Some("run"), Some("user"), Some(_), Some("doc")]
+    )
+}
+
+#[test]
+fn only_document_portal_paths_are_recognised() {
+    for path in ["/run/flatpak/doc/abc/a.iso", "/run/user/1000/doc/abc/a.iso"] {
+        assert!(on_document_portal(path), "{path}");
+    }
+    for path in ["/run/flatpak/doc", "/home/me/doc/a.iso", "/run/user/doc/a.iso", "run/flatpak/doc/abc/a.iso", ""] {
+        assert!(!on_document_portal(path), "{path}");
+    }
+}
+
 /// Where a package keeps its own copy, for BoxCraft running from `exe`: `bin/` and `share/qemu/`
 /// under `Contents/Resources/qemu` on macOS, and under a `qemu` folder beside the executable
 /// otherwise: the Windows install folder, or the private `lib/boxcraft` folder of a tarball,

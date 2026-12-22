@@ -1136,8 +1136,27 @@ fn a_guest_larger_than_available_host_memory_is_refused_unless_allowed() {
 
 // Playback only: the codec has no input and `in.voices=0` keeps QEMU from opening a capture stream.
 // PipeWire hosts serve the same PulseAudio socket through pipewire-pulse.
-const SOUND: [&str; 6] =
-    ["-audiodev", "pa,id=sound,in.voices=0", "-device", "intel-hda", "-device", "hda-output,audiodev=sound"];
+const SOUND: [&str; 4] = ["-device", "intel-hda", "-device", "hda-output,audiodev=sound"];
+
+/// QEMU's PulseAudio output. Unless it is told the server, QEMU refuses to start when
+/// `$XDG_RUNTIME_DIR/pulse/pid` is missing, as it is in a Flatpak sandbox, so `PULSE_SERVER` is passed on.
+fn audiodev(server: Option<&str>) -> String {
+    match server.filter(|server| !server.is_empty()) {
+        Some(server) => format!("pa,id=sound,in.voices=0,server={}", server.replace(',', ",,")),
+        None => "pa,id=sound,in.voices=0".into(),
+    }
+}
+
+#[test]
+fn the_sound_server_of_the_environment_is_named_to_qemu() {
+    assert_eq!(audiodev(None), "pa,id=sound,in.voices=0");
+    assert_eq!(audiodev(Some("")), "pa,id=sound,in.voices=0");
+    assert_eq!(
+        audiodev(Some("unix:/run/flatpak/pulse/native")),
+        "pa,id=sound,in.voices=0,server=unix:/run/flatpak/pulse/native"
+    );
+    assert_eq!(audiodev(Some("a,b")), "pa,id=sound,in.voices=0,server=a,,b");
+}
 
 /// Why a guest with sound cannot start. `drivers` is the output of `qemu-system-x86_64 -audiodev help`.
 fn sound_backend(drivers: &str, server: bool) -> Result<(), String> {
@@ -1180,6 +1199,7 @@ fn optical(cmd: &mut Command, path: &Path, index: u8, scsi: Option<(u8, bool)>) 
     let name = file.to_str().ok_or("Use UTF-8 paths")?.replace(',', ",,");
     // Windows gives the resolved path a prefix QEMU does not take.
     let name = name.strip_prefix(r"\\?\").unwrap_or(&name);
+    let lock = crate::portal_lock(name);
     if let Some((boot, usb)) = scsi {
         let device = if usb {
             format!("usb-storage,drive=optical{index},bus=pointer.0,removable=on,bootindex={boot}")
@@ -1187,13 +1207,13 @@ fn optical(cmd: &mut Command, path: &Path, index: u8, scsi: Option<(u8, bool)>) 
             format!("scsi-cd,drive=optical{index},bus=scsi.0,bootindex={boot}")
         };
         cmd.arg("-drive")
-            .arg(format!("if=none,id=optical{index},media=cdrom,readonly=on,format=raw,file={name}"))
+            .arg(format!("if=none,id=optical{index},media=cdrom,readonly=on,format=raw,file={name}{lock}"))
             .arg("-device")
             .arg(device);
         return Ok(());
     }
     cmd.arg("-drive")
-        .arg(format!("if=ide,index={index},id=optical{index},media=cdrom,readonly=on,format=raw,file={name}"));
+        .arg(format!("if=ide,index={index},id=optical{index},media=cdrom,readonly=on,format=raw,file={name}{lock}"));
     Ok(())
 }
 
@@ -1439,10 +1459,12 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         cmd.args(["-rtc", "base=localtime"]);
     }
     if let Some((path, writable)) = plan.floppy.filter(|_| run.floppy) {
+        let image = floppy_image(path)?;
         cmd.arg("-drive").arg(format!(
-            "if=floppy,index=0,id=floppy0,format=raw,readonly={},file={}",
+            "if=floppy,index=0,id=floppy0,format=raw,readonly={},file={}{}",
             if writable { "off" } else { "on" },
-            floppy_image(path)?.replace(',', ",,")
+            image.replace(',', ",,"),
+            crate::portal_lock(&image)
         ));
     }
     if two_monitors(plan) {
@@ -1455,7 +1477,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         cmd.args(TPM);
     }
     if cfg.sound && plan.setup.is_none() {
-        cmd.args(SOUND);
+        cmd.arg("-audiodev").arg(audiodev(std::env::var("PULSE_SERVER").ok().as_deref())).args(SOUND);
     }
     if run.balloon {
         cmd.args(BALLOON);
@@ -1760,7 +1782,7 @@ fn start_tpm(dir: &Path) -> Result<(), String> {
         .stdin(Stdio::null())
         .output()
         .map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => crate::NO_SWTPM.to_owned(),
+            io::ErrorKind::NotFound => crate::no_swtpm(),
             _ => format!("Cannot start swtpm ({e})"),
         })?;
     if !output.status.success() {
@@ -2473,7 +2495,10 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     // A host-local clock is asked for by name.
     assert!(has(&disk, "-rtc", "base=localtime"));
     // A disk boot with sound plays through an output-only codec and opens no capture stream. An install has no card.
-    assert!(has(&disk, "-audiodev", "pa,id=sound,in.voices=0") && has(&disk, "-device", "hda-output,audiodev=sound"));
+    assert!(
+        disk.iter().any(|arg| arg.starts_with("pa,id=sound,in.voices=0"))
+            && has(&disk, "-device", "hda-output,audiodev=sound")
+    );
     assert!(!disk.iter().any(|arg| arg.contains("hda-duplex") || arg.contains("hda-micro")));
     assert!(!argv(Network::Nat, Some(true)).iter().any(|arg| arg.contains("audiodev") || arg.contains("hda")));
     // Only a session started with a balloon has the device.

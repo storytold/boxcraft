@@ -355,7 +355,18 @@ pub(crate) fn tablet(legacy: bool) -> [&'static str; 4] {
     ]
 }
 
-const NO_SWTPM: &str = "The TPM needs swtpm, which was not found with BoxCraft or on PATH. Install the swtpm package, or turn the TPM off in Settings.";
+fn no_swtpm() -> String {
+    if boxcraft_model::tools::sandboxed() {
+        return "The TPM needs swtpm, which this Flatpak does not include and the sandbox cannot take from the system. Turn the TPM off in Settings, or use BoxCraft outside Flatpak.".into();
+    }
+    "The TPM needs swtpm, which was not found with BoxCraft or on PATH. Install the swtpm package, or turn the TPM off in Settings.".into()
+}
+
+/// QEMU cannot lock a file on the Flatpak document portal and refuses to open it, so a picked ISO
+/// or floppy image is opened without locks: nothing then stops a second guest writing to the same image.
+fn portal_lock(path: &str) -> &'static str {
+    if boxcraft_model::tools::on_document_portal(path) { ",file.locking=off" } else { "" }
+}
 
 /// Whether this host can give a disk guest a TPM 2.0 device, with the reason when it cannot.
 pub fn tpm_available() -> Result<(), String> {
@@ -364,7 +375,7 @@ pub fn tpm_available() -> Result<(), String> {
             "BoxCraft provides a TPM on Linux x86-64 hosts only. Turn the TPM off to start this machine here.".into()
         );
     }
-    boxcraft_model::tools::find(boxcraft_model::tools::Tool::Swtpm).map(drop).ok_or_else(|| NO_SWTPM.into())
+    boxcraft_model::tools::find(boxcraft_model::tools::Tool::Swtpm).map(drop).ok_or_else(no_swtpm)
 }
 
 /// Whether this host can start a disk guest with this Secure Boot setting, with the reason when it cannot.

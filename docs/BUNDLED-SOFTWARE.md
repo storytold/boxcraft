@@ -57,7 +57,7 @@ macOS and Windows link the same kinds of libraries from Homebrew and MSYS2; thei
 
 The Linux, macOS and Windows package scripts take a bundle through `BOXCRAFT_QEMU_BUNDLE`. It lands in `lib/boxcraft/qemu` on Linux, `Contents/Resources/qemu` on macOS and a `qemu` folder beside `boxcraft.exe` on Windows. On macOS the system emulators alone are signed with `com.apple.security.hypervisor` and `com.apple.security.cs.allow-jit` (`packaging/macos/qemu.entitlements`); BoxCraft's own programs keep their entitlements unchanged.
 
-swtpm, virtiofsd and xorriso are separate projects and are not bundled. Packages without them keep the TPM option and guided setup unavailable until the system provides them. In the Flatpak they are unavailable, and so are host shared folders (the sandbox grants no host folders) and sound (no PulseAudio socket is requested). The Flatpak needs only `--device=kvm` beyond the permissions it already had.
+swtpm, virtiofsd and xorriso are separate projects and are not bundled. Packages without them keep the TPM option and guided setup unavailable until the system provides them. In the Flatpak they stay unavailable, and so does Secure Boot, because the bundle keeps no Secure Boot firmware. Beyond the display, GPU and network permissions the Flatpak asks for `--device=kvm` and, for guest sound, `--socket=pulseaudio`. [What works in the Flatpak](HOSTS.md#flatpak) lists what was tried in the sandbox.
 
 ## Corresponding source
 

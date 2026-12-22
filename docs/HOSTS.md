@@ -101,6 +101,38 @@ Run `boxcraft-cli gpu-readiness` for a read-only JSON report. It says whether IO
 
 When every function is on vfio-pci, selecting the GPU passes all functions of the group to the guest together, each as its own QEMU vfio-pci device. The group is read again at launch and the start is refused if anything changed. Reset behavior, vendor driver quirks, ROM handling, handback to the host and guest slot layout for multifunction cards are unverified.
 
+### Flatpak
+
+The Flatpak carries its own QEMU and runs guests inside the sandbox. It asks for the display (`--socket=wayland`, `--socket=fallback-x11`, `--share=ipc`), the GPU for drawing (`--device=dri`), `--device=kvm`, `--share=network` and, for guest sound, `--socket=pulseaudio`. It asks for no host or home folders, no other devices and no session bus names, and it cannot run programs on the host. The library, disks, downloads, screenshots and captures live in `~/.var/app/ai.storyteller.boxcraft/data`, which `flatpak uninstall` keeps unless it is given `--delete-data`. A non-Flatpak BoxCraft keeps its library in `~/.local/share/boxcraft`, so the two do not see each other's machines.
+
+On 2026-12-21 the from-source manifest was built with flatpak-builder 1.4 and the 25.08 runtime on an image-based Fedora host with KVM, installed for one user, and run with exactly those permissions. The CLI ran inside the sandbox (`flatpak run --command=boxcraft-cli ai.storyteller.boxcraft`) and the desktop on a private X display. Files the file chooser would hand over were granted with `flatpak document-export`, which gives the same document portal paths. The file chooser itself was not opened.
+
+| Feature | In the Flatpak | Notes |
+| --- | --- | --- |
+| First launch, host panel, `host`, `check` | Works | KVM available, QEMU 11.1.4 reported as bundled, `qemu-img` from the bundle. |
+| Live ISO, BIOS and UEFI | Works | Debian 13.8 reached both installer menus with the bundled SeaBIOS and EDK II. |
+| ISO, floppy image or folder picked through the portal | Works | QEMU cannot lock a file on the document portal, so BoxCraft opens picked ISO and floppy images there with `file.locking=off`. The path stays valid across restarts of the app. Changing a floppy or disc in a running guest from a picked file was not tried. |
+| Machines, managed disks, UEFI disk boot | Works | |
+| Snapshots, clone, resize, data disks, floppy, disk encryption | Works | Encrypt, change passphrase and decrypt. |
+| Import and export of VDI, VHD, VMDK and OVA | Works | Exports were written inside the app's data folder. A VMDK was imported from a document portal path. |
+| Catalog download and checksum | Works | A 313 MiB image was downloaded and verified. |
+| NAT, port forwards, Host-only, Internal, traffic capture, packet delay | Works | A guest fetched a web page. A forwarded loopback port answered from the host and from the sandbox. Host-only and Internal were started, not exercised from a guest. |
+| Shared folders | Works | QEMU's 9p server needs no helper. A folder granted through the document portal was read and written from an Alpine guest. |
+| Sound | Works | QEMU connects to the host's PulseAudio or PipeWire server. BoxCraft passes `PULSE_SERVER` on to QEMU, which otherwise refuses to start in the sandbox. Nothing was played. |
+| Remote display, REST service | Works | Both listen on 127.0.0.1 inside the sandbox and were reached from the host. |
+| Autostart, troubleshooting log, support bundle, console screenshot | Works | Files are written inside the app's data folder. |
+| Help → Check for Updates | Works | The check reaches GitHub. Installing an update from inside the Flatpak was not tried. |
+| Trash | Works | BoxCraft's own `.trash` folder beside the library, not the desktop's Trash. |
+| Guided setup | Unavailable | No xorriso in the Flatpak. The error says so. |
+| TPM | Unavailable | No swtpm in the Flatpak. The error says so. |
+| Secure Boot | Unavailable | No Secure Boot firmware is kept in the bundle. The error says so. |
+| USB passthrough | Unavailable | The sandbox hides `/dev/bus/usb`. Each device is listed as blocked with that reason. |
+| GPU passthrough | Unavailable | The sandbox hides the IOMMU groups and `/dev/vfio`. `gpu-readiness` and **USB & GPU** say so for every adapter. |
+| Guests after the window closes | Limited | A guest lives in the sandbox of the `flatpak run` that started it and stops when that program exits. A second `flatpak run` has its own process IDs: it reports the first one's running guest as interrupted and cannot control it, and QEMU's disk lock refuses a second start. `flatpak enter` with `XDG_DATA_HOME` set reaches it. |
+| File chooser, Save dialogs, Show disk folder, clipboard, guest agent, Wayland | Not tried | The dialogs and the file manager would have opened on the host's desktop. The test guest had no spice-vdagent or qemu-guest-agent. The desktop was run on X11 only. |
+
+The release bundle manifest, which repackages the Linux tarball, has the same permissions and was not built in this pass.
+
 ## Arm64 live ISOs through QEMU on a Mac
 
 When QEMU's Arm system emulator is installed (`brew install qemu`), an Arm64 machine's **live ISO** on an Apple silicon Mac runs in QEMU instead of Virtualization.framework. This is not emulation: QEMU uses Apple's Hypervisor framework (`-accel hvf`, `-cpu host`), so the guest's CPU runs natively, and QEMU supplies the devices. Homebrew's `qemu-system-aarch64` is signed with the `com.apple.security.hypervisor` entitlement it needs. BoxCraft finds it like the x86 emulator: a bundled copy first, then `PATH` and the Homebrew and MacPorts folders. Without it, Virtualization.framework runs the live ISO as before.

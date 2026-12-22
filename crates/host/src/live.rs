@@ -628,7 +628,8 @@ fn command_with(mut cmd: std::process::Command, accel: &str, config: &Definition
     use std::process::Stdio;
     // QEMU parses commas in -drive even when the OS passes one argument.
     // Explicit raw + an absolute local path prevent format and URI probing.
-    let media = format!("media=cdrom,readonly=on,format=raw,file={}", path.replace(',', ",,"));
+    let media =
+        format!("media=cdrom,readonly=on,format=raw,file={}{}", path.replace(',', ",,"), crate::portal_lock(path));
     let (cpu, smp) = processor_args(config, crate::nested_virtualization().ok());
     cmd.args([
         "-no-user-config",

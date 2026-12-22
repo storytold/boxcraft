@@ -19,7 +19,7 @@ fn flatpak_permissions_agree_and_stay_in_the_sandbox() {
     ];
     let args = manifests.map(finish_args);
     assert_eq!(args[0], args[1], "source and release permissions must agree");
-    for required in ["--share=network", "--device=kvm"] {
+    for required in ["--share=network", "--device=kvm", "--socket=pulseaudio"] {
         assert!(args[0].contains(&required), "missing permission: {required}");
     }
     // No host commands (flatpak-spawn --host) and no broad host files without a decision recorded in the manifests.
