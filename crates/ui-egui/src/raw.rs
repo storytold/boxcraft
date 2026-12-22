@@ -46,13 +46,10 @@ fn own_page(place: Place, disk: bool) -> Option<&'static str> {
     }
 }
 
-/// Whether this computer reads the setting. A Linux-only one is kept as saved everywhere else. The serial port is
-/// read wherever QEMU gives this machine's guest one.
-fn used_here(setting: &Setting, serial: bool) -> bool {
-    match setting.place {
-        Place::Ports => serial,
-        _ => PERSISTENT_HOST || !setting.linux_only,
-    }
+/// Whether this computer reads the setting. A Linux-only one is kept as saved everywhere else, unless it is among
+/// the `offered` keys, which QEMU reads for this machine's disk on a Mac too.
+fn used_here(setting: &Setting, offered: &[&str]) -> bool {
+    PERSISTENT_HOST || !setting.linux_only || offered.contains(&setting.key)
 }
 
 /// The settings whose value differs, as (label, saved value, edited value).
@@ -133,8 +130,11 @@ fn shell(argv: &[String]) -> String {
 impl Raw {
     pub fn new(manager: &Manager, id: MachineId) -> Result<Self, String> {
         let disk = manager.get(id).map_err(|e| e.to_string())?.disk.is_some();
+        // A disk of Apple's framework or of Hyper-V starts without QEMU, so it has no command to preview. For
+        // any other disk the engine gives the command, or why there is none, such as a host that never runs QEMU.
         // The preview inspects the disk once here, never on the frame loop.
-        let qemu = (PERSISTENT_HOST && disk).then(|| manager.qemu_preview(id).map(|argv| shell(&argv)));
+        let native = manager.disk_engine(id).is_some_and(|engine| engine != boxcraft_engine::DiskEngine::Qemu);
+        let qemu = (disk && !native).then(|| manager.qemu_preview(id).map(|argv| shell(&argv)));
         let saved = manager.raw_config(id)?;
         Ok(Self {
             text: saved.clone(),
@@ -168,7 +168,11 @@ impl Raw {
         let shown = self.draft.as_ref().unwrap_or(&saved);
         let changed = changes(&saved, shown);
         let edited = self.text != self.saved;
-        let serial = manager.serial_port(machine.id).is_ok();
+        let offered: Vec<&str> =
+            [("config.serial", manager.serial_port(machine.id)), ("data_disks", manager.data_disks(machine.id))]
+                .into_iter()
+                .filter_map(|(key, here)| here.ok().map(|()| key))
+                .collect();
         let mut result = Response::None;
         heading(ui, &format!("Configuration   ·   {}", machine.config.name));
         caption(
@@ -195,12 +199,12 @@ impl Raw {
         let list = (ui.available_height() - 44.).max(120.);
         ScrollArea::vertical().max_height(list).auto_shrink([false, false]).show(ui, |ui| {
             let rows = |ui: &mut Ui, place: Place, here: bool| {
-                for setting in shown.iter().filter(|s| s.place == place && used_here(s, serial) == here) {
+                for setting in shown.iter().filter(|s| s.place == place && used_here(s, &offered) == here) {
                     let was = changed.iter().find(|(label, ..)| *label == setting.label).map(|(_, was, _)| *was);
                     row(ui, setting, was, self.refusal.as_ref());
                 }
             };
-            let any = |place: Place, here: bool| shown.iter().any(|s| s.place == place && used_here(s, serial) == here);
+            let any = |place: Place, here: bool| shown.iter().any(|s| s.place == place && used_here(s, &offered) == here);
             for (place, title, button) in GROUPS {
                 if !any(place, true) {
                     continue;

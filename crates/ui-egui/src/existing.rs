@@ -62,7 +62,7 @@ impl Form {
 pub(super) const IMPORT_ENGINE: &str = "Disk engine   ·   QEMU. An import always makes a QEMU disk, so there is no engine to choose. On this Mac an Arm64 guest then runs on Apple's hypervisor, and an x86 guest under software emulation, which is slow.";
 
 /// One of a row of exclusive choices. The chosen one is filled and reported as selected.
-fn choice(ui: &mut Ui, label: &'static str, chosen: bool) -> bool {
+pub(super) fn choice(ui: &mut Ui, label: &'static str, chosen: bool) -> bool {
     let variant = if chosen { Variant::PRIMARY } else { Variant::SECONDARY };
     Button::new(label).selected(chosen).variant(variant).show(ui).clicked()
 }

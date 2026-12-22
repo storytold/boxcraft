@@ -263,6 +263,8 @@ pub struct Editor {
     pub runs_on_qemu: bool,
     /// Why a start from this machine's disk has no serial port here, read when Settings opens. None where it has one.
     pub no_serial_port: Option<String>,
+    /// Why this machine cannot have data disks here, read when Settings opens. None where it can.
+    pub no_data_disks: Option<String>,
     /// Folder and host bytes of the attached disk, read when Settings opens.
     pub disk_usage: Option<(PathBuf, u64)>,
     /// Data disks as the library holds them. Adding and removing one is its own operation, not part of Save.
@@ -368,6 +370,9 @@ impl Editor {
             // A new machine's disk is made by the host's own engine off Linux, which has no serial port.
             no_serial_port: (!super::PERSISTENT_HOST).then(|| {
                 "A serial port is offered for QEMU disk guests on Linux x86-64 and on an Apple silicon Mac.".into()
+            }),
+            no_data_disks: (!super::PERSISTENT_HOST).then(|| {
+                "Data disks are offered for QEMU disk guests on Linux x86-64 and on an Apple silicon Mac.".into()
             }),
             disk_usage: None,
             data_disks: Vec::new(),
@@ -1416,14 +1421,18 @@ impl Editor {
                 "A 32-bit machine always has its disk and CD on IDE ports, so it has no disk controller choice.",
             );
         }
-        if self.fixed_disk && super::PERSISTENT_HOST {
-            self.data_disk_rows(ui, event);
-        } else if super::PERSISTENT_HOST {
-            caption(ui, "Data disks and the floppy drive are offered once this machine has a disk.");
-        } else {
+        match &self.no_data_disks {
+            None if self.fixed_disk => self.data_disk_rows(ui, event),
+            None if super::PERSISTENT_HOST => {
+                caption(ui, "Data disks and the floppy drive are offered once this machine has a disk.")
+            }
+            None => caption(ui, "Data disks are offered once this machine has a disk."),
+            Some(why) => caption(ui, why),
+        }
+        if !super::PERSISTENT_HOST {
             caption(
                 ui,
-                "The disk controller choice, data disks and the floppy drive are offered for QEMU disk guests on Linux x86-64.",
+                "The disk controller choice and the floppy drive are offered for QEMU disk guests on Linux x86-64.",
             );
         }
         ui.add_space(14.);

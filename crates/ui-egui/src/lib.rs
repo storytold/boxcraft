@@ -710,7 +710,7 @@ impl Desktop {
         match inspect(&path) {
             Ok(appliance) => {
                 self.message.clear();
-                self.preview = Some(appliance::Preview::new(path, appliance));
+                self.preview = Some(appliance::Preview::new(path, appliance, &self.manager));
             }
             Err(err) => self.message = err.to_string(),
         }
@@ -987,7 +987,7 @@ impl Desktop {
         } else if self.existing.is_some() {
             self.existing_page(ui);
         } else if let Some(preview) = &mut self.preview {
-            if preview.show(ui, self.manager.path(), self.session.is_none()) {
+            if preview.show(ui, &self.manager, self.session.is_none()) {
                 self.preview = None;
             }
         } else if let Some(editor) = &mut self.editor {

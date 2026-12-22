@@ -1,6 +1,6 @@
 use super::*;
 use crate::drives::{Request, clone_supported, snapshots_supported};
-use boxcraft_engine::{boot_desktop, live_compatibility, utc_label};
+use boxcraft_engine::{boot_desktop, live_compatibility, local_label};
 use craft_behavior::Proposal;
 use craft_ui::contract::{ShowContainer as _, TooltipSpec};
 use craft_ui::menu::{Menu, MenuBar, MenuItem, MenuTitle};
@@ -563,6 +563,7 @@ impl Desktop {
                     editor.qemu_disk = self.manager.disk_engine(id) == Some(boxcraft_engine::DiskEngine::Qemu);
                     editor.runs_on_qemu = self.manager.runs_on_qemu(id);
                     editor.no_serial_port = self.manager.serial_port(id).err();
+                    editor.no_data_disks = self.manager.data_disks(id).err();
                     editor.disk_usage = self.manager.disk_usage(id).ok();
                     editor.iso = self.media.get(&id).cloned();
                     editor.floppy =
@@ -1145,7 +1146,7 @@ impl Desktop {
         if !cfg.notes.is_empty() {
             caption(ui, &cfg.notes);
         }
-        let (created, started) = (m.created.map(utc_label), self.starts.get(&id).copied().map(utc_label));
+        let (created, started) = (m.created.map(local_label), self.starts.get(&id).copied().map(local_label));
         let path = self.media.get(&id);
         let file = path.and_then(|p| p.file_name()).map(|p| p.to_string_lossy().into_owned()).unwrap_or("Empty".into());
         let has_iso = path.is_some();

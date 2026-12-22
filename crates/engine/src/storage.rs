@@ -165,6 +165,11 @@ pub(super) fn qemu_import(config: &super::Definition) -> Result<(), String> {
     Err(format!("Importing {} needs QEMU on Linux x86-64, an Apple silicon Mac or Windows x64", config.name))
 }
 
+/// Why an import cannot take a name a machine already has, with a free one to use instead.
+pub fn name_taken(name: &str, free: &str) -> String {
+    format!("A machine named \"{name}\" already exists. Choose another name, such as \"{free}\".")
+}
+
 /// The disk profiles an import can make: the ones a managed disk can have. Whether this host can
 /// run one is [`qemu_import`]'s question.
 pub(super) fn import_profile(architecture: super::Architecture, firmware: super::Firmware) -> Result<(), String> {
@@ -356,10 +361,14 @@ impl Manager {
         if machine.disk.is_none() {
             return Err("Create this machine's system disk before adding a data disk".into());
         }
+        self.data_disks(id)?;
         self.without_encryption(id, "A data disk, which would not be encrypted,")?;
         let disk = DataDisk { id: MachineId::new_v4(), gib };
         machine.data_disks.push(disk.clone());
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        ))]
         {
             self.not_suspended(id)?;
             if self.machine_state(id)? != "off" {
@@ -372,8 +381,12 @@ impl Manager {
             self.library = next;
             Ok(disk)
         }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        Err(format!("Adding a {} GiB data disk requires Linux x86-64", disk.gib))
+        // `data_disks` has refused every other host.
+        #[cfg(not(any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )))]
+        Err(format!("Adding a {} GiB data disk requires Linux x86-64 or an Apple silicon Mac", disk.gib))
     }
 
     /// Detach one data disk from a powered-off machine and delete its image for good.
@@ -515,8 +528,13 @@ impl Manager {
         use super::{Definition, Machine};
         import_profile(architecture, firmware)?;
         let id = MachineId::new_v4();
+        let name = name.unwrap_or_else(|| raw.name.clone());
+        // Refused before the copy, which can take minutes, with the clash named and a free name offered.
+        if self.has_name(&name) {
+            return Err(name_taken(&name, &self.free_name(&name)));
+        }
         let mut config = Definition {
-            name: name.unwrap_or_else(|| raw.name.clone()),
+            name,
             // The label decides the devices of some machines: Windows on the Arm board gets the
             // disk and disc drive it has drivers for. A choice made here wins over the appliance's.
             guest: guest.or_else(|| raw.declared.guest.clone()).unwrap_or_else(|| "Imported appliance".to_owned()),
@@ -775,9 +793,11 @@ impl Manager {
         if machine.disk.is_none() {
             return Err("No disk is attached".into());
         }
-        // Only the Linux host attaches data disks. Never start or edit such a machine without them.
-        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) && !machine.data_disks.is_empty() {
-            return Err("This machine has data disks, which require a Linux x86-64 host".into());
+        // Only QEMU on Linux and on a Mac attaches data disks. Never start or edit such a machine without them.
+        if !machine.data_disks.is_empty()
+            && let Err(why) = self.data_disks(id)
+        {
+            return Err(format!("This machine has data disks. {why}"));
         }
         #[cfg(all(windows, qemu_host))]
         self.release_stopped();

@@ -210,7 +210,7 @@ enum Command {
     /// Grow a powered-off QEMU disk to a larger capacity. Never shrinks. Delete its snapshots first.
     Resize { id: MachineId, gib: u32 },
     /// List a machine's data disks. Add an empty one of a size in GiB, or delete one for good,
-    /// while the machine is powered off (Linux x86-64). Snapshots and clones do not cover data disks.
+    /// while the machine is powered off (Linux x86-64, or a QEMU disk on an Apple silicon Mac). Snapshots and clones do not cover data disks.
     DataDisk {
         id: MachineId,
         #[arg(long, value_name = "GIB")]
@@ -608,7 +608,8 @@ enum Command {
         /// Validate this JSON file and save it. The ID, disk entry, creation time and shared folders must stay as printed.
         #[arg(long, conflicts_with = "qemu")]
         set: Option<PathBuf>,
-        /// Preview the QEMU arguments for a start from disk (Linux x86-64). Nothing is launched.
+        /// Preview the QEMU arguments for a start from a QEMU disk (Linux x86-64, an Apple silicon Mac or Windows x64).
+        /// Nothing is launched.
         #[arg(long)]
         qemu: bool,
         /// List every setting with its label, value, a short explanation and where to change it, as the
@@ -1018,7 +1019,14 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::ImportAppliance { path, name, architecture, firmware, guest, trust_source: true } => {
             let mut manager = open()?;
-            let tpm_left_out = inspect(&path)?.machine.is_some_and(|machine| machine.tpm_left_out);
+            let appliance = inspect(&path)?;
+            let tpm_left_out = appliance.machine.is_some_and(|machine| machine.tpm_left_out);
+            // The engine refuses a taken name too. Here the refusal also says how to give another.
+            let wanted = name.clone().or_else(|| appliance.systems.first().cloned()).unwrap_or_default();
+            if manager.has_name(&wanted) {
+                let taken = boxcraft_engine::name_taken(wanted.trim(), &manager.free_name(&wanted));
+                return Err(format!("{taken} Pass it with --name.").into());
+            }
             let id = manager.import_appliance(&path, name, architecture, firmware, guest)?;
             imported(&manager, id, tpm_left_out)?
         }

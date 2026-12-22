@@ -298,7 +298,7 @@ impl Catalog {
             // The same progress for assistive technology: a progress indicator named by the image and its phase,
             // with its fraction as the value. A transfer of unknown size has no end, so it reports none.
             let bar = if total == 0 { Progress::indeterminate() } else { Progress::new(n as f32 / total as f32) };
-            bar.label(format!("{}: {phase}", job.name)).sizing(Sizing::Fill).show(ui);
+            bar.label(format!("{}: {phase}", job.name)).sizing(Sizing::FillWidth).show(ui);
             if action(ui, "Cancel download", "x_circle", Variant::SECONDARY) {
                 job.cancel.store(true, Ordering::Relaxed);
             }
@@ -659,6 +659,45 @@ mod layout_tests {
             assert_eq!(launch.x, download.x);
         });
         frame.textures_delta.clear();
+    }
+
+    #[test]
+    fn cancel_download_sits_under_the_progress_bar_inside_the_window() {
+        let folder = tempfile::tempdir().expect("scratch folder");
+        let dir = folder.path().to_path_buf();
+        let (sender, result) = mpsc::channel();
+        let mut catalog = Catalog {
+            job: Some(Job {
+                name: "Installer".into(),
+                pinned: false,
+                progress: Arc::new(Mutex::new(("Downloading", 1 << 20, 4 << 20))),
+                cancel: Arc::new(AtomicBool::new(false)),
+                result,
+                started: Instant::now(),
+                rate: TransferRate::default(),
+            }),
+            osinfo_started: true,
+            destination: Some(dir.clone()),
+            ..Catalog::default()
+        };
+        let mut fixture = craft_ui::testing::Fixture::new(move |ui| {
+            let _worker = &sender;
+            catalog.show(ui, dir.clone());
+        });
+        let window = egui::vec2(1280., 900.);
+        fixture.window(window);
+        fixture.settle();
+        let bar = fixture.by_label("Installer: Downloading").expect("progress bar");
+        let cancel = fixture.by_label("Cancel download").expect("Cancel download");
+        let page = egui::Rect::from_min_size(egui::Pos2::ZERO, window);
+        assert!(page.contains_rect(cancel.rect), "Cancel download {:?} leaves the window", cancel.rect);
+        assert!(cancel.rect.top() >= bar.rect.bottom(), "Cancel download overlaps the bar");
+        // Directly under the bar: closer to it than the button is tall.
+        assert!(
+            cancel.rect.top() - bar.rect.bottom() < cancel.rect.height(),
+            "a gap of {} between the bar and Cancel download",
+            cancel.rect.top() - bar.rect.bottom()
+        );
     }
 
     #[test]

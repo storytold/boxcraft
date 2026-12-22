@@ -75,7 +75,7 @@ impl DriverDisc {
 }
 pub use setup::{SetupPlan, plan_install, plan_install_with};
 use std::path::{Path, PathBuf};
-pub use storage::{DiskRemoval, EngineChoice, EngineOffer, KeptDisk, disk_engines, keep_hyperv_disks};
+pub use storage::{DiskRemoval, EngineChoice, EngineOffer, KeptDisk, disk_engines, keep_hyperv_disks, name_taken};
 pub use support::SupportBundle;
 use thiserror::Error;
 
@@ -96,8 +96,15 @@ pub use boxcraft_io::{Appliance, Declared, inspect};
 use boxcraft_model::Library;
 pub use boxcraft_model::{
     Architecture, Clipboard, Clock, CpuModel, Definition, DiskController, DisplayAdapter, Firmware, Machine, MachineId,
-    Network, NetworkCard, Processor, SecureBoot, Serial, Sort, agent_by_default, balloon_floor_mib, utc_label,
+    Network, NetworkCard, Processor, SecureBoot, Serial, Sort, agent_by_default, balloon_floor_mib, time_label,
+    utc_label,
 };
+
+/// A Unix time in this computer's time zone with its offset, for the desktop. Stored times, names
+/// and CLI output stay in UTC so they read the same on every host.
+pub fn local_label(secs: u64) -> String {
+    time_label(secs, &chrono::Local)
+}
 pub use storage::SECURE_BOOT_CHANGE;
 
 const SECURE_BOOT_OWN_STEP: &str = "Changing Secure Boot on a machine with a disk replaces its UEFI variables file. Use the Secure Boot setting in Settings → Security, or edit --secure-boot with --replace-variables.";
@@ -149,6 +156,16 @@ impl Manager {
 
     pub fn machines(&self) -> &[Machine] {
         &self.library.machines
+    }
+
+    /// `wanted` when no machine has that name, else a free name made from it, such as "Lab 2".
+    pub fn free_name(&self, wanted: &str) -> String {
+        self.library.free_name(wanted)
+    }
+
+    /// Whether a machine already has this name, as the library compares names.
+    pub fn has_name(&self, name: &str) -> bool {
+        self.library.has_name(name)
     }
 
     pub fn get(&self, id: MachineId) -> Result<&Machine, Error> {

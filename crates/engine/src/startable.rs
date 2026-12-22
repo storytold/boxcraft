@@ -47,7 +47,7 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn a_serial_port_is_offered_only_for_a_disk_qemu_runs() {
+    fn a_serial_port_and_data_disks_are_offered_only_for_a_disk_qemu_runs() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lab.json");
         let mut manager = Manager::open(Some(path.clone())).unwrap();
@@ -62,13 +62,15 @@ mod tests {
             fs::set_permissions(part, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         }
         fs::write(folder.join("spec.json"), b"{}").unwrap();
-        // Linux x86-64 and an Apple silicon Mac give a QEMU disk guest its serial port.
+        // Linux x86-64 and an Apple silicon Mac give a QEMU disk guest its serial port and data disks.
         let host = cfg!(any(
             all(target_os = "linux", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         ));
-        assert_eq!(manager.serial_port(id).is_ok(), host && manager.disk_engine(id) == Some(crate::DiskEngine::Qemu));
-        // The host's own engine keeps the disk it made, and gives it no serial port.
+        let qemu = manager.disk_engine(id) == Some(crate::DiskEngine::Qemu);
+        assert_eq!(manager.serial_port(id).is_ok(), host && qemu);
+        assert_eq!(manager.data_disks(id).is_ok(), host && qemu);
+        // The host's own engine keeps the disk it made, and gives it neither.
         let native = if cfg!(target_os = "macos") {
             "apple-disk.json"
         } else if cfg!(target_os = "windows") {
@@ -78,7 +80,13 @@ mod tests {
         };
         fs::write(folder.join(native), b"{}").unwrap();
         assert!(manager.disk_engine(id).is_some_and(|engine| engine != crate::DiskEngine::Qemu));
-        let why = manager.serial_port(id).unwrap_err();
-        assert!(why.contains("runs this machine's disk"), "{why}");
+        for why in [manager.serial_port(id).unwrap_err(), manager.data_disks(id).unwrap_err()] {
+            assert!(why.contains("runs this machine's disk"), "{why}");
+        }
+        // A machine saved with data disks is not leased, so never started, where they would be left out.
+        manager.library.machines.iter_mut().find(|m| m.id == id).unwrap().data_disks =
+            vec![crate::DataDisk { id: crate::MachineId::new_v4(), gib: 1 }];
+        let refused = manager.lease(id).unwrap_err();
+        assert!(refused.contains("data disks") && refused.contains("runs this machine's disk"), "{refused}");
     }
 }
