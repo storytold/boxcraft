@@ -251,8 +251,12 @@ impl Manager {
         let firmware = firmware
             .or(raw.declared.firmware)
             .ok_or("This appliance does not say its firmware. Choose it with --firmware: bios or uefi.")?;
-        let resources = raw.declared.cpus.zip(raw.declared.memory_mib);
-        self.register_import(raw, name, architecture, firmware, resources, guest)
+        // Each comes from the descriptor on its own. One it does not state, or states in a way
+        // the reader could not use, keeps the default of a new machine.
+        let default = super::Definition::default();
+        let resources =
+            (raw.declared.cpus.unwrap_or(default.cpus), raw.declared.memory_mib.unwrap_or(default.memory_mib));
+        self.register_import(raw, name, architecture, firmware, Some(resources), guest)
     }
 
     /// Copy a standalone VDI, VHD or VMDK into a new powered-off managed machine. A disk file
