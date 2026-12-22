@@ -94,10 +94,10 @@ mod tests {
         machine.disk = Some(disk);
         let folder = storage::directory(&path, id).unwrap();
         for part in [folder.parent().unwrap(), &folder] {
-            let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-            builder.create(part).unwrap();
+            std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(part).unwrap();
+            #[cfg(not(unix))]
+            fs::DirBuilder::new().create(part).unwrap();
         }
         fs::write(folder.join("spec.json"), b"{}").unwrap();
         assert_eq!(manager.disk_engine(id), Some(crate::DiskEngine::Qemu));
