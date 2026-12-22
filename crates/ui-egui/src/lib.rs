@@ -41,6 +41,8 @@ use craft_ui::buttons::Button;
 use craft_ui::contract::{Bind, PopupKind, Props as _, Show as _, ShowContainer as _, Sizing, Trigger};
 use craft_ui::display::{Badge, Icon, Shade, Text};
 use craft_ui::menu::{Menu, MenuItem};
+use craft_ui::notices::Notice;
+use craft_ui::runtime::access::Politeness;
 use craft_ui::runtime::frame::FrameInput;
 use craft_ui::sections::Section;
 use craft_ui::shell::{SuiteFollow, app::ShellApp};
@@ -138,6 +140,8 @@ pub struct Desktop {
     /// Samples the selected background guest. Reset it whenever the selection changes.
     meter: activity::Meter,
     message: String,
+    /// The status line as it was last read out, so a new one is announced once.
+    announced: String,
     media: HashMap<MachineId, PathBuf>,
     dialogs: Dialogs<Pick>,
     preview: Option<appliance::Preview>,
@@ -233,6 +237,7 @@ impl Desktop {
             remove_when_off: None,
             meter: Default::default(),
             message: String::new(),
+            announced: String::new(),
             media: HashMap::new(),
             dialogs: Dialogs::new(Wake::new(move || ctx.request_repaint())),
             session: None,
@@ -345,7 +350,8 @@ impl Desktop {
         ui.horizontal(|ui| {
             Text::new("Machines").role(TypeRole::Title).show(ui);
             Badge::count(self.manager.machines().len() as u32).show(ui);
-            let button = Button::new("Sort").popup(PopupKind::Menu).variant(Variant::GHOST).show(ui);
+            let button =
+                Button::new("Sort").icon(IconId::new("sort")).popup(PopupKind::Menu).variant(Variant::GHOST).show(ui);
             Menu::new("Sort machines").opened_by(&button.response, Trigger::Click).show(ui, |ui, _| {
                 for &order in Sort::ALL {
                     if MenuItem::new(order.label()).radio_mark(self.sort == order).show(ui).ran {
@@ -536,7 +542,7 @@ impl Desktop {
                 self.message = error;
             }
         }
-        if Button::new("Remote Host…")
+        if Button::new("Remote host…")
             .variant(Variant::SECONDARY)
             .enabled(!self.busy() && !self.confirm_remove && !self.dialogs.is_open() && self.dialogs.queued() == 0)
             .show(ui)
@@ -753,7 +759,7 @@ impl Desktop {
         if bundle.is_some() {
             ui.label(egui::RichText::new(text).monospace());
         } else {
-            Text::new(text.clone()).show(ui);
+            problem(ui, text);
         }
         if back {
             self.about = false;
@@ -816,7 +822,7 @@ impl Desktop {
                 caption(ui, &qemu.summary());
             }
             ui.horizontal_wrapped(|ui| {
-                if action(ui, "Back", "arrow_left_fixed", Variant::SECONDARY) {
+                if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
                     self.about = false;
                 }
                 if action(ui, "Third-party software", "info", Variant::SECONDARY) {
@@ -1072,6 +1078,13 @@ impl Desktop {
         toolbar_frame.inner_margin.top = 5;
         toolbar_frame.inner_margin.bottom = 5;
         Panel::top("toolbar").resizable(false).frame(toolbar_frame).show(ui, |ui| self.toolbar(ui));
+        // A new status line is read out: it appears away from the keyboard focus.
+        if self.message != self.announced {
+            self.announced.clone_from(&self.message);
+            if !self.message.is_empty() {
+                craft_ui::runtime::access::announce(ui.ctx(), self.message.clone(), Politeness::Polite);
+            }
+        }
         if !self.message.is_empty() {
             Panel::bottom("status").resizable(false).show(ui, |ui| {
                 ui.add_space(4.);
@@ -1096,6 +1109,11 @@ impl Desktop {
 
 fn caption(ui: &mut Ui, value: &str) {
     Text::new(value.to_owned()).shade(Shade::Muted).show(ui);
+}
+
+/// Something that went wrong, said on the page: the theme's failure mark beside the words, read out as an alert.
+fn problem(ui: &mut Ui, message: &str) {
+    Notice::new(Tone::Bad, message.to_owned()).announce(Politeness::Assertive).show(ui);
 }
 
 fn section(ui: &mut Ui, value: &'static str) {

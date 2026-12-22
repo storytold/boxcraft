@@ -60,7 +60,7 @@ impl Form {
     }
 
     pub fn show(&mut self, ui: &mut Ui, machine: &Machine, message: &mut String) -> Response {
-        heading(ui, &format!("{}   ·   Disk encryption", machine.config.name));
+        heading(ui, &format!("Disk encryption   ·   {}", machine.config.name));
         caption(ui, LIMITS);
         ui.add_space(12.);
         let mut result = Response::None;

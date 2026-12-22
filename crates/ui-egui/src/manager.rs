@@ -1007,13 +1007,12 @@ impl Desktop {
             } else {
                 Text::new("Remove this machine definition?").show(ui);
                 if attached && let Ok(dir) = self.manager.disk_dir(id) {
-                    caption(
-                        ui,
-                        &format!(
-                            "If you remove only the definition, its disk and snapshots stay at {}.",
-                            dir.display()
-                        ),
-                    );
+                    caption(ui, "If you remove only the definition, its disk and snapshots stay in this folder:");
+                    // A path has no spaces to wrap at and ran off the page. On one line it shows whole when pointed at.
+                    Text::new(dir.display().to_string())
+                        .shade(Shade::Muted)
+                        .elide(craft_ui::display::Elide::Middle)
+                        .show(ui);
                 } else {
                     caption(ui, "Files on disk and external ISOs will be kept.");
                 }
@@ -1216,7 +1215,8 @@ impl Desktop {
                     let optical = match sample.as_ref() {
                         Some(s) if s.optical_media => ("Optical drive", "ISO inserted"),
                         Some(_) => ("Optical drive", "Empty"),
-                        None => ("Selected ISO", file.as_str()),
+                        // "Empty" is a drive's word. No ISO is chosen here.
+                        None => ("Selected ISO", if has_iso { file.as_str() } else { "None" }),
                     };
                     let disk = match self.manager.disk_usage(id) {
                         Ok((_, used)) => {
@@ -1366,7 +1366,11 @@ impl Desktop {
                         ("Reset…", "refresh", Command::Reset, true),
                         ("Power off…", "square", Command::PowerOff, true),
                     ] {
-                        let button = Button::new(label).icon(IconId::new(icon)).variant(Variant::SECONDARY);
+                        let mut button = Button::new(label).icon(IconId::new(icon)).variant(Variant::SECONDARY);
+                        if !enabled {
+                            // Only Shut down is ever off here: a paused guest cannot answer the request.
+                            button = button.tooltip(TooltipSpec::new(label).disabled_text("Resume the guest first."));
+                        }
                         if button.enabled(enabled).show(ui).clicked() {
                             pick = Some(command);
                         }
