@@ -1,20 +1,39 @@
 //! Network and hashing work happens outside the frame loop.
 use super::*;
 use boxcraft_engine::Architecture;
-use boxcraft_engine::catalog::{self, IMAGES, Image};
+use boxcraft_engine::catalog::{self, IMAGES, Image, TransferRate};
 use boxcraft_engine::osinfo::{self, Reference};
 use craft_behavior::Proposal;
 use craft_ui::contract::{PopupKind, ShowContainer as _, Trigger};
 use craft_ui::display::{Divider, Elide, Progress};
 use craft_ui::menu::{Menu, MenuItem};
+use craft_ui::runtime::access::{Politeness, announce};
+use craft_ui::runtime::env::Env;
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Instant;
 
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver},
 };
+
+craft_ui::words! {
+    /// The words of the Download page.
+    struct DownloadWords {
+        /// The search field's name and its placeholder, one text so the name is what the field shows.
+        search: "isoDownload.search" = "Search installers";
+        /// A transfer's rate: `{mib}` is mebibytes per second, as `4.2`.
+        rate: template "isoDownload.rate" = "{mib} MiB/s";
+        /// The time a transfer still needs: `{time}` is `1:29:55` or `0:42`.
+        time_left: template "isoDownload.timeLeft" = "{time} left";
+        /// Announced when an image has downloaded, or a file already here passed its check, and opens in setup.
+        ready: template "isoDownload.ready" = "{name} is ready";
+        /// Announced when a transfer fails: `{error}` says why.
+        failed: template "isoDownload.failed" = "{name} did not download: {error}";
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Catalog {
@@ -32,12 +51,17 @@ pub(super) struct Catalog {
     destination: Option<PathBuf>,
 }
 
+/// A transfer's phase, bytes done and total, as its worker last reported them.
+type Reported = Arc<Mutex<(&'static str, u64, u64)>>;
+
 struct Job {
     name: String,
     pinned: bool,
-    progress: Arc<Mutex<(&'static str, u64, u64)>>,
+    progress: Reported,
     cancel: Arc<AtomicBool>,
     result: Receiver<Result<PathBuf, String>>,
+    started: Instant,
+    rate: TransferRate,
 }
 
 impl Drop for Job {
@@ -243,11 +267,14 @@ impl Catalog {
         heading(ui, "Download an operating system");
         caption(ui, "Find an installer for your virtual machine.");
         ui.add_space(12.);
-        if let Some(job) = &self.job {
+        if let Some(job) = &mut self.job {
             let (phase, n, total) = *job.progress.lock().unwrap();
             let pinned = job.pinned;
+            let words = Env::of(ui).words::<DownloadWords>();
+            // Sampled every frame, also while nothing arrives, so a stall slows the rate down.
+            job.rate.sample(phase, job.started.elapsed().as_secs_f64(), n);
             Text::new(job.name.clone()).role(TypeRole::Title).show(ui);
-            let detail = if total == 0 {
+            let mut detail = if total == 0 {
                 format!("{phase}   ·   {:.0} MiB", n as f64 / 1048576.)
             } else {
                 format!(
@@ -257,20 +284,39 @@ impl Catalog {
                     n as f64 * 100. / total as f64
                 )
             };
+            if let Some(rate) = job.rate.per_second() {
+                let mib = format!("{:.1}", rate / 1048576.);
+                detail += &format!("   ·   {}", words.rate.fill(&[("mib", &mib)]));
+            }
+            if let Some(left) = job.rate.left(total) {
+                // A part second still to go reads as a whole one, so a running transfer never says 0:00.
+                let left = Duration::from_secs(left.as_secs() + u64::from(left.subsec_nanos() > 0));
+                let time = Env::of(ui).format().clock(left);
+                detail += &format!("   ·   {}", words.time_left.fill(&[("time", &time)]));
+            }
             caption(ui, &detail);
-            // The same progress as a bar. A download of unknown size has no end to draw.
+            // The same progress for assistive technology: a progress indicator named by the image and its phase,
+            // with its fraction as the value. A transfer of unknown size has no end, so it reports none.
             let bar = if total == 0 { Progress::indeterminate() } else { Progress::new(n as f32 / total as f32) };
             bar.label(format!("{}: {phase}", job.name)).sizing(Sizing::Fill).show(ui);
             if action(ui, "Cancel download", "x_circle", Variant::SECONDARY) {
                 job.cancel.store(true, Ordering::Relaxed);
             }
             ui.ctx().request_repaint_after(Duration::from_millis(150));
+            let name = job.name.as_str();
             match job.result.try_recv() {
                 Ok(Ok(path)) => {
+                    announce(ui.ctx(), words.ready.fill(&[("name", name)]), Politeness::Polite);
                     self.job = None;
                     return Some(Event::Use { path, pinned });
                 }
                 Ok(Err(e)) => {
+                    // A cancel the person asked for is no surprise; a failure interrupts.
+                    if job.cancel.load(Ordering::Relaxed) {
+                        announce(ui.ctx(), e.clone(), Politeness::Polite);
+                    } else {
+                        announce(ui.ctx(), words.failed.fill(&[("name", name), ("error", &e)]), Politeness::Assertive);
+                    }
                     self.error = e;
                     if pinned {
                         // Re-evaluate the affordance if a file disappeared or changed since the background scan.
@@ -278,7 +324,11 @@ impl Catalog {
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => return None,
-                Err(_) => self.error = "Download worker stopped".into(),
+                Err(_) => {
+                    self.error = "Download worker stopped".into();
+                    let error = self.error.as_str();
+                    announce(ui.ctx(), words.failed.fill(&[("name", name), ("error", error)]), Politeness::Assertive);
+                }
             }
             self.job = None;
         }
@@ -294,8 +344,9 @@ impl Catalog {
                     self.osinfo_page = 0;
                 }
                 ui.allocate_ui(egui::vec2(ui.available_width(), 32.), |ui| {
-                    let search = TextField::search("Search installers", Bind::bound(&mut self.query))
-                        .placeholder("Search installers")
+                    let search = Env::of(ui).words::<DownloadWords>().search.clone();
+                    let search = TextField::search(search.clone(), Bind::bound(&mut self.query))
+                        .placeholder(search)
                         .sizing(Sizing::Fill)
                         .show(ui);
                     if search.response.changed() {
@@ -479,7 +530,15 @@ impl Catalog {
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(Mutex::new(("Connecting", 0, total)));
         let (tx, result) = mpsc::channel();
-        self.job = Some(Job { name, pinned, progress: progress.clone(), cancel: cancel.clone(), result });
+        self.job = Some(Job {
+            name,
+            pinned,
+            progress: progress.clone(),
+            cancel: cancel.clone(),
+            result,
+            started: Instant::now(),
+            rate: TransferRate::default(),
+        });
         ctx.request_repaint();
         std::thread::spawn(move || {
             let mut notify = |phase, done, total| {
@@ -651,5 +710,87 @@ mod filter_tests {
         assert!(!filters.includes_source(false, true));
         assert!(!filters.includes_source(true, false));
         assert_eq!(filters.summary(), "For this computer · Popular only · Downloaded only");
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// A transfer in flight that the test reports progress and a result for.
+    fn transfer(catalog: &Rc<RefCell<Catalog>>) -> (Reported, mpsc::Sender<Result<PathBuf, String>>) {
+        let progress = Arc::new(Mutex::new(("Downloading", 0, 400 << 20)));
+        let (tx, result) = mpsc::channel();
+        catalog.borrow_mut().job = Some(Job {
+            name: "FreeDOS 1.4".into(),
+            pinned: true,
+            progress: progress.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            result,
+            started: Instant::now(),
+            rate: TransferRate::default(),
+        });
+        (progress, tx)
+    }
+
+    fn fixture(catalog: &Rc<RefCell<Catalog>>, folder: &Path) -> craft_ui::testing::Fixture {
+        let (shown, folder) = (Rc::clone(catalog), folder.to_path_buf());
+        let mut fixture = craft_ui::testing::Fixture::new(move |ui| {
+            shown.borrow_mut().show(ui, folder.clone());
+        });
+        fixture.window(egui::vec2(1000., 700.));
+        fixture
+    }
+
+    /// What the live region says this frame.
+    fn said(fixture: &craft_ui::testing::Fixture) -> Vec<String> {
+        let tree = fixture.tree();
+        let live = tree.update().nodes.iter().filter(|(_, node)| node.live().is_some());
+        live.filter_map(|(_, node)| node.label().map(str::to_owned)).filter(|text| !text.is_empty()).collect()
+    }
+
+    /// A download is a progress indicator named by its image whose value follows the bytes, and its end is
+    /// announced: politely when the image is ready, at once when it fails.
+    #[test]
+    fn a_download_reports_its_progress_and_announces_how_it_ended() {
+        let folder = std::env::temp_dir().join(format!("boxcraft-progress-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("scratch folder");
+        let catalog = Rc::new(RefCell::new(Catalog { destination: Some(folder.clone()), ..Catalog::default() }));
+        let (progress, tx) = transfer(&catalog);
+        let mut fixture = fixture(&catalog, &folder);
+        let value = |fixture: &craft_ui::testing::Fixture| {
+            let tree = fixture.tree();
+            let bars: Vec<_> = tree
+                .keys()
+                .into_iter()
+                .filter(|key| tree.role_of(*key).is_some_and(|role| format!("{role:?}").contains("ProgressIndicator")))
+                .collect();
+            assert_eq!(bars.len(), 1, "one progress indicator");
+            assert!(tree.name_of(bars[0]).is_some_and(|name| name.starts_with("FreeDOS 1.4")));
+            tree.numeric_of(bars[0]).and_then(|numeric| numeric.value)
+        };
+        fixture.idle(2);
+        let start = value(&fixture).expect("a value");
+        progress.lock().unwrap().1 = 100 << 20;
+        fixture.idle(2);
+        assert!(value(&fixture).expect("a value") > start, "the value did not follow the bytes");
+        tx.send(Ok(folder.join("freedos.iso"))).expect("send");
+        fixture.frame(vec![]);
+        assert!(said(&fixture).iter().any(|text| text.contains("FreeDOS 1.4")), "{:?}", said(&fixture));
+
+        let (_, tx) = transfer(&catalog);
+        fixture.advance(1.).idle(2);
+        tx.send(Err("The server closed the connection.".into())).expect("send");
+        fixture.frame(vec![]);
+        let tree = fixture.tree();
+        let failure = tree.update().nodes.iter().find(|(_, node)| {
+            node.live().is_some() && node.label().is_some_and(|text| text.contains("The server closed the connection."))
+        });
+        let (_, node) = failure.expect("the failure is announced");
+        assert_eq!(format!("{:?}", node.live()), "Some(Assertive)");
+        drop(fixture);
+        let _ = std::fs::remove_dir_all(folder);
     }
 }

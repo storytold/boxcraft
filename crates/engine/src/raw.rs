@@ -209,6 +209,9 @@ impl Manager {
         next.validate()
             .and_then(|()| super::firmware_change(Some(&current.config), &edited.config))
             .map_err(|invalid| Refusal { setting: setting_of(&invalid, &edited), message: invalid.to_string() })?;
+        if let Some((setting, why)) = self.unstartable(Some(id), Some(&current.config), &edited.config) {
+            return Err(fixed(&format!("config.{setting}"), &why));
+        }
         Ok(edited)
     }
 

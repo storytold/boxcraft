@@ -15,6 +15,8 @@ pub use images::IMAGES;
 
 mod direct_iso;
 pub use direct_iso::{download_iso, iso_filename};
+mod rate;
+pub use rate::TransferRate;
 mod restore;
 pub use restore::{download_restore, restore_filename, restore_size};
 
