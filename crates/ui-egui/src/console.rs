@@ -711,13 +711,7 @@ impl Running {
                         Icon::new(IconId::new("warning").into()).show(ui);
                         Text::new(label).show(ui);
                     };
-                    if compact {
-                        ui.horizontal(warning);
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if !compact {
-                            warning(ui);
-                        }
+                    let mut buttons = |ui: &mut Ui| {
                         if self.closing && persistent && action(ui, "Keep running", "play", Variant::PRIMARY) {
                             self.closing = false;
                             self.exit_after_stop = true;
@@ -739,7 +733,23 @@ impl Running {
                             self.closing = false;
                             self.confirm = None;
                         }
-                    });
+                    };
+                    if compact {
+                        ui.horizontal(warning);
+                        ui.horizontal_wrapped(buttons);
+                    } else {
+                        // One row as tall as its buttons, so the question sits on their centre line, with
+                        // room between the question and Cancel.
+                        let mut cancel =
+                            Button::new("Cancel").icon(IconId::new("x_circle")).variant(Variant::SECONDARY);
+                        let height = cancel.measure_in(ui, craft_behavior::Proposal::Ideal).y;
+                        let row = egui::vec2(ui.available_width(), height);
+                        ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            warning(ui);
+                            ui.add_space(12.);
+                            buttons(ui);
+                        });
+                    }
                 } else if self.transfer.is_some() {
                     self.transfer_prompt(ui, library);
                 } else if self.typing.is_some() {
