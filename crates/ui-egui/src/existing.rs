@@ -57,6 +57,10 @@ impl Form {
     }
 }
 
+/// What an import means on an Apple silicon Mac, where the review page of a new disk offers two engines
+/// and an import has one.
+pub(super) const IMPORT_ENGINE: &str = "Disk engine   ·   QEMU. An import always makes a QEMU disk, so there is no engine to choose. On this Mac an Arm64 guest then runs on Apple's hypervisor, and an x86 guest under software emulation, which is slow.";
+
 /// One of a row of exclusive choices. The chosen one is filled and reported as selected.
 fn choice(ui: &mut Ui, label: &'static str, chosen: bool) -> bool {
     let variant = if chosen { Variant::PRIMARY } else { Variant::SECONDARY };
@@ -143,6 +147,9 @@ impl Review {
         .show(ui);
         ui.add_space(8.);
         section(ui, "Import a copy");
+        if APPLE_MANAGED_HOST {
+            caption(ui, IMPORT_ENGINE);
+        }
         TextField::new("Machine name", Bind::bound(&mut self.form.name)).placeholder("Machine name").show(ui);
         ui.horizontal_wrapped(|ui| {
             // Neither a settings file nor a disk says whether the guest is 32-bit or 64-bit. A disk
@@ -327,8 +334,8 @@ mod tests {
         assert_eq!(disk.request(true).unwrap().guest.as_deref(), Some("Windows 11"));
     }
 
-    /// The worker Import starts, on a machine written by hand and a disk made by qemu-img. Run alone:
-    /// the desktop's own process keeps this host's native disks, and then the engine refuses.
+    /// The worker Import starts, on a machine written by hand and a disk made by qemu-img. On Windows run
+    /// it alone: a desktop in the same process keeps Hyper-V disks there, and then the engine refuses.
     #[test]
     #[ignore = "requires qemu-img and a QEMU that runs an x86-64 BIOS disk on this host"]
     fn import_copies_a_synthetic_machine_in_the_background_and_leaves_its_source_alone() {
@@ -373,7 +380,7 @@ mod tests {
         manager.create(Definition { name: "Keys".into(), ..Default::default() }).unwrap();
         let notes = dir.path().join("notes.txt");
         std::fs::write(&notes, b"not a machine").unwrap();
-        let app = Rc::new(RefCell::new(crate::shots::Late(None, library)));
+        let app = Rc::new(RefCell::new(crate::shots::Late(None, library, None)));
         let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
         fixture.window(egui::vec2(1000., 700.));
         fixture.settle();

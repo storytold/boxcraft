@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Opt-in Linux x86-64 hardware test. Only this script's new QCOW2 receives writes.
 set -euo pipefail
+# No preferences file of the person running this decides what a new machine gets.
+export BOXCRAFT_CONFIG_DIR=
 cd "$(dirname "$0")/.."
 for program in as ld xorriso jq python3 timeout qemu-img qemu-io qemu-system-x86_64; do
     command -v "$program" >/dev/null || { echo "Missing $program" >&2; exit 1; }

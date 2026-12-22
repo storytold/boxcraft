@@ -61,6 +61,10 @@
         <?ifdef QemuDir?>
         <Directory Id="QemuFolder" Name="qemu" />
         <?endif?>
+        <!-- The Windows 10 and 11 VirtIO drivers: crates/model looks for virtio-win beside the program. -->
+        <?ifdef VirtioWinDir?>
+        <Directory Id="VirtioWinFolder" Name="virtio-win" />
+        <?endif?>
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
@@ -70,6 +74,9 @@
       <ComponentGroupRef Id="BoxcraftFiles" />
       <?ifdef QemuDir?>
       <ComponentGroupRef Id="QemuFiles" />
+      <?endif?>
+      <?ifdef VirtioWinDir?>
+      <ComponentGroupRef Id="VirtioWinFiles" />
       <?endif?>
     </Feature>
   </Package>
@@ -127,6 +134,15 @@
     <!-- Every file of the bundle, its licences and source offer included, in the same layout. -->
     <ComponentGroup Id="QemuFiles" Directory="QemuFolder">
       <Files Include="$(var.QemuDir)\**" />
+    </ComponentGroup>
+  </Fragment>
+  <?endif?>
+
+  <?ifdef VirtioWinDir?>
+  <Fragment>
+    <!-- The drivers, guest tools installers and licence from the pinned virtio-win disc, as MANIFEST lists them. -->
+    <ComponentGroup Id="VirtioWinFiles" Directory="VirtioWinFolder">
+      <Files Include="$(var.VirtioWinDir)\**" />
     </ComponentGroup>
   </Fragment>
   <?endif?>

@@ -2,6 +2,7 @@
 use super::*;
 use boxcraft_engine::{Appliance, Architecture, Firmware, import_check, import_notes};
 use craft_ui::choice::Checkbox;
+use craft_ui::display::Elide;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -81,7 +82,7 @@ impl Preview {
 
     pub(super) fn show(&mut self, ui: &mut Ui, library: &Path, idle: bool) -> bool {
         heading(ui, "Appliance preview");
-        caption(ui, &self.path.display().to_string());
+        Text::new(self.path.display().to_string()).shade(Shade::Muted).elide(Elide::Path).show(ui);
         if self.importing() {
             Text::new("Copying the virtual disk…").role(TypeRole::Title).show(ui);
             caption(ui, "Large disks can take a few minutes. The source files will not be changed.");
@@ -97,24 +98,28 @@ impl Preview {
         ))
         .show(ui);
         caption(ui, "Preview only. Files and signatures have not been verified.");
+        let unsaid = "Not said";
+        let mut rows = Vec::new();
         if let Some(machine) = self.appliance.machine.as_ref().filter(|m| **m != Default::default()) {
-            let unsaid = "Not said";
-            let (cpus, memory) = (machine.cpus.map(|n| n.to_string()), machine.memory_mib.map(|n| format!("{n} MiB")));
-            for (key, value) in [
-                ("Architecture", machine.architecture.map_or(unsaid, Architecture::label)),
-                ("Firmware", machine.firmware.map_or(unsaid, Firmware::label)),
-                ("Guest label", machine.guest.as_deref().unwrap_or(unsaid)),
-                ("Processors", cpus.as_deref().unwrap_or(unsaid)),
-                ("Memory", memory.as_deref().unwrap_or(unsaid)),
-            ] {
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(118.);
-                        caption(ui, key);
-                    });
-                    Text::new(value.to_owned()).show(ui);
+            rows.extend([
+                ("Architecture", machine.architecture.map_or(unsaid, Architecture::label).to_owned()),
+                ("Firmware", machine.firmware.map_or(unsaid, Firmware::label).to_owned()),
+                ("Guest label", machine.guest.as_deref().unwrap_or(unsaid).to_owned()),
+                ("Processors", machine.cpus.map_or_else(|| unsaid.to_owned(), |n| n.to_string())),
+                ("Memory", machine.memory_mib.map_or_else(|| unsaid.to_owned(), |n| format!("{n} MiB"))),
+            ]);
+        }
+        if let Some(bytes) = self.appliance.disk_bytes {
+            rows.push(("Disk size", activity::bytes(bytes)));
+        }
+        for (key, value) in rows {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(118.);
+                    caption(ui, key);
                 });
-            }
+                Text::new(value).show(ui);
+            });
         }
         ui.add_space(12.);
         section(ui, "Virtual systems");
@@ -126,12 +131,14 @@ impl Preview {
         }
         ui.add_space(16.);
         let single_disk = self.appliance.systems.len() == 1 && self.appliance.disks == 1;
-        if PERSISTENT_HOST && single_disk {
+        // An import makes a QEMU disk. The Windows desktop does not manage those yet.
+        let imports = PERSISTENT_HOST || APPLE_MANAGED_HOST;
+        if imports && single_disk {
             self.show_form(ui, library, idle);
-        } else if !PERSISTENT_HOST {
+        } else if !imports {
             caption(
                 ui,
-                "You can inspect this appliance here. The desktop imports appliances on Linux x86-64 only. Where QEMU runs disks, boxcraft-cli import-appliance imports it on this computer.",
+                "You can inspect this appliance here. The desktop imports appliances on Linux x86-64 and on Apple silicon Macs. Where QEMU runs disks, boxcraft-cli import-appliance imports it on this computer.",
             );
         } else {
             caption(ui, "Import requires one virtual machine and one disk.");
@@ -142,6 +149,9 @@ impl Preview {
 
     fn show_form(&mut self, ui: &mut Ui, library: &Path, idle: bool) {
         section(ui, "Import a copy");
+        if APPLE_MANAGED_HOST {
+            caption(ui, crate::existing::IMPORT_ENGINE);
+        }
         caption(ui, "Supported disks: uncompressed raw or a single self-contained stream-optimized VMDK.");
         caption(
             ui,
@@ -202,7 +212,7 @@ impl Preview {
             Text::new(format!("This import is not available here. {reason}")).show(ui);
         }
         if !self.error.is_empty() {
-            Text::new(self.error.clone()).show(ui);
+            problem(ui, &self.error);
         }
         let request = self.form.request(idle && refusal.is_none());
         if Button::new("Import appliance")

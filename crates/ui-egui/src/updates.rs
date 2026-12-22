@@ -1,5 +1,6 @@
 //! Help → Check for Updates…, driven by craft-update's `Updater` and its dialogs. BoxCraft contacts
-//! GitHub only when the user asks: there is no check at start.
+//! GitHub only when the user asks: each time with the menu item, or once and for all by turning on the
+//! check at start in the preferences, which is off by default.
 use craft_ui::dialog::{DialogHost, DialogId};
 use craft_update::stack_dialogs::{CheckChoice, UpdateCheckDialog};
 use craft_update::updater::{Action, Status, Updater};
@@ -27,21 +28,48 @@ pub(super) struct Updates {
     open: bool,
     /// The last update's outcome opened the dialog once already.
     announced: bool,
+    /// How many checks a test's updater was asked for, in place of asking GitHub.
+    #[cfg(test)]
+    pub(super) asked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Default for Updates {
     fn default() -> Self {
+        let updater = Updater::new(&UPDATE_APP, VERSION);
+        // A test's check is counted, not sent, and no launcher file of this computer decides it. The
+        // offscreen walk keeps the real check, so its captures show what the app shows.
+        #[cfg(test)]
+        let asked = std::sync::Arc::<std::sync::atomic::AtomicUsize>::default();
+        #[cfg(test)]
+        let updater = if std::env::var_os("BOXCRAFT_SHOTS").is_some() {
+            updater
+        } else {
+            let asked = asked.clone();
+            updater
+                .with_source(std::sync::Arc::new(move || {
+                    asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(None)
+                }))
+                .with_pins_path(std::env::temp_dir().join("boxcraft-test-no-version-choice"))
+        };
         Self {
-            updater: Updater::new(&UPDATE_APP, VERSION),
+            updater,
             dialogs: DialogHost::new(),
             result: None,
             open: false,
             announced: false,
+            #[cfg(test)]
+            asked,
         }
     }
 }
 
 impl Updates {
+    /// The check at start, for a user who turned it on in the preferences. Quiet unless it finds a release.
+    pub(super) fn check_at_start(&mut self) {
+        self.updater.check_at_start();
+    }
+
     /// Start a check and show what it finds.
     pub(super) fn check_now(&mut self) {
         self.updater.check_now();

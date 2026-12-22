@@ -8,7 +8,7 @@ use craft_behavior::{Selection, keyed};
 use craft_theme::Variant;
 use craft_ui::buttons::Button;
 use craft_ui::choice::Checkbox;
-use craft_ui::contract::{Bind, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, Sizing};
+use craft_ui::contract::{Bind, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, Sizing, TooltipSpec};
 use craft_ui::display::Text;
 use craft_ui::list::{List, ListRow};
 use craft_ui::pickers::ComboBox;
@@ -152,6 +152,8 @@ pub struct Editor {
     pub floppy: Option<(PathBuf, bool)>,
     iso_boot_modes: Option<(bool, bool)>,
     pub fixed_disk: bool,
+    /// The disk that exists belongs to QEMU: it can grow, and on a Mac shares no clipboard.
+    pub qemu_disk: bool,
     /// Folder and host bytes of the attached disk, read when Settings opens.
     pub disk_usage: Option<(PathBuf, u64)>,
     /// Data disks as the library holds them. Adding and removing one is its own operation, not part of Save.
@@ -243,6 +245,7 @@ impl Editor {
             floppy: None,
             iso_boot_modes: None,
             fixed_disk: false,
+            qemu_disk: false,
             disk_usage: None,
             data_disks: Vec::new(),
             data_disk_limit: 0,
@@ -438,10 +441,15 @@ impl Editor {
             Status::Available { .. } | Status::NativeReady => {}
             _ => return Err("Live boot is unavailable on this host.".into()),
         }
-        if cfg!(target_os = "macos") && self.suggested.guest.starts_with("Windows") {
-            return Err("The native macOS provider does not support Windows guests yet.".into());
-        }
         let config = self.definition()?;
+        // Apple's framework shows no picture for Windows. QEMU runs Windows on Arm, and emulates x86.
+        if cfg!(target_os = "macos")
+            && self.suggested.guest.starts_with("Windows")
+            && !boxcraft_engine::hypervisor_qemu(&config)
+            && !boxcraft_engine::emulates(&config)
+        {
+            return Err("Apple Virtualization does not run Windows guests. Install QEMU with `brew install qemu` to run Windows on Arm.".into());
+        }
         let firmware = live_compatibility(&config)?;
         if let Some((bios, uefi)) = self.iso_boot_modes
             && ((firmware == Firmware::Bios && !bios) || (firmware == Firmware::Uefi && !uefi))
@@ -456,7 +464,8 @@ impl Editor {
         {
             return Err(format!("This host allows up to {max_vcpus} virtual CPUs."));
         }
-        Ok(if boxcraft_engine::emulates(&config) {
+        // An x86 machine on a Mac installs to a QEMU disk under emulation, or runs live only without QEMU.
+        Ok(if boxcraft_engine::emulates(&config) && boxcraft_engine::find_qemu().is_err() {
             BootOffer::Live
         } else if (super::PERSISTENT_HOST && matches!(status, Status::Available { .. }))
             || ((super::APPLE_MANAGED_HOST || super::HYPERV_MANAGED_HOST) && matches!(status, Status::NativeReady))
@@ -467,15 +476,22 @@ impl Editor {
         })
     }
 
-    pub fn show(&mut self, ui: &mut Ui, status: &Status, session_open: bool) -> Option<Event> {
+    /// The page's fields. Its buttons are in [`Self::actions`], which the window keeps in view.
+    pub fn show(&mut self, ui: &mut Ui) -> Option<Event> {
         let mut event = None;
-        let new = self.id.is_none();
-        if new {
+        if self.id.is_none() {
             self.setup(ui, &mut event);
         } else {
             self.settings(ui, &mut event);
         }
-        ui.add_space(18.);
+        event
+    }
+
+    /// What can be done with the page: create, start or save, and cancel, with why starting is off.
+    /// Drawn in a footer that does not scroll, so the buttons stay in view in a short window.
+    pub fn actions(&mut self, ui: &mut Ui, status: &Status, session_open: bool) -> Option<Event> {
+        let mut event = None;
+        let new = self.id.is_none();
         let boot = self.boot_offer(status, session_open);
         if new {
             caption(
@@ -593,10 +609,10 @@ impl Editor {
                 ui.set_width(CATEGORY_LIST_WIDTH);
                 self.category_list(ui);
             });
-            ui.add_space(10.);
+            ui.add_space(super::gaps(ui).item);
             ui.vertical(|ui| {
                 Text::new(self.category.label()).role(TypeRole::Title).show(ui);
-                ui.add_space(6.);
+                ui.add_space(super::gaps(ui).inline);
                 self.category_page(ui, event);
             });
         });
@@ -706,7 +722,8 @@ impl Editor {
         );
         ui.add_space(14.);
         super::section(ui, "Clipboard");
-        if super::PERSISTENT_HOST {
+        // QEMU's console asks for each direction itself, on Linux and on a Mac alike.
+        if super::PERSISTENT_HOST || (super::APPLE_MANAGED_HOST && self.qemu_disk) {
             Checkbox::new(Bind::bound(&mut self.clipboard.to_guest))
                 .label("Allow sending host clipboard text to the guest")
                 .show(ui);
@@ -767,7 +784,7 @@ impl Editor {
         self.hardware(ui);
         // Only a QEMU disk boot on Linux has the balloon and the host memory check, and only QEMU reads the clock.
         if !super::PERSISTENT_HOST {
-            ui.add_space(14.);
+            ui.add_space(super::gaps(ui).section);
             caption(
                 ui,
                 &format!(
@@ -996,7 +1013,7 @@ impl Editor {
         }
         caption(
             ui,
-            if self.fixed_disk && super::PERSISTENT_HOST {
+            if self.fixed_disk && (super::PERSISTENT_HOST || self.qemu_disk) {
                 "The disk file grows as the guest writes to it. To enlarge the disk, enter a larger capacity and save while the machine is powered off and has no snapshots. It cannot shrink, and the guest must then extend its own partitions. Architecture and firmware are fixed. Snapshots, Clone and Remove are on the machine overview."
             } else if self.fixed_disk {
                 "The disk grows as the guest writes to it. Its capacity, architecture and firmware are fixed. Snapshots, Clone and Remove are on the machine overview."
@@ -1151,7 +1168,15 @@ impl Editor {
             caption(ui, "Architecture and firmware are fixed for the attached virtual disk.");
         } else {
             choices(ui, "Architecture", &mut self.architecture, Architecture::ALL, Architecture::label);
-            choices(ui, "Firmware", &mut self.firmware, Firmware::ALL, Firmware::label);
+            // Arm64 has no BIOS and 32-bit x86 no UEFI. Such a choice is off and says so, and stays shown so
+            // the form does not jump. One that the new architecture rules out is not left selected.
+            let architecture = self.architecture;
+            if architecture.firmware_refusal(self.firmware).is_some() {
+                self.firmware = Firmware::Auto;
+            }
+            choices_where(ui, "Firmware", &mut self.firmware, Firmware::ALL, Firmware::label, |firmware| {
+                architecture.firmware_refusal(firmware)
+            });
         }
         field(ui, "Virtual CPUs", &mut self.cpus, "Count");
         // Only QEMU reads the processor settings. Hyper-V and Apple guests get the count alone.
@@ -1279,16 +1304,29 @@ fn choices<T: Copy + PartialEq>(
     all: &[T],
     title: fn(T) -> &'static str,
 ) {
+    choices_where(ui, label, current, all, title, |_| None);
+}
+
+/// Choices of which some may be off. `off` gives the reason a choice cannot be made, shown when it is pointed at.
+fn choices_where<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    label: &'static str,
+    current: &mut T,
+    all: &[T],
+    title: fn(T) -> &'static str,
+    off: impl Fn(T) -> Option<&'static str>,
+) {
     ui.horizontal_wrapped(|ui| {
         field_label(ui, label);
         for &choice in all {
             let selected = choice == *current;
-            if Button::new(title(choice))
+            let mut button = Button::new(title(choice))
                 .variant(if selected { Variant::PRIMARY } else { Variant::SECONDARY })
-                .selected(selected)
-                .show(ui)
-                .clicked()
-            {
+                .selected(selected);
+            if let Some(reason) = off(choice) {
+                button = button.enabled(false).tooltip(TooltipSpec::new(title(choice)).disabled_text(reason));
+            }
+            if button.show(ui).clicked() {
                 *current = choice;
             }
         }

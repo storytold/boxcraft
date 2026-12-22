@@ -2,6 +2,7 @@
 mod existing;
 mod export;
 mod guest_tools;
+pub mod install;
 pub use existing::{Existing, ExistingKind, import_check, import_notes, inspect_existing};
 pub use export::{ApplianceExport, ExportOptions, Exported, TPM_LOSS, export_notes, uefi_variables_note};
 pub use guest_tools::{
@@ -11,27 +12,60 @@ mod autosnap;
 pub mod credits;
 mod describe;
 pub use describe::{Place, Setting, describe};
+mod media_library;
+pub use media_library::{
+    CatalogMatch, MediaInventory, MediaItem, MediaKind, MediaPlace, MediaRemoved, MediaTotals, MediaUse, TrashOutcome,
+    TrashedFrom,
+};
 mod network;
 mod organize;
 pub(crate) use organize::now;
 mod persistent;
+mod preferences;
+pub use preferences::{
+    Closing, Confirmations, ConsoleInput, LibraryChoice, NewMachines, OnClose, PREFERENCES_DIR_ENV, PreferenceStore,
+    Preferences, Updates as UpdatePreferences, default_library, library_choice,
+};
 mod raw;
 pub use raw::Refusal;
 mod remote_display;
 pub use boxcraft_model::RemoteDisplay;
 mod setup;
 mod shares;
+mod snaptree;
+pub use snaptree::{CurrentState, SnapshotNode, SnapshotRow, SnapshotTree, snapshot_listing};
 mod storage;
 mod support;
 pub mod third_party;
 pub use boxcraft_io::storage::{
     DiskLease, Engine as DiskEngine, SnapshotAction, is_automatic as is_automatic_snapshot,
 };
+pub use boxcraft_model::tools::bundled_drivers;
 pub use boxcraft_model::{DataDisk, Disk, Forward, Share, Transport};
 pub use persistent::AUTOSTART_DELAY;
-pub use setup::{SetupPlan, plan_install};
+
+/// Where guided Windows setup takes the VirtIO drivers from, as [`Manager::driver_disc`] found them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DriverDisc {
+    /// The Windows 10 and 11 drivers this package carries, in this folder. A disc of them is made
+    /// for each installation after every file is checked.
+    Bundled(std::path::PathBuf),
+    /// The whole pinned driver disc, downloaded into the library's Media folder.
+    Pinned(std::path::PathBuf),
+}
+
+impl DriverDisc {
+    /// What the CLI and MCP report: the folder or the disc, and which it is.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Bundled(dir) => format!("bundled with BoxCraft: {}", dir.display()),
+            Self::Pinned(disc) => disc.display().to_string(),
+        }
+    }
+}
+pub use setup::{SetupPlan, plan_install, plan_install_with};
 use std::path::{Path, PathBuf};
-pub use storage::{DiskRemoval, keep_native_disks};
+pub use storage::{DiskRemoval, EngineChoice, EngineOffer, KeptDisk, disk_engines, keep_hyperv_disks};
 pub use support::SupportBundle;
 use thiserror::Error;
 
@@ -96,6 +130,7 @@ impl Manager {
     }
 
     pub fn create(&mut self, config: Definition) -> Result<MachineId, Error> {
+        firmware_change(None, &config).map_err(boxcraft_io::Error::from)?;
         let id = MachineId::new_v4();
         let mut next = self.library.clone();
         next.machines.push(Machine {
@@ -124,6 +159,7 @@ impl Manager {
             ..c.clone()
         };
         let current = self.get(id)?;
+        firmware_change(Some(&current.config), &config).map_err(boxcraft_io::Error::from)?;
         if current.disk.is_some() && current.config.secure_boot != config.secure_boot {
             return Err(Error::ManagedDisk(SECURE_BOOT_OWN_STEP.into()));
         }
@@ -133,13 +169,17 @@ impl Manager {
         self.commit(next)
     }
 
-    pub fn remove(&mut self, id: MachineId) -> Result<(), Error> {
+    /// Forget a definition. Its files are never touched: the result is the machine folder that
+    /// stays beside the library, with its size, for the client to tell the user. None when the
+    /// machine had no folder.
+    pub fn remove(&mut self, id: MachineId) -> Result<Option<KeptDisk>, Error> {
         let _lease = self.edit_guard(id)?;
         // An interrupted CLI can leave the files of a stopped live session behind.
         self.end_live(id);
         let mut next = self.library.clone();
         next.machines.retain(|m| m.id != id);
-        self.commit(next)
+        self.commit(next)?;
+        Ok(self.kept(id))
     }
 
     fn commit(&mut self, mut next: Library) -> Result<(), Error> {
@@ -161,6 +201,15 @@ impl Manager {
         }
         Err(boxcraft_io::Error::Conflict.into())
     }
+}
+
+/// Refuse a new or edited definition whose architecture has no such firmware here. A machine saved that way
+/// before this rule keeps its other settings editable until its architecture or firmware is changed.
+fn firmware_change(saved: Option<&Definition>, next: &Definition) -> Result<(), boxcraft_model::Invalid> {
+    if saved.is_some_and(|saved| (saved.architecture, saved.firmware) == (next.architecture, next.firmware)) {
+        return Ok(());
+    }
+    next.check_firmware()
 }
 
 /// The change from `previous` to `next` applied to `fresh`, the library another writer saved meanwhile.

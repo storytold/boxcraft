@@ -1,7 +1,10 @@
 //! Manager-side disk operations. Keep file transfers, image tools and VM startup off the frame loop.
 use super::*;
 use crate::install::{Account, Review};
-use boxcraft_engine::{Firmware, LiveSession, Machine, SnapshotAction};
+use boxcraft_engine::{Firmware, LiveSession, Machine, SnapshotAction, SnapshotRow, SnapshotTree};
+use craft_behavior::{DisplayOrder, ItemSource, Selection};
+use craft_ui::contract::ShowCollection as _;
+use craft_ui::list::{List, ListRow};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -28,11 +31,18 @@ pub(super) enum Page {
 }
 
 pub(super) enum Request {
-    Allocate,
+    /// Create an empty disk for the engine picked on the review page.
+    Allocate(boxcraft_engine::EngineChoice),
     Recover,
     Clone(String),
     Start {
         installer: Option<PathBuf>,
+        devices: Passthrough,
+        /// The engine of the disk this start creates first, for a machine that has none.
+        engine: boxcraft_engine::EngineChoice,
+    },
+    /// Start from disk as `boxcraft-cli start` does. The guest runs with no console in this window.
+    StartBackground {
         devices: Passthrough,
     },
     Install {
@@ -61,6 +71,8 @@ pub(super) enum Request {
         installer: Option<PathBuf>,
         devices: Passthrough,
         passphrase: Zeroizing<String>,
+        /// Leave the guest running without a console, as `StartBackground` does.
+        background: bool,
     },
     /// Encrypt (new only), decrypt (old only) or change the passphrase.
     Encryption {
@@ -82,7 +94,12 @@ enum Outcome {
     Encryption(&'static str),
     Cloned(MachineId),
     Console(LiveSession),
-    Snapshots(Vec<String>),
+    /// The guest runs outside this window. With what happened to its clock after a resume.
+    Background {
+        resumed: bool,
+        clock: String,
+    },
+    Snapshots(SnapshotTree),
     /// What was written and where.
     Exported(String),
 }
@@ -101,13 +118,14 @@ pub(super) struct Job {
 impl Job {
     fn launch(library: PathBuf, machine: Machine, request: Request) -> Self {
         let text = match &request {
-            Request::Allocate | Request::AllocateEncrypted(_) => "Creating a virtual disk…",
+            Request::Allocate(_) | Request::AllocateEncrypted(_) => "Creating a virtual disk…",
             Request::Encryption { .. } => {
                 "Rewriting and verifying the virtual disk. Large disks may take a few minutes."
             }
             Request::Recover => "Checking the disk before recovery…",
             Request::Clone(_) => "Copying the virtual disk. Large disks may take a few minutes.",
             Request::Start { .. } | Request::Unlock { .. } => "Starting the machine…",
+            Request::StartBackground { .. } => "Starting the machine in the background…",
             Request::Install { .. } | Request::InstallWindows { .. } => "Preparing guided setup…",
             Request::Connect => "Connecting to the running machine…",
             Request::List => "Reading disk snapshots…",
@@ -120,7 +138,9 @@ impl Job {
             Request::Export(_) => "Exporting the virtual disk. Large disks may take a few minutes.",
         };
         let phase = Arc::new(Mutex::new(text.to_owned()));
-        let cancel = matches!(request, Request::Install { .. }).then(|| Arc::new(AtomicBool::new(false)));
+        // A Windows install may first download the driver disc, which can be cancelled like a recipe's preparation.
+        let cancel = matches!(request, Request::Install { .. } | Request::InstallWindows { .. })
+            .then(|| Arc::new(AtomicBool::new(false)));
         let start = matches!(request, Request::Start { .. });
         let (sender, result) = mpsc::channel();
         let message = Arc::clone(&phase);
@@ -143,7 +163,11 @@ impl Job {
         heading(ui, &self.machine.config.name);
         ui.add_space(12.);
         if let Ok(phase) = self.phase.lock() {
-            Text::new(phase.clone()).role(TypeRole::Title).show(ui);
+            // The spinner says the work goes on while the words stay the same.
+            ui.horizontal(|ui| {
+                craft_ui::display::Spinner::new().show(ui);
+                Text::new(phase.clone()).role(TypeRole::Title).show(ui);
+            });
         }
         if let Some(flag) = &self.cancel {
             if flag.load(Ordering::Acquire) {
@@ -178,12 +202,22 @@ fn run(
         return Err("Machine settings changed. Review them and try again.".into());
     }
     match request {
-        Request::Allocate => manager.allocate_disk(id).map(|_| Outcome::Allocated),
+        Request::Allocate(engine) => manager.allocate_disk_on(id, engine).map(|_| Outcome::Allocated),
         Request::AllocateEncrypted(passphrase) => {
             manager.allocate_encrypted_disk(id, &passphrase).map(|_| Outcome::Allocated)
         }
-        Request::Unlock { installer, devices, passphrase } => {
-            manager.start_encrypted(id, installer.as_deref(), &devices, &passphrase).map(Outcome::Console)
+        Request::Unlock { installer, devices, passphrase, background } => {
+            let session = manager.start_encrypted(id, installer.as_deref(), &devices, &passphrase)?;
+            Ok(if background { leave_running(&manager, id, session, false) } else { Outcome::Console(session) })
+        }
+        Request::StartBackground { devices } => {
+            if !BACKGROUND_HOST {
+                return Err("On this computer a guest runs only while its console is open.".into());
+            }
+            let resumed = manager.is_suspended(id);
+            // The engine call behind `boxcraft-cli start`: no console is kept and the guest outlives its caller.
+            let session = manager.start_foreground(id, None, &devices)?;
+            Ok(leave_running(&manager, id, session, resumed))
         }
         Request::Encryption { old, new } => manager
             .set_disk_passphrase(id, old.as_ref().map(|p| p.as_str()), new.as_ref().map(|p| p.as_str()))
@@ -196,13 +230,13 @@ fn run(
             }),
         Request::Recover => manager.recover_disk(id).map(|_| Outcome::Recovered),
         Request::Clone(name) => manager.clone_machine(id, name).map(Outcome::Cloned),
-        Request::Start { installer, devices } => {
+        Request::Start { installer, devices, engine } => {
             if expected.disk.is_none() {
                 let iso = installer.as_ref().ok_or("Select installer media first.")?;
                 if !iso.is_file() || !iso.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("iso")) {
                     return Err("Choose a regular .iso file before creating the disk.".into());
                 }
-                manager.allocate_disk(id)?;
+                manager.allocate_disk_on(id, engine)?;
             }
             manager.start_desktop(id, installer.as_deref(), &devices).map(Outcome::Console)
         }
@@ -215,8 +249,27 @@ fn run(
             manager.install(id, &iso, &account, online, progress).map(Outcome::Console)
         }
         Request::InstallWindows { iso, account, answers } => {
-            // The desktop installs Windows on a PC only, whose network adapters need no added driver.
-            manager.install_windows(id, &iso, &answers.answers(&account), None).map(Outcome::Console)
+            // A machine whose network adapter Windows has no driver for gets the VirtIO driver disc by
+            // itself, as `boxcraft-cli install` does: made from the drivers this package carries, or
+            // downloaded once into the Media folder. The review page said which before Install was pressed.
+            let drivers = if manager.windows_wants_drivers(id) {
+                let mut last = String::new();
+                Some(manager.driver_disc(&mut |phase, done, total| {
+                    let step = match done.saturating_mul(100).checked_div(total) {
+                        Some(percent) => format!("VirtIO driver disc: {phase} ({percent}%)"),
+                        None => format!("VirtIO driver disc: {phase}"),
+                    };
+                    if step == last {
+                        return progress(&step);
+                    }
+                    last = step;
+                    progress(&last)
+                })?)
+            } else {
+                None
+            };
+            progress("Preparing guided setup…");
+            manager.install_windows(id, &iso, &answers.answers(&account), drivers.as_ref()).map(Outcome::Console)
         }
         Request::Connect => manager.reconnect(id).map(Outcome::Console),
         Request::Power(action) => manager.control(id, action).map(|()| {
@@ -239,20 +292,60 @@ fn run(
             manager.remove_data_disk(id, disk).map(|()| Outcome::DataDisks("Data disk removed and its file deleted."))
         }
         Request::Export(target) => target.run(&manager, id).map(Outcome::Exported),
-        Request::List => manager.snapshots(id).map(Outcome::Snapshots),
+        Request::List => manager.snapshot_tree(id).map(Outcome::Snapshots),
         Request::Snapshot(operation, name) => {
             manager.snapshot(id, &name, operation)?;
-            manager.snapshots(id).map(Outcome::Snapshots)
+            manager.snapshot_tree(id).map(Outcome::Snapshots)
         }
         Request::Rename(from, to) => {
             manager.rename_snapshot(id, &from, &to)?;
-            manager.snapshots(id).map(Outcome::Snapshots)
+            manager.snapshot_tree(id).map(Outcome::Snapshots)
         }
     }
 }
 
+/// Let go of a guest that was just started, so it runs on with no console in this window.
+fn leave_running(manager: &Manager, id: MachineId, mut session: LiveSession, resumed: bool) -> Outcome {
+    session.release_console();
+    if !session.persistent() {
+        // A detached helper of the host's own engine is this process's child. Collect it when its guest stops.
+        std::thread::spawn(move || {
+            let _ = session.wait();
+        });
+    }
+    // A resumed guest's clock stood still. Only a QEMU session has the guest agent that sets it.
+    let clock = if resumed && manager.can_reconnect(id) {
+        manager.sync_time(id).map_or_else(|e| e, |()| "Guest clock set from this computer.".into())
+    } else {
+        String::new()
+    };
+    Outcome::Background { resumed, clock }
+}
+
 /// What the manager says once a guest's memory is saved and its QEMU has stopped.
 pub(super) const SUSPENDED: &str = "Machine suspended. Start it to resume where it stopped.";
+
+/// What the manager says after a start in the background: how to see the guest again, truthfully for its engine.
+fn background_started(resumed: bool, reconnect: bool) -> &'static str {
+    match (resumed, reconnect) {
+        (false, true) => "Machine started in the background. Reconnect opens its console.",
+        (true, true) => "Machine resumed in the background. Reconnect opens its console.",
+        // A guest of the host's own engine that runs detached has a control channel and no console.
+        (_, false) => {
+            "Machine started in the background. This window cannot open its console: the preview shows its screen and its power buttons work. To use it here, shut it down and choose Start VM."
+        }
+    }
+}
+
+#[test]
+fn a_background_start_says_how_to_see_the_guest_again() {
+    for resumed in [false, true] {
+        assert!(background_started(resumed, true).contains("Reconnect"));
+        let detached = background_started(resumed, false);
+        assert!(!detached.contains("Reconnect") && detached.contains("shut it down"), "{detached}");
+    }
+    assert_ne!(background_started(true, true), background_started(false, true));
+}
 
 impl Desktop {
     pub(super) fn busy(&self) -> bool {
@@ -300,11 +393,17 @@ impl Desktop {
         }
         // Every start of an encrypted disk first asks for its passphrase.
         if PERSISTENT_HOST
-            && let Request::Start { installer, devices } = &request
+            && let Some((installer, devices, background)) = match &request {
+                Request::Start { installer, devices, .. } => Some((installer.clone(), devices.clone(), false)),
+                Request::StartBackground { devices } => Some((None, devices.clone(), true)),
+                _ => None,
+            }
             && self.manager.disk_encrypted(id) == Ok(true)
         {
             self.message.clear();
-            self.page = Some(Page::Encryption(crate::encryption::Form::unlock(installer.clone(), devices.clone())));
+            let mut form = crate::encryption::Form::unlock(installer, devices);
+            form.background = background;
+            self.page = Some(Page::Encryption(form));
             return;
         }
         if let Ok(machine) = self.manager.get(id) {
@@ -523,8 +622,25 @@ impl Desktop {
                     self.session = Some(running);
                     String::new()
                 }
-                Ok(Outcome::Snapshots(names)) => {
-                    self.page = Some(Page::Snapshots(Snapshots { names, ..Default::default() }));
+                Ok(Outcome::Background { resumed, clock }) => {
+                    self.starts = self.manager.last_starts();
+                    self.outside.forget_picture(id);
+                    // Shown at once. The probe below confirms it and learns whether a console can be opened.
+                    self.background.insert(id);
+                    let reconnect = self.manager.can_reconnect(id);
+                    // A saved remote display stays closed until its password is given for this session.
+                    if PERSISTENT_HOST
+                        && reconnect
+                        && self.selection == Some(id)
+                        && let Ok(machine) = self.manager.get(id)
+                        && machine.config.remote_display.is_some()
+                    {
+                        self.page = Some(Page::RemoteDisplay(crate::remote_display::Page::new(machine, true, None)));
+                    }
+                    format!("{} {clock}", background_started(resumed, reconnect)).trim_end().to_owned()
+                }
+                Ok(Outcome::Snapshots(tree)) => {
+                    self.page = Some(Page::Snapshots(Snapshots { tree, ..Default::default() }));
                     String::new()
                 }
                 Ok(Outcome::Suspended) => {
@@ -629,7 +745,9 @@ pub(super) enum Response {
 
 #[derive(Default)]
 pub(super) struct Snapshots {
-    names: Vec<String>,
+    tree: SnapshotTree,
+    /// The selected row: a snapshot's name, or `CURRENT_ROW`.
+    selection: Selection<String>,
     proposal: String,
     confirm: Option<(SnapshotAction, String)>,
     rename: Option<(String, String)>,
@@ -643,6 +761,8 @@ impl Snapshots {
             ui,
             if HYPERV_MANAGED_HOST {
                 "A snapshot is a full copy of the powered-off disk, kept in the machine's folder. Each one takes as much space as the disk file, and large disks take a few minutes to copy."
+            } else if APPLE_MANAGED_HOST {
+                "A snapshot records the disk of a powered-off guest, inside its QCOW2 file. Power the guest off to take, restore or list snapshots: only a Linux host snapshots a running one."
             } else {
                 "A snapshot of a powered-off guest records its disk. One taken while the guest runs in the background also records memory and devices, and restoring it there resumes from that moment."
             },
@@ -699,7 +819,7 @@ impl Snapshots {
                 result = Response::Run(Request::List);
             }
         });
-        ui.separator();
+        Divider::horizontal().show(ui);
         section(ui, "New snapshot");
         ui.horizontal_wrapped(|ui| {
             ui.allocate_ui(egui::vec2((ui.available_width() - 140.).max(190.), 32.), |ui| {
@@ -718,7 +838,10 @@ impl Snapshots {
                 result = Response::Run(Request::Snapshot(SnapshotAction::Create, self.proposal.trim().to_owned()));
             }
         });
-        caption(ui, "Start with a letter. Use up to 64 letters, numbers, spaces, dots, dashes or underscores.");
+        caption(
+            ui,
+            "The snapshot records the current state and becomes its parent. Start with a letter. Use up to 64 letters, numbers, spaces, dots, dashes or underscores.",
+        );
         // Windows snapshots are full disk copies, so the policy is Linux-only.
         if PERSISTENT_HOST {
             ui.add_space(12.);
@@ -740,40 +863,189 @@ impl Snapshots {
             );
         }
         ui.add_space(12.);
-        section(ui, "Disk snapshots");
-        if self.names.is_empty() {
-            caption(ui, "No snapshots yet.");
-        }
-        for name in &self.names {
-            ui.separator();
-            ui.push_id(name, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width((ui.available_width() - 334.).max(150.));
-                        Text::new(name.clone()).show(ui);
-                        if boxcraft_engine::is_automatic_snapshot(name) {
-                            caption(ui, "Automatic. Rename it to keep it from being replaced.");
-                        }
-                    });
-                    if action(ui, "Restore", "refresh", Variant::SECONDARY) {
-                        self.confirm = Some((SnapshotAction::Restore, name.clone()));
-                    }
-                    if Button::new("Rename").variant(Variant::GHOST).show(ui).clicked() {
-                        self.rename = Some((name.clone(), name.clone()));
-                    }
-                    if action(ui, "Delete", "trash", Variant::GHOST) {
-                        self.confirm = Some((SnapshotAction::Delete, name.clone()));
-                    }
-                });
+        section(ui, "Snapshot tree");
+        if let Some(note) = &self.tree.note {
+            ui.horizontal_top(|ui| {
+                Icon::new(IconId::new("warning").into()).show(ui);
+                ui.vertical(|ui| Text::new(note.clone()).show(ui));
             });
         }
+        if self.tree.nodes.is_empty() {
+            caption(ui, "No snapshots yet.");
+            return result;
+        }
+        caption(
+            ui,
+            "Each snapshot sits below the one it was taken from, and “Current state” below the snapshot it is based on. Restoring a snapshot replaces the current state: the current state is discarded unless you snapshot it first.",
+        );
+        ui.add_space(gaps(ui).inline);
+        let rows = self.tree.rows();
+        let tree = &self.tree;
+        List::<String>::new("Snapshot tree")
+            .tree(true)
+            .natural_height(true)
+            .selection(Bind::bound(&mut self.selection))
+            .show_items(ui, &TreeRows(&rows), &mut |key, _| match tree.node(key) {
+                Some(node) => {
+                    let mut row = ListRow::new(node.name.clone())
+                        .depth(node.depth)
+                        .icon(IconId::new("camera").into())
+                        .detail(if node.parent_known {
+                            taken(node.taken)
+                        } else {
+                            format!("{}   ·   Parent unknown", taken(node.taken))
+                        })
+                        .accessible_name(snapshot_name(node));
+                    if node.automatic {
+                        row = row.trailing("Automatic");
+                    }
+                    if node.memory {
+                        row = row.trailing("Includes memory");
+                    }
+                    row
+                }
+                None => ListRow::new("Current state")
+                    .depth(
+                        rows.iter()
+                            .find_map(|row| match row {
+                                SnapshotRow::Current { depth } => Some(*depth),
+                                SnapshotRow::Snapshot(_) => None,
+                            })
+                            .unwrap_or(0),
+                    )
+                    .strong(true)
+                    .icon(IconId::new("drive").into())
+                    .detail(current_detail(tree))
+                    .trailing("You are here")
+                    .accessible_name(format!("Current state, {}", current_detail(tree))),
+            });
+        ui.add_space(gaps(ui).inline);
+        let chosen = self.selection.items.first().filter(|name| tree.node(name).is_some()).cloned();
+        ui.horizontal_wrapped(|ui| {
+            let ready = chosen.is_some();
+            if Button::new("Restore").icon(IconId::new("refresh")).enabled(ready).show(ui).clicked()
+                && let Some(name) = &chosen
+            {
+                self.confirm = Some((SnapshotAction::Restore, name.clone()));
+            }
+            if Button::new("Rename").variant(Variant::GHOST).enabled(ready).show(ui).clicked()
+                && let Some(name) = &chosen
+            {
+                self.rename = Some((name.clone(), name.clone()));
+            }
+            if Button::new("Delete")
+                .icon(IconId::new("trash"))
+                .variant(Variant::GHOST)
+                .enabled(ready)
+                .show(ui)
+                .clicked()
+                && let Some(name) = &chosen
+            {
+                self.confirm = Some((SnapshotAction::Delete, name.clone()));
+            }
+        });
+        caption(
+            ui,
+            &match &chosen {
+                Some(name) if tree.node(name).is_some_and(|node| node.automatic) => {
+                    format!("Selected: {name}. It is automatic: rename it to keep it from being replaced.")
+                }
+                Some(name) => format!("Selected: {name}."),
+                None if self.selection.items.is_empty() => {
+                    "Select a snapshot to restore, rename or delete it. The arrow keys move through the tree."
+                        .to_owned()
+                }
+                None => "The current state is what the disk holds now. Create a snapshot above to keep it.".to_owned(),
+            },
+        );
         result
     }
 }
 
-pub(super) fn snapshots_supported(machine: &Machine) -> bool {
-    // A Hyper-V guest keeps no firmware variables between boots, so its disk is its whole state.
-    machine.disk.as_ref().is_some_and(|d| HYPERV_MANAGED_HOST || d.firmware == Firmware::Bios)
+/// The key of the current state's row. No snapshot has an empty name.
+const CURRENT_ROW: &str = "";
+
+/// The rows of the tree in display order, for the list widget.
+struct TreeRows<'a>(&'a [SnapshotRow<'a>]);
+
+impl DisplayOrder<String> for TreeRows<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn key(&self, at: usize) -> String {
+        match self.0[at] {
+            SnapshotRow::Snapshot(node) => node.name.clone(),
+            SnapshotRow::Current { .. } => CURRENT_ROW.to_owned(),
+        }
+    }
+
+    fn index_of(&self, key: &String) -> Option<usize> {
+        (0..self.0.len()).find(|&at| self.key(at) == *key)
+    }
+
+    fn depth(&self, at: usize) -> usize {
+        match self.0[at] {
+            SnapshotRow::Snapshot(node) => node.depth,
+            SnapshotRow::Current { depth } => depth,
+        }
+    }
+
+    fn text(&self, at: usize) -> Option<std::borrow::Cow<'_, str>> {
+        Some(match self.0[at] {
+            SnapshotRow::Snapshot(node) => node.name.as_str().into(),
+            SnapshotRow::Current { .. } => "Current state".into(),
+        })
+    }
+}
+
+impl ItemSource<String> for TreeRows<'_> {}
+
+fn taken(secs: Option<u64>) -> String {
+    secs.map_or_else(|| "Time unknown".to_owned(), |secs| format!("Taken {}", boxcraft_engine::utc_label(secs)))
+}
+
+/// What a screen reader says for a snapshot's row. It starts with the name the row shows.
+fn snapshot_name(node: &boxcraft_engine::SnapshotNode) -> String {
+    let mut name = format!("{}, snapshot, {}", node.name, taken(node.taken).to_lowercase().replace("utc", "UTC"));
+    name.push_str(&match (&node.parent, node.parent_known) {
+        (Some(parent), _) => format!(", child of {parent}"),
+        (None, true) => ", no parent".to_owned(),
+        (None, false) => ", parent unknown".to_owned(),
+    });
+    if node.memory {
+        name.push_str(", includes memory");
+    }
+    if node.automatic {
+        name.push_str(", automatic");
+    }
+    name
+}
+
+fn current_detail(tree: &SnapshotTree) -> String {
+    match (&tree.current.parent, tree.current.parent_known) {
+        (Some(parent), _) => format!("Based on {parent}"),
+        (None, true) => "Not based on a snapshot".to_owned(),
+        (None, false) => "Parent unknown".to_owned(),
+    }
+}
+
+/// Whether this disk takes snapshots, which its engine decides and not the host.
+pub(super) fn snapshots_supported(machine: &Machine, engine: Option<boxcraft_engine::DiskEngine>) -> bool {
+    use boxcraft_engine::DiskEngine;
+    machine.disk.as_ref().is_some_and(|d| match engine {
+        // A Hyper-V guest keeps no firmware variables between boots, so its disk is its whole state.
+        Some(DiskEngine::HyperV) => true,
+        // A QCOW2 snapshot holds the disk and not a UEFI machine's variables file.
+        Some(DiskEngine::Qemu) => d.firmware == Firmware::Bios,
+        // Apple's raw image has none.
+        Some(DiskEngine::Apple) | None => false,
+    })
+}
+
+/// Whether this disk can be copied into a clone: a QCOW2 disk or a Hyper-V VHDX, never Apple's raw image.
+pub(super) fn clone_supported(engine: Option<boxcraft_engine::DiskEngine>) -> bool {
+    matches!(engine, Some(boxcraft_engine::DiskEngine::Qemu | boxcraft_engine::DiskEngine::HyperV))
 }
 
 /// `serial` is None on the serial log page, and otherwise says whether to offer that page.
@@ -806,14 +1078,17 @@ fn log_view(ui: &mut Ui, log: &Result<String, String>, machine: &str, serial: Op
             result = Response::SerialLog;
         }
     });
-    ui.separator();
+    Divider::horizontal().show(ui);
     match log {
         Ok(text) if text.is_empty() && serial.is_none() => {
             caption(ui, "The guest has written nothing to its serial port yet.")
         }
         Ok(text) if text.is_empty() => caption(ui, "Nothing recorded yet. Entries appear after the next start."),
-        Ok(text) => drop(ui.label(egui::RichText::new(text).monospace())),
-        Err(error) => drop(Text::new(error.clone()).show(ui)),
+        Ok(text) => {
+            let label = if serial.is_some() { "Troubleshooting log" } else { "Serial log" };
+            drop(SelectableText::new(label, text).mono().multiline().show(ui))
+        }
+        Err(error) => problem(ui, error),
     }
     result
 }
@@ -845,7 +1120,7 @@ fn captures_view(
             result = Response::RevealCaptures;
         }
     });
-    ui.separator();
+    Divider::horizontal().show(ui);
     match list {
         Ok(list) if list.is_empty() => caption(ui, "No captures yet."),
         Ok(list) => {
@@ -872,7 +1147,7 @@ fn captures_view(
                 });
             }
         }
-        Err(error) => drop(Text::new(error.clone()).show(ui)),
+        Err(error) => problem(ui, error),
     }
     result
 }
@@ -925,4 +1200,29 @@ fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manage
         }
     });
     result
+}
+
+#[test]
+fn what_a_disk_offers_follows_its_engine_and_not_the_host() {
+    use boxcraft_engine::{Architecture, Definition, Disk, DiskEngine};
+    let disk = |firmware| Machine {
+        id: MachineId::new_v4(),
+        config: Definition::default(),
+        disk: Some(Disk { id: MachineId::new_v4(), gib: 8, firmware, architecture: Architecture::X86_64 }),
+        forwards: vec![],
+        shares: vec![],
+        data_disks: vec![],
+        created: None,
+    };
+    let (bios, uefi) = (disk(Firmware::Bios), disk(Firmware::Uefi));
+    // QEMU snapshots a BIOS disk, Hyper-V any, Apple's raw image none.
+    assert!(snapshots_supported(&bios, Some(DiskEngine::Qemu)) && !snapshots_supported(&uefi, Some(DiskEngine::Qemu)));
+    assert!(snapshots_supported(&uefi, Some(DiskEngine::HyperV)));
+    assert!(!snapshots_supported(&bios, Some(DiskEngine::Apple)) && !snapshots_supported(&bios, None));
+    let mut none = bios.clone();
+    none.disk = None;
+    assert!(!snapshots_supported(&none, Some(DiskEngine::Qemu)));
+    assert!(
+        clone_supported(Some(DiskEngine::Qemu)) && !clone_supported(Some(DiskEngine::Apple)) && !clone_supported(None)
+    );
 }

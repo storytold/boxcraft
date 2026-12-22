@@ -92,6 +92,18 @@ add_qemu_bundle() {
   echo "bundled $(basename "$bundle"); $(basename "$source") goes into the release beside it"
 }
 
+# The Windows 10 and 11 VirtIO drivers (packaging/virtio-win/extract.sh) into DEST/virtio-win, from
+# BOXCRAFT_VIRTIO_WIN_ISO or a download of the pinned disc. Guided Windows setup makes its driver disc
+# from them. BOXCRAFT_NO_VIRTIO_WIN=1 leaves them out: setup then downloads the whole disc when needed.
+add_virtio_win() {
+  local dest="$1"
+  if [[ "${BOXCRAFT_NO_VIRTIO_WIN:-}" == 1 ]]; then
+    warn "VirtIO drivers left out (BOXCRAFT_NO_VIRTIO_WIN=1): guided Windows setup will download the whole disc"
+    return 0
+  fi
+  "$ROOT/packaging/virtio-win/extract.sh" "$dest" "${BOXCRAFT_VIRTIO_WIN_ISO:-}"
+}
+
 # Builds made with the optional craft-fonts input (CRAFT_FONTS_DIR, set for every release) embed
 # its fonts, so the package carries their licences: fonts/<family>/OFL.txt -> OFL-<family>.txt.
 copy_font_licences() {

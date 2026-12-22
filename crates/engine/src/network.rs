@@ -4,9 +4,8 @@ use super::{DiskEngine, Error, Forward, MachineId, Manager};
 /// Where QEMU runs disk guests with its user-mode network, which forwards loopback ports to the guest.
 const FORWARDING_HOST: bool =
     cfg!(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")));
-const APPLE: &str = "Port forwarding is not available for this machine: Apple's Virtualization framework runs its disk, and BoxCraft has no way to forward a port to a guest there. Machines whose disk QEMU runs, such as those made with boxcraft-cli, can forward ports. Saved rules are kept and stay inactive.";
+const APPLE: &str = "Port forwarding is not available for this machine: Apple's Virtualization framework runs its disk, and BoxCraft has no way to forward a port to a guest there. Machines whose disk QEMU runs can forward ports. Saved rules are kept and stay inactive.";
 const HYPERV: &str = "Port forwarding is not available for this machine: Hyper-V runs its disk on the Default Switch, where this computer reaches the guest at the guest's own address. Saved rules are kept and stay inactive.";
-const DESKTOP_DISK: &str = "Port forwarding is not available for this machine yet: it has no disk, and a disk the desktop makes on a Mac runs in Apple's Virtualization framework, which cannot forward ports. Create its disk with boxcraft-cli to use port forwarding.";
 const OTHER_HOST: &str = "Port forwarding requires a Linux x86-64 host or an Apple silicon Mac, where QEMU runs the disk. Saved rules are kept and stay inactive here.";
 
 impl Manager {
@@ -18,7 +17,6 @@ impl Manager {
             Some(DiskEngine::Apple) => Err(APPLE.into()),
             Some(DiskEngine::HyperV) => Err(HYPERV.into()),
             _ if !FORWARDING_HOST => Err(OTHER_HOST.into()),
-            None if super::storage::makes_native_disks() => Err(DESKTOP_DISK.into()),
             Some(DiskEngine::Qemu) | None => Ok(()),
         }
     }

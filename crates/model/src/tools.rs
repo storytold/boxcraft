@@ -107,6 +107,23 @@ pub fn bundle_dir() -> Option<PathBuf> {
     bundle_dir_for(&exe).filter(|dir| dir.is_dir())
 }
 
+/// Where a package keeps the Windows VirtIO drivers it carries, for BoxCraft running from `exe`: a
+/// `virtio-win` folder beside the QEMU bundle folder, whether or not that holds a QEMU.
+pub fn drivers_dir_for(exe: &Path) -> Option<PathBuf> {
+    Some(bundle_dir_for(exe)?.with_file_name("virtio-win"))
+}
+
+/// The Windows VirtIO driver folder of the running BoxCraft, when this package has one. The folder
+/// and the one holding it must belong to root or to the owner of the executable and must not be
+/// writable by others, as a bundled QEMU's must. Its files are checked against the manifest built
+/// into BoxCraft before any use.
+pub fn bundled_drivers() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let dir = drivers_dir_for(&exe)?;
+    let trusted = dir.is_dir() && dir.parent().is_some_and(owned) && owned(&dir);
+    trusted.then_some(dir)
+}
+
 /// The bundled QEMU data folder, with its firmware and `firmware/` descriptors, when present.
 pub fn bundle_share() -> Option<PathBuf> {
     let root = bundle_dir()?;
@@ -192,7 +209,7 @@ fn owned(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Origin, Tool, bundle_dir_for, find_in};
+    use super::{Origin, Tool, bundle_dir_for, drivers_dir_for, find_in};
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -270,5 +287,18 @@ mod tests {
             let app = Path::new("/Applications/BoxCraft.app/Contents/MacOS/boxcraft");
             assert_eq!(bundle_dir_for(app).unwrap(), Path::new("/Applications/BoxCraft.app/Contents/Resources/qemu"));
         }
+    }
+
+    #[test]
+    fn the_drivers_sit_beside_the_qemu_bundle_folder() {
+        let exe = if cfg!(target_os = "macos") {
+            PathBuf::from("/Applications/BoxCraft.app/Contents/MacOS/boxcraft")
+        } else {
+            PathBuf::from("/usr/lib/boxcraft/boxcraft")
+        };
+        let qemu = bundle_dir_for(&exe).unwrap();
+        let drivers = drivers_dir_for(&exe).unwrap();
+        assert_eq!(drivers.parent(), qemu.parent());
+        assert!(drivers.ends_with("virtio-win"));
     }
 }

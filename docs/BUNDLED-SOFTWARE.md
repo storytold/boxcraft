@@ -57,7 +57,23 @@ macOS and Windows link the same kinds of libraries from Homebrew and MSYS2; thei
 
 The Linux, macOS and Windows package scripts take a bundle through `BOXCRAFT_QEMU_BUNDLE`. It lands in `lib/boxcraft/qemu` on Linux, `Contents/Resources/qemu` on macOS and a `qemu` folder beside `boxcraft.exe` on Windows. On macOS the system emulators alone are signed with `com.apple.security.hypervisor` and `com.apple.security.cs.allow-jit` (`packaging/macos/qemu.entitlements`); BoxCraft's own programs keep their entitlements unchanged.
 
-swtpm, virtiofsd and xorriso are separate projects and are not bundled. Neither is the VirtIO driver disc for Windows guests: BoxCraft downloads it from its publisher on the user's computer, see [the attribution](../ATTRIBUTION.md#software-downloaded-at-your-request). Packages without them keep the TPM option and guided setup unavailable until the system provides them. In the Flatpak they stay unavailable, and so does Secure Boot, because the bundle keeps no Secure Boot firmware. Beyond the display, GPU and network permissions the Flatpak asks for `--device=kvm` and, for guest sound, `--socket=pulseaudio`. [What works in the Flatpak](HOSTS.md#flatpak) lists what was tried in the sandbox.
+swtpm, virtiofsd and xorriso are separate projects and are not bundled. The VirtIO drivers for Windows guests are bundled in part, see [the next section](#the-virtio-drivers-for-windows). Packages without them keep the TPM option and guided setup unavailable until the system provides them. In the Flatpak they stay unavailable, and so does Secure Boot, because the bundle keeps no Secure Boot firmware. Beyond the display, GPU and network permissions the Flatpak asks for `--device=kvm` and, for guest sound, `--socket=pulseaudio`. [What works in the Flatpak](HOSTS.md#flatpak) lists what was tried in the sandbox.
+
+## The VirtIO drivers for Windows
+
+Every package carries the Windows 10 and 11 drivers for x64 and Arm64 from the Fedora Project's [virtio-win](https://github.com/virtio-win/virtio-win-pkg-scripts) disc 0.1.302, which [the catalog pins](CATALOG.md#the-virtio-driver-disc-for-windows), so guided Windows setup on an Arm64 machine has its network driver without a download. They are in `lib/boxcraft/virtio-win` on Linux, `Contents/Resources/virtio-win` on macOS and a `virtio-win` folder beside `boxcraft.exe` on Windows.
+
+| What | From the disc | Size |
+| --- | --- | --- |
+| Drivers: every folder's `w10/amd64`, `w10/ARM64`, `w11/amd64` and `w11/ARM64`, without the `.pdb` debug symbols | unchanged files, in the disc's own folders | 18 MB |
+| `virtio-win-guest-tools.exe`, `virtio-win-gt-x64.msi`, `guest-agent/qemu-ga-x86_64.msi` | unchanged | 46 MB |
+| `virtio-win_license.txt` | unchanged | |
+
+The whole disc is 837 MiB because it carries the same drivers built for each Windows release from XP to Server 2025, for x86, x64 and Arm64, each with its debug symbols. A guest that needs anything else gets the whole disc as before: `boxcraft-cli download virtio-win DIRECTORY`.
+
+- **Licence.** `virtio-win_license.txt`, which travels with the files, is the BSD 3-Clause licence of Red Hat, Google, Virtuozzo and IBM. The Fedora Project's build is not the WHQL-signed build Red Hat sells, which has its own terms. The guest tools installer also carries the QEMU guest agent, under the GPL-2.0-or-later, whose source is QEMU's.
+- **How it is built.** `packaging/virtio-win/extract.sh` (and the same steps in `packaging/windows/package.ps1`) takes the disc from `BOXCRAFT_VIRTIO_WIN_ISO` or downloads it, checks its SHA-256 against the pin, unpacks it and copies out exactly the files `packaging/virtio-win/MANIFEST` lists, each checked against the SHA-256 recorded there. The disc keeps most drivers as hard links to another Windows version's copy, so it is unpacked whole into a temporary folder first. `BOXCRAFT_NO_VIRTIO_WIN=1` leaves the drivers out of a package.
+- **How it is used.** BoxCraft builds the same manifest into its programs. Guided setup checks every bundled file against it, then makes a small driver disc of exactly those files with xorriso in a private temporary folder and attaches it in place of the downloaded disc. A package without the folder, or a development build, downloads the whole disc as before. A changed or missing file stops the install before a disk exists.
 
 ## Corresponding source
 

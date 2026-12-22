@@ -87,6 +87,68 @@ fn a_machine_is_not_forgotten_while_its_live_session_runs_with_or_without_a_disk
     assert!(manager.machines().is_empty());
 }
 
+/// A running disk guest keeps its disk from every other opener, so an operation that asked for the disk
+/// before the machine's state failed with the disk layer's reason and no advice. The second client's lease
+/// here stands for the running QEMU's hold on the image, and the session is what QEMU leaves in the folder.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn a_running_disk_guest_is_named_as_the_reason_before_its_disk_is_asked_for() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("lab.json");
+    let mut manager = Manager::open(Some(path.clone())).unwrap();
+    let id = manager
+        .create(Definition {
+            name: "busy".into(),
+            disk_gib: 1,
+            architecture: Architecture::Aarch64,
+            firmware: Firmware::Uefi,
+            ..Default::default()
+        })
+        .unwrap();
+    manager.allocate_disk(id).unwrap();
+    if manager.disk_engine(id) != Some(boxcraft_engine::DiskEngine::Qemu) {
+        eprintln!("skipped: this host made the disk without QEMU, whose session this test stands in for");
+        return;
+    }
+    let dir = manager.disk_dir(id).unwrap();
+    let held = Manager::open(Some(path)).unwrap().lease(id).unwrap();
+    let busy = manager.lease(id).unwrap_err();
+    let mut session = std::process::Command::new("/bin/sh")
+        .args(["-c", "read line", &format!("BoxCraft-{id}")])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    fs::write(
+        dir.join("runtime.json"),
+        format!(r#"{{"id":"{id}","token":"{id}","guided":false,"optical":false,"live":false}}"#),
+    )
+    .unwrap();
+    fs::write(dir.join("qemu.pid"), session.id().to_string()).unwrap();
+    assert!(manager.is_running(id));
+    let mut edited = manager.get(id).unwrap().config.clone();
+    edited.cpus += 1;
+    let out = tmp.path().join("out.vmdk");
+    let refusals = [
+        manager.update(id, edited).unwrap_err().to_string(),
+        manager.set_shares(id, Vec::new()).unwrap_err().to_string(),
+        manager.clone_machine(id, "copy".into()).unwrap_err(),
+        manager.export_disk(id, &out, Default::default()).unwrap_err(),
+        manager.remove(id).unwrap_err().to_string(),
+        manager.remove_with_disk(id).unwrap_err(),
+    ];
+    session.kill().unwrap();
+    session.wait().unwrap();
+    for refusal in &refusals {
+        assert!(!refusal.contains(&busy), "{refusal}");
+        assert!(refusal.contains("running") || refusal.contains("Shut down"), "{refusal}");
+    }
+    assert!(!out.exists());
+    assert_eq!(manager.machines().len(), 1);
+    drop(held);
+    fs::remove_file(dir.join("qemu.pid")).unwrap();
+    manager.remove(id).unwrap();
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 #[ignore = "requires qemu-img and qemu-io"]
@@ -213,6 +275,11 @@ fn managed_disk_trash_preserves_owned_data_and_refuses_collisions() {
     fs::remove_file(trash.join("untouched")).unwrap();
     fs::remove_dir(&trash).unwrap();
 
+    // A file BoxCraft does not keep there stops the move and is named; a start's own record does not.
+    fs::write(dir.join("notes.txt"), b"not BoxCraft's").unwrap();
+    assert!(mgr.remove_with_disk(id).unwrap_err().contains("notes.txt"));
+    fs::remove_file(dir.join("notes.txt")).unwrap();
+    fs::write(dir.join("launch.json"), b"{}").unwrap();
     let result = mgr.remove_with_disk(id).unwrap();
     assert!(matches!(result, DiskRemoval::MovedToTrash { path } if path == trash));
     assert!(mgr.get(id).is_err());
@@ -390,9 +457,16 @@ fn secure_boot_needs_uefi_and_a_machine_without_a_disk_just_saves_it() {
     use boxcraft_engine::SecureBoot;
     let tmp = tempfile::tempdir().unwrap();
     let mut owner = Manager::open(Some(tmp.path().join("library.json"))).unwrap();
-    let id = owner.create(Definition { name: "Lab".into(), firmware: Firmware::Bios, ..Default::default() }).unwrap();
+    // x86-64, which has BIOS on every host. Native is Arm64 on an Arm64 computer, where BIOS is refused.
+    let lab = |firmware| Definition {
+        name: "Lab".into(),
+        architecture: Architecture::X86_64,
+        firmware,
+        ..Default::default()
+    };
+    let id = owner.create(lab(Firmware::Bios)).unwrap();
     assert!(owner.set_secure_boot(id, SecureBoot::Capable, false).unwrap_err().contains("needs UEFI"));
-    owner.update(id, Definition { name: "Lab".into(), firmware: Firmware::Uefi, ..Default::default() }).unwrap();
+    owner.update(id, lab(Firmware::Uefi)).unwrap();
     // No disk, so no variables file to replace and nothing to confirm.
     owner.set_secure_boot(id, SecureBoot::Enforcing, false).unwrap();
     assert_eq!(owner.get(id).unwrap().config.secure_boot, SecureBoot::Enforcing);
@@ -923,7 +997,7 @@ fn an_arm64_uefi_machine_with_a_tpm_round_trips_without_its_tpm_and_variables_an
 /// disc is ever attached: another file is refused before a disk exists.
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
 #[test]
-fn guided_windows_setup_takes_only_the_pinned_driver_disc_and_only_for_a_virtio_adapter() {
+fn guided_windows_setup_takes_only_the_pinned_disc_or_a_matching_bundle_and_only_for_a_virtio_adapter() {
     use boxcraft_engine::guided::{Account, windows::Answers};
     let tmp = tempfile::tempdir().unwrap();
     let mut owner = Manager::open(Some(tmp.path().join("library.json"))).unwrap();
@@ -950,8 +1024,16 @@ fn guided_windows_setup_takes_only_the_pinned_driver_disc_and_only_for_a_virtio_
     };
     let other = tmp.path().join(boxcraft_engine::catalog::virtio_win().filename);
     std::fs::write(&other, b"not the disc").unwrap();
-    let refused = owner.install_windows(id, &other, &answers, Some(&other)).err().unwrap();
+    let pinned = boxcraft_engine::DriverDisc::Pinned(other.clone());
+    let refused = owner.install_windows(id, &other, &answers, Some(&pinned)).err().unwrap();
     assert!(refused.contains(if mac { "not the pinned VirtIO driver disc" } else { "Arm64 machine" }), "{refused}");
     assert!(owner.get(id).unwrap().disk.is_none());
     assert_eq!(std::fs::read(&other).unwrap(), b"not the disc");
+    // A bundle whose files do not match the manifest built into BoxCraft is refused before a disk exists.
+    let bundle = tmp.path().join("virtio-win");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let damaged = boxcraft_engine::DriverDisc::Bundled(bundle);
+    let refused = owner.install_windows(id, &other, &answers, Some(&damaged)).err().unwrap();
+    assert!(refused.contains(if mac { "is missing" } else { "Arm64 machine" }), "{refused}");
+    assert!(owner.get(id).unwrap().disk.is_none());
 }

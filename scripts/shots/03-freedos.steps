@@ -1,6 +1,6 @@
 click Download ISO
-until 60000 Find an OS
-click Find an OS
+until 60000 Search installers
+click Search installers
 type freedos
 until 60000 Launch
 click Launch

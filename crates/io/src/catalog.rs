@@ -189,6 +189,20 @@ pub fn download(id: &str, dir: &Path, progress: &mut Progress<'_>) -> Result<Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The packaging scripts fetch and check the same disc this catalog pins.
+    #[test]
+    fn the_packaging_scripts_pin_the_catalog_driver_disc() {
+        let disc = super::virtio_win();
+        for (name, script) in [
+            ("extract.sh", include_str!("../../../packaging/virtio-win/extract.sh")),
+            ("package.ps1", include_str!("../../../packaging/windows/package.ps1")),
+        ] {
+            for pin in [disc.url, disc.sha256, disc.filename] {
+                assert!(script.contains(pin), "{name} does not pin {pin}");
+            }
+        }
+    }
     #[test]
     fn pinned_stream_rejects_wrong_content_truncation_excess_and_cancellation() {
         let digest = hex(&Sha256::digest(b"abc"));

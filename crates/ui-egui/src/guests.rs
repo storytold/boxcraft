@@ -247,7 +247,10 @@ impl Desktop {
         let closing = ctx.input(|i| i.viewport().close_requested());
         let mut at = 0;
         while at < self.parked.len() {
-            let keep = self.manager.get(self.parked[at].id).is_ok_and(|m| m.config.keep_running_on_close);
+            let keep = self
+                .manager
+                .get(self.parked[at].id)
+                .is_ok_and(|m| self.preferences.get().keeps_running_on_close(&m.config));
             let running = &mut self.parked[at];
             if closing && keep && running.session.persistent() {
                 running.keep_running();

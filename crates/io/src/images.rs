@@ -301,6 +301,17 @@ pub static IMAGES: &[Image] = &[
         iso_sha256: "fcc0f623708ddbd7656df152510ba018bad618bfc99879e73809255fb11a48ff",
     },
     Image {
+        id: "fedora-server-arm",
+        name: "Fedora Server 45",
+        arch: Architecture::Aarch64,
+        url: "https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Server/aarch64/iso/Fedora-Server-dvd-aarch64-45-1.4.iso",
+        download_size: 4145348608,
+        sha256: "e7ed8f24921a3dd3a7ec9fbff9d3316bef0d568d29468e5a7c5e275a1de9a589",
+        filename: "Fedora-Server-dvd-aarch64-45-1.4.iso",
+        iso_size: 4145348608,
+        iso_sha256: "e7ed8f24921a3dd3a7ec9fbff9d3316bef0d568d29468e5a7c5e275a1de9a589",
+    },
+    Image {
         id: "rocky",
         name: "Rocky Linux 10.3 Boot",
         arch: Architecture::X86_64,
