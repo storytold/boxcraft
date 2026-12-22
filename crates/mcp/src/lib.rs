@@ -201,8 +201,11 @@ impl LibraryTools {
             }
             "start_machine" => {
                 let id = id()?;
-                let _session = open()?.start(id, None, &Default::default())?;
-                json!({"id":id, "requested":"start", "boot":"disk"})
+                let manager = open()?;
+                // A suspended machine does not boot: its saved memory is loaded, as the CLI reports it.
+                let boot = if manager.is_suspended(id) { "saved state" } else { "disk" };
+                let _session = manager.start(id, None, &Default::default())?;
+                json!({"id":id, "requested":"start", "boot":boot})
             }
             "power" => {
                 let id = id()?;

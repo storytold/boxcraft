@@ -666,9 +666,22 @@ impl Instance {
         if !self.running() {
             return Err("Machine is not running".into());
         }
-        let stream = socket(&self.dir, "agent")
-            .map_err(|_| "This session has no guest agent channel. Turn on the guest agent channel in Settings → General (edit --guest-agent true), then start the machine from disk again.")?;
+        let stream = match socket(&self.dir, "agent") {
+            Ok(stream) => stream,
+            // QEMU takes one agent client at a time. Until something in the guest opens the port it can miss
+            // that the last client left, and it then refuses the next: a silent agent, not a missing channel.
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused && self.has_agent_port() => {
+                return Err(NO_AGENT.into());
+            }
+            Err(_) => return Err(NO_AGENT_CHANNEL.into()),
+        };
         Ok((lock, BufReader::new(stream)))
+    }
+    /// Whether this QEMU was started with the guest agent's port. A socket left by an earlier start says nothing.
+    fn has_agent_port(&self) -> bool {
+        let Ok(_guard) = lock(&self.dir, "command.lock") else { return false };
+        let Ok(mut stream) = self.monitor("commands") else { return false };
+        request(&mut stream, "query-chardev").is_ok_and(|devices| agent_port(&devices))
     }
     /// Asks the guest agent for the guest's OS, hostname and addresses. An answer also proves the agent runs.
     pub fn guest_info(&self) -> Result<crate::GuestInfo, String> {
@@ -700,7 +713,8 @@ impl Instance {
     /// Sets the guest's clock from this computer's through the guest agent. A paused guest's clock stands still,
     /// so call this after a resume. A guest without the agent is left alone and the reason is returned.
     pub fn sync_time(&self) -> Result<(), String> {
-        let (_lock, mut stream) = self.agent_channel()?;
+        let silent = |error: String| if error == NO_AGENT { TIME_SYNC_NEEDS_AGENT.into() } else { error };
+        let (_lock, mut stream) = self.agent_channel().map_err(silent)?;
         set_time(&mut stream)
     }
     pub fn attach(self) -> Result<LiveSession, String> {
@@ -735,6 +749,24 @@ impl Instance {
 /// Largest host file `Instance::send_file` accepts. The whole file is held in memory.
 pub const SEND_FILE_LIMIT: u64 = 64 * 1024 * 1024;
 const NO_AGENT: &str = crate::NO_GUEST_AGENT;
+const NO_AGENT_CHANNEL: &str = "This session has no guest agent channel. Turn on the guest agent channel in Settings → General (edit --guest-agent true), then start the machine from disk again.";
+
+/// Whether QEMU's answer to `query-chardev` lists the guest agent's port.
+fn agent_port(chardevs: &Value) -> bool {
+    chardevs.as_array().is_some_and(|all| all.iter().any(|device| device["label"] == "agent"))
+}
+
+#[test]
+fn only_a_qemu_started_with_the_agent_port_counts_as_having_the_channel() {
+    // What QEMU 11.2 answered for a guest whose agent port refused: the port is there and nothing has opened it.
+    let with = json!([
+        {"frontend-open":true,"filename":"unix:commands,server=on","label":"compat_monitor1"},
+        {"frontend-open":false,"filename":"unix:agent,server=on","label":"agent"}
+    ]);
+    assert!(agent_port(&with));
+    let without = json!([{"frontend-open":true,"filename":"unix:commands,server=on","label":"compat_monitor1"}]);
+    assert!(!agent_port(&without) && !agent_port(&json!(null)));
+}
 const UNREADABLE: &str = "The guest agent sent an unreadable answer";
 
 fn guest_path(guest: &str) -> Result<(), String> {

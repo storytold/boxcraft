@@ -194,7 +194,13 @@ impl Review {
         Ok(Request::Start { installer: Some(iso), devices: Passthrough::default() })
     }
 
-    pub fn show(&mut self, ui: &mut Ui, machine: &Machine, library: &Path) -> Response {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        machine: &Machine,
+        library: &Path,
+        engine: Option<boxcraft_engine::DiskEngine>,
+    ) -> Response {
         let cfg = &machine.config;
         let existing = machine.disk.is_some();
         let operation = if existing {
@@ -319,7 +325,7 @@ impl Review {
         Text::new(format!(
             "{} GiB {}   ·   {}   ·   {}   ·   {}",
             cfg.disk_gib,
-            super::DISK_FORMAT,
+            super::disk_format(engine),
             cfg.architecture.resolved().label(),
             firmware.label(),
             network

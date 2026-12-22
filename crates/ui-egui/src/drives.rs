@@ -322,7 +322,7 @@ impl Desktop {
         let response = match &mut self.page {
             Some(Page::Forwarding(rules)) => rules.show(ui, m),
             Some(Page::Shares(folders)) => folders.show(ui, m),
-            Some(Page::Install(review)) => review.show(ui, m, self.manager.path()),
+            Some(Page::Install(review)) => review.show(ui, m, self.manager.path(), self.manager.disk_engine(id)),
             Some(Page::Captures(list, confirm)) => captures_view(ui, list, confirm, &m.config.name),
             Some(Page::Snapshots(view)) => view.show(ui, m),
             Some(Page::Clone(name)) => clone_view(ui, name, m, &self.manager),
@@ -883,7 +883,7 @@ fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manage
     Text::new(format!(
         "{} GiB {}   ·   {} MiB memory   ·   {} {}",
         source.config.disk_gib,
-        super::DISK_FORMAT,
+        super::disk_format(manager.disk_engine(source.id)),
         source.config.memory_mib,
         source.config.cpus,
         super::virtual_cpus(source.config.cpus)
