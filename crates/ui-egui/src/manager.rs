@@ -135,7 +135,10 @@ struct ToolbarState {
     start: bool,
     manage: bool,
     snapshots: bool,
+    /// This machine's guest runs outside this window and takes power requests from here.
     connect: bool,
+    /// That guest has a console this window can open.
+    reconnect: bool,
     paused: bool,
     /// This machine's guest runs in this window's console.
     running: bool,
@@ -167,6 +170,7 @@ impl ToolbarState {
             manage,
             snapshots,
             connect,
+            reconnect,
             paused,
             running,
         } = self;
@@ -186,7 +190,7 @@ impl ToolbarState {
                 Install,
                 manage && (!disk || media),
             ),
-            ("boxcraft.connect", "Reconnect", Connect, connect),
+            ("boxcraft.connect", "Reconnect", Connect, reconnect),
             ("boxcraft.console", "Show console", Console, console),
             ("boxcraft.pause", if paused { "Resume" } else { "Pause" }, Pause, connect),
             // A paused guest cannot answer the ACPI button.
@@ -222,6 +226,11 @@ impl ToolbarState {
     }
 }
 
+/// Shown for a guest that runs outside this window and has no console to open, as a detached Apple guest.
+const NO_CONSOLE: &str = "This guest runs in the background without a console this window can open. Its power buttons work from here and the preview shows its screen. To use it in this window, shut it down and start it here.";
+/// Shown for a guest that lives inside this window's console, as an Apple guest or a live session started here.
+const NO_DETACH: &str = "This guest cannot be detached: it runs only while this window is open. Other machines can start while it runs, and each keeps its own console here.";
+
 impl Desktop {
     pub(super) fn start_selected_live(&mut self) {
         self.execute(Command::Start);
@@ -250,6 +259,9 @@ impl Desktop {
             Command::Support => self.show_support(selected),
             Command::Remove => self.confirm_remove = true,
             Command::Console => {
+                if let Some(id) = selected {
+                    self.front(id);
+                }
                 if let Some(r) = &mut self.session {
                     r.visible = r.session.console().is_some()
                 }
@@ -289,7 +301,7 @@ impl Desktop {
                 let Some(id) = selected else { return };
                 let action = match cmd {
                     Command::Shutdown => Control::Shutdown,
-                    _ if self.meter.paused() => Control::Resume,
+                    _ if self.paused(id) => Control::Resume,
                     _ => Control::Pause,
                 };
                 self.begin(id, Request::Power(action));
@@ -354,6 +366,7 @@ impl Desktop {
                     && active.session.persistent()
                 {
                     self.background.insert(active.id);
+                    self.outside.reconnectable.insert(active.id);
                     self.session = None;
                     self.next_probe = None;
                     self.message = "Console detached. Reconnect from the machine list.".into();
@@ -379,7 +392,7 @@ impl Desktop {
                 if let Some(id) = selected
                     && let Ok(m) = self.manager.get(id)
                 {
-                    if self.session.is_some() {
+                    if !BACKGROUND_HOST && self.session.is_some() {
                         return;
                     }
                     let Some(path) = self.media.get(&id) else {
@@ -396,7 +409,10 @@ impl Desktop {
                     }
                     match boot_desktop(&m.config, path, &self.selected_devices) {
                         Ok(s) => {
-                            self.session = Some(Running::new(id, m.config.name.clone(), s));
+                            let running = Running::new(id, m.config.name.clone(), s);
+                            // The guest that was in front keeps running behind this one.
+                            self.set_aside();
+                            self.session = Some(running);
                             self.selected_devices = Default::default();
                             self.devices = None;
                         }
@@ -413,20 +429,31 @@ impl Desktop {
 
     fn toolbar_state_for(&self, selection: Option<MachineId>, available: bool) -> ToolbarState {
         let selected = available && selection.is_some() && self.preview.is_none() && !self.about;
-        let active = self.session.as_ref().is_some_and(|r| Some(r.id) == selection);
+        let guest = selection.and_then(|id| self.guest(id));
+        let active = guest.is_some();
         let machine = selection.and_then(|id| self.manager.get(id).ok());
         let background = selection.is_some_and(|id| self.background.contains(&id));
         let disk = machine.is_some_and(|m| m.disk.is_some());
         let idle = selected && !active && !background;
         let media = selection.is_some_and(|id| self.media.contains_key(&id));
-        let console = available && self.session.as_ref().is_some_and(|r| r.session.console().is_some());
-        let start = idle
-            && self.session.is_none()
-            && matches!(self.host.status, Status::Available { .. } | Status::NativeReady);
+        // Where the window holds several guests, the console is the selected machine's own.
+        let shown = if BACKGROUND_HOST { guest } else { self.session.as_ref() };
+        let console = available && shown.is_some_and(|r| r.session.console().is_some());
+        let reach = crate::guests::Reach {
+            several: BACKGROUND_HOST,
+            session: self.session.is_some(),
+            outside: background,
+            openable: selection.is_some_and(|id| self.outside.reconnectable.contains(&id)),
+        };
+        // Only a host whose window holds one guest at a time makes the others wait for it.
+        let held = reach.held();
+        let start = idle && !held && matches!(self.host.status, Status::Available { .. } | Status::NativeReady);
         // An emulated machine has no disk engine on this host yet.
         let emulated = machine.is_some_and(|m| boxcraft_engine::emulates(&m.config));
-        let manage = idle && self.session.is_none() && MANAGED_DISK_HOST && !emulated;
-        let connect = PERSISTENT_HOST && selected && background && self.session.is_none();
+        let manage = idle && !held && MANAGED_DISK_HOST && !emulated;
+        // A guest that runs outside this window takes power requests. Only a QEMU session has a console to open.
+        let connect = selected && reach.controls();
+        let reconnect = selected && reach.reconnect();
         ToolbarState {
             available,
             idle,
@@ -437,8 +464,9 @@ impl Desktop {
             start,
             manage,
             connect,
-            paused: connect && selection == self.selection && self.meter.paused(),
-            running: selected && active && self.session.as_ref().is_some_and(|r| r.session.console().is_some()),
+            reconnect,
+            paused: connect && selection.is_some_and(|id| self.paused(id)),
+            running: selected && guest.is_some_and(|r| r.session.console().is_some()),
             snapshots: DISK_COPY_HOST && machine.is_some_and(snapshots_supported),
         }
     }
@@ -453,7 +481,7 @@ impl Desktop {
             && self.dialogs.queued() == 0
             && self.manager.get(id).is_ok();
         let mut state = self.toolbar_state_for(Some(id), available);
-        state.console &= self.session.as_ref().is_some_and(|r| r.id == id);
+        state.console &= self.guest(id).is_some();
         state
     }
 
@@ -524,11 +552,11 @@ impl Desktop {
     pub(super) fn toolbar(&mut self, ui: &mut Ui) {
         use Command::*;
         let state = self.toolbar_state(!self.busy());
-        let ToolbarState { available, idle, background, console, connect, .. } = state;
+        let ToolbarState { available, idle, background, console, reconnect, .. } = state;
         let (primary_label, primary_action, primary_enabled) = if console {
             ("Show console", Console, true)
         } else if background {
-            ("Reconnect", Connect, connect)
+            ("Reconnect", Connect, reconnect)
         } else {
             state.boot_action(MANAGED_DISK_HOST).unwrap_or(("Start from ISO", Start, false))
         };
@@ -699,13 +727,17 @@ impl Desktop {
         }
     }
     pub(super) fn details(&mut self, ui: &mut Ui, id: MachineId) {
+        // The buttons on this page act on the selected machine's own console.
+        self.front(id);
         let Ok(m) = self.manager.get(id) else { return };
         let data_disks: Vec<_> = m.data_disks.iter().map(|d| format!("{} GiB", d.gib)).collect();
         let cfg = m.config.clone();
         let attached = m.disk.is_some();
         let snapshots = snapshots_supported(m);
         let background = self.background.contains(&id);
-        let meter = if background && PERSISTENT_HOST {
+        let reconnect = background && BACKGROUND_HOST && self.outside.reconnectable.contains(&id);
+        // Only a QEMU session reports its activity.
+        let meter = if reconnect {
             Some(&mut self.meter)
         } else {
             self.session.as_mut().filter(|s| s.id == id && s.session.persistent() && !s.visible).map(|s| &mut s.meter)
@@ -713,7 +745,14 @@ impl Desktop {
         let (sample, agent) = meter
             .map(|meter| (meter.sample(ui.ctx(), &self.manager, id).cloned(), meter.guest().cloned()))
             .unwrap_or_default();
-        let paused = background && self.meter.paused();
+        let paused = background && self.paused(id);
+        // The screen of a guest that runs outside this window, where it gives one.
+        let picture = if background && BACKGROUND_HOST {
+            self.outside.picture(ui.ctx(), &self.manager, id).cloned()
+        } else {
+            self.outside.forget_picture(id);
+            None
+        };
         let running = self.session.as_ref().filter(|s| s.id == id);
         // A Hyper-V guest reports through its console instead of an agent socket.
         let agent = agent.or_else(|| running.and_then(|s| s.guest.clone()).map(Ok));
@@ -894,6 +933,14 @@ impl Desktop {
                     boot.or(disk).or(settings)
                 })
                 .inner;
+            // A start button that is grey says why, in words beside it.
+            let offered = state.boot_action(MANAGED_DISK_HOST).is_some();
+            if offered
+                && !(state.start && firmware.is_ok())
+                && let Some(why) = self.start_blocked(Some(id))
+            {
+                caption(ui, &why);
+            }
             if let Some(command) = choice {
                 self.execute(command);
                 return;
@@ -1027,7 +1074,7 @@ impl Desktop {
                 ui.vertical(|ui| {
                     section(ui, "Preview");
                     let size = egui::vec2(ui.available_width(), ui.available_width() * 0.60);
-                    let preview = if let Some(t) = running.and_then(|r| r.texture.as_ref()) {
+                    let preview = if let Some(t) = running.and_then(|r| r.texture.as_ref()).or(picture.as_ref()) {
                         ui.image((t.id(), t.size_vec2() * (size.x / t.size_vec2().x).min(size.y / t.size_vec2().y)))
                     } else {
                         let frame = egui::Frame::NONE.fill(egui::Color32::from_gray(13)).corner_radius(6.);
@@ -1043,8 +1090,7 @@ impl Desktop {
                             .response
                     };
                     // Only while there is a console to open. The buttons below do the same by keyboard.
-                    let reachable = running.is_some_and(|r| r.session.console().is_some())
-                        || (PERSISTENT_HOST && background && self.session.is_none());
+                    let reachable = running.is_some_and(|r| r.session.console().is_some()) || reconnect;
                     if reachable {
                         let preview = ui
                             .interact(preview.rect, ui.scope_id().with("preview"), egui::Sense::click())
@@ -1058,7 +1104,9 @@ impl Desktop {
                             activity::show(ui, sample);
                         } else {
                             section(ui, "Persistent storage");
-                            if running.is_none() {
+                            if background && BACKGROUND_HOST {
+                                caption(ui, "Running from this disk. Changes are kept.");
+                            } else if running.is_none() {
                                 if !MANAGED_DISK_HOST {
                                     caption(ui, "This host cannot boot a VM with a writable disk yet.");
                                 } else if has_iso {
@@ -1099,6 +1147,9 @@ impl Desktop {
                         self.execute(Command::Detach);
                     }
                 });
+                if BACKGROUND_HOST && !persistent {
+                    caption(ui, NO_DETACH);
+                }
             } else {
                 if APPLE_MANAGED_HOST && attached {
                     caption(ui, "The native console opens separately. Shut down the guest from its window.");
@@ -1109,12 +1160,12 @@ impl Desktop {
             return;
         }
         if background {
-            if !PERSISTENT_HOST {
+            if !BACKGROUND_HOST {
                 caption(ui, "This machine is running in a separate native console.");
-            } else if self.session.is_none() {
+            } else {
                 let mut pick = None;
                 ui.horizontal_wrapped(|ui| {
-                    if action(ui, "Reconnect", "monitor", Variant::PRIMARY) {
+                    if reconnect && action(ui, "Reconnect", "monitor", Variant::PRIMARY) {
                         pick = Some(Command::Connect);
                     }
                     let toggle = if paused { ("Resume", "play") } else { ("Pause", "pause") };
@@ -1130,11 +1181,12 @@ impl Desktop {
                         }
                     }
                 });
+                if !reconnect {
+                    caption(ui, NO_CONSOLE);
+                }
                 if let Some(command) = pick {
                     self.execute(command);
                 }
-            } else {
-                caption(ui, "Finish or detach the open session to reconnect.");
             }
             return;
         }
@@ -1158,7 +1210,7 @@ impl Desktop {
                 caption(ui, "Live boot has no writable disk or network. Changes are discarded.");
             }
         }
-        if MANAGED_DISK_HOST && self.session.is_none() && !boxcraft_engine::emulates(&cfg) {
+        if MANAGED_DISK_HOST && (BACKGROUND_HOST || self.session.is_none()) && !boxcraft_engine::emulates(&cfg) {
             let pending = PERSISTENT_HOST
                 && !attached
                 && self.manager.disk_dir(id).is_ok_and(|dir| dir.join("spec.json").is_file());
@@ -1461,7 +1513,7 @@ fn row_context_lists_only_the_available_machine_actions() {
 
     assert!(!idle.contains(&Command::Console));
     assert_eq!(commands(ToolbarState { available: true, console: true, ..Default::default() }), [Command::Console]);
-    let background = ToolbarState { available: true, connect: true, ..Default::default() };
+    let background = ToolbarState { available: true, connect: true, reconnect: true, ..Default::default() };
     assert_eq!(
         commands(background),
         [Command::Connect, Command::Pause, Command::Shutdown, Command::Reset, Command::PowerOff]
@@ -1472,6 +1524,10 @@ fn row_context_lists_only_the_available_machine_actions() {
     for command in [Command::Pause, Command::Shutdown, Command::Reset, Command::PowerOff] {
         assert!(!idle.contains(&command));
     }
+    // A detached guest without a console to open still takes every power request.
+    let detached = ToolbarState { reconnect: false, ..background };
+    assert_eq!(commands(detached), [Command::Pause, Command::Shutdown, Command::Reset, Command::PowerOff]);
+    assert!(ToolbarState { paused: true, ..detached }.context_items().any(|item| item == ("Resume", Command::Pause)));
     // A guest in this window's console can be powered off or removed from its row.
     let running = commands(ToolbarState { available: true, console: true, running: true, ..Default::default() });
     for command in [Command::Console, Command::PowerOff, Command::Remove] {

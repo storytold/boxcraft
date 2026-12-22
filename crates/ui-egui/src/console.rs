@@ -186,6 +186,17 @@ impl Running {
     pub fn keep_running(&mut self) {
         self.exit_after_stop = true;
     }
+    /// Step back for another guest's console. The guest runs on and its session stays open in this
+    /// window. True when the window was full screen for it.
+    pub fn park(&mut self) -> bool {
+        self.release();
+        self.visible = false;
+        std::mem::take(&mut self.fullscreen)
+    }
+    /// The window was asked to close and this guest still waits for its answer.
+    pub fn asking(&self) -> bool {
+        self.closing
+    }
     /// Show the console with its power-off question, as Console → Power off does.
     pub fn ask_power_off(&mut self) {
         self.release();
@@ -790,7 +801,10 @@ impl Running {
                         };
                         let engine = if self.session.emulated() {
                             "Software emulation (slow)"
-                        } else if self.session.hypervisor_qemu() {
+                        } else if self.session.hypervisor_qemu()
+                            || (cfg!(target_os = "macos") && self.session.persistent())
+                        {
+                            // A QEMU disk guest on a Mac, started here or reopened from the background.
                             "QEMU, Apple hypervisor"
                         } else if cfg!(target_os = "windows") {
                             "Hyper-V"

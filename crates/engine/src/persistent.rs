@@ -265,6 +265,11 @@ mod qemu {
             }
             self.instance(id)?.state()
         }
+        /// A running QEMU session whose console a client can open. A guest of the host's own engine
+        /// that runs detached has a control channel and no console to open.
+        pub fn can_reconnect(&self, id: MachineId) -> bool {
+            self.instance(id).is_ok_and(|run| run.running())
+        }
         pub fn reconnect(&self, id: MachineId) -> Result<LiveSession, String> {
             self.instance(id)?.attach()
         }
@@ -683,6 +688,9 @@ mod unsupported {
                 return Ok("paused".into());
             }
             Ok(if running { "running" } else { "off" }.into())
+        }
+        pub fn can_reconnect(&self, _: MachineId) -> bool {
+            false
         }
         pub fn install_finished(&self, _: MachineId) -> bool {
             false

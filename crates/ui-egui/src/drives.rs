@@ -211,7 +211,8 @@ fn run(
         Request::Power(action) => manager.control(id, action).map(|()| {
             // A paused guest's clock stood still.
             let clock = match action {
-                Control::Resume => {
+                // Only a QEMU session has the guest agent that sets the clock.
+                Control::Resume if manager.can_reconnect(id) => {
                     manager.sync_time(id).map_or_else(|e| e, |()| "Guest clock set from this computer.".into())
                 }
                 _ => String::new(),
@@ -247,7 +248,7 @@ impl Desktop {
     }
 
     pub(super) fn status(&self, id: MachineId) -> &'static str {
-        if let Some(r) = self.session.as_ref().filter(|r| r.id == id) {
+        if let Some(r) = self.guest(id) {
             return r.status();
         }
         if self.job.as_ref().is_some_and(|job| job.machine.id == id) {
@@ -255,7 +256,7 @@ impl Desktop {
         }
         if !self.background.contains(&id) {
             "Powered off"
-        } else if self.selection == Some(id) && self.meter.paused() {
+        } else if self.paused(id) {
             "Paused"
         } else {
             "In background"
@@ -270,7 +271,11 @@ impl Desktop {
     }
 
     pub(super) fn begin(&mut self, id: MachineId, request: Request) {
-        if self.session.is_some() || self.job.is_some() {
+        if self.job.is_some() {
+            self.message = "Wait for the current operation to finish.".into();
+            return;
+        }
+        if !BACKGROUND_HOST && self.session.is_some() {
             self.message = "Finish or detach the current session first.".into();
             return;
         }
@@ -473,6 +478,9 @@ impl Desktop {
                         self.page = Some(Page::RemoteDisplay(page));
                         running.visible = false;
                     }
+                    // The guest that was in front keeps running behind this one.
+                    self.set_aside();
+                    self.outside.forget_picture(id);
                     self.session = Some(running);
                     String::new()
                 }
@@ -482,6 +490,8 @@ impl Desktop {
                 }
                 Ok(Outcome::Power(action, clock)) => {
                     self.meter = Default::default();
+                    // The guest did what was asked. The next probe confirms it.
+                    self.outside.settle(id, action == Control::Pause);
                     let done = match action {
                         Control::Pause => "Machine paused. It keeps its memory and its disk open.",
                         Control::Resume => "Machine resumed.",
@@ -515,23 +525,30 @@ impl Desktop {
         }
         if self.next_probe.is_none_or(|when| Instant::now() >= when) {
             self.background.clear();
+            self.outside.reconnectable.clear();
             // A live guest started by the CLI has no disk and is reconnected the same way.
             for m in self.manager.machines() {
-                if !self.session.as_ref().is_some_and(|r| r.id == m.id) && self.manager.is_running(m.id) {
+                if self.session.iter().chain(&self.parked).all(|r| r.id != m.id) && self.manager.is_running(m.id) {
                     self.background.insert(m.id);
+                    if self.manager.can_reconnect(m.id) {
+                        self.outside.reconnectable.insert(m.id);
+                    }
                 }
+            }
+            if BACKGROUND_HOST {
+                self.outside.ask_paused(ctx, &self.manager, &self.background);
             }
             self.next_probe = Some(Instant::now() + Duration::from_secs(2));
             // A background guest that was asked to power off for removal has now stopped.
             if let Some(id) = self.remove_when_off
                 && self.job.is_none()
                 && !self.background.contains(&id)
-                && !self.session.as_ref().is_some_and(|r| r.id == id)
+                && self.guest(id).is_none()
             {
                 self.remove_stopped();
             }
         }
-        if PERSISTENT_HOST && !self.manager.machines().is_empty() {
+        if BACKGROUND_HOST && !self.manager.machines().is_empty() {
             ctx.request_repaint_after(Duration::from_secs(2));
         }
     }
