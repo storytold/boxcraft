@@ -199,6 +199,29 @@ fn walk_the_desktop_offscreen() {
                 fixture.key(key, egui::Modifiers::NONE);
                 fixture.settle();
             }
+            // A key with modifiers, such as `chord cmd+N` or `chord shift+Tab`.
+            "chord" => {
+                let mut modifiers = egui::Modifiers::NONE;
+                let parts: Vec<&str> = rest.split('+').collect();
+                for part in &parts[..parts.len() - 1] {
+                    match *part {
+                        "cmd" => modifiers |= egui::Modifiers::COMMAND,
+                        "ctrl" => modifiers |= egui::Modifiers::CTRL,
+                        "alt" => modifiers |= egui::Modifiers::ALT,
+                        "shift" => modifiers |= egui::Modifiers::SHIFT,
+                        other => panic!("modifier {other}"),
+                    }
+                }
+                let key = egui::Key::from_name(parts[parts.len() - 1]).expect("key name");
+                fixture.key(key, modifiers);
+                fixture.settle();
+            }
+            // Log the node that has keyboard focus, as a screen reader is told: `FOCUS <tag>: <role> <name>`.
+            "focus" => {
+                let tree = fixture.tree();
+                let key = craft_ui::testing::access::focused_key(tree);
+                log += &format!("FOCUS {rest}: {:?} {:?}\n", tree.role_of(key), tree.name_of(key));
+            }
             "size" => {
                 let mut xy = rest.split(' ').map(|n| n.parse::<f32>().expect("number"));
                 fixture.window(egui::vec2(xy.next().expect("w"), xy.next().expect("h")));
@@ -505,7 +528,7 @@ fn a_machines_actions_are_one_row_under_its_name_and_wrap_in_a_narrow_window() {
         };
         // The page is to the right of the machine list, and its first section is under the row.
         let general = bounds("Label", "General").pop().expect("General section");
-        let rows = tree.keys().into_iter().filter(|key| format!("{:?}", tree.role_of(*key)).contains("ListItem"));
+        let rows = tree.keys().into_iter().filter(|key| format!("{:?}", tree.role_of(*key)).contains("TreeItem"));
         let list = rows.filter_map(|key| Some(fixture.target(key)?.rect)).next().expect("the machine's row");
         let mut page: Vec<(&str, egui::Rect)> = tree
             .keys()
@@ -591,6 +614,71 @@ fn removing_a_running_machine_names_the_folder_that_stays() {
     assert!(names.contains(&"Power off and remove definition only"), "{names:?}");
     // Nothing is powered off or removed until a choice is made.
     assert!(app.borrow().0.as_ref().expect("desktop").remove_when_off.is_none());
+    drop(fixture);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// The machine list is one Tab stop whose arrow keys move the selection and the keyboard focus together, and
+/// Cmd+N's page starts in its Name field and closes with Escape.
+#[test]
+fn the_machine_list_is_one_tab_stop_with_arrow_keys_and_new_takes_the_focus() {
+    use craft_keymap::{Chord, Key, Mods};
+    use egui::{Key as K, Modifiers};
+    let folder = std::env::temp_dir().join(format!("boxcraft-list-keys-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("scratch folder");
+    let library = folder.join("library.json");
+    let mut manager = Manager::open(Some(library.clone())).expect("library");
+    for name in ["Ant", "Bee", "Cat", "Dog", "Eel"] {
+        let definition = boxcraft_engine::Definition { name: name.into(), guest: "Other".into(), ..Default::default() };
+        manager.create(definition).expect("machine");
+    }
+    let app = Rc::new(RefCell::new(Late(None, library, None)));
+    let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
+    fixture.window(egui::vec2(1000., 700.));
+    fixture.settle();
+    // The names in list order, and the name of the node with the keyboard focus.
+    let order: Vec<String> = {
+        let app = app.borrow();
+        let desktop = app.0.as_ref().expect("desktop");
+        desktop.manager.listing(desktop.sort, &desktop.starts).iter().map(|m| m.config.name.clone()).collect()
+    };
+    let selected = |app: &Rc<RefCell<Late>>| {
+        let app = app.borrow();
+        let desktop = app.0.as_ref().expect("desktop");
+        desktop.selection.and_then(|id| desktop.manager.get(id).ok()).map(|m| m.config.name.clone())
+    };
+    let focused = |fixture: &craft_ui::testing::Fixture| {
+        let tree = fixture.tree();
+        tree.name_of(craft_ui::testing::access::focused_key(tree)).unwrap_or_default().to_owned()
+    };
+    let row = |name: &str| format!("{name}, Other   ·   Powered off");
+    let first = fixture.by_label(&row(&order[0])).expect("first row");
+    fixture.click(&first);
+    fixture.settle();
+    assert_eq!(selected(&app).as_deref(), Some(order[0].as_str()));
+    assert_eq!(focused(&fixture), row(&order[0]), "a click puts the focus on the row");
+    for (key, at) in [(K::ArrowDown, 1), (K::ArrowDown, 2), (K::ArrowUp, 1), (K::End, order.len() - 1), (K::Home, 0)] {
+        fixture.key(key, Modifiers::NONE);
+        fixture.settle();
+        assert_eq!(selected(&app).as_deref(), Some(order[at].as_str()), "{key:?} selects the row");
+        assert_eq!(focused(&fixture), row(&order[at]), "{key:?} moves the focus with the selection");
+    }
+    // Tab leaves the list from any row: no other row is a stop of its own.
+    fixture.key(K::ArrowDown, Modifiers::NONE);
+    fixture.key(K::Tab, Modifiers::NONE);
+    fixture.settle();
+    let after = focused(&fixture);
+    assert!(!order.iter().any(|name| after == row(name)), "Tab went to another row: {after}");
+    fixture.key(K::Tab, Modifiers::SHIFT);
+    fixture.settle();
+    assert_eq!(focused(&fixture), row(&order[1]), "Shift+Tab comes back to the selected row");
+    // New starts in its first field, and Escape closes the page.
+    fixture.chord(Chord::new(Mods::CMD, Key::N));
+    fixture.settle();
+    assert_eq!(focused(&fixture), "Name");
+    fixture.key(K::Escape, Modifiers::NONE);
+    fixture.settle();
+    assert!(app.borrow().0.as_ref().expect("desktop").editor.is_none(), "Escape cancels New");
     drop(fixture);
     let _ = std::fs::remove_dir_all(folder);
 }

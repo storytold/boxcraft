@@ -210,7 +210,7 @@ impl Form {
                 target.options = ExportOptions { without_tpm: tpm && self.without_tpm };
                 result = Response::Run(Request::Export(target));
             }
-            if Button::new("Cancel").show(ui).clicked() {
+            if super::cancel(ui) {
                 result = Response::Back;
             }
         });

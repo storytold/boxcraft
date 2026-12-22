@@ -671,10 +671,13 @@ impl Editor {
     /// The page's fields. Its buttons are in [`Self::actions`], which the window keeps in view.
     pub fn show(&mut self, ui: &mut Ui) -> Option<Event> {
         let mut event = None;
-        if self.id.is_none() {
-            self.setup(ui, &mut event);
+        let new = self.id.is_none();
+        // A page opened from New or Settings, by its button or its shortcut, starts with the focus in it.
+        let focus = super::opened(ui, ui.make_persistent_id("editor opened"));
+        if new {
+            self.setup(ui, &mut event, focus);
         } else {
-            self.settings(ui, &mut event);
+            self.settings(ui, &mut event, focus);
         }
         event
     }
@@ -741,14 +744,14 @@ impl Editor {
             ) {
                 event = Some(Event::Save(None));
             }
-            if Button::new("Cancel").show(ui).clicked() {
+            if super::cancel(ui) {
                 event = Some(Event::Cancel);
             }
         });
         event
     }
 
-    fn setup(&mut self, ui: &mut Ui, event: &mut Option<Event>) {
+    fn setup(&mut self, ui: &mut Ui, event: &mut Option<Event>, focus: bool) {
         if let Some(job) = &self.macos_job {
             match job.try_recv() {
                 Ok(Ok(plan)) => {
@@ -805,7 +808,7 @@ impl Editor {
         }
         ui.add_space(18.);
         super::section(ui, "Machine");
-        self.general(ui);
+        self.general(ui, focus);
         ui.add_space(14.);
         super::section(ui, "Hardware");
         if self.expanded {
@@ -837,14 +840,14 @@ impl Editor {
         }
     }
 
-    fn settings(&mut self, ui: &mut Ui, event: &mut Option<Event>) {
+    fn settings(&mut self, ui: &mut Ui, event: &mut Option<Event>, focus: bool) {
         heading(ui, "Machine settings");
         caption(ui, &self.suggested.name);
         ui.add_space(12.);
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(CATEGORY_LIST_WIDTH);
-                self.category_list(ui);
+                self.category_list(ui, focus);
             });
             ui.add_space(super::gaps(ui).item);
             ui.vertical(|ui| {
@@ -855,13 +858,15 @@ impl Editor {
         });
     }
 
-    /// The categories as one list: a single Tab stop before the fields, with arrow keys between its rows.
-    fn category_list(&mut self, ui: &mut Ui) {
+    /// The categories as one list: a single Tab stop before the fields, with arrow keys between its rows. With
+    /// `focus` it takes the focus, as the first control of the page.
+    fn category_list(&mut self, ui: &mut Ui, focus: bool) {
         let rows = keyed(&Category::ALL, |category| *category).with_text(|category| category.label().into());
         let mut selection = Selection::single(self.category);
         let refused = self.problem.refused.as_ref().and_then(|refused| refused.field).map(Field::category);
-        List::<Category>::new("Settings category")
-            .select(SelectMode::Single)
+        let list = List::<Category>::new("Settings category");
+        let list = if focus { list.request_focus(FocusRequest::Take) } else { list };
+        list.select(SelectMode::Single)
             .sizing(Sizing::FillWidth)
             .natural_height(true)
             .selection(Bind::bound(&mut selection))
@@ -955,7 +960,7 @@ impl Editor {
     }
 
     fn general_page(&mut self, ui: &mut Ui) {
-        self.general(ui);
+        self.general(ui, false);
         checked_field(ui, "Group", &mut self.group, "No group", &mut self.problem, Field::Group);
         let notes = self.notes.clone();
         ui.horizontal(|ui| {
@@ -1478,8 +1483,9 @@ impl Editor {
         );
     }
 
-    fn general(&mut self, ui: &mut Ui) {
-        checked_field(ui, "Name", &mut self.name, "My virtual machine", &mut self.problem, Field::Name);
+    /// The name and guest fields. With `focus` the name takes the focus, as the first field of the page.
+    fn general(&mut self, ui: &mut Ui, focus: bool) {
+        focused_checked_field(ui, "Name", &mut self.name, "My virtual machine", &mut self.problem, Field::Name, focus);
         self.guest_picker(ui);
     }
 
@@ -1762,7 +1768,20 @@ fn checked_field(
     problem: &mut Problem,
     field: Field,
 ) {
-    let changed = text_field(ui, label, value, hint, problem.focus(field));
+    focused_checked_field(ui, label, value, hint, problem, field, false);
+}
+
+/// A field Save changes can refuse, which also takes the focus with `focus`, as the first field of a page.
+fn focused_checked_field(
+    ui: &mut Ui,
+    label: &'static str,
+    value: &mut String,
+    hint: &'static str,
+    problem: &mut Problem,
+    field: Field,
+    focus: bool,
+) {
+    let changed = text_field(ui, label, value, hint, problem.focus(field) || focus);
     problem.edited(field, changed);
     beside(ui, problem, field);
 }
