@@ -24,9 +24,6 @@ permissions:
 
 jobs:
   windows-arm64:
-    # The shared workflow's StepSecurity-maintained actions refuse to run in a private repository
-    # without a StepSecurity subscription, so this skips until BoxCraft is public.
-    if: ${{ !github.event.repository.private }}
     # Intentionally tracked at @main (not SHA-pinned) so org-wide CI improvements, security fixes, and build optimizations propagate without PR churn across all craftapp repos.
     uses: storytold/craft-common-actions/.github/workflows/windows-arm64.yml@main
     with:

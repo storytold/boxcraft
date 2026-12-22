@@ -315,7 +315,7 @@ pub use platform::free_space;
 #[cfg(qcow_store)]
 pub use platform::{add_data_disk, allocate_encrypted, grow, is_encrypted, recrypt, set_secure_boot};
 pub use platform::{
-    allocate, copy_disk, directory, engine, import_disk, lease, open_raw_appliance, open_standalone_disk,
+    allocate, copy_disk, directory, engine, folder_disk, import_disk, lease, open_raw_appliance, open_standalone_disk,
     open_virtualbox, open_vmware, pending_clone, trash_unlisted,
 };
 
@@ -359,6 +359,9 @@ mod platform {
     }
     pub fn engine(_: &Path, _: MachineId) -> Result<Option<super::Engine>, Error> {
         Ok(None)
+    }
+    pub fn folder_disk(_: &Path, _: MachineId) -> Result<(super::Disk, boxcraft_model::SecureBoot), Error> {
+        unsupported()
     }
     pub fn lease(_: &Path, _: &Machine) -> Result<DiskLease, Error> {
         unsupported()
@@ -464,6 +467,30 @@ mod platform {
             return Ok(Some(super::native::ENGINE));
         }
         Ok(dir.join(SPEC).symlink_metadata().is_ok().then_some(Engine::Qemu))
+    }
+
+    /// The disk this machine's folder holds, as its identity file describes it, and its Secure Boot
+    /// setting. Read only and without a lock: a definition made from it is checked again by `lease`.
+    pub fn folder_disk(path: &Path, id: MachineId) -> Result<(Disk, SecureBoot), Error> {
+        let dir = directory(path, id)?;
+        #[cfg(not(target_os = "linux"))]
+        if super::native::owns(&dir) {
+            return Ok((super::native::folder_disk(&dir, id)?, SecureBoot::Off));
+        }
+        let file = match private_file(&dir.join(SPEC)) {
+            Err(Error::File(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::Disk(format!("The folder {} holds no BoxCraft disk identity.", dir.display())));
+            }
+            file => file?,
+        };
+        if file.metadata()?.len() > 4096 {
+            return Err(Error::Disk("Oversized disk metadata".into()));
+        }
+        let spec: Spec = serde_json::from_reader(file)?;
+        if spec.version != 1 || spec.machine != id {
+            return Err(Error::Disk("Disk identity does not match its folder".into()));
+        }
+        Ok((spec.disk, spec.secure_boot))
     }
 
     pub(super) fn private_file(path: &Path) -> Result<File, Error> {
@@ -1031,8 +1058,8 @@ mod platform {
                     IMAGE | SPEC | PENDING_CLONE | "runtime.json" | "launch.json" | "install.log" | "install-port.log" | "startup.lock"
                     | "console.lock" | "command.lock" | "agent.lock" | "boxcraft.log" | "boxcraft.log.1" | "qemu.err"
                     | "serial.log" | "serial.log.1" | tree::FILE
-                    // Whose disk this was, from an earlier stay in Trash.
-                    | "trashed.json",
+                    // Whose disk this was, from an earlier stay in Trash, and the definition a removal saved.
+                    | "trashed.json" | "definition.json",
                 ) => meta.is_file(),
                 Some(VARS) if efi => meta.is_file(),
                 Some(name) if efi && KEPT_VARS.iter().any(|(_, kept)| *kept == name) => meta.is_file(),

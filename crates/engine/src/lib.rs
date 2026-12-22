@@ -11,7 +11,7 @@ pub use guest_tools::{
 mod autosnap;
 pub mod credits;
 mod describe;
-pub use describe::{Place, Setting, describe};
+pub use describe::{Here, Place, Runner, Setting, describe, describe_for};
 mod macos;
 pub use macos::{
     MACOS, MACOS_DISK_GIB, MACOS_HOST, MACOS_LICENSE, MACOS_MIN_DISK_GIB, MACOS_SETUP_NOTE, MacAccount, RestoreImage,
@@ -74,7 +74,9 @@ impl DriverDisc {
 }
 pub use setup::{SetupPlan, plan_install, plan_install_with};
 use std::path::{Path, PathBuf};
-pub use storage::{DiskRemoval, EngineChoice, EngineOffer, KeptDisk, disk_engines, keep_hyperv_disks, name_taken};
+pub use storage::{
+    DiskRemoval, EngineChoice, EngineOffer, KeptDisk, RestoredDisk, disk_engines, keep_hyperv_disks, name_taken,
+};
 pub use support::SupportBundle;
 use thiserror::Error;
 
@@ -234,6 +236,8 @@ impl Manager {
         let _lease = self.edit_guard(id)?;
         // An interrupted CLI can leave the files of a stopped live session behind.
         self.end_live(id);
+        // Before the definition goes, so the folder that stays says what it was and can become it again.
+        self.keep_definition(id);
         let mut next = self.library.clone();
         next.machines.retain(|m| m.id != id);
         self.commit(next)?;

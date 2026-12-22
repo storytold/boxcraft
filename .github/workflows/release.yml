@@ -18,6 +18,10 @@ on:
     types: [published, released]
   workflow_dispatch:
     inputs:
+      version:
+        description: "Version override for a test run, e.g. 0.2.0-rc.1 (empty: Cargo.toml)"
+        type: string
+        default: ""
       flatpak-oci-tag:
         description: "Only push the staged Flatpak OCI images of this published release, e.g. v0.2.0 (empty: build)"
         type: string
@@ -43,10 +47,17 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Regenerates contributors/contributors.json for the release commit; every build bundles it.
+  credits:
+    if: github.event_name != 'release' && inputs.flatpak-oci-tag == ''
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: storytold/craft-common-actions/.github/workflows/refresh-contributors.yml@main
+
   release:
-    # The shared workflow's StepSecurity-maintained actions refuse to run in a private repository
-    # without a StepSecurity subscription, so nothing builds until BoxCraft is public.
-    if: ${{ !github.event.repository.private && github.event_name != 'release' && inputs.flatpak-oci-tag == '' }}
+    if: github.event_name != 'release' && inputs.flatpak-oci-tag == ''
+    needs: credits
     permissions:
       # The reusable release workflow tags and uploads the draft release.
       contents: write
@@ -54,6 +65,9 @@ jobs:
     # Intentionally tracked at @main (not SHA-pinned) so org-wide CI improvements, security fixes, and build optimizations propagate without PR churn across all craftapp repos.
     uses: storytold/craft-common-actions/.github/workflows/release.yml@main
     with:
+      # An Apple silicon DMG, an Intel DMG and the universal DMG, each packaged and signed on its
+      # own runner (packaging/macos/package.sh and verify.sh take --arch for each).
+      macos-architectures: '["aarch64","x86_64","universal"]'
       # Only a run on the `release` branch signs and drafts. The scheduled run and a manual run
       # from any other branch are dry runs.
       dry-run: ${{ github.event_name == 'schedule' || github.ref != 'refs/heads/release' }}
@@ -67,6 +81,8 @@ jobs:
       has-arch: false
       has-riscv64: false
       has-freebsd: false
+      version: ${{ inputs.version }}
+      contributors-artifact: ${{ needs.credits.outputs.artifact-name }}
     secrets:
       APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
       APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -74,6 +90,8 @@ jobs:
       APPLE_ID: ${{ secrets.APPLE_ID }}
       APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+      WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
       AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
       AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
       AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
@@ -81,6 +99,7 @@ jobs:
       AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
       AZURE_CERT_PROFILE: ${{ secrets.AZURE_CERT_PROFILE }}
       LINUX_SIGNING_KEY: ${{ secrets.LINUX_SIGNING_KEY }}
+      ARTCRAFT_SERVICES_DISPATCH_TOKEN: ${{ secrets.ARTCRAFT_SERVICES_DISPATCH_TOKEN }}
 
   flatpak-oci:
     if: github.event_name == 'release' || inputs.flatpak-oci-tag != ''

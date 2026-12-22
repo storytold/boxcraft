@@ -613,7 +613,9 @@ enum Command {
         #[arg(long)]
         qemu: bool,
         /// List every setting with its label, value, a short explanation and where to change it, as the
-        /// desktop's Configuration page shows them.
+        /// desktop's Configuration page shows them. `here` says what this computer does with the setting for
+        /// this machine: used, replaced (with `gets`, what the guest has instead), refused (the machine does
+        /// not start from its disk while it is on) or unused.
         #[arg(long, conflicts_with_all = ["qemu", "set"])]
         explain: bool,
     },
@@ -634,13 +636,20 @@ enum Command {
         action: Option<MediaAction>,
     },
     /// List the machine folders of this library that no definition points to, as `remove` leaves them, with
-    /// the space each takes on this computer. Reads only. --trash UUID --confirm moves one folder, whole,
-    /// to BoxCraft Trash (QEMU disks): nothing is deleted and no space is freed.
+    /// the space each takes on this computer and the name, guest, CPUs and memory of the definition `remove`
+    /// saved there. Reads only. --trash UUID --confirm moves one folder, whole, to BoxCraft Trash (QEMU disks):
+    /// nothing is deleted and no space is freed. --restore UUID makes one a powered-off machine again in place,
+    /// disconnected from the network; nothing is copied. --name renames it, and a folder kept before
+    /// definitions were saved needs one.
     KeptDisks {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "restore")]
         trash: Option<MachineId>,
         #[arg(long, requires = "trash")]
         confirm: bool,
+        #[arg(long)]
+        restore: Option<MachineId>,
+        #[arg(long, requires = "restore")]
+        name: Option<String>,
     },
     /// Use an SSH-configured host instead of this computer: a BoxCraft provider, or a node that
     /// answers pvesh (compatible with Proxmox VE; untested against a real node).
@@ -1651,9 +1660,20 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!({"id": id, "preview": true, "excludes": "installer media, passthrough devices and the per-start session token", "argv": open()?.qemu_preview(id)?})
         }
         Command::Config { id, explain: true, .. } => {
-            let settings: Vec<_> = boxcraft_engine::describe(open()?.get(id)?)
+            let manager = open()?;
+            // `here` is what this computer does with the setting for this machine, and `gets` what the guest has instead.
+            let settings: Vec<_> = boxcraft_engine::describe_for(manager.get(id)?, manager.runner(id))
                 .into_iter()
-                .map(|s| json!({"setting": s.key, "label": s.label, "value": s.value, "about": s.about, "change": s.place.label(), "linux_only": s.linux_only}))
+                .map(|s| {
+                    let mut row = json!({"setting": s.key, "label": s.label, "value": s.value, "about": s.about, "change": s.place.label(), "linux_only": s.linux_only, "here": s.here.word()});
+                    if let boxcraft_engine::Here::Instead(given) = s.here {
+                        row["gets"] = json!(given);
+                    }
+                    if let Some(note) = s.here.note() {
+                        row["note"] = json!(note);
+                    }
+                    row
+                })
                 .collect();
             json!({"id": id, "settings": settings})
         }
@@ -1674,7 +1694,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             Some(kept) => json!({
                 "removed": id,
                 "kept": kept,
-                "note": "The definition is gone and the machine's folder was kept with its disk. `kept-disks` lists such folders and `kept-disks --trash UUID --confirm` moves one to BoxCraft Trash.",
+                "note": "The definition is gone and the machine's folder was kept with its disk. `kept-disks` lists such folders, `kept-disks --restore UUID` makes one a machine again and `kept-disks --trash UUID --confirm` moves one to BoxCraft Trash.",
             }),
             None => json!({"removed": id, "kept": null}),
         },
@@ -1716,7 +1736,8 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let freed: u64 = outcomes.iter().filter(|outcome| outcome.deleted).map(|outcome| outcome.bytes).sum();
             json!({"freed_bytes": freed, "folders": outcomes})
         }
-        Command::KeptDisks { trash: Some(id), confirm: true } => {
+        Command::KeptDisks { restore: Some(id), name, .. } => json!({"restored": open()?.restore_kept_disk(id, name)?}),
+        Command::KeptDisks { trash: Some(id), confirm: true, .. } => {
             json!({"trashed": id, "path": open()?.trash_kept_disk(id)?})
         }
         Command::KeptDisks { trash: Some(_), .. } => {

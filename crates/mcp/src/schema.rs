@@ -67,6 +67,13 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             Effect::ReadOnly,
         ),
         tool(
+            "list_kept_disks",
+            "List kept disks",
+            "List the machine folders a removal kept, which no definition points to: the folder UUID, the space it takes, its engine, and the name, guest label, CPUs and memory of the definition saved with it, absent for a folder kept before definitions were saved.",
+            empty(),
+            Effect::ReadOnly,
+        ),
+        tool(
             "installer_catalog",
             "Installer catalog",
             "Read the bundled ISO catalog without downloading anything.",
@@ -401,6 +408,16 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
                 "Remove machine",
                 "Forget a powered-off machine's definition. This cannot be undone and requires confirm. With trash_disk its managed disk moves to BoxCraft Trash, otherwise its disk files stay in the library folder, unlisted.",
                 remove,
+                Effect::Files,
+            ),
+            tool(
+                "restore_kept_disk",
+                "Restore kept disk",
+                "Make a kept machine folder from list_kept_disks a powered-off machine again in place, with its saved definition, disconnected from the network. Nothing is copied and the disk is not changed. name renames it and is required for a folder without a saved definition.",
+                object(
+                    json!({"id":string("Folder UUID from list_kept_disks"),"name":string("Unique VM name")}),
+                    &["id"],
+                ),
                 Effect::Files,
             ),
             tool(
