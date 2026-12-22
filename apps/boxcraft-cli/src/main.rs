@@ -168,6 +168,11 @@ enum Command {
         /// Create the disk encrypted (Linux x86-64). Read one passphrase line from a pipe. It is not saved.
         #[arg(long, conflicts_with = "recover")]
         encrypt_stdin: bool,
+        /// Which engine the new disk belongs to, fixed once it exists: auto (QEMU where it can run this
+        /// machine, else the host's own), qemu, or native (Apple Virtualization on a Mac, Hyper-V on
+        /// Windows). A named engine that cannot run the machine here is refused with the reason.
+        #[arg(long, default_value = "auto", value_name = "auto|qemu|native", conflicts_with_all = ["recover", "encrypt_stdin"])]
+        engine: boxcraft_engine::EngineChoice,
     },
     /// Show whether a machine's disk is encrypted, or change that while it is powered off (Linux x86-64).
     /// Passphrases are read as lines from a pipe and never saved. Memory, snapshots with memory
@@ -808,16 +813,17 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Download { id, directory } => {
             json!({"iso":boxcraft_engine::catalog::download(&id,&directory,&mut |_,_,_|true).map_err(|e|e.to_string())?})
         }
-        Command::Disk { id, recover, encrypt_stdin } => {
+        Command::Disk { id, recover, encrypt_stdin, engine } => {
             let mut manager = open()?;
             let disk = if recover {
                 manager.recover_disk(id)?
             } else if encrypt_stdin {
                 manager.allocate_encrypted_disk(id, &passphrases(1)?[0])?
             } else {
-                manager.allocate_disk(id)?
+                manager.allocate_disk_on(id, engine)?
             };
-            json!({"disk":disk,"directory":manager.disk_dir(id)?,"encrypted":manager.disk_encrypted(id)?})
+            let engine = manager.disk_engine(id).map(boxcraft_engine::DiskEngine::label);
+            json!({"disk":disk,"directory":manager.disk_dir(id)?,"encrypted":manager.disk_encrypted(id)?,"engine":engine})
         }
         Command::DiskEncryption { id, encrypt, decrypt, change } => {
             let manager = open()?;

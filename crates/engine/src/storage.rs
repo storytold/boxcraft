@@ -9,30 +9,113 @@ const ENCRYPTION_HOST: &str = "Disk encryption requires a Linux x86-64 host";
 const SNAPSHOT_OFFLINE: &str =
     "Power off this guest to list or change its snapshots. Only a Linux host snapshots a running guest.";
 
-/// The firmware of a new disk and whether QEMU runs it. QEMU comes first wherever it can run the
-/// machine. On a Mac and on Windows the host's own engine takes the machines QEMU cannot.
-pub(crate) fn new_disk(cfg: &super::Definition) -> Result<(super::Firmware, bool), String> {
-    #[cfg(qemu_host)]
-    let reason = match boxcraft_host::qemu_disk(cfg).and_then(|firmware| {
-        let native = cfg!(not(target_os = "linux")) && NATIVE_DISKS.load(std::sync::atomic::Ordering::Relaxed);
-        if native { Err("this client still creates the host's own disks".into()) } else { Ok(firmware) }
-    }) {
-        Ok(firmware) => return Ok((firmware, true)),
-        Err(reason) if cfg!(target_os = "linux") => return Err(reason),
-        Err(reason) => reason,
-    };
-    #[cfg(not(qemu_host))]
-    let reason = "QEMU does not run disks on this host.";
-    compatibility(cfg).map(|firmware| (firmware, false)).map_err(|native| format!("{native}. QEMU: {reason}"))
+/// Which engine a new disk is asked to use. Once the disk exists its engine never changes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EngineChoice {
+    /// QEMU wherever it can run the machine, else the host's own engine.
+    #[default]
+    Automatic,
+    Qemu,
+    /// Apple's Virtualization.framework on a Mac, Hyper-V on Windows. Linux has none.
+    Native,
 }
 
-// shortcut: the desktop on a Mac and on Windows cannot yet reconnect to a QEMU disk guest or offer its
-// actions per machine, so it keeps creating the host's own disks. Remove this with that desktop work.
-static NATIVE_DISKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+impl std::str::FromStr for EngineChoice {
+    type Err = String;
 
-/// Keep this process creating Apple and Hyper-V disks where it otherwise would create QEMU's. Linux ignores it.
-pub fn keep_native_disks() {
-    NATIVE_DISKS.store(true, std::sync::atomic::Ordering::Relaxed);
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text {
+            "auto" => Ok(Self::Automatic),
+            "qemu" => Ok(Self::Qemu),
+            "native" => Ok(Self::Native),
+            _ => Err("Expected auto, qemu or native".into()),
+        }
+    }
+}
+
+/// One engine this host has for a new disk, and the firmware the disk would get or why this engine
+/// cannot run the machine here.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EngineOffer {
+    pub engine: storage::Engine,
+    pub firmware: Result<super::Firmware, String>,
+}
+
+/// The engines of this host for a new disk of this machine, QEMU first. [`EngineChoice::Automatic`]
+/// takes the first that can run it. Each answer comes from the probe that creating the disk uses:
+/// the programs and firmware found now, never the operating system alone.
+pub fn disk_engines(cfg: &super::Definition) -> Vec<EngineOffer> {
+    let mut offers = Vec::new();
+    #[cfg(qemu_host)]
+    offers.push(EngineOffer {
+        engine: storage::Engine::Qemu,
+        firmware: match hyperv_desktop() {
+            true => Err(HYPERV_DESKTOP_REASON.into()),
+            false => boxcraft_host::qemu_disk(cfg),
+        },
+    });
+    let native = if cfg!(target_os = "macos") {
+        Some(storage::Engine::Apple)
+    } else if cfg!(target_os = "windows") {
+        Some(storage::Engine::HyperV)
+    } else {
+        None
+    };
+    offers.extend(native.map(|engine| EngineOffer { engine, firmware: compatibility(cfg) }));
+    offers
+}
+
+/// The firmware of a new disk and whether QEMU runs it, for what was asked and what the host offers.
+fn choose(choice: EngineChoice, offers: &[EngineOffer]) -> Result<(super::Firmware, bool), String> {
+    let qemu = offers.iter().find(|offer| offer.engine == storage::Engine::Qemu);
+    let native = offers.iter().find(|offer| offer.engine != storage::Engine::Qemu);
+    let taken =
+        |offer: &EngineOffer| offer.firmware.clone().map(|firmware| (firmware, offer.engine == storage::Engine::Qemu));
+    match choice {
+        EngineChoice::Qemu => match qemu {
+            Some(offer) => taken(offer).map_err(|why| format!("QEMU cannot run this machine from a disk here. {why}")),
+            None => Err("QEMU does not run disks on this host.".into()),
+        },
+        EngineChoice::Native => match native {
+            Some(offer) => {
+                taken(offer).map_err(|why| format!("{} cannot run this machine here. {why}", offer.engine.label()))
+            }
+            None => Err("This host has no engine of its own for a disk. QEMU runs every disk here.".into()),
+        },
+        EngineChoice::Automatic => match (qemu.map(taken), native.map(taken)) {
+            (Some(Ok(found)), _) | (None | Some(Err(_)), Some(Ok(found))) => Ok(found),
+            (Some(Err(reason)), None) => Err(reason),
+            (Some(Err(reason)), Some(Err(native))) => Err(format!("{native}. QEMU: {reason}")),
+            (None, Some(Err(native))) => Err(format!("{native}. QEMU: QEMU does not run disks on this host.")),
+            (None, None) => Err("No engine runs a disk on this host.".into()),
+        },
+    }
+}
+
+/// The firmware of a new disk and whether QEMU runs it. QEMU comes first wherever it can run the
+/// machine. On a Mac and on Windows the host's own engine takes the machines QEMU cannot, or every
+/// machine when it is asked for by name.
+pub(crate) fn new_disk(cfg: &super::Definition, choice: EngineChoice) -> Result<(super::Firmware, bool), String> {
+    choose(choice, &disk_engines(cfg))
+}
+
+// shortcut: the desktop on Windows cannot yet show, reconnect to or control a QEMU disk guest, which
+// there lives only as long as the program that started it. So that desktop keeps creating Hyper-V
+// disks and refuses imports, which always make a QEMU disk. Remove this with that desktop work.
+static HYPERV_DESKTOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(qemu_host)]
+const HYPERV_DESKTOP_REASON: &str =
+    "The desktop does not manage QEMU disks on this host yet. Use boxcraft-cli for a QEMU disk or an import.";
+
+/// Keep this process creating Hyper-V disks on Windows, where it otherwise would create QEMU's.
+/// Every other host ignores it: there the desktop manages QEMU disks.
+pub fn keep_hyperv_disks() {
+    HYPERV_DESKTOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(qemu_host)]
+fn hyperv_desktop() -> bool {
+    cfg!(target_os = "windows") && HYPERV_DESKTOP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// What a user confirms before a machine with a disk changes its Secure Boot setting.
@@ -42,8 +125,8 @@ pub const SECURE_BOOT_CHANGE: &str = "Changing Secure Boot gives this machine a 
 pub(super) fn qemu_import(config: &super::Definition) -> Result<(), String> {
     #[cfg(qemu_host)]
     {
-        if cfg!(not(target_os = "linux")) && NATIVE_DISKS.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err("The desktop does not manage QEMU disks on this host yet. Import with boxcraft-cli.".into());
+        if hyperv_desktop() {
+            return Err(HYPERV_DESKTOP_REASON.into());
         }
         let firmware = boxcraft_host::qemu_disk(config)?;
         if firmware != config.firmware {
@@ -441,12 +524,23 @@ impl Manager {
     }
 
     pub fn allocate_disk(&mut self, id: MachineId) -> Result<Disk, String> {
-        self.attach_disk(id, false, None)
+        self.allocate_disk_on(id, EngineChoice::Automatic)
+    }
+
+    /// Create the disk for the engine asked for, or refuse with the reason that engine cannot run
+    /// this machine here. Nothing is created on a refusal, and no other engine is tried.
+    pub fn allocate_disk_on(&mut self, id: MachineId, engine: EngineChoice) -> Result<Disk, String> {
+        self.attach_disk(id, false, None, engine)
+    }
+
+    /// What [`disk_engines`] says for this machine as it is saved.
+    pub fn disk_engines(&self, id: MachineId) -> Result<Vec<EngineOffer>, String> {
+        Ok(disk_engines(&self.get(id).map_err(|e| e.to_string())?.config))
     }
 
     /// Create the new disk LUKS-encrypted. The passphrase is not saved anywhere.
     pub fn allocate_encrypted_disk(&mut self, id: MachineId, passphrase: &str) -> Result<Disk, String> {
-        self.attach_disk(id, false, Some(passphrase))
+        self.attach_disk(id, false, Some(passphrase), EngineChoice::Automatic)
     }
 
     /// Whether the system disk is encrypted, read from the image header without opening the disk.
@@ -504,17 +598,23 @@ impl Manager {
             let _ = pending.registered();
             return Ok(pending.disk);
         }
-        self.attach_disk(id, true, None)
+        self.attach_disk(id, true, None, EngineChoice::Automatic)
     }
 
-    fn attach_disk(&mut self, id: MachineId, recover: bool, key: Option<&str>) -> Result<Disk, String> {
+    fn attach_disk(
+        &mut self,
+        id: MachineId,
+        recover: bool,
+        key: Option<&str>,
+        engine: EngineChoice,
+    ) -> Result<Disk, String> {
         let mut next = self.library.clone();
         let machine = next.machines.iter_mut().find(|m| m.id == id).ok_or_else(|| Error::Missing(id).to_string())?;
         if machine.disk.is_some() {
             return Err("This machine already has a disk".into());
         }
         let cfg = &mut machine.config;
-        let (firmware, qemu) = new_disk(cfg)?;
+        let (firmware, qemu) = new_disk(cfg, engine)?;
         debug_assert!(qemu || !cfg!(target_os = "linux"), "Linux has no other engine");
         cfg.firmware = firmware;
         cfg.architecture = cfg.architecture.resolved();
@@ -641,7 +741,51 @@ impl Manager {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Definition, Manager};
+    use super::{EngineChoice, EngineOffer, choose};
+    use crate::{Definition, DiskEngine, Firmware, Manager};
+
+    #[test]
+    fn a_new_disk_takes_qemu_first_falls_back_only_when_not_asked_by_name_and_says_why() {
+        let offer =
+            |engine, firmware: Result<Firmware, &str>| EngineOffer { engine, firmware: firmware.map_err(String::from) };
+        let (qemu, apple) = (offer(DiskEngine::Qemu, Ok(Firmware::Uefi)), offer(DiskEngine::Apple, Ok(Firmware::Uefi)));
+        let missing = offer(DiskEngine::Qemu, Err("QEMU was not found"));
+        let foreign = offer(DiskEngine::Apple, Err("Apple virtualization requires native-architecture UEFI media"));
+        // Both can run it: QEMU unless the host's own engine is named.
+        let both = [qemu.clone(), apple.clone()];
+        assert_eq!(choose(EngineChoice::Automatic, &both), Ok((Firmware::Uefi, true)));
+        assert_eq!(choose(EngineChoice::Qemu, &both), Ok((Firmware::Uefi, true)));
+        assert_eq!(choose(EngineChoice::Native, &both), Ok((Firmware::Uefi, false)));
+        // QEMU missing: Automatic falls back, and QEMU by name is refused with the probe's reason.
+        let fallback = [missing.clone(), apple];
+        assert_eq!(choose(EngineChoice::Automatic, &fallback), Ok((Firmware::Uefi, false)));
+        assert!(choose(EngineChoice::Qemu, &fallback).unwrap_err().contains("QEMU was not found"));
+        // An x86 machine on a Mac: only QEMU, and the host's own engine by name is refused, never swapped.
+        let emulated = [offer(DiskEngine::Qemu, Ok(Firmware::Bios)), foreign.clone()];
+        assert_eq!(choose(EngineChoice::Automatic, &emulated), Ok((Firmware::Bios, true)));
+        let refusal = choose(EngineChoice::Native, &emulated).unwrap_err();
+        assert!(refusal.contains("Apple Virtualization") && refusal.contains("native-architecture"), "{refusal}");
+        // Neither: both reasons are given.
+        let neither = choose(EngineChoice::Automatic, &[missing.clone(), foreign]).unwrap_err();
+        assert!(neither.contains("QEMU was not found") && neither.contains("native-architecture"), "{neither}");
+        // Linux has one engine.
+        assert_eq!(choose(EngineChoice::Automatic, &[missing]), Err("QEMU was not found".into()));
+        assert!(choose(EngineChoice::Native, &[qemu]).is_err());
+    }
+
+    #[test]
+    fn this_host_offers_qemu_first_and_its_own_engine_where_it_has_one() {
+        let offers = super::disk_engines(&Definition::default());
+        let engines: Vec<_> = offers.iter().map(|offer| offer.engine).collect();
+        if cfg!(target_os = "linux") {
+            assert!(engines.iter().all(|engine| *engine == DiskEngine::Qemu));
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert_eq!(engines, [DiskEngine::Qemu, DiskEngine::Apple]);
+        } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            assert_eq!(engines, [DiskEngine::Qemu, DiskEngine::HyperV]);
+        }
+        assert!("native".parse::<EngineChoice>() == Ok(EngineChoice::Native) && "vz".parse::<EngineChoice>().is_err());
+    }
 
     #[test]
     fn a_data_disk_needs_a_system_disk_and_a_saved_disc_stays_beside_the_library() {

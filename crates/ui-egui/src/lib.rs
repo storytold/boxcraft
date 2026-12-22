@@ -57,11 +57,13 @@ static NESTED: std::sync::LazyLock<Result<&'static str, String>> =
 // holds several consoles at once on these hosts. A Hyper-V guest lives inside its one console.
 const BACKGROUND_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST;
 // Linux has the existing QEMU-only device, snapshot and forwarding features.
-// Apple silicon can run a managed disk via the native console.
+// Apple silicon runs a managed disk in QEMU or in Apple's framework, whichever created that disk:
+// what a page offers there follows the machine's own engine (`Manager::disk_engine`), not the host.
 const APPLE_MANAGED_HOST: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 // Hyper-V runs a managed disk in BoxCraft's own console, with NAT on the Default Switch and no forwarding.
 const HYPERV_MANAGED_HOST: bool = cfg!(all(target_os = "windows", target_arch = "x86_64"));
-// QEMU offers host folders over virtio-9p and Apple's framework over virtiofs. Hyper-V has neither.
+// QEMU offers host folders over virtio-9p on Linux and Apple's framework over virtiofs. Hyper-V has
+// neither, and neither has a QEMU disk on a Mac: see `drives::shares_supported`.
 const SHARES_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST;
 const MANAGED_DISK_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST || HYPERV_MANAGED_HOST;
 /// What this host's managed disk is, as shown beside its capacity.
@@ -97,7 +99,8 @@ fn an_existing_disk_is_named_by_its_own_engine_and_a_new_one_by_this_host() {
 fn virtual_cpus(cpus: u16) -> &'static str {
     if cpus == 1 { "virtual CPU" } else { "virtual CPUs" }
 }
-// Offline snapshots and full clones: QCOW2 on Linux, whole VHDX copies on Windows.
+// Every disk here takes offline snapshots and full clones: QCOW2 on Linux, whole VHDX copies on Windows.
+// A Mac has them for its QEMU disks only, so there each machine's own engine says (`drives::snapshots_supported`).
 const DISK_COPY_HOST: bool = PERSISTENT_HOST || HYPERV_MANAGED_HOST;
 const DISK_NETWORK_HOST: bool = MANAGED_DISK_HOST;
 
@@ -256,8 +259,9 @@ impl Desktop {
             existing: None,
             autostart: None,
         };
-        // Off Linux the desktop cannot yet reconnect to a QEMU disk guest, so its new disks stay the host's own.
-        boxcraft_engine::keep_native_disks();
+        // shortcut: on Windows this window cannot yet show or control a QEMU disk guest, so its new disks
+        // stay Hyper-V's. A Mac and Linux ignore the call.
+        boxcraft_engine::keep_hyperv_disks();
         // Only a QEMU guest on Linux keeps running without a console. No console opens and the selection stays.
         if PERSISTENT_HOST && desktop.manager.machines().iter().any(|m| m.config.autostart) {
             let (sender, results) = std::sync::mpsc::channel();

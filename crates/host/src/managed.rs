@@ -1637,7 +1637,8 @@ fn launch(plan: Boot<'_>, known: &[&Path], saved: Option<&suspend::Saved>) -> Re
         network: wants_network(cfg, plan.setup.as_ref()),
         clipboard: if plan.setup.is_some() { Clipboard::default() } else { cfg.clipboard },
         live: false,
-        emulated: false,
+        // An x86 disk guest on an Apple silicon Mac. Saved with the session, so a client that reconnects says so too.
+        emulated: crate::emulates(cfg),
         balloon: cfg.balloon && plan.setup.is_none(),
     };
     if !cfg!(target_os = "linux") {

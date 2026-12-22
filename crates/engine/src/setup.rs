@@ -113,6 +113,19 @@ pub fn plan_install(path: &Path) -> Result<SetupPlan, Error> {
         (_, Some("x86")) => Firmware::Bios,
         _ => Firmware::Auto,
     };
+    // On an Apple silicon Mac guided setup installs Windows 11 on Arm through QEMU. Where QEMU can run that
+    // machine from a disk and swtpm was found, plan the TPM, so that Setup checks it instead of skipping it.
+    let arm = Definition {
+        guest: guest.into(),
+        architecture: crate::Architecture::Aarch64,
+        firmware: Firmware::Uefi,
+        ..Definition::default()
+    };
+    let arm_tpm = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && guest == "Windows 11"
+        && architecture == Some("aarch64")
+        && crate::storage::new_disk(&arm, crate::EngineChoice::Qemu).is_ok()
+        && boxcraft_host::tpm_for(&arm).is_ok();
     let config = Definition {
         name,
         guest: guest.into(),
@@ -121,7 +134,7 @@ pub fn plan_install(path: &Path) -> Result<SetupPlan, Error> {
         disk_gib,
         firmware,
         secure_boot,
-        tpm: !secure_boot.is_off(),
+        tpm: !secure_boot.is_off() || arm_tpm,
         architecture: architecture.and_then(|a| a.parse().ok()).unwrap_or_default(),
         ..defaults
     };

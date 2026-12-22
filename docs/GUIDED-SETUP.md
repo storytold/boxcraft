@@ -248,7 +248,7 @@ Not tried: **Enforcing**, because this host has no variables file with enrolled 
 
 ### Windows on Arm on a Mac
 
-On an Apple silicon Mac with Homebrew's QEMU, `boxcraft-cli install` runs the same answer-file install for Microsoft's Arm64 media on an Arm64 [QEMU disk machine](HOSTS.md#qemu-disk-machines-on-a-mac), and adds [the network driver](#the-network-driver) Windows lacks from a disc it downloads first. It needs `brew install xorriso`, and `brew install swtpm` for a machine with a TPM. The desktop does not offer it yet.
+On an Apple silicon Mac with Homebrew's QEMU, `boxcraft-cli install` runs the same answer-file install for Microsoft's Arm64 media on an Arm64 [QEMU disk machine](HOSTS.md#qemu-disk-machines-on-a-mac), and adds [the network driver](#the-network-driver) Windows lacks from a disc it downloads first. It needs `brew install xorriso`, and `brew install swtpm` for a machine with a TPM. The desktop offers it on the install review page of an Arm64 machine whose guest OS is Windows, when the ISO is Microsoft's English (United States) Arm64 image and the **Disk engine** is QEMU: the page shows the same notice as the CLI on the checks skipped and where the answer disc is written, the file's SHA-256 to compare, and the licence box, which is left unticked. The desktop does not download or attach the driver disc yet and says so on that page, so Windows installed from there has no network until the driver is added. From the desktop, Setup was seen to start and reach its image selection. A whole install was run from the CLI only.
 
 ```sh
 id=$(boxcraft-cli create "Windows 11" --guest "Windows 11" --architecture aarch64 --firmware uefi \

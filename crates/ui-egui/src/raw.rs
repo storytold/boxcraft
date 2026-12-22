@@ -232,6 +232,7 @@ impl Raw {
             }
             caption(
                 ui,
+                // Only Linux takes them by itself before a start. Windows keeps the page and a Mac the number.
                 if DISK_COPY_HOST {
                     "Automatic snapshots are set on the Snapshots page, from the Machine menu."
                 } else {

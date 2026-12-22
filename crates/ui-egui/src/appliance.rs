@@ -126,12 +126,14 @@ impl Preview {
         }
         ui.add_space(16.);
         let single_disk = self.appliance.systems.len() == 1 && self.appliance.disks == 1;
-        if PERSISTENT_HOST && single_disk {
+        // An import makes a QEMU disk. The Windows desktop does not manage those yet.
+        let imports = PERSISTENT_HOST || APPLE_MANAGED_HOST;
+        if imports && single_disk {
             self.show_form(ui, library, idle);
-        } else if !PERSISTENT_HOST {
+        } else if !imports {
             caption(
                 ui,
-                "You can inspect this appliance here. The desktop imports appliances on Linux x86-64 only. Where QEMU runs disks, boxcraft-cli import-appliance imports it on this computer.",
+                "You can inspect this appliance here. The desktop imports appliances on Linux x86-64 and on Apple silicon Macs. Where QEMU runs disks, boxcraft-cli import-appliance imports it on this computer.",
             );
         } else {
             caption(ui, "Import requires one virtual machine and one disk.");
@@ -142,6 +144,9 @@ impl Preview {
 
     fn show_form(&mut self, ui: &mut Ui, library: &Path, idle: bool) {
         section(ui, "Import a copy");
+        if APPLE_MANAGED_HOST {
+            caption(ui, crate::existing::IMPORT_ENGINE);
+        }
         caption(ui, "Supported disks: uncompressed raw or a single self-contained stream-optimized VMDK.");
         caption(
             ui,

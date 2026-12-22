@@ -766,12 +766,11 @@ mod qemu {
             if tpm {
                 boxcraft_host::tpm_for(cfg)?;
             }
-            // The desktop on a Mac still creates Apple's own disks, which QEMU does not start.
-            if !crate::storage::new_disk(cfg)?.1 {
-                return Err("Guided Windows setup needs a QEMU disk, which this program does not create here yet. Use boxcraft-cli install.".into());
-            }
+            // Only QEMU starts Setup this way. Ask before the answer disc is written, so a refusal leaves nothing behind.
+            crate::storage::new_disk(cfg, crate::EngineChoice::Qemu)
+                .map_err(|why| format!("Guided Windows setup needs a QEMU disk. {why}"))?;
             let prepared = guided::windows::prepare(iso, answers, target, drivers.is_some())?;
-            self.allocate_disk(id)?;
+            self.allocate_disk_on(id, crate::EngineChoice::Qemu)?;
             let setup = Setup {
                 kernel: None,
                 initrd: None,

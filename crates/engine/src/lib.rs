@@ -31,7 +31,7 @@ pub use boxcraft_model::{DataDisk, Disk, Forward, Share, Transport};
 pub use persistent::AUTOSTART_DELAY;
 pub use setup::{SetupPlan, plan_install};
 use std::path::{Path, PathBuf};
-pub use storage::{DiskRemoval, keep_native_disks};
+pub use storage::{DiskRemoval, EngineChoice, EngineOffer, disk_engines, keep_hyperv_disks};
 pub use support::SupportBundle;
 use thiserror::Error;
 
