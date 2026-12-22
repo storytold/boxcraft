@@ -531,6 +531,13 @@ enum Command {
         #[arg(long, requires = "trash_disk")]
         confirm: bool,
     },
+    /// List every disk and disc this library keeps or points at: its kind, path, capacity, host space, format,
+    /// the machines that use it and why it can or cannot be deleted. `media remove` and `media empty-trash`
+    /// delete for good, only what no machine uses and only inside the library's own folders.
+    Media {
+        #[command(subcommand)]
+        action: Option<MediaAction>,
+    },
     /// List the machine folders of this library that no definition points to, as `remove` leaves them, with
     /// the space each takes on this computer. Reads only. --trash UUID --confirm moves one folder, whole,
     /// to BoxCraft Trash (QEMU disks): nothing is deleted and no space is freed.
@@ -571,6 +578,24 @@ enum Command {
         /// Allow starting a machine from its disk and power actions.
         #[arg(long)]
         allow_write: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MediaAction {
+    /// Delete one file from the library's Media folder for good, by its file name there. Refused for a link
+    /// and while a machine uses the file. Requires --confirm.
+    Remove {
+        name: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Delete the disk of one removed machine from BoxCraft Trash for good, or every disk in Trash without an
+    /// ID. Nothing else deletes a system disk. Requires --confirm.
+    EmptyTrash {
+        id: Option<MachineId>,
+        #[arg(long)]
+        confirm: bool,
     },
 }
 
@@ -1341,6 +1366,43 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             None => json!({"removed": id, "kept": null}),
         },
         Command::Remove { .. } => return Err("--trash-disk requires --confirm".into()),
+        Command::Media { action: None } => json!(open()?.media_inventory(&[])),
+        Command::Media { action: Some(MediaAction::Remove { name, confirm }) } => {
+            if !confirm {
+                return Err("This deletes the file for good. Add --confirm to continue.".into());
+            }
+            json!({"removed": open()?.remove_media_file(&name, &[])?})
+        }
+        Command::Media { action: Some(MediaAction::EmptyTrash { id, confirm }) } => {
+            let manager = open()?;
+            if !confirm {
+                let inventory = manager.media_inventory(&[]);
+                let trashed = inventory
+                    .items
+                    .iter()
+                    .filter(|item| item.trashed.as_ref().is_some_and(|from| id.is_none_or(|id| id == from.machine)));
+                let (count, bytes) =
+                    trashed.fold((0, 0), |(count, bytes), item| (count + 1, bytes + item.disk_bytes.unwrap_or(0)));
+                return Err(format!(
+                    "This deletes {count} disk folder(s) in BoxCraft Trash for good, {bytes} bytes on this computer. \
+                     Run `media` to see them. Add --confirm to continue."
+                )
+                .into());
+            }
+            let outcomes = manager.empty_trash(id)?;
+            // Folders that were kept are an error when nothing else was asked for.
+            if !outcomes.is_empty() && outcomes.iter().all(|outcome| !outcome.deleted) {
+                let reasons: Vec<_> = outcomes
+                    .iter()
+                    .map(|outcome| {
+                        format!("{}: {}", outcome.path.display(), outcome.reason.clone().unwrap_or_default())
+                    })
+                    .collect();
+                return Err(format!("Nothing was deleted. {}", reasons.join(" ")).into());
+            }
+            let freed: u64 = outcomes.iter().filter(|outcome| outcome.deleted).map(|outcome| outcome.bytes).sum();
+            json!({"freed_bytes": freed, "folders": outcomes})
+        }
         Command::KeptDisks { trash: Some(id), confirm: true } => {
             json!({"trashed": id, "path": open()?.trash_kept_disk(id)?})
         }

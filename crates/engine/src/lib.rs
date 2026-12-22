@@ -11,6 +11,11 @@ mod autosnap;
 pub mod credits;
 mod describe;
 pub use describe::{Place, Setting, describe};
+mod media_library;
+pub use media_library::{
+    CatalogMatch, MediaInventory, MediaItem, MediaKind, MediaPlace, MediaRemoved, MediaTotals, MediaUse, TrashOutcome,
+    TrashedFrom,
+};
 mod network;
 mod organize;
 pub(crate) use organize::now;

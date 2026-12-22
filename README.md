@@ -78,7 +78,10 @@ lab between hosts.
   and right-click it for everything else. The manager's keys are the ones VirtualBox users know,
   with Ctrl, or Command on a Mac: N new machine, S settings, I inspect an appliance to import,
   O clone, L troubleshooting log, R remove, and for a guest in the background P pause or resume
-  and T reset. A control that is off says why when you point at it. BoxCraft is an independent
+  and T reset. **File → Disks and media…** lists every disk and disc the library keeps or points
+  at, with its size, the machine that uses it and what can be deleted, and is where Trash is
+  emptied ([storage guide](docs/STORAGE.md#see-every-disk-and-disc)). A control that is off says
+  why when you point at it. BoxCraft is an independent
   clean-room project that works from public behavior and published formats; the rules are in
   [AGENTS.md](AGENTS.md).
 - **Native virtualization.** BoxCraft drives the hypervisor your computer already has and reports

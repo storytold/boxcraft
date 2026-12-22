@@ -1002,7 +1002,11 @@ mod platform {
                 Some(
                     IMAGE | SPEC | PENDING_CLONE | "runtime.json" | "install.log" | "startup.lock" | "console.lock"
                     | "command.lock" | "agent.lock" | "boxcraft.log" | "boxcraft.log.1" | "qemu.err" | "serial.log"
-                    | "serial.log.1",
+                    | "serial.log.1"
+                    // What the last start ran with. It stays after the guest stops and says nothing about a session.
+                    | "launch.json"
+                    // Whose disk this was, from an earlier stay in Trash.
+                    | "trashed.json",
                 ) => meta.is_file(),
                 Some(VARS) if efi => meta.is_file(),
                 Some(name) if efi && KEPT_VARS.iter().any(|(_, kept)| *kept == name) => meta.is_file(),

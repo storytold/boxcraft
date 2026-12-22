@@ -150,7 +150,10 @@ impl Manager {
     /// deleted and no space is freed. A folder a definition points to is refused.
     pub fn trash_kept_disk(&self, id: MachineId) -> Result<PathBuf, String> {
         let library = boxcraft_io::load(&self.path).map_err(|e| e.to_string())?;
-        storage::trash_unlisted(&self.path, &library, id).map_err(|e| e.to_string())
+        let trash = storage::trash_unlisted(&self.path, &library, id).map_err(|e| e.to_string())?;
+        // When it went, for the list of Trash. The machine's name left with its definition.
+        crate::media_library::note_trashed(&trash, None);
+        Ok(trash)
     }
 
     /// Which engine this machine's disk belongs to: QEMU for a QCOW2 disk, or the host's own for an Apple
@@ -423,6 +426,7 @@ impl Manager {
         }
         lease.trash_destination().map_err(|e| e.to_string())?;
         self.end_live(id);
+        let owner = self.get(id).map(|machine| (machine.config.name.clone(), machine.config.guest.clone()));
         let mut next = self.library.clone();
         next.machines.retain(|m| m.id != id);
         // Publish the removal first. A stale library or failed save cannot
@@ -430,7 +434,13 @@ impl Manager {
         self.commit(next).map_err(|e| e.to_string())?;
         let path = lease.dir.clone();
         match lease.move_to_trash() {
-            Ok(path) => Ok(DiskRemoval::MovedToTrash { path }),
+            Ok(path) => {
+                // So the list of Trash can say whose disk this was.
+                if let Ok((name, guest)) = &owner {
+                    crate::media_library::note_trashed(&path, Some((name, guest)));
+                }
+                Ok(DiskRemoval::MovedToTrash { path })
+            }
             Err(err) => Ok(DiskRemoval::Kept { path, reason: err.to_string() }),
         }
     }
