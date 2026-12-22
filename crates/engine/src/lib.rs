@@ -93,8 +93,15 @@ pub use boxcraft_io::{Appliance, Declared, inspect};
 use boxcraft_model::Library;
 pub use boxcraft_model::{
     Architecture, Clipboard, Clock, CpuModel, Definition, DiskController, DisplayAdapter, Firmware, Machine, MachineId,
-    Network, NetworkCard, Processor, SecureBoot, Serial, Sort, agent_by_default, balloon_floor_mib, utc_label,
+    Network, NetworkCard, Processor, SecureBoot, Serial, Sort, agent_by_default, balloon_floor_mib, time_label,
+    utc_label,
 };
+
+/// A Unix time in this computer's time zone with its offset, for the desktop. Stored times, names
+/// and CLI output stay in UTC so they read the same on every host.
+pub fn local_label(secs: u64) -> String {
+    time_label(secs, &chrono::Local)
+}
 pub use storage::SECURE_BOOT_CHANGE;
 
 const SECURE_BOOT_OWN_STEP: &str = "Changing Secure Boot on a machine with a disk replaces its UEFI variables file. Use the Secure Boot setting in Settings → Security, or edit --secure-boot with --replace-variables.";

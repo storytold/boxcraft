@@ -167,7 +167,7 @@ On Linux x86-64 a BIOS disk guest can take a snapshot by itself before each star
 "$cli" auto-snapshot "$id" --keep 0   # off, existing snapshots stay
 ```
 
-- **When.** Each start from disk first saves the powered-off disk, then boots. The snapshot is named `Auto` with the UTC date and time, for example `Auto 2026-12-20 08.31.55`. It holds the disk as the last session left it and no memory. Guided setup and disposable ISO sessions take none.
+- **When.** Each start from disk first saves the powered-off disk, then boots. The snapshot is named `Auto` with the UTC date and time, for example `Auto 2026-12-20 08.31.55`. The name stays in UTC while the desktop shows the snapshot's time in the computer's time zone, so a name never changes with the zone it is read in and never repeats when clocks go back. It holds the disk as the last session left it and no memory. Guided setup and disposable ISO sessions take none.
 - **Retention.** The same edit deletes the oldest automatic snapshots beyond the number kept. Only names of exactly that form are deleted. A snapshot you created is never deleted, and renaming an automatic one keeps it for good. You cannot give a snapshot a name of that form yourself.
 - **Failure never blocks the start.** With less than 1 GiB free, or less than the disk file's size plus 1 GiB on a filesystem without reflinks, the snapshot is skipped. So is one that fails for any other reason, such as the 128-snapshot limit. The guest starts anyway and the troubleshooting log (`"$cli" log "$id"`) records `Automatic snapshot skipped` with the reason, or the name taken and the names pruned. There is no option to stop the start instead.
 - **Cost.** Like every offline snapshot edit, it works on a private copy of the disk file. On a filesystem without reflinks each start therefore copies the whole disk file first, which can take minutes for a large disk.
@@ -221,7 +221,7 @@ BoxCraft records the new capacity in `spec.json`, replaces the image and then up
 
 ## Add data disks
 
-On Linux x86-64, a powered-off machine with a system disk can get extra empty disks. A 64-bit machine takes up to 3, and a 32-bit machine or a 64-bit one with its disk controller set to IDE takes 1, because they use the drive slots the system disk and the optical drives leave free. They appear in the guest as further IDE or SATA disks after the system disk, in the order shown.
+On Linux x86-64, and on an Apple silicon Mac for a disk QEMU runs, a powered-off machine with a system disk can get extra empty disks. A 64-bit machine takes up to 3, and a 32-bit machine or a 64-bit one with its disk controller set to IDE takes 1, because they use the drive slots the system disk and the optical drives leave free. They appear in the guest as further IDE or SATA disks after the system disk, in the order shown. An Arm64 guest sees them as VirtIO disks (`vdb` and on), and Windows on Arm as NVMe disks.
 
 ![The Storage tab of Machine settings on Linux with one 4 GiB data disk, an ISO in the optical drive and an image in the floppy drive](settings-storage.png)
 
@@ -255,7 +255,7 @@ What the other disk operations do with data disks:
 | Remove and trash disk | Moves the data disks to Trash together with the system disk. |
 | Remove definition only | Leaves all files in place. |
 
-Data disks are not available for UEFI boot order changes, hot-plug, existing or imported images, other bus types, or on Apple and Windows hosts. Those hosts refuse to start or edit the disk of a machine whose library entry has data disks.
+Data disks are not available for UEFI boot order changes, hot-plug, existing or imported images, other bus types, or for a disk run by Apple's Virtualization framework or by Hyper-V. Those refuse to start or edit the disk of a machine whose library entry has data disks, and say which engine runs it.
 
 ## Keep a disc in the optical drive
 

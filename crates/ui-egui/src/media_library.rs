@@ -1,7 +1,7 @@
 //! Disks and media: every disk and disc of the library in one place, with what uses each and what can go.
 //! The engine lists, checks and deletes. This page only shows its answers and asks before a deletion.
 use crate::{action, activity, caption, gaps, heading};
-use boxcraft_engine::{MachineId, Manager, MediaInventory, MediaItem, MediaKind, MediaPlace, utc_label};
+use boxcraft_engine::{MachineId, Manager, MediaInventory, MediaItem, MediaKind, MediaPlace, local_label};
 use craft_behavior::{ColumnKey, ColumnWidth, DisplayOrder, IconId, ItemSource, Selection};
 use craft_theme::Variant;
 use craft_ui::buttons::Button;
@@ -148,7 +148,7 @@ fn removed(item: &MediaItem) -> Option<u64> {
 /// The cell beside the sizes: who uses a disk or disc, or when a disk went to Trash.
 fn used_cell(item: &MediaItem) -> String {
     match (&item.trashed, item.used_by.is_empty()) {
-        (Some(_), _) => removed(item).map_or_else(|| "Not recorded".to_owned(), utc_label),
+        (Some(_), _) => removed(item).map_or_else(|| "Not recorded".to_owned(), local_label),
         (None, true) => "Not used".into(),
         (None, false) => used_by(item),
     }
@@ -180,7 +180,7 @@ fn detail(item: &MediaItem) -> String {
     if let Some(from) = &item.trashed {
         parts.push(
             from.removed
-                .map_or_else(|| "Removal time not recorded".to_owned(), |at| format!("Removed {}", utc_label(at))),
+                .map_or_else(|| "Removal time not recorded".to_owned(), |at| format!("Removed {}", local_label(at))),
         );
     }
     if let Some(format) = item.format {

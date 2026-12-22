@@ -10,6 +10,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# Local time with its offset for the desktop's time labels.
+chrono = { workspace = true, features = ["clock"] }
 boxcraft-host.workspace = true
 boxcraft-io.workspace = true
 boxcraft-model.workspace = true

@@ -613,19 +613,24 @@ pub struct Machine {
     pub created: Option<u64>,
 }
 
-/// A Unix time as `2026-12-20 08:31 UTC`. UTC keeps the model free of host time zone lookups.
+/// A Unix time as `2026-12-20 08:31 UTC`, the same for every viewer. The CLI's settings list uses it.
 pub fn utc_label(secs: u64) -> String {
-    // Civil date from a day count, after Howard Hinnant's days_from_civil inverse.
-    let days = secs / 86_400;
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let doe = z % 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
-    let year = yoe + era * 400 + u64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02} {:02}:{:02} UTC", secs % 86_400 / 3600, secs % 3600 / 60)
+    time_label(secs, &chrono::Utc)
+}
+
+/// A Unix time in `zone` with its offset from UTC, as `2026-12-20 03:31 UTC-05:00`, or with `UTC`
+/// alone when the offset is zero. The caller picks the zone, so the model never looks up the host's.
+pub fn time_label<Tz: chrono::TimeZone>(secs: u64, zone: &Tz) -> String {
+    use chrono::Offset;
+    let Some(at) = i64::try_from(secs).ok().and_then(|secs| zone.timestamp_opt(secs, 0).single()) else {
+        return "Time unknown".into();
+    };
+    let offset = at.offset().fix();
+    if offset.local_minus_utc() == 0 {
+        format!("{} UTC", at.naive_local().format("%Y-%m-%d %H:%M"))
+    } else {
+        format!("{} UTC{offset}", at.naive_local().format("%Y-%m-%d %H:%M"))
+    }
 }
 
 impl Machine {
@@ -1101,6 +1106,19 @@ mod tests {
         assert_eq!(utc_label(951_782_399), "2000-02-28 23:59 UTC");
         assert_eq!(utc_label(951_868_800), "2000-03-01 00:00 UTC");
         assert_eq!(utc_label(1_797_755_460), "2026-12-20 08:31 UTC");
+        assert_eq!(utc_label(u64::MAX), "Time unknown");
+    }
+
+    #[test]
+    fn a_zone_west_of_utc_shows_the_earlier_wall_clock_and_its_offset() {
+        let east_coast = chrono::FixedOffset::west_opt(5 * 3600).unwrap();
+        let utc = utc_label(1_797_755_460);
+        let local = time_label(1_797_755_460, &east_coast);
+        assert!(local < utc, "{local} should read earlier than {utc}");
+        assert!(local.ends_with("UTC-05:00"), "{local}");
+        // Just after midnight UTC is still the previous day five hours west.
+        assert!(time_label(0, &east_coast).starts_with("1969-12-31"));
+        assert_eq!(time_label(60, &chrono::FixedOffset::east_opt(0).unwrap()), utc_label(60));
     }
 
     #[test]

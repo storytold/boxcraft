@@ -39,6 +39,8 @@ craft-jsonrpc = { git = "https://github.com/storytold/craft-libs", rev = "a982bf
 craft-mcp = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 
+# Calendar dates and time zones (AGENTS.md rule 12). Crates that read the clock add "now" or "clock".
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 directories = "6"
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }

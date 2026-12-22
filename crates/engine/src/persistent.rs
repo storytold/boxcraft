@@ -30,6 +30,18 @@ impl Manager {
     /// Whether a start from this machine's disk gives the guest its serial port here, and if not, why. Only QEMU
     /// has one, for the disks it runs on Linux x86-64 and on an Apple silicon Mac.
     pub fn serial_port(&self, id: MachineId) -> Result<(), String> {
+        self.qemu_disk_feature(id, "A serial port is")
+    }
+
+    /// Whether this machine can have data disks here, and if not, why. Only QEMU attaches them, for the disks it
+    /// runs on Linux x86-64 and on an Apple silicon Mac.
+    pub fn data_disks(&self, id: MachineId) -> Result<(), String> {
+        self.qemu_disk_feature(id, "Data disks are")
+    }
+
+    /// A feature QEMU gives the disk guests it runs on Linux x86-64 and on an Apple silicon Mac, and the host's own
+    /// engines do not. `subject` starts the reason, as "Data disks are".
+    fn qemu_disk_feature(&self, id: MachineId, subject: &str) -> Result<(), String> {
         const HOST: bool = cfg!(any(
             all(target_os = "linux", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
@@ -38,12 +50,17 @@ impl Manager {
             return Ok(());
         }
         Err(match self.disk_engine(id) {
-            Some(crate::DiskEngine::Apple) => "Apple's Virtualization framework runs this machine's disk, and BoxCraft gives a guest there no serial port. A machine whose disk QEMU runs, such as one made with boxcraft-cli, has one.",
-            Some(crate::DiskEngine::HyperV) => "Hyper-V runs this machine's disk, and BoxCraft gives a guest there no serial port.",
-            _ if HOST => "This machine has no disk yet, and a disk made here belongs to Apple's Virtualization framework, which BoxCraft gives no serial port. Create its disk with boxcraft-cli to have one.",
-            _ => "A serial port for a QEMU disk guest needs a Linux x86-64 host or an Apple silicon Mac.",
-        }
-        .into())
+            Some(crate::DiskEngine::Apple) => format!(
+                "{subject} offered only for a disk QEMU runs, such as one made with boxcraft-cli. Apple's Virtualization framework runs this machine's disk."
+            ),
+            Some(crate::DiskEngine::HyperV) => {
+                format!("{subject} offered only for a disk QEMU runs. Hyper-V runs this machine's disk.")
+            }
+            _ if HOST => format!(
+                "{subject} offered only for a disk QEMU runs. This machine has no disk yet, and a disk made here belongs to Apple's Virtualization framework. Create its disk with boxcraft-cli instead."
+            ),
+            _ => format!("{subject} offered for QEMU disk guests on Linux x86-64 and on an Apple silicon Mac."),
+        })
     }
 }
 

@@ -629,6 +629,7 @@ dependencies = [
  "boxcraft-host",
  "boxcraft-io",
  "boxcraft-model",
+ "chrono",
  "craft-settings",
  "craft-zip",
  "serde",
@@ -643,6 +644,7 @@ name = "boxcraft-host"
 version = "0.1.0"
 dependencies = [
  "boxcraft-model",
+ "chrono",
  "flate2",
  "kvm-ioctls",
  "serde",
@@ -693,6 +695,7 @@ dependencies = [
 name = "boxcraft-model"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "serde",
  "serde_json",
  "tempfile",

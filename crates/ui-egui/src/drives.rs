@@ -1078,7 +1078,7 @@ impl DisplayOrder<String> for TreeRows<'_> {
 impl ItemSource<String> for TreeRows<'_> {}
 
 fn taken(secs: Option<u64>) -> String {
-    secs.map_or_else(|| "Time unknown".to_owned(), |secs| format!("Taken {}", boxcraft_engine::utc_label(secs)))
+    secs.map_or_else(|| "Time unknown".to_owned(), |secs| format!("Taken {}", boxcraft_engine::local_label(secs)))
 }
 
 /// What a screen reader says for a snapshot's row. It starts with the name the row shows.

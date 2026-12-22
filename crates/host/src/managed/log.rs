@@ -7,7 +7,6 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const CAP: u64 = 64 * 1024;
@@ -15,18 +14,10 @@ const NAME: &str = "boxcraft.log";
 const OLD: &str = "boxcraft.log.1";
 const HIDDEN: &str = "<host path>";
 
+/// The current UTC time, as `2026-12-20 08:31:55Z`. Automatic snapshot and capture names are made
+/// from it, so it never follows the host's time zone.
 pub fn stamp() -> String {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    // Days to a civil date (Howard Hinnant's algorithm), to avoid a date dependency.
-    let z = secs / 86400 + 719_468;
-    let (era, doe) = (z / 146_097, z % 146_097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
-    let y = yoe + era * 400 + u64::from(m <= 2);
-    let t = secs % 86400;
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}Z", t / 3600, t % 3600 / 60, t % 60)
+    chrono::Utc::now().format("%Y-%m-%d %H:%M:%SZ").to_string()
 }
 
 /// Keep names inside the machine directory, hide every other absolute path.

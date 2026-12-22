@@ -356,10 +356,14 @@ impl Manager {
         if machine.disk.is_none() {
             return Err("Create this machine's system disk before adding a data disk".into());
         }
+        self.data_disks(id)?;
         self.without_encryption(id, "A data disk, which would not be encrypted,")?;
         let disk = DataDisk { id: MachineId::new_v4(), gib };
         machine.data_disks.push(disk.clone());
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        ))]
         {
             self.not_suspended(id)?;
             if self.machine_state(id)? != "off" {
@@ -372,8 +376,12 @@ impl Manager {
             self.library = next;
             Ok(disk)
         }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        Err(format!("Adding a {} GiB data disk requires Linux x86-64", disk.gib))
+        // `data_disks` has refused every other host.
+        #[cfg(not(any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )))]
+        Err(format!("Adding a {} GiB data disk requires Linux x86-64 or an Apple silicon Mac", disk.gib))
     }
 
     /// Detach one data disk from a powered-off machine and delete its image for good.
@@ -775,9 +783,11 @@ impl Manager {
         if machine.disk.is_none() {
             return Err("No disk is attached".into());
         }
-        // Only the Linux host attaches data disks. Never start or edit such a machine without them.
-        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) && !machine.data_disks.is_empty() {
-            return Err("This machine has data disks, which require a Linux x86-64 host".into());
+        // Only QEMU on Linux and on a Mac attaches data disks. Never start or edit such a machine without them.
+        if !machine.data_disks.is_empty()
+            && let Err(why) = self.data_disks(id)
+        {
+            return Err(format!("This machine has data disks. {why}"));
         }
         #[cfg(all(windows, qemu_host))]
         self.release_stopped();

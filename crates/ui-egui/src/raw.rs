@@ -46,14 +46,10 @@ fn own_page(place: Place, disk: bool, forwarding: bool) -> Option<&'static str> 
     }
 }
 
-/// Whether this computer reads the setting. A Linux-only one is kept as saved everywhere else. Port forwarding
-/// is read wherever QEMU runs this machine's disk, and the serial port wherever QEMU gives its guest one.
-fn used_here(setting: &Setting, forwarding: bool, serial: bool) -> bool {
-    match setting.place {
-        Place::Forwarding => forwarding,
-        Place::Ports => serial,
-        _ => PERSISTENT_HOST || !setting.linux_only,
-    }
+/// Whether this computer reads the setting. A Linux-only one is kept as saved everywhere else, unless it is among
+/// the `offered` keys, which QEMU reads for this machine's disk on a Mac too.
+fn used_here(setting: &Setting, offered: &[&str]) -> bool {
+    PERSISTENT_HOST || !setting.linux_only || offered.contains(&setting.key)
 }
 
 /// The settings whose value differs, as (label, saved value, edited value).
@@ -169,8 +165,14 @@ impl Raw {
         let shown = self.draft.as_ref().unwrap_or(&saved);
         let changed = changes(&saved, shown);
         let edited = self.text != self.saved;
-        let forwarding = manager.forwarding(machine.id).is_ok();
-        let serial = manager.serial_port(machine.id).is_ok();
+        let offered: Vec<&str> = [
+            ("config.serial", manager.serial_port(machine.id)),
+            ("data_disks", manager.data_disks(machine.id)),
+            ("forwards", manager.forwarding(machine.id)),
+        ]
+        .into_iter()
+        .filter_map(|(key, here)| here.ok().map(|()| key))
+        .collect();
         let mut result = Response::None;
         heading(ui, &format!("Configuration   ·   {}", machine.config.name));
         caption(
@@ -197,12 +199,12 @@ impl Raw {
         let list = (ui.available_height() - 44.).max(120.);
         ScrollArea::vertical().max_height(list).auto_shrink([false, false]).show(ui, |ui| {
             let rows = |ui: &mut Ui, place: Place, here: bool| {
-                for setting in shown.iter().filter(|s| s.place == place && used_here(s, forwarding, serial) == here) {
+                for setting in shown.iter().filter(|s| s.place == place && used_here(s, &offered) == here) {
                     let was = changed.iter().find(|(label, ..)| *label == setting.label).map(|(_, was, _)| *was);
                     row(ui, setting, was, self.refusal.as_ref());
                 }
             };
-            let any = |place: Place, here: bool| shown.iter().any(|s| s.place == place && used_here(s, forwarding, serial) == here);
+            let any = |place: Place, here: bool| shown.iter().any(|s| s.place == place && used_here(s, &offered) == here);
             for (place, title, button) in GROUPS {
                 if !any(place, true) {
                     continue;
@@ -229,7 +231,7 @@ impl Raw {
                     continue;
                 }
                 rows(ui, place, true);
-                if let Some(button) = own_page(place, machine.disk.is_some(), forwarding) {
+                if let Some(button) = own_page(place, machine.disk.is_some(), offered.contains(&"forwards")) {
                     let label = label_width(ui);
                     ui.horizontal(|ui| {
                         // Under the value, where the row's own text is.
