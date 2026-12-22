@@ -1,7 +1,7 @@
 # .deb and .rpm packages (nfpm: https://nfpm.goreleaser.com). Run by package.sh, which stages
 # the file tree, substitutes its path for ${STAGE} (nfpm doesn't expand env vars in `src`) and
 # exports VERSION, RELEASE and NFPM_ARCH.
-name: boxcraft
+name: ${NFPM_NAME}
 arch: ${NFPM_ARCH}
 platform: linux
 version: ${VERSION}
@@ -69,17 +69,17 @@ overrides:
       - xdg-desktop-portal
 
 contents:
-  - src: ${STAGE}/usr/lib/boxcraft/
-    dst: /usr/lib/boxcraft/
+  - src: ${STAGE}/usr/lib/${NFPM_NAME}/
+    dst: /usr/lib/${NFPM_NAME}/
     type: tree
-  - src: /usr/lib/boxcraft/boxcraft
-    dst: /usr/bin/boxcraft
+  - src: /usr/lib/${NFPM_NAME}/boxcraft
+    dst: /usr/bin/${NFPM_BIN}
     type: symlink
-  - src: /usr/lib/boxcraft/boxcraft-cli
-    dst: /usr/bin/boxcraft-cli
+  - src: /usr/lib/${NFPM_NAME}/boxcraft-cli
+    dst: /usr/bin/${NFPM_CLI}
     type: symlink
-  - src: /usr/lib/boxcraft/boxcraft-server
-    dst: /usr/bin/boxcraft-server
+  - src: /usr/lib/${NFPM_NAME}/boxcraft-server
+    dst: /usr/bin/${NFPM_SERVER}
     type: symlink
   - src: ${STAGE}/usr/share/
     dst: /usr/share/

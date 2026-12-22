@@ -1,13 +1,13 @@
 # Quick static checks for the release pipeline (seconds, no Rust build): workflow syntax,
-# packaging shell/PowerShell scripts, and the Linux desktop/AppStream/Flatpak metadata.
+# packaging shell/PowerShell scripts, Linux desktop/AppStream/Flatpak metadata, and nightly suites.
 name: Packaging lint
 
 on:
   push:
     branches: [main, release]
-    paths: [".github/workflows/**", "packaging/**", "assets/app-icon/**", "sonar-project.properties"]
+    paths: [".github/workflows/**", "packaging/**", "assets/app-icon/**", ".github/nightly-linux-signing-key.asc", ".github/nightly-signing-policy.json", "sonar-project.properties"]
   pull_request:
-    paths: [".github/workflows/**", "packaging/**", "assets/app-icon/**", "sonar-project.properties"]
+    paths: [".github/workflows/**", "packaging/**", "assets/app-icon/**", ".github/nightly-linux-signing-key.asc", ".github/nightly-signing-policy.json", "sonar-project.properties"]
   workflow_dispatch:
 
 permissions:
@@ -21,3 +21,22 @@ jobs:
   lint:
     # Intentionally tracked at @main (not SHA-pinned) so org-wide CI improvements, security fixes, and build optimizations propagate without PR churn across all craftapp repos.
     uses: storytold/craft-common-actions/.github/workflows/packaging-lint.yml@main
+
+  nightly-synthetic-suites:
+    # The macOS, Linux, and Windows Nightly packaging scripts run as generated fixtures in seconds:
+    # no app build, no signing, no secrets.
+    name: Nightly synthetic suites (no build or signing)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the synthetic suites, launcher tests, PowerShell tests and bash -n
+        run: bash packaging/nightly-checks.sh

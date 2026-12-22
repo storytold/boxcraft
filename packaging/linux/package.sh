@@ -34,10 +34,16 @@ APP_ID=ai.storyteller.boxcraft
 
 SKIP_BUILD=0
 FORMATS="appimage deb rpm tar"
+ARCH_TAR_DIR=
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-build) SKIP_BUILD=1; shift ;;
     --formats) FORMATS="$2"; shift 2 ;;
+    --arch-tar-dir)
+      [[ -n "${2:-}" ]] || { echo "error: --arch-tar-dir needs a directory" >&2; exit 2; }
+      ARCH_TAR_DIR="$2"
+      shift 2
+      ;;
     -h | --help) sed -n '2,26p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -51,10 +57,21 @@ case "$ARCH" in
   *) echo "unsupported architecture $ARCH" >&2; exit 2 ;;
 esac
 export BOXCRAFT_MAINTAINER="${BOXCRAFT_MAINTAINER:-BoxCraft maintainers <boxcraft@storyteller.ai>}"
+IS_NIGHTLY=0
+if [[ "${BOXCRAFT_BUILD_CHANNEL:-}" == nightly-v1 || "$VERSION" == *-nightly* ]]; then
+  IS_NIGHTLY=1
+  export BOXCRAFT_BUILD_CHANNEL=nightly-v1
+  export BOXCRAFT_OVERRIDE_VERSION="$VERSION"
+fi
 LABEL_SUFFIX="${BOXCRAFT_BUILD_LABEL:+-$BOXCRAFT_BUILD_LABEL}"
 BASENAME="boxcraft-$VERSION$LABEL_SUFFIX-linux-$ARCH"
 
-echo "==> BoxCraft $VERSION$LABEL_SUFFIX for Linux $ARCH ($FORMATS)"
+if [[ -n "$ARCH_TAR_DIR" && "$IS_NIGHTLY" != 1 ]]; then
+  echo "error: --arch-tar-dir is only for Nightly builds" >&2
+  exit 2
+fi
+
+echo "==> BoxCraft $VERSION$LABEL_SUFFIX for Linux $ARCH ($FORMATS, channel=${BOXCRAFT_BUILD_CHANNEL:-stable})"
 
 if [[ "$SKIP_BUILD" = 0 ]]; then
   if [[ -n "${CROSS_TARGET:-}" ]]; then
@@ -83,6 +100,11 @@ install -m644 "$OSINFO"/*.tar.xz "$STAGE/usr/lib/boxcraft/osinfo-db/"
 add_qemu_bundle "$STAGE/usr/lib/boxcraft"
 add_virtio_win "$STAGE/usr/lib/boxcraft"
 install -Dm644 "$HERE/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
+if [[ "$IS_NIGHTLY" = 1 ]]; then
+  sed -e 's|^StartupWMClass=.*|StartupWMClass=ai.storyteller.boxcraft.nightly-v1|' \
+    "$STAGE/usr/share/applications/$APP_ID.desktop" >"$STAGE/usr/share/applications/$APP_ID.desktop.tmp"
+  mv "$STAGE/usr/share/applications/$APP_ID.desktop.tmp" "$STAGE/usr/share/applications/$APP_ID.desktop"
+fi
 mkdir -p "$STAGE/usr/share/metainfo"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@DATE@/$BOXCRAFT_BUILD_DATE/g" \
   "$HERE/$APP_ID.metainfo.xml.in" >"$STAGE/usr/share/metainfo/$APP_ID.metainfo.xml"
@@ -117,14 +139,104 @@ if has tar; then
   echo "wrote $DIST/$BASENAME.tar.gz"
 fi
 
+# The Arch handoff keeps the same basename as the plain tarball in a separate directory.
+# Flatpak, OCI and direct tar consumers still get the original binary, not this launcher.
+if [[ -n "$ARCH_TAR_DIR" ]]; then
+  mkdir -p "$ARCH_TAR_DIR"
+  if [[ "$(cd "$ARCH_TAR_DIR" && pwd -P)" == "$(cd "$DIST" && pwd -P)" ]]; then
+    echo "error: the Arch tar directory must differ from the release directory" >&2
+    exit 2
+  fi
+  bash "$HERE/nightly-arch-tar.sh" "$STAGE/usr" "$WORK/arch-tar" "$ARCH_TAR_DIR" "$BASENAME"
+fi
+
 # ---- .deb / .rpm --------------------------------------------------------------------------------
 if has deb || has rpm; then
   command -v nfpm >/dev/null || { echo "error: nfpm not found (https://nfpm.goreleaser.com/install/)" >&2; exit 1; }
   export VERSION
   export RELEASE="1${BOXCRAFT_BUILD_LABEL:+.$BOXCRAFT_BUILD_LABEL}"
   export NFPM_ARCH="$DEB_ARCH"
+  NFPM_STAGE="$STAGE"
+  export NFPM_NAME="boxcraft"
+  export NFPM_BIN="boxcraft"
+  export NFPM_CLI="boxcraft-cli"
+  export NFPM_SERVER="boxcraft-server"
+  if [[ "$IS_NIGHTLY" = 1 ]]; then
+    NIGHTLY_DESK_ID="$APP_ID.nightly-v1"
+    export NFPM_NAME="boxcraft-nightly"
+    export NFPM_BIN="boxcraft-nightly"
+    export NFPM_CLI="boxcraft-nightly-cli"
+    export NFPM_SERVER="boxcraft-nightly-server"
+    NFPM_STAGE="$WORK/nfpm-root"
+    rm -rf "$NFPM_STAGE"
+    cp -R "$STAGE" "$NFPM_STAGE"
+    mv "$NFPM_STAGE/usr/lib/boxcraft" "$NFPM_STAGE/usr/lib/$NFPM_NAME"
+    cat >"$NFPM_STAGE/usr/bin/$NFPM_BIN" <<'WRAPPER'
+#!/bin/sh
+# Start the compiled nightly-v1 flavor. Its profile is the Launcher's protocol (the app refuses a
+# BOXCRAFT_CONFIG_DIR override), so this wrapper passes the same pair the Launcher will.
+set -eu
+real_bin=/usr/lib/boxcraft-nightly/boxcraft
+if [ "${1:-}" = "--launch-profile" ] || [ "${1:-}" = "--profile-root" ]; then
+  # The Launcher already supplied the protocol: pass its command line through untouched.
+  exec "$real_bin" "$@"
+fi
+if [ "${1:-}" = "--version" ] || [ "${1:-}" = "-V" ]; then
+  exec "$real_bin" "$@"
+fi
+profile_root="${XDG_DATA_HOME:-${HOME:?HOME is required}/.local/share}/boxcraft-nightly"
+if [ "${1:-}" = "--" ]; then
+  # The caller's own separator stays the only one.
+  exec "$real_bin" --launch-profile nightly-v1 --profile-root "$profile_root" "$@"
+fi
+exec "$real_bin" --launch-profile nightly-v1 --profile-root "$profile_root" -- "$@"
+WRAPPER
+    chmod 755 "$NFPM_STAGE/usr/bin/$NFPM_BIN"
+    rm -f "$NFPM_STAGE/usr/bin/boxcraft" "$NFPM_STAGE/usr/bin/boxcraft-cli" "$NFPM_STAGE/usr/bin/boxcraft-server"
+    ln -s "../lib/$NFPM_NAME/boxcraft-cli" "$NFPM_STAGE/usr/bin/$NFPM_CLI"
+    ln -s "../lib/$NFPM_NAME/boxcraft-server" "$NFPM_STAGE/usr/bin/$NFPM_SERVER"
+    mv "$NFPM_STAGE/usr/share/doc/boxcraft" "$NFPM_STAGE/usr/share/doc/$NFPM_NAME"
+    sed -e "s#^Exec=boxcraft\([[:space:]]\|$\)#Exec=$NFPM_BIN\1#" \
+      -e "s|^TryExec=boxcraft$|TryExec=$NFPM_BIN|" \
+      -e "s|^Icon=$APP_ID$|Icon=$NIGHTLY_DESK_ID|" \
+      -e "s|^Name=BoxCraft$|Name=BoxCraft Nightly|" \
+      -e '/^MimeType=/d' \
+      "$NFPM_STAGE/usr/share/applications/$APP_ID.desktop" >"$NFPM_STAGE/usr/share/applications/$NIGHTLY_DESK_ID.desktop"
+    rm -f "$NFPM_STAGE/usr/share/applications/$APP_ID.desktop"
+    sed -e "s|<id>$APP_ID</id>|<id>$NIGHTLY_DESK_ID</id>|g" \
+      -e "s|<name>BoxCraft</name>|<name>BoxCraft Nightly</name>|g" \
+      -e "s|<launchable type=\"desktop-id\">$APP_ID.desktop</launchable>|<launchable type=\"desktop-id\">$NIGHTLY_DESK_ID.desktop</launchable>|g" \
+      -e "s|<icon type=\"stock\">$APP_ID</icon>|<icon type=\"stock\">$NIGHTLY_DESK_ID</icon>|g" \
+      -e "s|<binary>boxcraft</binary>|<binary>$NFPM_BIN</binary>|g" \
+      -e "s|<binary>boxcraft-cli</binary>|<binary>$NFPM_CLI</binary>|g" \
+      -e "s|<binary>boxcraft-server</binary>|<binary>$NFPM_SERVER</binary>|g" \
+      "$NFPM_STAGE/usr/share/metainfo/$APP_ID.metainfo.xml" >"$NFPM_STAGE/usr/share/metainfo/$NIGHTLY_DESK_ID.metainfo.xml"
+    rm -f "$NFPM_STAGE/usr/share/metainfo/$APP_ID.metainfo.xml"
+    rm -rf "$NFPM_STAGE/usr/share/mime" "$NFPM_STAGE/usr/share/thumbnailers"
+    NIGHTLY_ICON="$ROOT/assets/app-icon/boxcraft-nightly.png"
+    if [[ ! -f "$NIGHTLY_ICON" ]]; then
+      NIGHTLY_ICON="$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png"
+    fi
+    rm -rf "$NFPM_STAGE/usr/share/icons/hicolor"
+    install -Dm644 "$NIGHTLY_ICON" \
+      "$NFPM_STAGE/usr/share/icons/hicolor/256x256/apps/$NIGHTLY_DESK_ID.png"
+  fi
   # nfpm expands env vars in fields like `version` and `arch`, but not in `contents[].src`.
-  sed "s|\${STAGE}|$STAGE|g" "$HERE/nfpm.yaml" >"$WORK/nfpm.yaml"
+  # shellcheck disable=SC2016
+  sed "s|\${STAGE}|$NFPM_STAGE|g;s|\${NFPM_NAME}|$NFPM_NAME|g;s|\${NFPM_BIN}|$NFPM_BIN|g;s|\${NFPM_CLI}|$NFPM_CLI|g;s|\${NFPM_SERVER}|$NFPM_SERVER|g" "$HERE/nfpm.yaml" >"$WORK/nfpm.yaml"
+  if [[ "$IS_NIGHTLY" = 1 ]]; then
+    # Nightly replaces the /usr/bin/boxcraft symlink with the profile-isolating wrapper script.
+    python3 - "$WORK/nfpm.yaml" "$NFPM_STAGE/usr/bin/$NFPM_BIN" "/usr/bin/$NFPM_BIN" <<'PY'
+import pathlib, sys
+path, src, dst = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+text = path.read_text(encoding="utf-8")
+old = f"  - src: /usr/lib/boxcraft-nightly/boxcraft\n    dst: {dst}\n    type: symlink"
+new = f"  - src: {src}\n    dst: {dst}\n    file_info: {{ mode: 0755 }}"
+if old not in text:
+    raise SystemExit("expected nfpm.yaml boxcraft symlink entry")
+path.write_text(text.replace(old, new, 1), encoding="utf-8")
+PY
+  fi
   for fmt in deb rpm; do
     if has "$fmt"; then (cd "$ROOT" && nfpm package -f "$WORK/nfpm.yaml" -p "$fmt" -t "$DIST/$BASENAME.$fmt"); fi
   done
@@ -152,10 +264,51 @@ if has appimage; then
   APPDIR="$WORK/BoxCraft.AppDir"
   cp -R "$STAGE" "$APPDIR"
   mv "$APPDIR/usr/share/doc" "$WORK/doc-unused"
-  ln -s usr/bin/boxcraft "$APPDIR/AppRun"
-  cp "$HERE/$APP_ID.desktop" "$APPDIR/$APP_ID.desktop"
-  cp "$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png" "$APPDIR/$APP_ID.png"
-  ln -s "$APP_ID.png" "$APPDIR/.DirIcon"
+  if [[ "$IS_NIGHTLY" = 1 ]]; then
+    APPIMAGE_ID="$APP_ID.nightly-v1"
+    cat >"$APPDIR/AppRun" <<'APPRUN'
+#!/bin/sh
+# Start the compiled nightly-v1 flavor. A real file, never a symlink to the binary: the flavor
+# needs the Launcher's profile pair, and the app refuses a BOXCRAFT_CONFIG_DIR override.
+set -eu
+APPDIR="${APPDIR:-$(cd "$(dirname "$0")" && pwd)}"
+real_bin="$APPDIR/usr/bin/boxcraft"
+if [ "${1:-}" = "--launch-profile" ] || [ "${1:-}" = "--profile-root" ]; then
+  # The Launcher already supplied the protocol: pass its command line through untouched.
+  exec "$real_bin" "$@"
+fi
+if [ "${1:-}" = "--version" ] || [ "${1:-}" = "-V" ]; then
+  exec "$real_bin" "$@"
+fi
+profile_root="${XDG_DATA_HOME:-${HOME:?HOME is required}/.local/share}/boxcraft-nightly"
+if [ "${1:-}" = "--" ]; then
+  # The caller's own separator stays the only one.
+  exec "$real_bin" --launch-profile nightly-v1 --profile-root "$profile_root" "$@"
+fi
+exec "$real_bin" --launch-profile nightly-v1 --profile-root "$profile_root" -- "$@"
+APPRUN
+    chmod 755 "$APPDIR/AppRun"
+    sed -e "s|^Icon=$APP_ID$|Icon=$APPIMAGE_ID|" \
+      -e "s|^Name=BoxCraft$|Name=BoxCraft Nightly|" \
+      -e '/^MimeType=/d' \
+      "$APPDIR/usr/share/applications/$APP_ID.desktop" >"$APPDIR/usr/share/applications/$APPIMAGE_ID.desktop"
+    rm -f "$APPDIR/usr/share/applications/$APP_ID.desktop"
+    cp "$APPDIR/usr/share/applications/$APPIMAGE_ID.desktop" "$APPDIR/$APPIMAGE_ID.desktop"
+    NIGHTLY_ICON="$ROOT/assets/app-icon/boxcraft-nightly.png"
+    if [[ ! -f "$NIGHTLY_ICON" ]]; then
+      NIGHTLY_ICON="$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png"
+    fi
+    rm -rf "$APPDIR/usr/share/icons/hicolor"
+    install -Dm644 "$NIGHTLY_ICON" \
+      "$APPDIR/usr/share/icons/hicolor/256x256/apps/$APPIMAGE_ID.png"
+    cp "$NIGHTLY_ICON" "$APPDIR/$APPIMAGE_ID.png"
+    ln -s "$APPIMAGE_ID.png" "$APPDIR/.DirIcon"
+  else
+    ln -s usr/bin/boxcraft "$APPDIR/AppRun"
+    cp "$HERE/$APP_ID.desktop" "$APPDIR/$APP_ID.desktop"
+    cp "$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png" "$APPDIR/$APP_ID.png"
+    ln -s "$APP_ID.png" "$APPDIR/.DirIcon"
+  fi
 
   TOOL="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
   if [[ -z "$TOOL" ]]; then
@@ -196,7 +349,15 @@ if has appimage; then
   # each AppImage on GitHub Releases. `latest` is the newest published release that is not a
   # pre-release. A fork's builds point at its own releases through GITHUB_REPOSITORY.
   REPO="${GITHUB_REPOSITORY:-storytold/boxcraft}"
-  UPDATE_INFO="gh-releases-zsync|${REPO%%/*}|${REPO#*/}|latest|boxcraft-*-linux-$ARCH.AppImage.zsync"
+  if [[ "$IS_NIGHTLY" = 0 ]]; then
+    UPDATE_INFO="gh-releases-zsync|${REPO%%/*}|${REPO#*/}|latest|boxcraft-*-linux-$ARCH.AppImage.zsync"
+  else
+    NIGHTLY_ZSYNC_PATTERN="boxcraft-*-nightly*-linux-$ARCH.AppImage.zsync"
+    if [[ "$VERSION" != *-nightly* ]]; then
+      NIGHTLY_ZSYNC_PATTERN="boxcraft-*-linux-$ARCH.AppImage.zsync"
+    fi
+    UPDATE_INFO="gh-releases-zsync|${REPO%%/*}|${REPO#*/}|latest-pre|$NIGHTLY_ZSYNC_PATTERN"
+  fi
   # Extract-and-run: works without FUSE (containers, CI). The output embeds the static runtime,
   # so users don't need libfuse2 either. With zsyncmake on the host (CI installs the zsync
   # package) appimagetool also writes the .zsync, into its working directory, hence the cd.
