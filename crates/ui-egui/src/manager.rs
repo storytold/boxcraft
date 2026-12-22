@@ -917,6 +917,8 @@ impl Desktop {
             (None, Some(saved), false) => Some(format!("Off until started   ·   {saved}")),
             _ => None,
         };
+        // A click on the preview opens this machine's console, as Show console or Reconnect does.
+        let open_console = std::cell::Cell::new(false);
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(column);
@@ -1025,17 +1027,30 @@ impl Desktop {
                 ui.vertical(|ui| {
                     section(ui, "Preview");
                     let size = egui::vec2(ui.available_width(), ui.available_width() * 0.60);
-                    if let Some(t) = running.and_then(|r| r.texture.as_ref()) {
-                        ui.image((t.id(), t.size_vec2() * (size.x / t.size_vec2().x).min(size.y / t.size_vec2().y)));
+                    let preview = if let Some(t) = running.and_then(|r| r.texture.as_ref()) {
+                        ui.image((t.id(), t.size_vec2() * (size.x / t.size_vec2().x).min(size.y / t.size_vec2().y)))
                     } else {
-                        egui::Frame::NONE.fill(egui::Color32::from_gray(13)).corner_radius(6.).show(ui, |ui| {
-                            ui.set_min_size(size);
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(size.y * 0.35);
-                                Icon::new(IconId::new("monitor").into()).show(ui);
-                                Text::new(self.status(id)).show(ui);
-                            });
-                        });
+                        let frame = egui::Frame::NONE.fill(egui::Color32::from_gray(13)).corner_radius(6.);
+                        frame
+                            .show(ui, |ui| {
+                                ui.set_min_size(size);
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space(size.y * 0.35);
+                                    Icon::new(IconId::new("monitor").into()).show(ui);
+                                    Text::new(self.status(id)).show(ui);
+                                });
+                            })
+                            .response
+                    };
+                    // Only while there is a console to open. The buttons below do the same by keyboard.
+                    let reachable = running.is_some_and(|r| r.session.console().is_some())
+                        || (PERSISTENT_HOST && background && self.session.is_none());
+                    if reachable {
+                        let preview = ui
+                            .interact(preview.rect, ui.scope_id().with("preview"), egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Open the console");
+                        open_console.set(preview.clicked());
                     }
                     ui.add_space(10.);
                     if attached && (APPLE_MANAGED_HOST || running.is_none_or(|r| r.session.has_disk())) {
@@ -1063,6 +1078,11 @@ impl Desktop {
                 });
             }
         });
+        if open_console.get() {
+            let command = if running.is_some() { Command::Console } else { Command::Connect };
+            self.execute(command);
+            return;
+        }
         if let Some(r) = running {
             if width < 570.
                 && let Some(sample) = &sample
