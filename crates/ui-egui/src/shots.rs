@@ -46,7 +46,7 @@ fn walk_the_desktop_offscreen() {
     fixture.settle();
     let mut renderer = WgpuTestRenderer::new();
     let mut log = String::new();
-    for line in script.lines().map(str::trim).filter(|line| !line.is_empty()) {
+    for line in script.trim_start_matches('\u{feff}').lines().map(str::trim).filter(|line| !line.is_empty()) {
         let (step, rest) = line.split_once(' ').unwrap_or((line, ""));
         match step {
             "shot" => {
