@@ -54,7 +54,7 @@ pub use boxcraft_model::{
 };
 pub use storage::SECURE_BOOT_CHANGE;
 
-const SECURE_BOOT_OWN_STEP: &str = "Changing Secure Boot on a machine with a disk replaces its UEFI variables file. Use the Secure Boot setting in Settings → Hardware, or edit --secure-boot with --replace-variables.";
+const SECURE_BOOT_OWN_STEP: &str = "Changing Secure Boot on a machine with a disk replaces its UEFI variables file. Use the Secure Boot setting in Settings → Security, or edit --secure-boot with --replace-variables.";
 
 #[derive(Debug, Error)]
 pub enum Error {

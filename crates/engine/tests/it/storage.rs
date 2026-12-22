@@ -87,6 +87,68 @@ fn a_machine_is_not_forgotten_while_its_live_session_runs_with_or_without_a_disk
     assert!(manager.machines().is_empty());
 }
 
+/// A running disk guest keeps its disk from every other opener, so an operation that asked for the disk
+/// before the machine's state failed with the disk layer's reason and no advice. The second client's lease
+/// here stands for the running QEMU's hold on the image, and the session is what QEMU leaves in the folder.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn a_running_disk_guest_is_named_as_the_reason_before_its_disk_is_asked_for() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("lab.json");
+    let mut manager = Manager::open(Some(path.clone())).unwrap();
+    let id = manager
+        .create(Definition {
+            name: "busy".into(),
+            disk_gib: 1,
+            architecture: Architecture::Aarch64,
+            firmware: Firmware::Uefi,
+            ..Default::default()
+        })
+        .unwrap();
+    manager.allocate_disk(id).unwrap();
+    if manager.disk_engine(id) != Some(boxcraft_engine::DiskEngine::Qemu) {
+        eprintln!("skipped: this host made the disk without QEMU, whose session this test stands in for");
+        return;
+    }
+    let dir = manager.disk_dir(id).unwrap();
+    let held = Manager::open(Some(path)).unwrap().lease(id).unwrap();
+    let busy = manager.lease(id).unwrap_err();
+    let mut session = std::process::Command::new("/bin/sh")
+        .args(["-c", "read line", &format!("BoxCraft-{id}")])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    fs::write(
+        dir.join("runtime.json"),
+        format!(r#"{{"id":"{id}","token":"{id}","guided":false,"optical":false,"live":false}}"#),
+    )
+    .unwrap();
+    fs::write(dir.join("qemu.pid"), session.id().to_string()).unwrap();
+    assert!(manager.is_running(id));
+    let mut edited = manager.get(id).unwrap().config.clone();
+    edited.cpus += 1;
+    let out = tmp.path().join("out.vmdk");
+    let refusals = [
+        manager.update(id, edited).unwrap_err().to_string(),
+        manager.set_shares(id, Vec::new()).unwrap_err().to_string(),
+        manager.clone_machine(id, "copy".into()).unwrap_err(),
+        manager.export_disk(id, &out, Default::default()).unwrap_err(),
+        manager.remove(id).unwrap_err().to_string(),
+        manager.remove_with_disk(id).unwrap_err(),
+    ];
+    session.kill().unwrap();
+    session.wait().unwrap();
+    for refusal in &refusals {
+        assert!(!refusal.contains(&busy), "{refusal}");
+        assert!(refusal.contains("running") || refusal.contains("Shut down"), "{refusal}");
+    }
+    assert!(!out.exists());
+    assert_eq!(manager.machines().len(), 1);
+    drop(held);
+    fs::remove_file(dir.join("qemu.pid")).unwrap();
+    manager.remove(id).unwrap();
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 #[ignore = "requires qemu-img and qemu-io"]
@@ -213,6 +275,11 @@ fn managed_disk_trash_preserves_owned_data_and_refuses_collisions() {
     fs::remove_file(trash.join("untouched")).unwrap();
     fs::remove_dir(&trash).unwrap();
 
+    // A file BoxCraft does not keep there stops the move and is named; a start's own record does not.
+    fs::write(dir.join("notes.txt"), b"not BoxCraft's").unwrap();
+    assert!(mgr.remove_with_disk(id).unwrap_err().contains("notes.txt"));
+    fs::remove_file(dir.join("notes.txt")).unwrap();
+    fs::write(dir.join("launch.json"), b"{}").unwrap();
     let result = mgr.remove_with_disk(id).unwrap();
     assert!(matches!(result, DiskRemoval::MovedToTrash { path } if path == trash));
     assert!(mgr.get(id).is_err());

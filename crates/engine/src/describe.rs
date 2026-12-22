@@ -6,10 +6,14 @@ use boxcraft_model::{Architecture, Firmware, Machine, Network as Mode, agent_by_
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Place {
     General,
-    Hardware,
+    System,
     Display,
     Storage,
+    Sound,
     Network,
+    Ports,
+    Devices,
+    Security,
     Forwarding,
     Shares,
     RemoteDisplay,
@@ -23,10 +27,14 @@ impl Place {
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "Settings → General",
-            Self::Hardware => "Settings → Hardware",
+            Self::System => "Settings → System",
             Self::Display => "Settings → Display",
             Self::Storage => "Settings → Storage",
+            Self::Sound => "Settings → Sound",
             Self::Network => "Settings → Network",
+            Self::Ports => "Settings → Serial port",
+            Self::Devices => "Settings → Devices",
+            Self::Security => "Settings → Security",
             Self::Forwarding => "Machine → Port forwarding",
             Self::Shares => "Machine → Shared folders",
             Self::RemoteDisplay => "Machine → Remote display",
@@ -147,7 +155,7 @@ pub fn describe(machine: &Machine) -> Vec<Setting> {
                 None => format!("Automatic ({})", on(agent_by_default(&c.guest)).to_lowercase()),
             },
             "A channel to the guest agent, which guest details, file transfer and time sync need. Automatic follows the Guest OS label.",
-            General,
+            Devices,
             true,
         ),
         row(
@@ -171,7 +179,7 @@ pub fn describe(machine: &Machine) -> Vec<Setting> {
             "Hardware clock",
             c.clock.label().into(),
             "What the guest's clock reads when it starts. Linux expects UTC and Windows expects local time.",
-            General,
+            System,
             true,
         ),
         row(
@@ -182,7 +190,7 @@ pub fn describe(machine: &Machine) -> Vec<Setting> {
                 other => other.label().into(),
             },
             "The kind of processor the guest sees. An attached disk fixes it.",
-            Hardware,
+            System,
             false,
         ),
         row(
@@ -193,7 +201,7 @@ pub fn describe(machine: &Machine) -> Vec<Setting> {
                 other => other.label().into(),
             },
             "The software that starts the guest: the older BIOS, or UEFI. An attached disk fixes it.",
-            Hardware,
+            System,
             false,
         ),
         row(
@@ -201,7 +209,7 @@ pub fn describe(machine: &Machine) -> Vec<Setting> {
             "Virtual CPUs",
             c.cpus.to_string(),
             "How many processor cores the guest gets.",
-            Hardware,
+            System,
             false,
         ),
         row(
@@ -209,7 +217,7 @@ pub fn describe(machine: &Machine) -> Vec<Setting> {
             "Sockets",
             sockets,
             "How many processors the virtual CPUs are split across evenly.",
-            Hardware,
+            System,
             true,
         ),
         row(
@@ -217,7 +225,7 @@ pub fn describe(machine: &Machine) -> Vec<Setting> {
             "CPU model",
             c.processor.model.label().into(),
             "Host passthrough shows the guest this computer's processor. Baseline is a fixed older Intel model.",
-            Hardware,
+            System,
             true,
         ),
         row(
@@ -230,7 +238,7 @@ pub fn describe(machine: &Machine) -> Vec<Setting> {
             }
             .into(),
             "Whether the guest can run virtual machines of its own.",
-            Hardware,
+            System,
             true,
         ),
         row(
@@ -238,7 +246,7 @@ pub fn describe(machine: &Machine) -> Vec<Setting> {
             "Memory",
             memory(c.memory_mib),
             "How much of this computer's memory the guest gets while it runs.",
-            Hardware,
+            System,
             false,
         ),
         row(
@@ -246,7 +254,7 @@ pub fn describe(machine: &Machine) -> Vec<Setting> {
             "Disk controller",
             c.disk_controller.label().into(),
             "Where a 64-bit guest finds its disk and CD. IDE is for systems that only look on IDE ports.",
-            Hardware,
+            Storage,
             true,
         ),
         row(
@@ -254,7 +262,7 @@ pub fn describe(machine: &Machine) -> Vec<Setting> {
             "Memory balloon",
             on(c.balloon),
             "Lets the console lower the running guest's memory and give it back.",
-            Hardware,
+            System,
             true,
         ),
         row(
@@ -262,7 +270,7 @@ pub fn describe(machine: &Machine) -> Vec<Setting> {
             "Start without enough free memory",
             allowed(c.overcommit),
             "Whether the machine may start when this computer has less free memory than the guest is given.",
-            Hardware,
+            System,
             true,
         ),
         row(
@@ -270,7 +278,7 @@ pub fn describe(machine: &Machine) -> Vec<Setting> {
             "TPM 2.0 device",
             on(c.tpm),
             "A security chip for the guest. Windows 11 asks for one.",
-            Hardware,
+            Security,
             true,
         ),
         row(
@@ -278,7 +286,7 @@ pub fn describe(machine: &Machine) -> Vec<Setting> {
             "Secure Boot",
             c.secure_boot.label().into(),
             "Whether the firmware refuses boot loaders that are not signed. It needs UEFI.",
-            Hardware,
+            Security,
             true,
         ),
         row(
@@ -286,7 +294,7 @@ pub fn describe(machine: &Machine) -> Vec<Setting> {
             "Serial port",
             c.serial.label().into(),
             "One serial port, written to a log file or offered to a local program through a socket.",
-            Hardware,
+            Ports,
             true,
         ),
         row(
@@ -294,7 +302,7 @@ pub fn describe(machine: &Machine) -> Vec<Setting> {
             "Sound",
             on(c.sound),
             "Plays the guest's sound on this computer. The guest never gets a microphone.",
-            Hardware,
+            Sound,
             true,
         ),
         row(

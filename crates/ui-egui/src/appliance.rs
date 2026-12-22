@@ -97,24 +97,28 @@ impl Preview {
         ))
         .show(ui);
         caption(ui, "Preview only. Files and signatures have not been verified.");
+        let unsaid = "Not said";
+        let mut rows = Vec::new();
         if let Some(machine) = self.appliance.machine.as_ref().filter(|m| **m != Default::default()) {
-            let unsaid = "Not said";
-            let (cpus, memory) = (machine.cpus.map(|n| n.to_string()), machine.memory_mib.map(|n| format!("{n} MiB")));
-            for (key, value) in [
-                ("Architecture", machine.architecture.map_or(unsaid, Architecture::label)),
-                ("Firmware", machine.firmware.map_or(unsaid, Firmware::label)),
-                ("Guest label", machine.guest.as_deref().unwrap_or(unsaid)),
-                ("Processors", cpus.as_deref().unwrap_or(unsaid)),
-                ("Memory", memory.as_deref().unwrap_or(unsaid)),
-            ] {
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(118.);
-                        caption(ui, key);
-                    });
-                    Text::new(value.to_owned()).show(ui);
+            rows.extend([
+                ("Architecture", machine.architecture.map_or(unsaid, Architecture::label).to_owned()),
+                ("Firmware", machine.firmware.map_or(unsaid, Firmware::label).to_owned()),
+                ("Guest label", machine.guest.as_deref().unwrap_or(unsaid).to_owned()),
+                ("Processors", machine.cpus.map_or_else(|| unsaid.to_owned(), |n| n.to_string())),
+                ("Memory", machine.memory_mib.map_or_else(|| unsaid.to_owned(), |n| format!("{n} MiB"))),
+            ]);
+        }
+        if let Some(bytes) = self.appliance.disk_bytes {
+            rows.push(("Disk size", activity::bytes(bytes)));
+        }
+        for (key, value) in rows {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(118.);
+                    caption(ui, key);
                 });
-            }
+                Text::new(value).show(ui);
+            });
         }
         ui.add_space(12.);
         section(ui, "Virtual systems");
