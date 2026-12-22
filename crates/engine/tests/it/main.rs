@@ -120,6 +120,11 @@ fn windows_arm_and_tiny11_keep_windows_installation_guidance() {
         let mac_guided = mac && architecture == Architecture::Aarch64;
         let secure = !plan.config.secure_boot.is_off();
         assert!(!secure || (guided && plan.config.tpm));
+        // A Mac gives Arm64 Windows the TPM Setup checks whenever it can make one, and otherwise says what to
+        // install. Secure Boot stays off there: QEMU has no such firmware for Arm.
+        let mac_tpm = mac_guided && boxcraft_engine::tpm_for(&plan.config).is_ok();
+        assert_eq!(plan.config.tpm, secure || mac_tpm);
+        assert_eq!(plan.guidance.contains("brew install swtpm"), mac_guided && !mac_tpm);
         assert_eq!(plan.config.firmware, if guided && !secure { Firmware::Bios } else { Firmware::Uefi });
         assert!(plan.guidance.contains("Secure Boot and TPM 2.0"));
         // The plan never says Windows 11 cannot be installed where `install` would install this media, and

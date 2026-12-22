@@ -87,6 +87,11 @@ pub fn plan_install(path: &Path) -> Result<SetupPlan, Error> {
         .find(|mode| guided_windows && crate::tpm_available().is_ok() && crate::secure_boot_available(*mode).is_ok())
         .unwrap_or_default();
     let mac_arm = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+    // On an Apple silicon Mac an Arm64 QEMU disk gets a TPM when swtpm is installed. Windows Setup
+    // checks for one, so Arm64 Windows 11 media gets it whenever this Mac can give it.
+    let mac_windows = mac_arm && guest == "Windows 11" && architecture == Some("aarch64");
+    let mac_tpm = mac_windows
+        && crate::tpm_for(&Definition { architecture: crate::Architecture::Aarch64, ..Definition::default() }).is_ok();
     let guidance = match (guest, architecture) {
         ("FreeDOS" | "MS-DOS", _) => "Legacy PC with BIOS. Use bootable CD media for this session.",
         ("Windows 11", Some("x86")) => {
@@ -102,8 +107,11 @@ pub fn plan_install(path: &Path) -> Result<SetupPlan, Error> {
             "Windows 11 requires UEFI, Secure Boot and TPM 2.0. This computer lacks Secure Boot firmware or swtpm, so these settings use BIOS, where guided setup can install stock English (United States) media and tells Windows Setup to skip those checks."
         }
         // On an Apple silicon Mac, guided setup installs Arm64 media on an Arm64 QEMU disk machine.
+        ("Windows 11", Some("aarch64")) if mac_tpm => {
+            "Windows 11 requires UEFI, Secure Boot and TPM 2.0. On this Mac, with QEMU installed, guided setup (Create and Install… on the New machine page, or `boxcraft-cli install`) can install stock English (United States) Arm64 media on an Arm64 UEFI machine. These settings give it a TPM 2.0 device from swtpm, which Windows Setup checks itself. QEMU has no Secure Boot firmware for Arm, so Setup is told to skip that check. It also adds the VirtIO drivers Windows lacks for this machine's network adapter and graphics."
+        }
         ("Windows 11", Some("aarch64")) if mac_arm => {
-            "Windows 11 requires UEFI, Secure Boot and TPM 2.0. On this Mac, with QEMU installed, guided setup (**Create and Install…** here, or `boxcraft-cli install`) can install stock English (United States) Arm64 media on an Arm64 UEFI machine. QEMU has no Secure Boot firmware for Arm, so Windows Setup is told to skip that check, and it checks the TPM itself when the machine has one (`--tpm true`, which needs swtpm). It also adds the VirtIO drivers Windows lacks for this machine's network adapter and graphics."
+            "Windows 11 requires UEFI, Secure Boot and TPM 2.0. On this Mac, with QEMU installed, guided setup (Create and Install… on the New machine page, or `boxcraft-cli install`) can install stock English (United States) Arm64 media on an Arm64 UEFI machine. This Mac has no swtpm for a TPM 2.0 device: install it with `brew install swtpm` and choose this ISO again, or Setup is told to skip its TPM check too. QEMU has no Secure Boot firmware for Arm, so Setup is told to skip that check. It also adds the VirtIO drivers Windows lacks for this machine's network adapter and graphics."
         }
         ("Windows 11", _) if mac_arm => {
             "Plan for UEFI, Secure Boot and TPM 2.0. On this Mac, guided setup installs Windows 11 from Arm64 media only."
@@ -134,7 +142,7 @@ pub fn plan_install(path: &Path) -> Result<SetupPlan, Error> {
         disk_gib,
         firmware,
         secure_boot,
-        tpm: !secure_boot.is_off(),
+        tpm: !secure_boot.is_off() || mac_tpm,
         architecture: architecture.and_then(|a| a.parse().ok()).unwrap_or_default(),
         ..defaults
     };
