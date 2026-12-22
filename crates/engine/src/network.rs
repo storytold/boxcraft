@@ -92,8 +92,10 @@ mod tests {
         ];
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         refused.extend([
-            manager.export_disk(id, &dir.path().join("out.vdi")).map(drop),
-            manager.export_appliance(id, &dir.path().join("out.ova"), crate::ApplianceExport::Ova).map(drop),
+            manager.export_disk(id, &dir.path().join("out.vdi"), Default::default()).map(drop),
+            manager
+                .export_appliance(id, &dir.path().join("out.ova"), crate::ApplianceExport::Ova, Default::default())
+                .map(drop),
         ]);
         for result in refused {
             assert!(result.unwrap_err().contains("cannot include this machine's TPM state"));

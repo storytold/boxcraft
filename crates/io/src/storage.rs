@@ -128,12 +128,13 @@ impl DiskLease {
         config: &boxcraft_model::Definition,
         destination: &Path,
         mode: ApplianceExport,
+        tpm_left_out: bool,
     ) -> Result<PathBuf, Error> {
         #[cfg(not(target_os = "linux"))]
         if self.native.is_some() {
             return qemu_only();
         }
-        disk_export::export_appliance(self, config, destination, mode)
+        disk_export::export_appliance(self, config, destination, mode, tpm_left_out)
     }
 
     pub fn snapshot(self, name: &str, action: SnapshotAction) -> Result<(), Error> {
@@ -231,6 +232,8 @@ pub struct VirtualBoxMetadata {
 pub struct RawAppliance {
     pub name: String,
     pub bytes: u64,
+    /// What an OVF descriptor says about the machine. Empty for a disk or another product's settings file.
+    pub declared: crate::appliance::Declared,
     #[cfg(qcow_store)]
     file: std::fs::File,
     #[cfg(qcow_store)]
@@ -730,7 +733,14 @@ mod platform {
         if source_stamp != stamp(&file)? {
             return Err(Error::Disk("Source disk changed during import; no machine was registered".into()));
         }
-        Ok(RawAppliance { name: "Imported virtual disk".into(), bytes, file, decoder: Some(decoder), source_stamp })
+        Ok(RawAppliance {
+            name: "Imported virtual disk".into(),
+            bytes,
+            declared: Default::default(),
+            file,
+            decoder: Some(decoder),
+            source_stamp,
+        })
     }
 
     pub fn open_raw_appliance(path: &Path) -> Result<RawAppliance, Error> {
@@ -763,7 +773,7 @@ mod platform {
         if source_stamp != stamp(&file)? {
             return Err(Error::Disk("Appliance changed during import; no machine was registered".into()));
         }
-        Ok(RawAppliance { name: desc.name, bytes, file, decoder, source_stamp })
+        Ok(RawAppliance { name: desc.name, bytes, declared: desc.declared, file, decoder, source_stamp })
     }
 
     enum Source<'a> {

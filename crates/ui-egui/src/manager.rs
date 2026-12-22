@@ -1156,17 +1156,6 @@ impl Desktop {
                     } else {
                         None
                     };
-                    let disk = if MANAGED_DISK_HOST && state.disk && state.media {
-                        Button::new("Start from disk")
-                            .icon(IconId::new("drive"))
-                            .variant(Variant::SECONDARY)
-                            .enabled(state.start && firmware.is_ok())
-                            .show(ui)
-                            .clicked()
-                            .then_some(Command::StartDisk)
-                    } else {
-                        None
-                    };
                     let quiet = if quiet_offered {
                         let label = if state.suspended { "Resume in background" } else { "Start in background" };
                         let about = if state.no_console { BACKGROUND_NO_CONSOLE } else { BACKGROUND_RECONNECT };
@@ -1185,6 +1174,17 @@ impl Desktop {
                     } else {
                         None
                     };
+                    let disk = if MANAGED_DISK_HOST && state.disk && state.media {
+                        Button::new("Start from disk")
+                            .icon(IconId::new("drive"))
+                            .variant(Variant::SECONDARY)
+                            .enabled(state.start && firmware.is_ok())
+                            .show(ui)
+                            .clicked()
+                            .then_some(Command::StartDisk)
+                    } else {
+                        None
+                    };
                     let settings = Button::new("Settings")
                         .icon(IconId::new("settings"))
                         .variant(Variant::SECONDARY)
@@ -1196,7 +1196,15 @@ impl Desktop {
                         && state.idle
                         && action(ui, "Discard saved state…", "trash", Variant::SECONDARY))
                     .then_some(Command::DiscardState);
-                    boot.or(disk).or(quiet).or(settings).or(discard)
+                    // With the machine's other actions, and red: it is the one that cannot be taken back.
+                    let remove = Button::new("Remove…")
+                        .icon(IconId::new("trash"))
+                        .variant(Variant::DANGER)
+                        .enabled(state.idle && !state.suspended)
+                        .show(ui)
+                        .clicked()
+                        .then_some(Command::Remove);
+                    boot.or(quiet).or(disk).or(settings).or(discard).or(remove)
                 })
                 .inner;
             // A start button that is grey says why, in words beside it.
@@ -1541,9 +1549,6 @@ impl Desktop {
             }
             if has_iso && action(ui, "Clear ISO", "x_circle", Variant::GHOST) {
                 self.execute(Command::Eject);
-            }
-            if action(ui, "Remove", "trash", Variant::GHOST) {
-                self.confirm_remove = true;
             }
         });
         if let Some(devices) = &self.devices {

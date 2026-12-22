@@ -72,6 +72,28 @@ const DISK_FORMAT: &str = if HYPERV_MANAGED_HOST {
 } else {
     "QCOW2"
 };
+/// What a machine's disk is, as shown beside its capacity. A disk that exists is named by the engine that
+/// runs it, which is QEMU for a disk the CLI made on a Mac or on Windows. A disk still to be made is this host's.
+fn disk_format(engine: Option<boxcraft_engine::DiskEngine>) -> &'static str {
+    use boxcraft_engine::DiskEngine;
+    match engine {
+        Some(DiskEngine::Qemu) => "QCOW2",
+        Some(DiskEngine::Apple) => "raw image",
+        Some(DiskEngine::HyperV) => "VHDX",
+        None => DISK_FORMAT,
+    }
+}
+
+#[test]
+fn an_existing_disk_is_named_by_its_own_engine_and_a_new_one_by_this_host() {
+    use boxcraft_engine::DiskEngine;
+    // A QEMU disk on a Mac was shown as a raw image, which is what Apple's framework runs.
+    assert_eq!(disk_format(Some(DiskEngine::Qemu)), "QCOW2");
+    assert_ne!(disk_format(Some(DiskEngine::Apple)), disk_format(Some(DiskEngine::Qemu)));
+    assert_ne!(disk_format(Some(DiskEngine::HyperV)), disk_format(Some(DiskEngine::Qemu)));
+    assert_eq!(disk_format(None), DISK_FORMAT);
+}
+
 fn virtual_cpus(cpus: u16) -> &'static str {
     if cpus == 1 { "virtual CPU" } else { "virtual CPUs" }
 }

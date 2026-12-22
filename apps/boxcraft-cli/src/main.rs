@@ -7,6 +7,7 @@ use boxcraft_engine::{
     check_vm_creation, inspect, plan_install,
 };
 use boxcraft_engine::{Control, SnapshotAction};
+use boxcraft_provider::pve::{NodePower, VmId};
 use boxcraft_provider::{self as remote, Power};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::io::{IsTerminal, Read};
@@ -83,32 +84,41 @@ enum Command {
     /// Preview an OVF or the first descriptor of an OVA without extraction, or say what a .vbox or .vmx
     /// machine or a standalone .vdi, .vhd or .vmdk disk holds. Nothing is copied, started or changed.
     Inspect { path: PathBuf },
-    /// Import one local raw or stream-optimized VMDK appliance as a QEMU disk machine. Leaves it powered off.
+    /// Import one local raw or stream-optimized VMDK appliance as a QEMU disk machine. Leaves it powered off
+    /// and disconnected. `inspect` shows what the appliance declares and what an import does not carry.
     ImportAppliance {
         path: PathBuf,
         #[arg(long)]
         name: Option<String>,
-        /// Architecture of the system disk: x86 or x86_64.
+        /// Architecture of the system disk: x86, x86_64 or aarch64. Needed when the appliance does not say.
         #[arg(long)]
-        architecture: Architecture,
-        /// Firmware used by the original VM: bios or uefi.
+        architecture: Option<Architecture>,
+        /// Firmware used by the original VM: bios or uefi. Needed when the appliance does not say.
         #[arg(long)]
-        firmware: Firmware,
+        firmware: Option<Firmware>,
+        /// Guest label, in place of the appliance's. On Arm64 a label that starts with Windows gets an
+        /// NVMe disk and a USB disc drive, and any other gets VirtIO.
+        #[arg(long)]
+        guest: Option<String>,
         /// Proceed without authenticating OVF/OVA signatures or manifests.
         #[arg(long, required = true)]
         trust_source: bool,
     },
-    /// Copy a standalone VDI, VHD or sparse VMDK into a new QEMU disk machine. Leaves it powered off.
+    /// Copy a standalone VDI, VHD or sparse VMDK into a new QEMU disk machine. Leaves it powered off and disconnected.
     ImportDisk {
         path: PathBuf,
         #[arg(long)]
         name: Option<String>,
-        /// Architecture of the system disk: x86 or x86_64.
+        /// Architecture of the system disk: x86, x86_64 or aarch64.
         #[arg(long)]
         architecture: Architecture,
-        /// Firmware used by the original VM: bios or uefi.
+        /// Firmware used by the original VM: bios or uefi. Arm64 is UEFI only.
         #[arg(long)]
         firmware: Firmware,
+        /// Guest label, which a disk file does not record. On Arm64 a label that starts with Windows
+        /// gets an NVMe disk and a USB disc drive, and any other gets VirtIO.
+        #[arg(long)]
+        guest: Option<String>,
     },
     /// Copy a trusted cold VirtualBox machine with one nearby disk into a new QEMU disk machine.
     ImportVirtualbox {
@@ -351,15 +361,29 @@ enum Command {
     },
     /// Make an independent, powered-off copy of a disk guest without snapshot history.
     Clone { id: MachineId, name: String },
-    /// Export a stopped QEMU disk as VDI, VHD or VMDK, selected by the filename extension.
-    ExportDisk { id: MachineId, destination: PathBuf },
-    /// Export a powered-off BIOS VM as OVA or loose OVF, without snapshots or network configuration.
+    /// Export a stopped QEMU disk as VDI, VHD or VMDK, selected by the filename extension. The result
+    /// lists what the file holds and what it leaves out.
+    ExportDisk {
+        id: MachineId,
+        destination: PathBuf,
+        /// Export a machine that has a TPM without the TPM's state, which is never exported. The
+        /// guest loses what it sealed to the TPM: for Windows, BitLocker keys and Windows Hello.
+        #[arg(long)]
+        without_tpm: bool,
+    },
+    /// Export a powered-off BIOS or UEFI machine, x86, x86-64 or Arm64, as OVA or loose OVF, without
+    /// snapshots, network configuration or the UEFI variables file. The result lists what is left out.
     ExportAppliance {
         id: MachineId,
         destination: PathBuf,
         /// Write appliance.ovf and disk.vmdk into a new destination directory.
         #[arg(long)]
         loose_ovf: bool,
+        /// Export a machine that has a TPM without the TPM's state, which is never exported. The
+        /// copy arrives with the TPM off and loses what the guest sealed to it: for Windows,
+        /// BitLocker keys and Windows Hello.
+        #[arg(long)]
+        without_tpm: bool,
     },
     /// Press one guest key, such as enter, up, esc or f12, alone or with ctrl, alt, shift or super held:
     /// shift+f10, ctrl+c, alt+f4, ctrl+alt+f3, super. A key is a name, a lowercase letter, a digit or
@@ -503,14 +527,18 @@ enum Command {
         #[arg(long, requires = "trash_disk")]
         confirm: bool,
     },
-    /// Use an SSH-configured BoxCraft host instead of this computer.
+    /// Use an SSH-configured host instead of this computer: a BoxCraft provider, or a node that
+    /// answers pvesh (compatible with Proxmox VE; untested against a real node).
     Remote {
         destination: remote::Destination,
         /// Use this OpenSSH configuration in place of the default.
         #[arg(long)]
         ssh_config: Option<PathBuf>,
+        /// Allow start and power requests to a pvesh node. A BoxCraft provider is allowed on its server.
+        #[arg(long)]
+        allow_power: bool,
         #[command(subcommand)]
-        request: remote::Operation,
+        request: RemoteRequest,
     },
     /// Serve read-only, line-delimited JSON-RPC on stdin and stdout.
     Rpc,
@@ -694,6 +722,13 @@ fn passphrases(count: usize) -> Result<Vec<Zeroizing<String>>, Box<dyn std::erro
     Ok(lines)
 }
 
+/// The result of an import: the machine, and what it did not get from its source.
+fn imported(manager: &Manager, id: MachineId, tpm_left_out: bool) -> Result<Value, Box<dyn std::error::Error>> {
+    let machine = manager.get(id)?;
+    let notes = boxcraft_engine::import_notes(machine.config.architecture, machine.config.firmware, tpm_left_out);
+    Ok(json!({ "id": id, "machine": machine, "not_carried": notes }))
+}
+
 fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
     let open = || Manager::open(cli.library.clone());
     let value = match cli.command {
@@ -718,20 +753,30 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Inspect { path } if boxcraft_engine::ExistingKind::of(&path).is_some() => {
             json!(boxcraft_engine::inspect_existing(&path)?)
         }
-        Command::Inspect { path } => json!(inspect(&path)?),
-        Command::ImportAppliance { path, name, architecture, firmware, trust_source: true } => {
+        Command::Inspect { path } => {
+            let appliance = inspect(&path)?;
+            // What an import would not bring, as far as the descriptor lets it be told.
+            let notes = appliance.machine.as_ref().and_then(|machine| {
+                Some(boxcraft_engine::import_notes(machine.architecture?, machine.firmware?, machine.tpm_left_out))
+            });
+            let mut value = json!(appliance);
+            value["not_carried"] = json!(notes);
+            value
+        }
+        Command::ImportAppliance { path, name, architecture, firmware, guest, trust_source: true } => {
             let mut manager = open()?;
-            let id = manager.import_appliance(&path, name, architecture, firmware)?;
-            json!({ "id": id, "machine": manager.get(id)? })
+            let tpm_left_out = inspect(&path)?.machine.is_some_and(|machine| machine.tpm_left_out);
+            let id = manager.import_appliance(&path, name, architecture, firmware, guest)?;
+            imported(&manager, id, tpm_left_out)?
         }
         Command::ImportAppliance { trust_source: false, .. } => {
             return Err("An explicit --trust-source is required".into());
         }
 
-        Command::ImportDisk { path, name, architecture, firmware } => {
+        Command::ImportDisk { path, name, architecture, firmware, guest } => {
             let mut manager = open()?;
-            let id = manager.import_standalone_disk(&path, name, architecture, firmware)?;
-            json!({ "id": id, "machine": manager.get(id)? })
+            let id = manager.import_standalone_disk(&path, name, architecture, firmware, guest)?;
+            imported(&manager, id, false)?
         }
 
         Command::ImportVirtualbox { path, name, architecture, trust_source: true } => {
@@ -1072,16 +1117,19 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             }
             json!({"id":id,"state":manager.machine_state(id)?,"requested":if discard {"discard"} else {"suspend"}})
         }
-        Command::ExportDisk { id, destination } => {
-            json!(open()?.export_disk(id, &destination)?)
+        Command::ExportDisk { id, destination, without_tpm } => {
+            let export = open()?.export_disk(id, &destination, boxcraft_engine::ExportOptions { without_tpm })?;
+            json!({"image": export.path, "format": export.format, "carried": export.carried, "not_carried": export.not_carried})
         }
-        Command::ExportAppliance { id, destination, loose_ovf } => {
-            let (mode, format) = if loose_ovf {
-                (boxcraft_engine::ApplianceExport::LooseOvf, "ovf")
+        Command::ExportAppliance { id, destination, loose_ovf, without_tpm } => {
+            let mode = if loose_ovf {
+                boxcraft_engine::ApplianceExport::LooseOvf
             } else {
-                (boxcraft_engine::ApplianceExport::Ova, "ova")
+                boxcraft_engine::ApplianceExport::Ova
             };
-            json!({"appliance": open()?.export_appliance(id, &destination, mode)?, "format": format})
+            let options = boxcraft_engine::ExportOptions { without_tpm };
+            let export = open()?.export_appliance(id, &destination, mode, options)?;
+            json!({"appliance": export.path, "format": export.format, "carried": export.carried, "not_carried": export.not_carried})
         }
         Command::Clone { id, name } => {
             let mut manager = open()?;
@@ -1249,11 +1297,11 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!({"removed": id})
         }
         Command::Remove { .. } => return Err("--trash-disk requires --confirm".into()),
-        Command::Remote { destination, request, ssh_config } => {
+        Command::Remote { destination, request, ssh_config, allow_power } => {
             if cli.library.is_some() {
                 return Err("For remote access, the library is selected on the server.".into());
             }
-            remote::request(&destination, ssh_config.as_deref(), request)?
+            remote_request(&destination, ssh_config.as_deref(), allow_power, request)?
         }
         Command::Rest { port, token_file, machine, allow_write } => {
             rest::serve(cli.library, machine, allow_write, port, &token_file)?;
@@ -1265,6 +1313,119 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
     };
     Ok(Some(value))
+}
+
+/// A machine on a remote host: a UUID in a BoxCraft library, or a VM number on a pvesh node.
+#[derive(Clone)]
+enum RemoteId {
+    Machine(MachineId),
+    Vm(VmId),
+}
+
+impl std::str::FromStr for RemoteId {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value
+            .parse()
+            .map(Self::Machine)
+            .or_else(|_| value.parse().map(Self::Vm))
+            .map_err(|_| "Supply a machine UUID, or for a pvesh node a VM number from 100 to 999999999.")
+    }
+}
+
+#[derive(Subcommand)]
+enum RemoteRequest {
+    /// Inspect the host: its kind, platform and supported remote operations.
+    Host {},
+    /// List the machines stored on the host.
+    List {},
+    /// Read the state of one machine.
+    Status { id: RemoteId },
+    /// Start a machine. A provider needs its server's approval, a pvesh node needs --allow-power.
+    Start { id: RemoteId },
+    /// Send power control. Off and reset require --confirm.
+    Power {
+        id: RemoteId,
+        action: Power,
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+/// A UUID can only name a BoxCraft machine and a VM number only a pvesh node's, so those go
+/// straight to their kind. `host` and `list` name nothing: they ask the provider, then the node.
+fn remote_request(
+    destination: &remote::Destination,
+    ssh_config: Option<&std::path::Path>,
+    allow_power: bool,
+    request: RemoteRequest,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    use RemoteId::{Machine, Vm};
+    let provider = |operation| {
+        if allow_power {
+            return Err("--allow-power is for a pvesh node. A BoxCraft provider is allowed on its server.".into());
+        }
+        remote::request(destination, ssh_config, operation)
+    };
+    let node = || remote::pve::Node::probe(destination, ssh_config);
+    let neither = |first: Box<dyn std::error::Error>, second: Box<dyn std::error::Error>| {
+        format!("No BoxCraft provider answered ({first}), and the host did not answer as a pvesh node ({second})")
+    };
+    Ok(match request {
+        RemoteRequest::Host {} => match remote::request(destination, ssh_config, remote::Operation::Host {}) {
+            Ok(value) => value,
+            Err(first) => {
+                let node = node().map_err(|second| neither(first, second))?;
+                json!({
+                    "kind": "pvesh",
+                    "node": node.name.as_str(),
+                    "version": node.version,
+                    "verified_against_real_node": false,
+                    "operations": {
+                        "list": true, "status": true, "managed_state": true, "start": allow_power,
+                        "power": allow_power, "interactive_console": false,
+                    },
+                    "not_offered": remote::pve::NOT_OFFERED,
+                })
+            }
+        },
+        RemoteRequest::List {} => match remote::request(destination, ssh_config, remote::Operation::List {}) {
+            Ok(value) => value,
+            Err(first) => json!(node().and_then(|node| node.list()).map_err(|second| neither(first, second))?),
+        },
+        RemoteRequest::Status { id: Machine(id) } => provider(remote::Operation::Status { id })?,
+        RemoteRequest::Start { id: Machine(id) } => provider(remote::Operation::Start { id })?,
+        RemoteRequest::Power { id: Machine(id), action, confirm } => {
+            provider(remote::Operation::Power { id, action, confirm })?
+        }
+        RemoteRequest::Status { id: Vm(id) } => json!(node()?.status(id)?),
+        RemoteRequest::Start { id: Vm(id) } => {
+            node_power(destination, ssh_config, id, NodePower::Start, allow_power, false)?
+        }
+        RemoteRequest::Power { id: Vm(id), action, confirm } => {
+            node_power(destination, ssh_config, id, action.into(), allow_power, confirm)?
+        }
+    })
+}
+
+fn node_power(
+    destination: &remote::Destination,
+    ssh_config: Option<&std::path::Path>,
+    id: VmId,
+    power: NodePower,
+    allow: bool,
+    confirm: bool,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    // Refuse before the first connection: the same checks run again where the command is built.
+    if !allow {
+        return Err("Remote power is not allowed for this host. Add --allow-power before the subcommand.".into());
+    }
+    if matches!(power, NodePower::Stop | NodePower::Reset) && !confirm {
+        return Err("Unsaved changes may be lost. Add --confirm to continue.".into());
+    }
+    remote::pve::Node::probe(destination, ssh_config)?.power(id, power, allow, confirm)?;
+    Ok(json!({"id": id, "requested": format!("{power:?}")}))
 }
 
 fn main() -> std::process::ExitCode {

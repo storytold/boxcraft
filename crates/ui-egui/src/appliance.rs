@@ -1,6 +1,6 @@
 //! Preview an appliance without touching its disks; only an explicit import starts a background copy.
 use super::*;
-use boxcraft_engine::{Appliance, Architecture, Firmware};
+use boxcraft_engine::{Appliance, Architecture, Firmware, import_check, import_notes};
 use craft_ui::choice::Checkbox;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -9,6 +9,8 @@ pub(super) struct Preview {
     path: PathBuf,
     appliance: Appliance,
     form: ImportForm,
+    /// Whether this host can import the chosen architecture and firmware, asked once per choice.
+    host: Option<((Architecture, Firmware), Result<(), String>)>,
     result: Option<Receiver<Result<MachineId, String>>>,
     error: String,
 }
@@ -38,7 +40,9 @@ impl ImportForm {
             && !name.chars().any(char::is_control)
             && matches!(
                 (architecture, firmware),
-                (Architecture::X86, Firmware::Bios) | (Architecture::X86_64, Firmware::Bios | Firmware::Uefi)
+                (Architecture::X86, Firmware::Bios)
+                    | (Architecture::X86_64, Firmware::Bios | Firmware::Uefi)
+                    | (Architecture::Aarch64, Firmware::Uefi)
             )
         {
             Some(ImportRequest { name: name.to_owned(), architecture, firmware })
@@ -51,7 +55,24 @@ impl ImportForm {
 impl Preview {
     pub(super) fn new(path: PathBuf, appliance: Appliance) -> Self {
         let name = appliance.systems.first().cloned().unwrap_or_default();
-        Self { path, appliance, form: ImportForm { name, ..ImportForm::default() }, result: None, error: String::new() }
+        // What the descriptor says is the starting choice, and stays a choice.
+        let declared = appliance.machine.clone().unwrap_or_default();
+        let form = ImportForm {
+            name,
+            architecture: declared.architecture,
+            firmware: declared.firmware,
+            ..ImportForm::default()
+        };
+        Self { path, appliance, form, host: None, result: None, error: String::new() }
+    }
+
+    /// The host's answer for the current choice, in the engine's words.
+    fn host_refusal(&mut self) -> Option<String> {
+        let choice = (self.form.architecture?, self.form.firmware?);
+        if self.host.as_ref().is_none_or(|(asked, _)| *asked != choice) {
+            self.host = Some((choice, import_check(self.form.name.trim(), choice.0, choice.1)));
+        }
+        self.host.as_ref().and_then(|(_, answer)| answer.clone().err())
     }
 
     pub(super) fn importing(&self) -> bool {
@@ -76,6 +97,25 @@ impl Preview {
         ))
         .show(ui);
         caption(ui, "Preview only. Files and signatures have not been verified.");
+        if let Some(machine) = self.appliance.machine.as_ref().filter(|m| **m != Default::default()) {
+            let unsaid = "Not said";
+            let (cpus, memory) = (machine.cpus.map(|n| n.to_string()), machine.memory_mib.map(|n| format!("{n} MiB")));
+            for (key, value) in [
+                ("Architecture", machine.architecture.map_or(unsaid, Architecture::label)),
+                ("Firmware", machine.firmware.map_or(unsaid, Firmware::label)),
+                ("Guest label", machine.guest.as_deref().unwrap_or(unsaid)),
+                ("Processors", cpus.as_deref().unwrap_or(unsaid)),
+                ("Memory", memory.as_deref().unwrap_or(unsaid)),
+            ] {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(118.);
+                        caption(ui, key);
+                    });
+                    Text::new(value.to_owned()).show(ui);
+                });
+            }
+        }
         ui.add_space(12.);
         section(ui, "Virtual systems");
         for name in self.appliance.systems.iter().take(128) {
@@ -89,7 +129,10 @@ impl Preview {
         if PERSISTENT_HOST && single_disk {
             self.show_form(ui, library, idle);
         } else if !PERSISTENT_HOST {
-            caption(ui, "You can inspect this appliance here. Disk import is currently available on Linux x86-64.");
+            caption(
+                ui,
+                "You can inspect this appliance here. The desktop imports appliances on Linux x86-64 only. Where QEMU runs disks, boxcraft-cli import-appliance imports it on this computer.",
+            );
         } else {
             caption(ui, "Import requires one virtual machine and one disk.");
         }
@@ -102,20 +145,23 @@ impl Preview {
         caption(ui, "Supported disks: uncompressed raw or a single self-contained stream-optimized VMDK.");
         caption(
             ui,
-            "Import copies the disk and creates a powered-off machine. Network devices and appliance settings are not applied.",
+            "Import copies the disk and creates a powered-off machine with the processor count, memory and guest label the appliance states. Network devices and other appliance settings are not applied.",
         );
         TextField::new("Machine name", Bind::bound(&mut self.form.name)).placeholder("Machine name").show(ui);
         ui.horizontal_wrapped(|ui| {
             Text::new("Architecture").show(ui);
-            for architecture in [Architecture::X86, Architecture::X86_64] {
+            for architecture in [Architecture::X86, Architecture::X86_64, Architecture::Aarch64] {
                 if Button::new(architecture.label())
                     .selected(self.form.architecture == Some(architecture))
                     .show(ui)
                     .clicked()
                 {
                     self.form.architecture = Some(architecture);
-                    if architecture == Architecture::X86 && self.form.firmware == Some(Firmware::Uefi) {
-                        self.form.firmware = None;
+                    // The Arm board starts with UEFI only, and a 32-bit PC with BIOS only.
+                    match (architecture, self.form.firmware) {
+                        (Architecture::Aarch64, _) => self.form.firmware = Some(Firmware::Uefi),
+                        (Architecture::X86, Some(Firmware::Uefi)) => self.form.firmware = None,
+                        _ => {}
                     }
                 }
             }
@@ -125,7 +171,11 @@ impl Preview {
             for firmware in [Firmware::Bios, Firmware::Uefi] {
                 if Button::new(firmware.label())
                     .selected(self.form.firmware == Some(firmware))
-                    .enabled(firmware != Firmware::Uefi || self.form.architecture != Some(Architecture::X86))
+                    .enabled(match self.form.architecture {
+                        Some(Architecture::X86) => firmware == Firmware::Bios,
+                        Some(Architecture::Aarch64) => firmware == Firmware::Uefi,
+                        _ => true,
+                    })
                     .show(ui)
                     .clicked()
                 {
@@ -133,14 +183,28 @@ impl Preview {
                 }
             }
         });
+        if let (Some(architecture), Some(firmware)) = (self.form.architecture, self.form.firmware) {
+            let left_out = self.appliance.machine.as_ref().is_some_and(|machine| machine.tpm_left_out);
+            ui.add_space(6.);
+            section(ui, "Not carried over");
+            for line in import_notes(architecture, firmware, left_out) {
+                Text::new(line).show(ui);
+            }
+            ui.add_space(6.);
+        }
         Checkbox::new(Bind::bound(&mut self.form.trusted)).label("I trust this appliance’s source").show(ui);
         if !idle {
             caption(ui, "End or detach the running session before importing.");
         }
+        // The engine's own reason, shown before the copy is asked for and again if the import refuses.
+        let refusal = self.host_refusal();
+        if let Some(reason) = &refusal {
+            Text::new(format!("This import is not available here. {reason}")).show(ui);
+        }
         if !self.error.is_empty() {
             Text::new(self.error.clone()).show(ui);
         }
-        let request = self.form.request(idle);
+        let request = self.form.request(idle && refusal.is_none());
         if Button::new("Import appliance")
             .icon(IconId::new("drive"))
             .enabled(request.is_some())
@@ -161,7 +225,13 @@ impl Preview {
         self.error.clear();
         std::thread::spawn(move || {
             let result = Manager::open(Some(library)).map_err(|error| error.to_string()).and_then(|mut manager| {
-                manager.import_appliance(&path, Some(request.name), request.architecture, request.firmware)
+                manager.import_appliance(
+                    &path,
+                    Some(request.name),
+                    Some(request.architecture),
+                    Some(request.firmware),
+                    None,
+                )
             });
             let _ = tx.send(result);
             ctx.request_repaint();
@@ -218,5 +288,11 @@ mod tests {
         assert_eq!(request.firmware, Firmware::Bios);
         form.trusted = false;
         assert!(form.request(true).is_none());
+        // The Arm board is UEFI only.
+        form.trusted = true;
+        (form.architecture, form.firmware) = (Some(Architecture::Aarch64), Some(Firmware::Bios));
+        assert!(form.request(true).is_none());
+        form.firmware = Some(Firmware::Uefi);
+        assert!(form.request(true).is_some());
     }
 }
