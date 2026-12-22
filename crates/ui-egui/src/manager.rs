@@ -200,7 +200,7 @@ impl ToolbarState {
             ("boxcraft.shares", "Shared folders…", Shares, idle && SHARES_HOST),
             // Works on a running guest too. Other hosts have no remote display, so they do not list it.
             ("boxcraft.remote-display", "Remote display…", RemoteDisplay, available && disk && PERSISTENT_HOST),
-            ("boxcraft.raw-config", "Edit configuration…", RawConfig, idle),
+            ("boxcraft.raw-config", "Configuration…", RawConfig, idle),
             ("boxcraft.snapshots", "Snapshots…", Snapshots, (manage || connect) && snapshots),
             ("boxcraft.clone", "Clone…", Clone, manage && disk && DISK_COPY_HOST),
             ("boxcraft.encryption", "Disk encryption…", Encryption, manage && PERSISTENT_HOST),
@@ -225,6 +225,21 @@ impl ToolbarState {
 impl Desktop {
     pub(super) fn start_selected_live(&mut self) {
         self.execute(Command::Start);
+    }
+
+    /// Leave the configuration page for the place that changes a setting, as its menu item opens it.
+    pub(super) fn open_owner(&mut self, place: boxcraft_engine::Place) {
+        use boxcraft_engine::Place;
+        self.page = None;
+        self.execute(match place {
+            Place::Forwarding => Command::Forwarding,
+            Place::Shares => Command::Shares,
+            Place::RemoteDisplay => Command::RemoteDisplay,
+            _ => Command::Settings,
+        });
+        if let Some(editor) = &mut self.editor {
+            editor.open_on(place);
+        }
     }
 
     fn execute(&mut self, cmd: Command) {

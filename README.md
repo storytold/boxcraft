@@ -238,6 +238,8 @@ cli=target/debug/boxcraft-cli
 "$cli" list
 "$cli" edit UUID --memory-mib 8192
 "$cli" guest-tools UUID
+# Every saved setting in plain words, with where to change it
+"$cli" config UUID --explain
 # Advanced: print the stored definition, then save an edited copy
 "$cli" config UUID > machine.json
 "$cli" config UUID --set machine.json

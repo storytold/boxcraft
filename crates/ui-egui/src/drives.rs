@@ -308,7 +308,7 @@ impl Desktop {
                 log_view(ui, log, &m.config.name, Some(m.config.serial == boxcraft_engine::Serial::Log))
             }
             Some(Page::Serial(log)) => log_view(ui, log, &m.config.name, None),
-            Some(Page::Raw(raw)) => raw.show(ui, &m.config.name),
+            Some(Page::Raw(raw)) => raw.show(ui, &self.manager, m),
             Some(Page::RemoteDisplay(page)) => page.show(ui, m),
             None => return,
         };
@@ -406,6 +406,7 @@ impl Desktop {
                     (Err(error), _) => self.message = error,
                 }
             }
+            Response::Open(place) => self.open_owner(place),
             Response::Back => self.leave_page(id),
             Response::None => {}
         }
@@ -547,6 +548,8 @@ pub(super) enum Response {
     RevealCaptures,
     SaveAuto(u8),
     SaveRaw(String),
+    /// Leave the configuration page for the place that changes a setting.
+    Open(boxcraft_engine::Place),
     SaveLog,
     SerialLog,
     RemoteDisplay(crate::remote_display::Action),

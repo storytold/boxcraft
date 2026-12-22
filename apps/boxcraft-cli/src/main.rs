@@ -441,7 +441,8 @@ enum Command {
         #[command(flatten)]
         options: Options,
     },
-    /// Print one machine's definition as JSON. Replace its settings from a file, or preview the QEMU arguments.
+    /// Print one machine's definition as JSON. Replace its settings from a file, explain each setting in plain
+    /// words, or preview the QEMU arguments.
     Config {
         id: MachineId,
         /// Validate this JSON file and save it. The ID, disk entry, creation time and shared folders must stay as printed.
@@ -450,6 +451,10 @@ enum Command {
         /// Preview the QEMU arguments for a start from disk (Linux x86-64). Nothing is launched.
         #[arg(long)]
         qemu: bool,
+        /// List every setting with its label, value, a short explanation and where to change it, as the
+        /// desktop's Configuration page shows them.
+        #[arg(long, conflicts_with_all = ["qemu", "set"])]
+        explain: bool,
     },
     /// Forget a definition by UUID, optionally moving its own managed disk to BoxCraft Trash.
     Remove {
@@ -1149,6 +1154,13 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::Config { id, qemu: true, .. } => {
             json!({"id": id, "preview": true, "excludes": "installer media, passthrough devices and the per-start session token", "argv": open()?.qemu_preview(id)?})
+        }
+        Command::Config { id, explain: true, .. } => {
+            let settings: Vec<_> = boxcraft_engine::describe(open()?.get(id)?)
+                .into_iter()
+                .map(|s| json!({"setting": s.key, "label": s.label, "value": s.value, "about": s.about, "change": s.place.label(), "linux_only": s.linux_only}))
+                .collect();
+            json!({"id": id, "settings": settings})
         }
         Command::Config { id, set, .. } => {
             let mut manager = open()?;

@@ -191,6 +191,18 @@ impl Editor {
         }
     }
 
+    /// Show the Settings section that owns a setting. Display is offered only where Settings has it.
+    pub(super) fn open_on(&mut self, place: boxcraft_engine::Place) {
+        use boxcraft_engine::Place;
+        self.settings_page = match place {
+            Place::Hardware => SettingsPage::Hardware,
+            Place::Display if super::PERSISTENT_HOST => SettingsPage::Display,
+            Place::Storage => SettingsPage::Storage,
+            Place::Network => SettingsPage::Network,
+            _ => SettingsPage::General,
+        };
+    }
+
     pub fn suggest(&mut self, iso: PathBuf, plan: SetupPlan) {
         let old = &self.suggested;
         let next = plan.config;
