@@ -280,8 +280,11 @@ impl ToolbarState {
     fn primary(self) -> Option<Command> {
         if self.console {
             Some(Command::Console)
-        } else if self.connect {
+        } else if self.reconnect {
             Some(Command::Connect)
+        } else if self.connect {
+            // A background guest with no console this window can open: nothing to show.
+            None
         } else {
             self.boot_action(MANAGED_DISK_HOST).and_then(|(_, command, enabled)| enabled.then_some(command))
         }
@@ -1666,8 +1669,11 @@ fn double_click_runs_the_primary_action_and_disabled_commands_say_why() {
     let live = ToolbarState { available: true, idle: true, media: true, start: true, ..Default::default() };
     assert_eq!(live.primary(), Some(Command::Start));
     assert_eq!(ToolbarState { start: false, ..live }.primary(), None, "a start that is off stays off");
-    let background = ToolbarState { available: true, background: true, connect: true, ..Default::default() };
+    let background =
+        ToolbarState { available: true, background: true, connect: true, reconnect: true, ..Default::default() };
     assert_eq!(background.primary(), Some(Command::Connect));
+    let detached = ToolbarState { reconnect: false, ..background };
+    assert_eq!(detached.primary(), None, "a background guest without a console here has nothing to open");
     let shown = ToolbarState { available: true, console: true, running: true, ..Default::default() };
     assert_eq!(shown.primary(), Some(Command::Console));
     // Whatever a double click runs is also in the row's menu, which rechecks it before running.
