@@ -675,6 +675,7 @@ mod qemu {
                 restarts: false,
                 append: prepared.append,
                 seed: prepared.seed.as_deref(),
+                drivers: None,
                 online: recipe.online.is_some(),
                 tpm: false,
             };
@@ -705,7 +706,26 @@ mod qemu {
             }
             Ok(if uefi { Target::Uefi } else { Target::Bios })
         }
-        /// Boots the installer disc with an answer disc and lets Setup restart the guest. On BIOS the
+        /// Whether guided Windows setup on this machine should add the VirtIO network driver: its
+        /// adapter is VirtIO, which Windows brings no driver for. That is every Arm64 machine, whatever
+        /// its network setting is today. A PC's adapters are ones Windows knows.
+        pub fn windows_wants_drivers(&self, id: MachineId) -> bool {
+            matches!(self.windows_target(id), Ok(guided::windows::Target::Arm { .. }))
+        }
+        /// The pinned VirtIO driver disc in the library's Media folder, downloaded there first when it
+        /// is missing. Its size and SHA-256 are checked either way, and a file that does not match is
+        /// left alone and reported. Call this only when the user asked for the disc or was told.
+        pub fn driver_disc(
+            &self,
+            progress: &mut dyn FnMut(&'static str, u64, u64) -> bool,
+        ) -> Result<std::path::PathBuf, String> {
+            let media = self.path().with_file_name("Media");
+            crate::catalog::download(crate::catalog::VIRTIO_WIN, &media, progress)
+                .map_err(|e| format!("The VirtIO driver disc could not be prepared in {}: {e}", media.display()))
+        }
+        /// Boots the installer disc with an answer disc and lets Setup restart the guest. With
+        /// `drivers`, the pinned VirtIO driver disc at that path is attached too and the answer file
+        /// adds its network driver; the file is checked against the pin again here. On BIOS the
         /// answer file skips Setup's TPM and Secure Boot checks. On x86-64 UEFI the machine must have
         /// Secure Boot firmware and a TPM, both stay attached, and Setup checks them itself. An Arm64
         /// machine on a Mac has no Secure Boot firmware, so that check is skipped, and its TPM, when
@@ -715,12 +735,26 @@ mod qemu {
             id: MachineId,
             iso: &Path,
             answers: &guided::windows::Answers,
+            drivers: Option<&Path>,
         ) -> Result<LiveSession, String> {
             use guided::windows::Target;
             let target = self.windows_target(id)?;
             let machine = self.get(id).map_err(|e| e.to_string())?;
             if machine.disk.is_some() {
                 return Err("Guided installation requires a new disk. Existing disks cannot be selected.".into());
+            }
+            // Checked before anything is created: only the pinned disc is ever attached.
+            if let Some(disc) = drivers {
+                if !matches!(target, Target::Arm { .. }) {
+                    return Err("The VirtIO driver disc is for an Arm64 machine, whose network adapter is VirtIO. This machine's adapter needs no added driver.".into());
+                }
+                match crate::catalog::verify_pinned(crate::catalog::VIRTIO_WIN, disc, &mut |_, _, _| true) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(format!("The VirtIO driver disc {} is missing.", disc.display())),
+                    Err(e) => {
+                        return Err(format!("{} is not the pinned VirtIO driver disc: {e}", disc.display()));
+                    }
+                }
             }
             let cfg = &machine.config;
             managed::preflight(cfg, true)?;
@@ -736,7 +770,7 @@ mod qemu {
             if !crate::storage::new_disk(cfg)?.1 {
                 return Err("Guided Windows setup needs a QEMU disk, which this program does not create here yet. Use boxcraft-cli install.".into());
             }
-            let prepared = guided::windows::prepare(iso, answers, target)?;
+            let prepared = guided::windows::prepare(iso, answers, target, drivers.is_some())?;
             self.allocate_disk(id)?;
             let setup = Setup {
                 kernel: None,
@@ -744,6 +778,7 @@ mod qemu {
                 restarts: true,
                 append: "",
                 seed: Some(&prepared.seed),
+                drivers,
                 online: false,
                 tpm,
             };
@@ -985,7 +1020,17 @@ mod unsupported {
             _: MachineId,
             _: &Path,
             _: &crate::guided::windows::Answers,
+            _: Option<&Path>,
         ) -> Result<LiveSession, String> {
+            unavailable()
+        }
+        pub fn windows_wants_drivers(&self, _: MachineId) -> bool {
+            false
+        }
+        pub fn driver_disc(
+            &self,
+            _: &mut dyn FnMut(&'static str, u64, u64) -> bool,
+        ) -> Result<std::path::PathBuf, String> {
             unavailable()
         }
         pub fn windows_target(&self, _: MachineId) -> Result<crate::guided::windows::Target, String> {

@@ -215,7 +215,8 @@ fn run(
             manager.install(id, &iso, &account, online, progress).map(Outcome::Console)
         }
         Request::InstallWindows { iso, account, answers } => {
-            manager.install_windows(id, &iso, &answers.answers(&account)).map(Outcome::Console)
+            // The desktop installs Windows on a PC only, whose network adapters need no added driver.
+            manager.install_windows(id, &iso, &answers.answers(&account), None).map(Outcome::Console)
         }
         Request::Connect => manager.reconnect(id).map(Outcome::Console),
         Request::Power(action) => manager.control(id, action).map(|()| {

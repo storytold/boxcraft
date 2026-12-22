@@ -67,9 +67,40 @@ pub struct Answers<'a> {
     pub unverified_media: bool,
 }
 
+/// Where on the VirtIO driver disc the network driver for this machine's Windows is. The disc
+/// sorts drivers by device, Windows version and architecture. Only Windows 11 has been installed.
+pub fn network_driver(media: Media) -> &'static str {
+    match media {
+        Media::Arm64 => r"NetKVM\w11\ARM64\netkvm.inf",
+        Media::X64 => r"NetKVM\w11\amd64\netkvm.inf",
+    }
+}
+
+/// The drive letters Setup can give a disc drive. A and B are floppies and C is the new disk.
+const DISC_LETTERS: &str = "D E F G H I J K L M N O P Q R S T U V W X Y Z";
+
+/// Run in the guest by an administrator: adds the network driver from the driver disc, whatever
+/// letter Windows gave the disc, and installs it on the adapter when one is there. `%d` is for a
+/// command typed at a prompt. Without the disc the command does nothing.
+pub fn add_network_driver(media: Media) -> String {
+    let inf = network_driver(media);
+    format!(r#"cmd /c "for %d in ({DISC_LETTERS}) do @if exist %d:\{inf} pnputil /add-driver %d:\{inf} /install""#)
+}
+
+/// Said before guided setup fetches or attaches the driver disc, and by `guest-tools`.
+pub fn drivers_notice() -> String {
+    let disc = crate::catalog::virtio_win();
+    format!(
+        "Windows has no driver for this machine's VirtIO network adapter. Guided setup attaches the {} disc ({} MiB, {}), which the Fedora Project publishes and BoxCraft does not include, and the answer file adds its network driver to Windows. The disc is downloaded once into the library's Media folder and its SHA-256 is checked before it is used.",
+        disc.name,
+        disc.iso_size.div_ceil(1 << 20),
+        disc.url
+    )
+}
+
 /// What guided Windows setup does that the user must read before it starts: which of Setup's checks
-/// the answer file skips for this machine, and where the password goes.
-pub fn notice(target: Target) -> String {
+/// the answer file skips for this machine, where the password goes, and whether the driver disc is used.
+pub fn notice(target: Target, drivers: bool) -> String {
     const KEY: &str = "BoxCraft presses a key once at the disc's \"Press any key to boot from CD or DVD\" prompt.";
     let checks = match target {
         Target::Uefi => format!(
@@ -85,8 +116,9 @@ pub fn notice(target: Target) -> String {
     };
     // A Mac has no memory-backed folder like /dev/shm.
     let held = if cfg!(target_os = "macos") { "in your account's private temporary folder" } else { "held in memory" };
+    let drivers = if drivers { format!(" {}", drivers_notice()) } else { String::new() };
     format!(
-        "{checks} Windows Setup accepts no password hash: the password is written as typed to an answer disc {held}, which is removed once the installer has opened it. Without a product key Windows is installed without one and is not activated. Setup runs offline and powers the machine off when the new account has signed in."
+        "{checks} Windows Setup accepts no password hash: the password is written as typed to an answer disc {held}, which is removed once the installer has opened it. Without a product key Windows is installed without one and is not activated. Setup runs offline and powers the machine off when the new account has signed in.{drivers}"
     )
 }
 
@@ -96,8 +128,9 @@ const LOCALE: &str = "<InputLocale>en-US</InputLocale><SystemLocale>en-US</Syste
 
 /// Renders autounattend.xml for a guest with one blank disk: one MBR partition for BIOS or a GPT
 /// layout for UEFI, with the checks skipped that [`Target`] names. Windows Setup accepts no password
-/// hash, so the result holds the password and belongs in private storage only.
-pub fn autounattend(answers: &Answers, target: Target) -> Result<String, String> {
+/// hash, so the result holds the password and belongs in private storage only. With `drivers` the
+/// file also adds the network driver from the VirtIO driver disc, which the caller attaches.
+pub fn autounattend(answers: &Answers, target: Target, drivers: bool) -> Result<String, String> {
     let uefi = target.uefi();
     let component = format!(
         r#"processorArchitecture="{}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS""#,
@@ -175,6 +208,20 @@ pub fn autounattend(answers: &Answers, target: Target) -> Result<String, String>
             1,
         )
     };
+    // Setup's specialize pass runs in the installed Windows, as the system, before any account
+    // exists. Disc drive letters are not fixed, so the command tries each. The machine has no
+    // adapter during setup: the driver waits in the driver store for the first start from disk.
+    let drivers = if drivers {
+        let inf = network_driver(target.media());
+        format!(
+            r#"
+<component name="Microsoft-Windows-Deployment" {component}>
+<RunSynchronous><RunSynchronousCommand wcm:action="add"><Order>1</Order><Path>cmd /c "for %d in ({DISC_LETTERS}) do @if exist %d:\{inf} pnputil /add-driver %d:\{inf}"</Path></RunSynchronousCommand></RunSynchronous>
+</component>"#
+        )
+    } else {
+        String::new()
+    };
     Ok(format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
@@ -196,7 +243,7 @@ pub fn autounattend(answers: &Answers, target: Target) -> Result<String, String>
 <settings pass="specialize">
 <component name="Microsoft-Windows-Shell-Setup" {component}>
 <ComputerName>{hostname}</ComputerName><TimeZone>UTC</TimeZone>
-</component>
+</component>{drivers}
 </settings>
 <settings pass="oobeSystem">
 <component name="Microsoft-Windows-International-Core" {component}>{LOCALE}</component>
@@ -261,8 +308,8 @@ pub fn sha256(iso: &Path) -> std::io::Result<String> {
 
 /// Windows media has no pinned digest, so nothing here calls it verified. The label and boot
 /// catalog are read as evidence that the answer file fits, and the user must confirm the file.
-pub fn prepare(iso: &Path, answers: &Answers, target: Target) -> Result<Prepared, String> {
-    let text = Zeroizing::new(autounattend(answers, target)?);
+pub fn prepare(iso: &Path, answers: &Answers, target: Target, drivers: bool) -> Result<Prepared, String> {
+    let text = Zeroizing::new(autounattend(answers, target, drivers)?);
     let found = media(iso);
     if found != Some(target.media()) || (target == Target::Uefi && !boot_modes(iso).is_some_and(|modes| modes.uefi)) {
         return Err(match (found, target.media()) {
@@ -313,7 +360,7 @@ mod tests {
 
     #[test]
     fn answer_file_creates_the_account_on_disk_zero_and_reports_completion() {
-        let text = autounattend(&answers(), Target::Bios).unwrap();
+        let text = autounattend(&answers(), Target::Bios, false).unwrap();
         assert!(parsed(&text).is("u:unattend"));
         for part in [
             "<Name>tester</Name><Group>Administrators</Group>",
@@ -343,7 +390,7 @@ mod tests {
 
     #[test]
     fn a_uefi_guest_gets_a_gpt_layout_and_no_check_is_skipped() {
-        let text = autounattend(&answers(), Target::Uefi).unwrap();
+        let text = autounattend(&answers(), Target::Uefi, false).unwrap();
         assert!(parsed(&text).is("u:unattend"));
         for part in [
             "<Order>1</Order><Type>EFI</Type><Size>260</Size>",
@@ -361,13 +408,18 @@ mod tests {
         }
         assert_eq!(text.matches("<DiskID>0</DiskID>").count(), 2);
         // The review says which of the two happens, and never both.
-        assert!(notice(Target::Uefi).contains("skips none") && !notice(Target::Uefi).contains("to skip its"));
-        assert!(notice(Target::Bios).contains("to skip its TPM 2.0") && !notice(Target::Bios).contains("skips none"));
+        assert!(
+            notice(Target::Uefi, false).contains("skips none") && !notice(Target::Uefi, false).contains("to skip its")
+        );
+        assert!(
+            notice(Target::Bios, false).contains("to skip its TPM 2.0")
+                && !notice(Target::Bios, false).contains("skips none")
+        );
     }
 
     #[test]
     fn an_arm_guest_gets_arm64_components_and_only_the_checks_it_cannot_pass_are_skipped() {
-        let with_tpm = autounattend(&answers(), Target::Arm { tpm: true }).unwrap();
+        let with_tpm = autounattend(&answers(), Target::Arm { tpm: true }, false).unwrap();
         assert!(parsed(&with_tpm).is("u:unattend"));
         assert!(with_tpm.contains(r#"processorArchitecture="arm64""#) && !with_tpm.contains("amd64"));
         // UEFI layout, as the x86-64 UEFI case, and the same completion line.
@@ -375,13 +427,46 @@ mod tests {
         assert!(with_tpm.contains("echo BOXCRAFT_INSTALLED&gt;COM1 &amp; shutdown /s /t 0"));
         // No Secure Boot firmware exists for the board. A TPM the machine has is left for Setup to check.
         assert!(with_tpm.contains("BypassSecureBootCheck") && !with_tpm.contains("BypassTPMCheck"));
-        let without = autounattend(&answers(), Target::Arm { tpm: false }).unwrap();
+        let without = autounattend(&answers(), Target::Arm { tpm: false }, false).unwrap();
         assert!(without.contains("BypassSecureBootCheck") && without.contains("BypassTPMCheck"));
-        assert!(!autounattend(&answers(), Target::Uefi).unwrap().contains("arm64"));
+        assert!(!autounattend(&answers(), Target::Uefi, false).unwrap().contains("arm64"));
         // The review names what is skipped, and nothing more.
-        let (told, told_without) = (notice(Target::Arm { tpm: true }), notice(Target::Arm { tpm: false }));
+        let (told, told_without) =
+            (notice(Target::Arm { tpm: true }, false), notice(Target::Arm { tpm: false }, false));
         assert!(told.contains("skip its Secure Boot check") && told.contains("checks the TPM itself"));
         assert!(told_without.contains("skip its TPM 2.0 and Secure Boot checks"));
+    }
+
+    #[test]
+    fn the_network_driver_is_added_from_whichever_drive_holds_the_disc_and_only_when_asked() {
+        let arm = autounattend(&answers(), Target::Arm { tpm: true }, true).unwrap();
+        assert!(parsed(&arm).is("u:unattend"));
+        // The folder is the disc's own for Windows 11 on this architecture, and no drive letter is assumed.
+        assert!(
+            arm.contains(
+                r"if exist %d:\NetKVM\w11\ARM64\netkvm.inf pnputil /add-driver %d:\NetKVM\w11\ARM64\netkvm.inf"
+            )
+        );
+        assert!(arm.contains("for %d in (D E F") && !arm.contains("amd64"));
+        // It runs before the account exists, so it comes before the oobeSystem pass.
+        let (driver, oobe) = (arm.find("pnputil").unwrap(), arm.find(r#"pass="oobeSystem""#).unwrap());
+        assert!(arm.find(r#"pass="specialize""#).unwrap() < driver && driver < oobe);
+        let x64 = autounattend(&answers(), Target::Uefi, true).unwrap();
+        assert!(x64.contains(r"%d:\NetKVM\w11\amd64\netkvm.inf") && !x64.contains("ARM64"));
+        // Setup still sees no network to ask about, with or without the driver.
+        for text in [&arm, &x64] {
+            assert!(text.contains("<HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>"));
+            assert!(text.contains("<HideOnlineAccountScreens>true</HideOnlineAccountScreens>"));
+        }
+        let without = autounattend(&answers(), Target::Arm { tpm: true }, false).unwrap();
+        assert!(!without.contains("pnputil") && !without.contains("NetKVM"));
+        // The review names the disc and where it comes from only when it is used.
+        let told = notice(Target::Arm { tpm: true }, true);
+        assert!(told.contains(crate::catalog::virtio_win().url) && told.contains("SHA-256 is checked"));
+        assert!(!notice(Target::Arm { tpm: true }, false).contains("VirtIO"));
+        // The command for an installed guest finds the disc the same way and installs on the adapter.
+        let typed = add_network_driver(Media::Arm64);
+        assert!(typed.contains(r"%d:\NetKVM\w11\ARM64\netkvm.inf /install") && !typed.contains("%%"));
     }
 
     #[test]
@@ -389,22 +474,22 @@ mod tests {
         let key = "ABCDE-12345-FGHIJ-67890-KLMNO";
         let chosen =
             Answers { edition: Some("Windows 11 Pro"), product_key: Some(key), accept_license: true, ..answers() };
-        let text = autounattend(&chosen, Target::Bios).unwrap();
+        let text = autounattend(&chosen, Target::Bios, false).unwrap();
         parsed(&text);
         assert!(text.contains("<Key>/IMAGE/NAME</Key><Value>Windows 11 Pro</Value>"));
         assert!(text.contains(&format!("<ProductKey><Key>{key}</Key>")));
         assert!(text.contains("<AcceptEula>true</AcceptEula>") && text.contains("<HideEULAPage>true</HideEULAPage>"));
         for edition in ["", " Pro", "Pro</Value>", "Pro\n"] {
-            assert!(autounattend(&Answers { edition: Some(edition), ..answers() }, Target::Bios).is_err());
+            assert!(autounattend(&Answers { edition: Some(edition), ..answers() }, Target::Bios, false).is_err());
         }
         for key in ["", "ABCDE", "ABCDE-12345-FGHIJ-67890-KLMN<", "ABCDE-12345-FGHIJ-67890-KLMNOP"] {
-            assert!(autounattend(&Answers { product_key: Some(key), ..answers() }, Target::Uefi).is_err());
+            assert!(autounattend(&Answers { product_key: Some(key), ..answers() }, Target::Uefi, false).is_err());
         }
         for (user, host) in
             [("administrator", "lab"), ("guest", "lab"), ("tester", "sixteen-letters-x"), ("tester", "123")]
         {
             let account = Account { user, hostname: host, password: PASSWORD };
-            assert!(autounattend(&Answers { account, ..answers() }, Target::Bios).is_err());
+            assert!(autounattend(&Answers { account, ..answers() }, Target::Bios, false).is_err());
         }
     }
 
@@ -440,24 +525,24 @@ mod tests {
             (b"CCCOMA_X64FRE_EN-US_DV9", false),
         ] {
             image(label, bootable);
-            assert!(matches!(prepare(&path, &confirmed, Target::Bios), Err(e) if e.contains("stock 64-bit")));
+            assert!(matches!(prepare(&path, &confirmed, Target::Bios, false), Err(e) if e.contains("stock 64-bit")));
         }
         image(b"CCCOMA_X64FRE_EN-US_DV9", true);
         // A recognizable label is evidence only. Without the user's confirmation nothing is staged.
         assert!(fits(&path));
-        assert!(matches!(prepare(&path, &answers(), Target::Bios), Err(e) if e == UNVERIFIED));
+        assert!(matches!(prepare(&path, &answers(), Target::Bios, false), Err(e) if e == UNVERIFIED));
         // This synthetic disc has a BIOS boot entry only, so the UEFI install refuses it.
-        assert!(matches!(prepare(&path, &confirmed, Target::Uefi), Err(e) if e.contains("BIOS and UEFI")));
+        assert!(matches!(prepare(&path, &confirmed, Target::Uefi, false), Err(e) if e.contains("BIOS and UEFI")));
         // Arm64 media boots with UEFI only, and is never taken for x64 media or the other way round.
         image_for(b"CCCOMA_A64FRE_EN-US_DV9", true, 0xef);
         assert_eq!((media(&path), fits(&path)), (Some(Media::Arm64), false));
         assert!(
-            matches!(prepare(&path, &confirmed, Target::Bios), Err(e) if e.contains("This is Arm64 Windows media"))
+            matches!(prepare(&path, &confirmed, Target::Bios, false), Err(e) if e.contains("This is Arm64 Windows media"))
         );
-        assert!(matches!(prepare(&path, &answers(), Target::Arm { tpm: true }), Err(e) if e == UNVERIFIED));
+        assert!(matches!(prepare(&path, &answers(), Target::Arm { tpm: true }, false), Err(e) if e == UNVERIFIED));
         image_for(b"CCCOMA_X64FRE_EN-US_DV9", true, 0);
         assert!(
-            matches!(prepare(&path, &confirmed, Target::Arm { tpm: true }), Err(e) if e.contains("This is x86-64 Windows media"))
+            matches!(prepare(&path, &confirmed, Target::Arm { tpm: true }, false), Err(e) if e.contains("This is x86-64 Windows media"))
         );
         std::fs::write(&path, b"abc").unwrap();
         assert_eq!(sha256(&path).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");

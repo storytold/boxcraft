@@ -244,11 +244,11 @@ printf '%s\n' "$PASSWORD" | boxcraft-cli install UUID Win11_English_x64.iso --us
 
 5. On 2026-12-21, UEFI with Secure Boot and the TPM, on a host whose only Secure Boot firmware is QEMU's own build with no keys enrolled (**Supported, not enforcing**). `create --iso` proposed UEFI, that setting and the TPM, and `boxcraft-cli install` with 4 CPUs, 8192 MiB and 64 GiB ran with no input: BoxCraft answered the disc's key prompt, Setup passed its own requirement check with no `LabConfig` value in the answer file, and the completion line arrived after 20 minutes, with 17.7 GiB used on the host. The first start from disk, with no disc attached, showed the lock screen and the typed password signed in. In an elevated PowerShell there, `Confirm-SecureBootUEFI` answered `False`, because no keys are enrolled, `Get-Tpm` showed `TpmPresent` and `TpmReady` true, `Win32_Tpm` reported specification version 2.0, and `$env:firmware_type` was `UEFI`. Turning Secure Boot off afterwards, which replaces the variables file, still started that Windows through its fallback loader. The opt-in engine test with `BOXCRAFT_WINDOWS_SECURE_BOOT=capable` then passed with no input in 19 minutes.
 
-Not tried: **Enforcing**, because this host has no variables file with enrolled keys, the desktop review in the UEFI case, a typed product key, an empty edition or unticked licence in a guided run, Windows 10, Windows Server, other languages or builds, and activation. No Windows guest was given a network.
+Not tried: **Enforcing**, because this host has no variables file with enrolled keys, the desktop review in the UEFI case, a typed product key, an empty edition or unticked licence in a guided run, Windows 10, Windows Server, other languages or builds, and activation. No x86-64 Windows guest was given a network.
 
 ### Windows on Arm on a Mac
 
-On an Apple silicon Mac with Homebrew's QEMU, `boxcraft-cli install` runs the same answer-file install for Microsoft's Arm64 media on an Arm64 [QEMU disk machine](HOSTS.md#qemu-disk-machines-on-a-mac). It needs `brew install xorriso`, and `brew install swtpm` for a machine with a TPM. The desktop does not offer it yet.
+On an Apple silicon Mac with Homebrew's QEMU, `boxcraft-cli install` runs the same answer-file install for Microsoft's Arm64 media on an Arm64 [QEMU disk machine](HOSTS.md#qemu-disk-machines-on-a-mac), and adds [the network driver](#the-network-driver) Windows lacks from a disc it downloads first. It needs `brew install xorriso`, and `brew install swtpm` for a machine with a TPM. The desktop does not offer it yet.
 
 ```sh
 id=$(boxcraft-cli create "Windows 11" --guest "Windows 11" --architecture aarch64 --firmware uefi \
@@ -263,7 +263,33 @@ What differs from the x86-64 install:
 - **The checks.** QEMU has no Secure Boot build of the Arm firmware, so the answer file always sets `BypassSecureBootCheck`. With `--tpm true` the TPM is attached during setup and Setup checks it itself. Without, the file also sets `BypassTPMCheck`. The answer file's components are `arm64`, with the same UEFI disk layout.
 - **Completion is not confirmed.** Windows has no driver for the Arm board's serial port, so there is no COM1 and the `BOXCRAFT_INSTALLED` line never arrives. The first sign-in still turns automatic sign-in off and shuts down. `status` then says that the guest powered off and that completion is unconfirmed, instead of "Setup finished". Start from disk and sign in to check.
 - **The answer disc is on disk, not in memory**, in a private folder of the account's temporary directory, until QEMU has opened it.
-- **No network afterwards**, until a VirtIO network driver is installed in Windows, see [the host notes](HOSTS.md#qemu-disk-machines-on-a-mac).
+- **The network driver comes from a disc BoxCraft downloads**, see the next section. With `--no-virtio-drivers` nothing is downloaded and Windows has no network afterwards.
+
+#### The network driver
+
+An Arm64 machine's network adapter is VirtIO, and Windows on Arm has no driver for it, nor for any other adapter QEMU offers, see [the host notes](HOSTS.md#qemu-disk-machines-on-a-mac). So guided setup on such a machine adds the driver as part of the install:
+
+1. `install` prints what it is about to fetch and from where, then looks for `virtio-win-0.1.302.iso` in the library's Media folder, beside the library file. If the file is there, its size and SHA-256 are checked against [the pin](CATALOG.md#the-virtio-driver-disc-for-windows). If not, the disc (837 MiB) is downloaded there from the Fedora Project's server and checked the same way. A file of that name that does not match is left alone and the install stops before any disk exists.
+2. The disc is attached read-only as a third USB disc drive, after the installer and the answer disc. Nothing boots from it.
+3. The answer file's `specialize` pass, which runs in the installed Windows before any account exists, runs `pnputil /add-driver` on `NetKVM\w11\ARM64\netkvm.inf` from whichever drive letter holds the disc. Windows gives disc drives letters in an order nobody fixed, so the command tries D to Z and uses the drive where that file exists.
+4. Setup still runs with no network adapter, so its first-run pages have no network to ask about and no account to sign in to. The driver waits in Windows' driver store. At the first start from disk the machine has its adapter and Windows installs the driver on it by itself.
+
+`--no-virtio-drivers` skips all four steps. Nothing else is installed from the disc: not the guest agent, not the other drivers. BoxCraft does not include the disc; the [attribution](../ATTRIBUTION.md#software-downloaded-at-your-request) records where it comes from and its licence. The driver folder is the disc's own for Windows 11, the only Windows installed this way.
+
+**A guest that was installed without the disc** gets the driver afterwards with two commands on the Mac and one in Windows. `boxcraft-cli guest-tools UUID` prints all three for the machine.
+
+```sh
+boxcraft-cli download virtio-win ~/Downloads
+boxcraft-cli start UUID --installer ~/Downloads/virtio-win-0.1.302.iso
+```
+
+The disc is not bootable, so the firmware goes on to the disk and Windows starts with the disc in a USB drive. Sign in, open **Command Prompt** with **Run as administrator**, and type:
+
+```bat
+cmd /c "for %d in (D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %d:\NetKVM\w11\ARM64\netkvm.inf pnputil /add-driver %d:\NetKVM\w11\ARM64\netkvm.inf /install"
+```
+
+BoxCraft cannot type this for you unprompted or run it through a channel: a guest without a network driver has no agent that answers. `boxcraft-cli type-text` can type it into the prompt you opened.
 
 **Observed on 2026-12-21.** Media: Windows 11 build 26300.9457, `CCCOMA_A64FRE_EN-US_DV9` (`Windows11_Client_arm64_en-us_26300_9457.iso`, SHA-256 `8992f2d2cfd2fa647e579e9eb31fc21f34da8333c29b6170fde17d2ed6623e9c`, which the owner of the test Mac supplied as Microsoft's stock image and which was not compared with a published value). Host: macOS 27.4 on an Apple M5 Max, Homebrew QEMU 11.2.0 on Apple's hypervisor, swtpm 0.10.2, xorriso 1.5.8. Machine as in the commands above: 4 CPUs, 8192 MiB, 80 GiB, TPM on. Edition `Windows 11 Pro`, no product key, licence accepted, account `user`.
 
@@ -271,7 +297,10 @@ What differs from the x86-64 install:
 2. `start` from disk, with no disc attached, showed the lock screen within 75 seconds. The typed password signed in and the desktop appeared at 800 × 600, the plain framebuffer's size. `tpmtool getdeviceinformation` said TPM present, version 2.0, manufacturer IBM, initialized and ready for storage. `mode` listed no COM port. `ipconfig` listed no adapter. `power shutdown` powered the guest off through ACPI.
 3. A password of 7 characters is refused by guided setup's own rule of 8 to 128, so the account was installed with an 8-character one and changed afterwards in Windows, through Ctrl+Alt+Del and **Change a password**. The next start signed in with the new one. Guided setup has since dropped its minimum length: any password of 1 to 128 printable ASCII characters is accepted, and its strength is your choice.
 
-Not tried on a Mac: a machine without the TPM (`BypassTPMCheck`), a typed product key, an empty edition or unticked licence, other builds and languages, a network through the VirtIO driver disc, the remote display, and anything in the desktop.
+4. **With the driver disc**, later the same day, on a new machine made by the same commands in a scratch library. `install` printed the notice with the disc's name, size and address, downloaded `virtio-win-0.1.302.iso` into the library's Media folder in about half a minute, checked it and started QEMU with it as a third USB disc drive and with no network adapter. Setup ran with no input, so no first-run page waited for a network or an online account, and the guest powered off 26 minutes after the start, with 12.9 GiB used on the host. `start` from disk, with no disc attached and the machine on NAT, showed the lock screen within 75 seconds and the typed password signed in. In a Command Prompt there, `ipconfig` listed **Ethernet adapter Ethernet** with the address 10.0.2.15 and the gateway 10.0.2.2, `ping -n 2 10.0.2.2` got both replies, and `curl.exe` fetched `https://example.com` with status 200. `pnputil /enum-drivers /class Net` listed `netkvm.inf` as `oem0.inf` from Red Hat, Inc., version 100.103.104.30200, signed by Microsoft Windows Hardware Compatibility Publisher. Nobody typed anything in Windows before the network worked. A `curl.exe -I` to `www.microsoft.com` had not answered after about 40 seconds and was stopped; that was not looked into.
+5. **Adding the driver afterwards**, on that guest. In an administrator Command Prompt, `pnputil /delete-driver oem0.inf /uninstall` removed the driver and `ipconfig` listed no adapter, as in a guest installed without the disc. After a shutdown, `download virtio-win` found the disc in the Media folder and checked it, and `start --installer` with it reached the lock screen from the disk. The command `guest-tools` prints, typed with `type-text` into an administrator Command Prompt, answered "Driver package installed on device: PCI\VEN_1AF4&DEV_1000", and `ipconfig` and `ping` then showed 10.0.2.15 and both replies again.
+
+Not tried on a Mac: a machine without the TPM (`BypassTPMCheck`), a typed product key, an empty edition or unticked licence, other builds and languages, a full install with `--no-virtio-drivers`, a download that fails or is interrupted, a guest that never had the driver, the remote display, and anything in the desktop. The driver step is written for x86-64 answer files too, but no x86-64 machine has a VirtIO adapter, so the engine refuses the disc there and nothing was run.
 
 **Windows 11's own checks in a manual install.** With no answer file, Setup on a BIOS guest without the TPM said the PC must support TPM 2.0 and Secure Boot. With **Add a TPM 2.0 device** it accepted the TPM on BIOS and on UEFI and said only that the PC must support Secure Boot. A UEFI machine with Secure Boot on and the TPM passes, as the guided run above did, also when no keys are enrolled and nothing is enforced. A manual install on such a machine still needs you to press a key at the disc's prompt in the console.
 

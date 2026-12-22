@@ -4,7 +4,7 @@ BoxCraft code, documentation, test descriptors and the small BIOS smoke guest we
 
 The workspace layout follows Storytold's [CADCraft](https://github.com/storytold/cadcraft), [DeckCraft](https://github.com/storytold/deckcraft) and [StencilCraft](https://github.com/storytold/stencilcraft). The standard license texts follow the CADCraft template. Cargo.lock records the Rust dependency sources. Preserve the applicable upstream notices and review transitive licenses before binary distribution.
 
-Oracle VirtualBox and VMware Workstation Pro are independent reference products. See [the behavior sources](docs/FEATURES.md). BoxCraft uses the host's QEMU, or one bundled with a package as a separate, unmodified program with its source published beside the release; see [bundled software](docs/BUNDLED-SOFTWARE.md) and [NOTICE](NOTICE). BoxCraft does not bundle guest tools or OS installers.
+Oracle VirtualBox and VMware Workstation Pro are independent reference products. See [the behavior sources](docs/FEATURES.md). BoxCraft uses the host's QEMU, or one bundled with a package as a separate, unmodified program with its source published beside the release; see [bundled software](docs/BUNDLED-SOFTWARE.md) and [NOTICE](NOTICE). BoxCraft does not bundle guest tools, guest drivers or OS installers; what it [downloads at your request](#software-downloaded-at-your-request) is listed below.
 
 ## Test data for remote nodes
 
@@ -21,6 +21,16 @@ The ArtCraft wordmarks in `docs/brand/` (`artcraft-logo.svg` and `artcraft-logo-
 ## Installer catalog data
 
 The bundled [osinfo-db snapshot](crates/io/assets/osinfo-db/UPSTREAM.md) is distributed as a separate, unmodified GPL-2.0-or-later resource. The BoxCraft source remains under MIT or Apache-2.0.
+
+## Software downloaded at your request
+
+BoxCraft includes none of this. It holds a pinned address, size and SHA-256, and downloads the file from its publisher to your computer when you ask, or when guided setup has said it will and you did not decline.
+
+| What | Publisher and source | Version | Licence, as the file states it | How BoxCraft uses it |
+| --- | --- | --- | --- | --- |
+| VirtIO drivers for Windows (`virtio-win-0.1.302.iso`, SHA-256 `303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d`) | The Fedora Project's virtio-win packaging, [direct downloads on fedorapeople.org](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/), built from [kvm-guest-drivers-windows](https://github.com/virtio-win/kvm-guest-drivers-windows) | 0.1.302-1, the `stable-virtio` release on 2026-12-21 | `virtio-win_license.txt` on the disc is the BSD 3-Clause licence (`BSD-3-Clause`), copyright Red Hat, Inc. and/or its affiliates, Google, Inc., Virtuozzo, Inc. and IBM Corporation. The disc also carries the QEMU guest agent, the SPICE agent and their installers, which have their own terms and which BoxCraft does not install | Attached read-only to a Windows guest on an Arm64 machine. The guided setup answer file adds one driver from it, the network driver in `NetKVM\w11\ARM64`, to Windows' driver store. See [the catalog notes](docs/CATALOG.md#the-virtio-driver-disc-for-windows) |
+
+Windows 11 on Arm reported the network driver it took from the disc as provided by Red Hat, Inc. and signed by Microsoft Windows Hardware Compatibility Publisher. BoxCraft does not copy, change or redistribute any file from the disc, and no file from it is in this repository or in a BoxCraft package.
 
 ## Guest icons
 
