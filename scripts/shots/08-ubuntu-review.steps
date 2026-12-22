@@ -1,0 +1,11 @@
+click Ubuntu Server, Ubuntu Server   ·   Powered off
+iso @WORK@/Media/ubuntu-24.04.5-live-server-amd64.iso
+wait 2000
+click Machine
+click Install OS…
+until 600000 Install Ubuntu Server
+move 990 690
+shot ubuntu-setup
+click Cancel
+click Machine
+click Clear ISO

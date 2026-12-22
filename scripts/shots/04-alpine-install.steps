@@ -1,0 +1,17 @@
+click Alpine, Alpine Linux   ·   Powered off
+iso @WORK@/Media/alpine-extended-3.25.1-x86_64.iso
+wait 2000
+click Machine
+click Install OS…
+until 300000 Install Alpine Linux
+click Username
+type demo
+click Password
+type correct-horse-battery
+click Confirm
+type correct-horse-battery
+click Install Alpine Linux
+wait 30000
+move 990 400
+shot guided-install
+until 600000 Start VM

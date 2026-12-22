@@ -226,7 +226,8 @@ fn arm(config: &Definition, qemu: &Path, iso: &str, display: &str) -> Result<Com
 fn command(qemu: &Path, config: &Definition, machine: &str, cpu: &str, display: &str, iso: &str) -> Command {
     let mut cmd = Command::new(qemu);
     // One argument is necessary but not sufficient: QEMU splits this option on unescaped commas.
-    let media = format!("media=cdrom,readonly=on,format=raw,file={}", iso.replace(',', ",,"));
+    let media =
+        format!("media=cdrom,readonly=on,format=raw,file={}{}", iso.replace(',', ",,"), crate::portal_lock(iso));
     cmd.args([
         "-no-user-config",
         "-nodefaults",

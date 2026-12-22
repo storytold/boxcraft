@@ -74,8 +74,13 @@ forward: a familiar machine manager, a short path from ISO to desktop and the fr
 lab between hosts.
 
 - **Familiar.** A library on the left, hardware settings grouped by kind, and the guest console
-  with its controls in the same window. BoxCraft is an independent clean-room project that works
-  from public behavior and published formats; the rules are in [AGENTS.md](AGENTS.md).
+  with its controls in the same window. Double-click a machine to start it or open its console,
+  and right-click it for everything else. The manager's keys are the ones VirtualBox users know,
+  with Ctrl, or Command on a Mac: N new machine, S settings, I inspect an appliance to import,
+  O clone, L troubleshooting log, R remove, and for a guest in the background P pause or resume
+  and T reset. A control that is off says why when you point at it. BoxCraft is an independent
+  clean-room project that works from public behavior and published formats; the rules are in
+  [AGENTS.md](AGENTS.md).
 - **Native virtualization.** BoxCraft drives the hypervisor your computer already has and reports
   the backend's actual state instead of guessing from the operating system. A package can carry an
   unmodified QEMU as a separate program, with its source published beside the release
@@ -157,9 +162,12 @@ host; the [Status](#status) table says what Windows and macOS can do.
   Mac's clipboard in both directions at once.
 - **Bring machines in, take disks out.** Every desktop host can preview OVF and descriptor-first
   OVA metadata. On Linux x86-64, BoxCraft can also import a trusted appliance with one raw or
-  stream-optimized VMDK disk. From the CLI it can import a standalone VDI, VHD or sparse VMDK, or
+  stream-optimized VMDK disk. It can import a standalone VDI, VHD or sparse VMDK, or
   a cold VirtualBox or VMware machine with one disk beside its settings file, and export a stopped
-  disk as VDI, VHD or VMDK or a powered-off BIOS machine as OVA or OVF. The copy is compared with
+  disk as VDI, VHD or VMDK or a powered-off BIOS machine as OVA or OVF. In the desktop these are
+  **File → Add existing machine or disk…**, which shows what the file holds before anything is
+  copied, and **Machine → Export…**; the CLI has a command for each. On a Mac and on Windows the
+  desktop exports QEMU disks and does not import yet, and says so. The copy is compared with
   the source, and the source stays unchanged. Snapshots, linked clones, split and multi-disk
   machines are refused, and the VMware path has only met hand-written fixtures, so keep existing
   machines where they are until you have tested the copy. See the
@@ -179,6 +187,10 @@ host; the [Status](#status) table says what Windows and macOS can do.
   <tr>
     <td width="50%" valign="top"><img alt="An installed Ubuntu Server guest showing the persistent file after a restart, with the Console menu and host shortcuts visible" src="docs/guest-ubuntu.png"><br><sub>An Ubuntu Server guest installed by guided setup, after a restart from disk</sub></td>
     <td width="50%" valign="top"><img alt="FreeDOS 1.4 LiveCD running in BoxCraft on the legacy x86 BIOS profile" src="docs/guest-freedos.png"><br><sub>The FreeDOS 1.4 LiveCD on the legacy x86 BIOS profile</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img alt="The context menu of a powered-off machine in the BoxCraft manager on Linux, from Start VM and Settings to Snapshots, Clone, Disk encryption and Remove" src="docs/machine-menu.png"><br><sub>Right-click a machine for everything it can do</sub></td>
+    <td width="50%" valign="top"><img alt="The Snapshots page on Linux with a name field, the automatic snapshot choices and one disk snapshot offering Restore, Rename and Delete" src="docs/snapshots.png"><br><sub>Snapshots, with automatic ones before each start if you want them</sub></td>
   </tr>
 </table>
 
@@ -238,6 +250,8 @@ cli=target/debug/boxcraft-cli
 "$cli" list
 "$cli" edit UUID --memory-mib 8192
 "$cli" guest-tools UUID
+# Every saved setting in plain words, with where to change it
+"$cli" config UUID --explain
 # Advanced: print the stored definition, then save an edited copy
 "$cli" config UUID > machine.json
 "$cli" config UUID --set machine.json
@@ -263,8 +277,8 @@ capabilities, machines, power and setup status, activity, snapshots and the ISO 
 resources expose the library and catalog. Add `--allow-capture` to share guest screens or
 `--allow-write` to allow machine creation, disk allocation, boot, power and snapshot operations.
 Each grant covers the selected library unless you limit the server to one VM with
-`--machine UUID`. To navigate a guest menu, combine `--machine UUID` with `--allow-input` for
-named keys. Only grant these permissions to a client you trust. See the
+`--machine UUID`. To operate a guest, combine `--machine UUID` with `--allow-input` for keys,
+typed text, clicks, drags and the wheel. Only grant these permissions to a client you trust. See the
 [client configuration and tool list](docs/MCP.md).
 
 **Use another computer as a provider.** Build the standalone server with

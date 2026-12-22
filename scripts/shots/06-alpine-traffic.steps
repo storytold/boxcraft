@@ -1,0 +1,34 @@
+click Alpine, Alpine Linux   ·   Powered off
+click Start VM
+wait 40000
+at 500 350
+keys demo
+key Enter
+wait 2000
+keys correct-horse-battery
+key Enter
+wait 4000
+click Devices
+click Start traffic capture
+wait 1000
+at 500 350
+keys clear
+key Enter
+keys ping -c 4 example.com
+key Enter
+wait 6000
+move 990 400
+shot traffic-capture
+click Devices
+click Stop traffic capture
+wait 1000
+click Manager
+wait 2000
+rclick Alpine, Alpine Linux   ·   Running
+click Traffic captures…
+move 990 690
+shot traffic-captures
+click Back
+click Show console
+click Shut down
+until 60000 Start VM

@@ -80,7 +80,8 @@ enum Command {
     Check,
     /// Suggest editable hardware and guest settings from a local ISO.
     Plan { iso: PathBuf },
-    /// Preview an OVF or the first descriptor of an OVA without extraction.
+    /// Preview an OVF or the first descriptor of an OVA without extraction, or say what a .vbox or .vmx
+    /// machine or a standalone .vdi, .vhd or .vmdk disk holds. Nothing is copied, started or changed.
     Inspect { path: PathBuf },
     /// Import one local raw or stream-optimized VMDK appliance as a QEMU disk machine. Leaves it powered off.
     ImportAppliance {
@@ -340,6 +341,14 @@ enum Command {
         #[arg(long)]
         confirm: bool,
     },
+    /// Suspend a running QEMU disk guest to disk: save its memory and devices in its folder and stop it.
+    /// `start UUID` resumes it where it was. --discard deletes the saved state of a suspended guest
+    /// instead, which then starts from its disk as after a power cut. Not for Apple or Hyper-V disks.
+    Suspend {
+        id: MachineId,
+        #[arg(long)]
+        discard: bool,
+    },
     /// Make an independent, powered-off copy of a disk guest without snapshot history.
     Clone { id: MachineId, name: String },
     /// Export a stopped QEMU disk as VDI, VHD or VMDK, selected by the filename extension.
@@ -352,7 +361,9 @@ enum Command {
         #[arg(long)]
         loose_ovf: bool,
     },
-    /// Press one guest key, such as enter, up, esc or f12. Ctrl-alt-del requires --confirm.
+    /// Press one guest key, such as enter, up, esc or f12, alone or with ctrl, alt, shift or super held:
+    /// shift+f10, ctrl+c, alt+f4, ctrl+alt+f3, super. A key is a name, a lowercase letter, a digit or
+    /// an unshifted US-keyboard symbol. Ctrl+alt+delete requires --confirm.
     SendKey {
         id: MachineId,
         key: boxcraft_engine::GuestKey,
@@ -363,8 +374,30 @@ enum Command {
     /// line breaks, up to 2,000 characters. A line break presses Enter. Nothing is typed when the text holds
     /// any other character.
     TypeText { id: MachineId, text: String },
-    /// Click the primary pointer button at a pixel of a running background guest's display, as `capture` shows it.
-    Click { id: MachineId, x: u16, y: u16 },
+    /// Click a pointer button at a pixel of a running background guest's display, as `capture` shows it.
+    Click {
+        id: MachineId,
+        x: u16,
+        y: u16,
+        /// left, middle or right.
+        #[arg(long, default_value = "left")]
+        button: boxcraft_engine::PointerButton,
+        /// Presses in quick succession: 2 is a double click.
+        #[arg(long, default_value_t = 1)]
+        count: u8,
+    },
+    /// Press the left pointer button at one pixel of a running background guest's display, move to
+    /// another and release there.
+    Drag { id: MachineId, from_x: u16, from_y: u16, to_x: u16, to_y: u16 },
+    /// Turn the pointer wheel over a pixel of a running background guest's display: NOTCHES down when
+    /// positive, up when negative, at most 30.
+    Scroll {
+        id: MachineId,
+        x: u16,
+        y: u16,
+        #[arg(allow_negative_numbers = true)]
+        notches: i32,
+    },
     /// Save a guest-only PNG without interrupting the desktop console.
     Capture { id: MachineId, file: PathBuf },
     /// Record a running disk guest's network traffic as a pcap file for tcpdump or Wireshark (Linux x86-64).
@@ -447,7 +480,8 @@ enum Command {
         #[command(flatten)]
         options: Options,
     },
-    /// Print one machine's definition as JSON. Replace its settings from a file, or preview the QEMU arguments.
+    /// Print one machine's definition as JSON. Replace its settings from a file, explain each setting in plain
+    /// words, or preview the QEMU arguments.
     Config {
         id: MachineId,
         /// Validate this JSON file and save it. The ID, disk entry, creation time and shared folders must stay as printed.
@@ -456,6 +490,10 @@ enum Command {
         /// Preview the QEMU arguments for a start from disk (Linux x86-64). Nothing is launched.
         #[arg(long)]
         qemu: bool,
+        /// List every setting with its label, value, a short explanation and where to change it, as the
+        /// desktop's Configuration page shows them.
+        #[arg(long, conflicts_with_all = ["qemu", "set"])]
+        explain: bool,
     },
     /// Forget a definition by UUID, optionally moving its own managed disk to BoxCraft Trash.
     Remove {
@@ -677,6 +715,9 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!({"empty_vm_created_and_released": true})
         }
         Command::Plan { iso } => json!(plan_install(&iso)?),
+        Command::Inspect { path } if boxcraft_engine::ExistingKind::of(&path).is_some() => {
+            json!(boxcraft_engine::inspect_existing(&path)?)
+        }
         Command::Inspect { path } => json!(inspect(&path)?),
         Command::ImportAppliance { path, name, architecture, firmware, trust_source: true } => {
             let mut manager = open()?;
@@ -772,6 +813,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Start { id, installer, usb, gpu, passphrase_stdin } => {
             let manager = open()?;
             let devices = boxcraft_engine::Passthrough { usb, gpu };
+            let resumed = manager.is_suspended(id);
             let session = if passphrase_stdin {
                 manager.start_encrypted(id, installer.as_deref(), &devices, &passphrases(1)?[0])?
             } else {
@@ -794,7 +836,12 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                      `boxcraft-cli power {id} shutdown` or `boxcraft-cli power {id} off --confirm`."
                 );
             }
-            json!({"id":id,"state":manager.machine_state(id)?,"boot":if installer.is_some(){"installer"}else{"disk"}})
+            let boot = match (resumed, &installer) {
+                (true, _) => "saved state",
+                (false, Some(_)) => "installer",
+                (false, None) => "disk",
+            };
+            json!({"id":id,"state":manager.machine_state(id)?,"boot":boot})
         }
         Command::Install {
             id,
@@ -977,13 +1024,21 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!({"id":id,"shares":shares})
         }
         Command::SendKey { id, key, confirm } => {
-            open()?.send_key(id, key, confirm)?;
+            open()?.send_key(id, &key, confirm)?;
             json!({"id":id,"sent":key.name()})
         }
         Command::TypeText { id, text } => json!({"id":id,"typed":open()?.type_text(id, &text)?}),
-        Command::Click { id, x, y } => {
-            open()?.click(id, x, y)?;
-            json!({"id":id,"clicked":[x, y]})
+        Command::Click { id, x, y, button, count } => {
+            open()?.click(id, x, y, button, count)?;
+            json!({"id":id,"clicked":[x, y],"button":button.name(),"count":count})
+        }
+        Command::Drag { id, from_x, from_y, to_x, to_y } => {
+            open()?.drag(id, (from_x, from_y), (to_x, to_y))?;
+            json!({"id":id,"dragged":{"from":[from_x, from_y],"to":[to_x, to_y]}})
+        }
+        Command::Scroll { id, x, y, notches } => {
+            open()?.scroll(id, x, y, notches)?;
+            json!({"id":id,"scrolled":[x, y],"dy":notches})
         }
         Command::Device { id, action } => {
             let control = match action {
@@ -1008,6 +1063,15 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 done["time_sync"] = json!(manager.sync_time(id).map_or_else(|reason| reason, |()| "set".into()));
             }
             done
+        }
+        Command::Suspend { id, discard } => {
+            let manager = open()?;
+            if discard {
+                manager.discard_suspend(id)?;
+            } else {
+                manager.suspend(id)?;
+            }
+            json!({"id":id,"state":manager.machine_state(id)?,"requested":if discard {"discard"} else {"suspend"}})
         }
         Command::ExportDisk { id, destination } => {
             json!(open()?.export_disk(id, &destination)?)
@@ -1160,6 +1224,13 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::Config { id, qemu: true, .. } => {
             json!({"id": id, "preview": true, "excludes": "installer media, passthrough devices and the per-start session token", "argv": open()?.qemu_preview(id)?})
+        }
+        Command::Config { id, explain: true, .. } => {
+            let settings: Vec<_> = boxcraft_engine::describe(open()?.get(id)?)
+                .into_iter()
+                .map(|s| json!({"setting": s.key, "label": s.label, "value": s.value, "about": s.about, "change": s.place.label(), "linux_only": s.linux_only}))
+                .collect();
+            json!({"id": id, "settings": settings})
         }
         Command::Config { id, set, .. } => {
             let mut manager = open()?;

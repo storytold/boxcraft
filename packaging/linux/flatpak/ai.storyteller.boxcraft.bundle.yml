@@ -16,11 +16,12 @@
 # packaging/qemu/build.sh): lib/boxcraft/qemu holds the Ubuntu-built QEMU, its firmware and the
 # libraries it links, and guests boot in the sandbox with only the KVM device. Its source archive
 # is published beside the release (docs/BUNDLED-SOFTWARE.md). A tarball without a bundle gives a
-# Flatpak that cannot boot guests. Not bundled either way, so unavailable in the sandbox:
+# Flatpak that cannot boot guests. docs/HOSTS.md#flatpak has the table of what was tried in the
+# sandbox. Not bundled either way, so unavailable there (the app names the Flatpak as the reason):
 #   - the TPM option: no swtpm
-#   - shared folders: QEMU's 9p is built in, but the sandbox grants no host folders to share
-#   - sound: QEMU's PulseAudio module is built, but the sandbox has no --socket=pulseaudio
 #   - guided setup: no xorriso (openssl is in the runtime)
+#   - Secure Boot: no Secure Boot firmware is kept
+#   - USB and GPU passthrough: the sandbox hides /dev/bus/usb, the IOMMU groups and /dev/vfio
 id: ai.storyteller.boxcraft
 runtime: org.freedesktop.Platform
 runtime-version: '25.08'
@@ -38,12 +39,15 @@ finish-args:
   - --device=kvm
   # Verified installer downloads from the catalog, and guest networking once guests run.
   - --share=network
+  # Guest sound playback: QEMU's PulseAudio output, which PipeWire hosts serve too. Flatpak has no
+  # narrower, playback-only socket.
+  - --socket=pulseaudio
   # Deliberately absent: host or home filesystem access, and org.freedesktop.Flatpak
   # (flatpak-spawn --host), which would run the host's QEMU outside the sandbox. The machine
   # library, downloaded media and disks live in the app's own data directory
-  # (~/.var/app/ai.storyteller.boxcraft/data); an ISO the user picks arrives through the
-  # file-chooser portal. BoxCraft has no in-app updater, so the suite's updater permissions
-  # are not requested either.
+  # (~/.var/app/ai.storyteller.boxcraft/data); an ISO, a floppy image or a folder to share that
+  # the user picks arrives through the file-chooser portal. Help → Check for Updates only asks
+  # GitHub, which --share=network covers; the suite's updater permissions are not requested.
 modules:
   - name: boxcraft
     buildsystem: simple

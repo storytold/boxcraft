@@ -89,6 +89,8 @@ A whole session on Linux, from a new machine to a first snapshot, with the comma
 
 With a BIOS guest powered off, a snapshot records the system disk's contents only. A machine with [data disks](#add-data-disks) cannot create or restore one. Memory, guest devices, host settings and network preferences stay outside it. A running guest can be snapshotted with its memory, as described below. UEFI snapshots are unavailable because restoring a disk without its corresponding firmware variables could leave an inconsistent guest.
 
+![The Snapshots page on Linux with a name field, the automatic snapshot choices and one disk snapshot offering Restore, Rename and Delete](snapshots.png)
+
 ```sh
 "$cli" snapshot "$id" create "Before upgrade"
 "$cli" snapshot "$id" list
@@ -138,6 +140,27 @@ On Linux x86-64 a BIOS disk guest can take a snapshot by itself before each star
 - **No timed snapshots.** Nothing is saved while the guest runs. That needs a supervisor that outlives the app and the CLI, and BoxCraft has none. A guest left running for days gets no automatic snapshot until its next start.
 - A clone copies the setting with the other machine settings and starts with no snapshots. The setting is unavailable for UEFI disks, on Windows, where each snapshot is a full copy of the disk, and on Apple silicon.
 
+## Suspend a guest to disk
+
+Suspending saves a running QEMU disk guest's memory and device state to its machine folder and stops QEMU. The next start resumes the guest where it was, with its programs still open. Nothing runs and no memory is used in between, and the saved state survives a restart of the host.
+
+```sh
+"$cli" suspend "$id"            # status reports suspended
+"$cli" start "$id"              # resumes; "boot" reads "saved state"
+"$cli" suspend "$id" --discard  # or: power "$id" off --confirm
+```
+
+In the desktop choose **Console → Suspend** while the guest is shown, or **Machine → Suspend**. The machine then reads **Suspended** and its start button reads **Resume**. **Discard saved state…** deletes the saved memory after a question: the guest then starts from its disk as after a power cut and loses unsaved work. The MCP and REST `power` action `suspend` does the same as the command, and a confirmed `off` discards.
+
+- The state is a file of about the guest's memory size, `suspend.state`. BoxCraft checks for that much free space plus 1 GiB first. It is not written into `disk.qcow2`, so the snapshot list is unchanged and UEFI guests work.
+- A resume starts QEMU with the arguments of the suspended session, including the installer disc it was started from, loads the state and deletes it before the guest runs again. A saved state is therefore never loaded twice.
+- **A failed suspend leaves the guest running.** Once the state is complete QEMU stops, and only then does the machine count as suspended.
+- **A failed resume starts nothing.** The disk is unchanged and the state is kept, so start again to retry or discard it.
+- While suspended, changes to the settings, port rules, shared folders, snapshots, disk size, encryption and Secure Boot, and export and removal, are refused: resume and shut down first, or discard the state. As a second guard a resume is refused when the QEMU arguments, the size or modification time of the disk, a data disk or the UEFI variables, or the QEMU version differ from the suspend.
+- Refused, with the reason: guided setup, live ISO sessions, encrypted disks (the saved memory would not be encrypted), a machine with a TPM, a guest with host USB or display devices, a guest whose floppy was swapped while it ran, a guest started by an older BoxCraft, and disks of Apple's Virtualization framework or Hyper-V. QEMU refuses a guest that has a shared folder mounted, and that guest keeps running.
+- The guest's clock stands still while suspended. After a resume BoxCraft sets it through qemu-guest-agent when the guest runs it. Otherwise the guest corrects it by its own time service, or you set it.
+- The saved state holds everything in the guest's memory, including keys and passwords. It stays in the private machine folder and is not part of an export or a clone. See [security](../SECURITY.md) before copying a machine folder.
+
 ## Make an independent copy
 
 ```sh
@@ -165,6 +188,8 @@ BoxCraft records the new capacity in `spec.json`, replaces the image and then up
 ## Add data disks
 
 On Linux x86-64, a powered-off machine with a system disk can get extra empty disks. A 64-bit machine takes up to 3, and a 32-bit machine or a 64-bit one with its disk controller set to IDE takes 1, because they use the drive slots the system disk and the optical drives leave free. They appear in the guest as further IDE or SATA disks after the system disk, in the order shown.
+
+![The Storage tab of Machine settings on Linux with one 4 GiB data disk, an ISO in the optical drive and an image in the floppy drive](settings-storage.png)
 
 ```sh
 "$cli" data-disk "$id" --add 20
@@ -237,6 +262,8 @@ On QEMU 11.1, MS-DOS 6.22 was installed this way from its three setup disks with
 
 Power off the machine before changing its network mode or rules. This example forwards TCP port 2222 on the host to port 22 in the guest, then displays the saved rules.
 
+![The Port forwarding page on Linux with two TCP rules from 127.0.0.1 ports 2222 and 8080 to guest ports 22 and 80](port-forwarding.png)
+
 ```sh
 "$cli" edit "$id" --network nat
 "$cli" forward "$id" --rule tcp:2222:22
@@ -250,6 +277,8 @@ Each edit replaces the entire list. Repeat `--rule` in one command to save up to
 ## Isolate a guest with Host-only or Internal
 
 Both modes are for Linux x86-64 disk guests and take effect at the next start.
+
+![The Network tab of Machine settings on Linux with Disconnected, NAT, Host-only and Internal, Bridged unavailable, and the packet hold field](settings-network.png)
 
 ```sh
 "$cli" edit "$id" --network host-only
@@ -267,6 +296,8 @@ Both modes are for Linux x86-64 disk guests and take effect at the next start.
 ## Share a host folder with a Linux guest
 
 On Linux x86-64 and on Apple silicon, a disk guest can be offered up to 8 host folders. Power off the machine first. Each folder gets a tag of 1 to 31 letters, digits, hyphens or underscores, and is read-only unless you add `:rw`.
+
+![The Shared folders page on Linux with one read-only host folder, its tag and the mount command to run in the guest](shared-folders.png)
 
 ```sh
 "$cli" share "$id" --folder docs=/home/me/Documents --folder scratch:rw=/home/me/scratch
@@ -313,6 +344,8 @@ Back up the `tpm` folder together with the disk. There is no reset command, no e
 
 On Linux x86-64 a machine's system disk can be encrypted at rest with LUKS inside its QCOW2 file. BoxCraft never saves the passphrase. It asks at every start, and a lost passphrase cannot be recovered.
 
+![The Disk encryption page on Linux for a disk that is not encrypted, listing what encryption does not cover above the passphrase fields](disk-encryption.png)
+
 - **Create a disk encrypted.** Choose **Disk encryption…** from the machine menu before the machine has a disk, or pipe one line: `printf '%s\n' "$passphrase" | "$cli" disk "$id" --encrypt-stdin`.
 - **Encrypt, decrypt or change the passphrase** of a powered-off disk on the same page, or with `"$cli" disk-encryption "$id" --encrypt`, `--decrypt` or `--change`. Each reads the passphrase as one line from a pipe. `--change` reads the current one and then the new one. Without a flag the command prints whether the disk is encrypted. Delete the disk's snapshots and remove its data disks first.
 - **Start** from the desktop, which asks in a masked field that has the keyboard as it opens and takes Enter, or with `printf '%s\n' "$passphrase" | "$cli" start "$id" --passphrase-stdin`. A wrong or missing passphrase starts nothing. The [MCP server](MCP.md) cannot start an encrypted machine because it accepts no secrets.
@@ -355,6 +388,8 @@ For an inventory called `lab.json`, storage lives under `lab.json.machines/<mach
 | `spec.json` | Machine and disk identity, boot profile, firmware choice and the advisory lock used during setup and offline operations |
 | `clone.pending.json` | Temporary definition for an independent clone awaiting inventory registration |
 | `runtime.json`, `qemu.pid` and local sockets | Session metadata and control channels for reconnecting to QEMU |
+| `launch.json` | The QEMU arguments and disc of the last start, which a [suspended guest](#suspend-a-guest-to-disk) is resumed with |
+| `suspend.state`, `suspend.json` | A suspended guest's memory and devices, and the record that makes them count. Both are deleted on resume or discard |
 | `qemu.err` | On Windows, what QEMU printed in its last run. Elsewhere its startup messages go to the troubleshooting log |
 | `tpm/`, `tpm.sock` | State of the machine's [TPM](#add-a-tpm) and the socket swtpm serves it on while the guest runs |
 | `boxcraft.log`, `boxcraft.log.1` | Troubleshooting log of recent launches, at most 64 KiB each |
@@ -379,6 +414,7 @@ Snapshot edits try a filesystem reflink first. Without reflink support, BoxCraft
 - **Serial output** is off until you choose **Settings → Hardware → Serial** or `"$cli" edit UUID --serial log`. It applies to the next start from disk on Linux x86-64, never to guided setup. `"$cli" serial-log UUID` prints the last 64 KiB, with the end of the previous boot first. A new start moves the current file to `serial.log.1`. With `--serial socket`, `"$cli" serial-socket UUID` prints the socket path and whether the guest is running, and a local tool such as `socat - UNIX-CONNECT:serial` run inside the machine folder talks to the port. One client is served at a time. The guest must use its first serial port itself, for example with `console=ttyS0` on a Linux kernel command line. See [security](../SECURITY.md) before sharing serial output.
 - **Traffic captures** record a running Linux disk guest's network adapter into a pcap file for Wireshark or `tcpdump -r`. `"$cli" capture-traffic UUID start` begins one in the machine folder's `captures` folder and `stop` ends it; `list` prints names, sizes and the folder, and `delete NAME` removes a finished one. A capture also ends when the guest stops or the file reaches 256 MiB, a machine keeps at most 16, and a start needs 256 MiB plus 1 GiB free. Packet times in a capture started long after power-on run ahead by the guest's running time. A capture holds everything the guest sent and received, see [security](../SECURITY.md) before sharing one.
 - **A guest that will not start or stopped unexpectedly** leaves lines in its troubleshooting log. Read it with `"$cli" log UUID` or choose Troubleshooting log from the machine menu, where Copy log puts the text on the clipboard. Each entry has a UTC time. The log records start requests with CPU count, memory, firmware and network mode, start failures with the messages QEMU printed while starting, shutdown, reset and power-off requests, and an exit noticed at the next start or read. Host paths outside the machine folder are replaced with `<host path>`. The command line, guest screen, serial output, keystrokes and passwords are not recorded. QEMU detaches after startup, so later QEMU messages are not captured. When the file reaches 64 KiB it becomes `boxcraft.log.1` and replaces the previous one. To hand the log and a description of the host to someone else, choose **Support bundle** from the Help menu or run `"$cli" support-bundle FILE.zip`, with `--machine UUID` for one machine. Both show every entry first (`--dry-run` in the CLI) and replace your home, library and shared-folder paths and MAC addresses. See [what a bundle holds](../SECURITY.md).
+- **A suspended guest that will not resume** keeps its saved state and its disk. The message names the cause: a changed setting or disc, a changed disk file, another QEMU version or a state file QEMU cannot read. Undo the change and start again, or discard the saved state with `"$cli" suspend "$id" --discard` and start from the disk. A `suspend.state` without `suspend.json` is what an interrupted suspend or discard leaves: it is never loaded and the next suspend replaces it.
 - **Disk busy** means another operation may hold the metadata lease or QEMU may still own the image. Check the machine status and reconnect or shut down the guest. The OS releases a process’s locks on exit. Keep lock files in place.
 - **Interrupted allocation** can leave a complete disk directory next to a definition that still has no disk. Choose **File → Reload library**, select that machine and choose **Recover disk**. The equivalent CLI command is `"$cli" disk "$id" --recover`. Recovery checks the saved identity, boot settings, firmware and image before attaching it. It leaves the machine powered off.
 - **Interrupted clone** can leave a new disk without a library entry. Reload first. If the copy is absent, run `"$cli" disk "$id" --recover` against the same library with the **new clone UUID** from the error. If the app exited before reporting it, use the UUID of the directory containing `clone.pending.json`. The CLI verifies that pending definition and the disk before registering the copy. A conflicting name or identity prevents registration and keeps the pending files. Reload the desktop to see the recovered copy. No command runs the installer again.
@@ -405,6 +441,8 @@ On Linux x86-64, shut down a VM with a BoxCraft-managed disk, then export its cu
     boxcraft-cli export-disk MACHINE_ID ./machine.vdi
 
 Install your distribution's qemu-img package (qemu-utils on Ubuntu). The command creates a standalone [VirtualBox-compatible disk](https://docs.oracle.com/en/virtualization/virtualbox/7.2/user/storage.html) and compares it with the original. Export supports disks up to 128 GiB and conservatively checks space for the full virtual capacity plus 1 GiB. The output must be a new filename outside the managed-disk folder. BoxCraft never changes the source or replaces an existing file.
+
+In the desktop, select the powered-off machine and choose **Machine → Export…** (Ctrl+E, or Command+E on a Mac), or **Export…** in the machine's row menu. **Choose file…** opens a save dialog, and the ending of the file name chooses the format: `.vdi`, `.vhd` or `.vmdk` for the disk alone, `.ova` for [an appliance](#export-a-powered-off-appliance), or `.ovf` for the same appliance as a new folder with that name. **Export** runs in the background and the status line names the file written, or gives the engine's reason when it refuses. A name that already exists is turned down before anything runs. A disk that belongs to Apple's framework or to Hyper-V cannot be exported, and the page says so instead of offering a destination.
 
 Use the exported disk as the existing hard disk for a compatible VirtualBox VM. This transfers disk sectors, not the machine definition, snapshot history, EFI variables, or any TPM state. The destination still needs the matching guest architecture, firmware, and compatible hardware settings. BoxCraft continues to use its native managed storage; direct attachment of these formats, Mac export, VHDX, legacy Parallels HDD, and VirtualBox guest boot validation are not part of this command.
 
@@ -435,11 +473,13 @@ To run the synthetic, no-boot smoke on Linux with qemu-img installed, build the 
 | VirtualBox-style OVF/OVA with one stream-optimized VMDK | Preview; copy and register the bounded standalone format on Linux x86-64 | Checked with appliances VBoxManage exported from a synthetic disk (see the [compatibility check](#virtualbox-compatibility-check)), not with an installed guest. Multiple disks/systems and manifest verification need separate coverage. |
 | Native `.vbox` VM settings | Linux x86-64 CLI: one cold x86-family machine with one adjacent standalone VDI, VHD or sparse VMDK | No snapshots, attached removable media, saved state, external paths or original controller/network settings. |
 | Native VMware `.vmx` settings | Linux x86-64 CLI: one cold x86-family machine with one adjacent single-file growable VMDK | Hand-written fixtures only, not real VMware files. Workstation's default split disk, preallocated disks, snapshots, linked clones, suspended or encrypted machines and original devices are refused or not carried over. |
-| Standalone VirtualBox VDI 1.1 | Linux x86-64 CLI: fixed and dynamically allocated, one disk, no snapshots | Add desktop selection; a loose disk does not provide machine settings. |
+| Standalone VirtualBox VDI 1.1 | Linux x86-64 CLI and desktop: fixed and dynamically allocated, one disk, no snapshots | A loose disk does not provide machine settings. |
 | Standalone VHD 1.0 | Linux x86-64 CLI: fixed and dynamically allocated, no parent | Differencing and split VHD and VHDX are not accepted. |
 | Standalone sparse VMDK | Linux x86-64 CLI: self-contained streamOptimized and monolithicSparse | Flat, split, backing disks and other layouts are unsupported. |
 | Standalone legacy Parallels HDD | Unsupported as machine import | Needs a distinct bounded reader. |
 | Snapshots, backing files, saved memory state, encryption, raw-device mappings | Unsupported | Require separately verified chains or explicit export/flattening. Never open arbitrary paths or attach physical disks from an appliance. Saved state is not a substitute for a cold boot. |
+
+In the desktop, **File → Add existing machine or disk…** (Ctrl+Shift+A, or Shift+Command+A on a Mac; also **Add existing** on the Get started page) opens a `.vbox` or `.vmx` settings file or a standalone `.vdi`, `.vhd` or `.vmdk` disk. Choosing a file only reads it: the page shows the name, firmware, processor count, memory and disk size it found and what an import does not carry over, and a file the engine refuses opens no page and gives the reason. Choose 32-bit or 64-bit, for a standalone disk also its firmware, tick that the source is shut down and trusted, and choose **Import**. The copy runs in the background with the same checks as the commands below, and the new machine is selected, powered off and disconnected from the network. `boxcraft-cli inspect FILE` prints the same reading as JSON. On a Mac and on Windows the desktop does not manage QEMU disks yet, so **Import** stays off there with that reason; use the commands below.
 
 To copy a standalone VDI, VHD or sparse VMDK into a new powered-off machine, supply its source architecture and firmware:
 

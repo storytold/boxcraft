@@ -69,16 +69,23 @@ pub fn devices() -> Vec<Device> {
             .map(|e| value(&e.path(), "bInterfaceClass"))
             .collect();
         let expected = value(&path, "bNumInterfaces").parse::<usize>().ok();
-        let blocked =
-            if interfaces.is_empty() || Some(interfaces.len()) != expected || interfaces.iter().any(|c| c.len() != 2) {
-                Some("Unable to verify USB interfaces".into())
-            } else if interfaces.iter().any(|c| matches!(c.as_str(), "03" | "08" | "09")) {
-                Some("Input, storage and hub interfaces are protected".into())
-            } else if !Path::new(&format!("/dev/bus/usb/{bus:03}/{addr:03}")).exists() {
-                Some("USB node unavailable".into())
+        let blocked = if interfaces.is_empty()
+            || Some(interfaces.len()) != expected
+            || interfaces.iter().any(|c| c.len() != 2)
+        {
+            Some("Unable to verify USB interfaces".into())
+        } else if interfaces.iter().any(|c| matches!(c.as_str(), "03" | "08" | "09")) {
+            Some("Input, storage and hub interfaces are protected".into())
+        } else if !Path::new(&format!("/dev/bus/usb/{bus:03}/{addr:03}")).exists() {
+            Some(if boxcraft_model::tools::sandboxed() {
+                "The Flatpak sandbox hides USB devices (/dev/bus/usb). Use BoxCraft outside Flatpak for USB passthrough"
+                    .into()
             } else {
-                None
-            };
+                "USB node unavailable".into()
+            })
+        } else {
+            None
+        };
         list.push(Device {
             id: format!("{bus}:{addr}:{vid}:{pid}"),
             label: value(&path, "product"),
@@ -212,6 +219,8 @@ fn gpu_readiness_at(root: &std::path::Path) -> GpuReadiness {
         list
     };
     let iommu_enabled = !entries(&root.join("sys/kernel/iommu_groups")).is_empty();
+    // A Flatpak sandbox shows the PCI devices but neither their IOMMU groups nor /dev/vfio.
+    let sandboxed = root.join(".flatpak-info").exists();
     let iommu_parameters = fs::read_to_string(root.join("proc/cmdline"))
         .unwrap_or_default()
         .split_whitespace()
@@ -242,7 +251,14 @@ fn gpu_readiness_at(root: &std::path::Path) -> GpuReadiness {
         let foreign: Vec<_> = group.iter().filter(|m| slot(&m.address) != slot(&address)).collect();
         let unbound: Vec<_> = group.iter().filter(|m| m.driver.as_deref() != Some(VFIO)).collect();
         let mut steps = Vec::new();
-        let blocked = if this.boot_display || group.iter().any(|m| m.boot_display) {
+        let blocked = if sandboxed {
+            steps.push(
+                "GPU passthrough cannot work from the Flatpak: its sandbox hides the host's IOMMU groups and \
+                 /dev/vfio, so BoxCraft cannot check or pass a card. Use BoxCraft outside Flatpak for it."
+                    .to_owned(),
+            );
+            Some("Not available in the Flatpak sandbox".to_owned())
+        } else if this.boot_display || group.iter().any(|m| m.boot_display) {
             steps.push(
                 "The host shows its own screen on this adapter, or that could not be ruled out. Use a second GPU \
                  for guests. BoxCraft will not take the host display."
@@ -428,6 +444,17 @@ mod sysfs_tests {
         assert!(gpu.steps[1].contains("driverctl set-override 0000:01:00.0 vfio-pci"));
         assert!(gpu.steps[1].contains("0000:01:00.0/driver/unbind"));
         assert!(gpu.steps[2].contains("0000:01:00.1") && !gpu.steps[2].contains("unbind"));
+        assert!(gpu_functions(root.path(), GPU).is_err());
+    }
+
+    #[test]
+    fn a_flatpak_sandbox_is_named_as_the_reason() {
+        let root = tempfile::tempdir().unwrap();
+        function(root.path(), GPU, "0x030000", Some("0"), Some("vfio-pci"), Some("17"));
+        fs::write(root.path().join(".flatpak-info"), "").unwrap();
+        let gpu = only(root.path());
+        assert_eq!(gpu.blocked.as_deref(), Some("Not available in the Flatpak sandbox"));
+        assert!(gpu.steps[0].contains("outside Flatpak"), "{:?}", gpu.steps);
         assert!(gpu_functions(root.path(), GPU).is_err());
     }
 
