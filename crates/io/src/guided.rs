@@ -231,7 +231,7 @@ fn password_hash(password: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     Ok(encoded)
 }
 
-fn run_xorriso(dir: &Path, args: &[&str]) -> Result<(), String> {
+pub(crate) fn run_xorriso(dir: &Path, args: &[&str]) -> Result<(), String> {
     let status = boxcraft_model::tools::command(boxcraft_model::tools::Tool::Xorriso)
         .current_dir(dir)
         .arg("-no_rc")

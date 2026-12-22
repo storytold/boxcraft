@@ -100,6 +100,37 @@ fn profiles_include_manual_fallback_and_windows_firmware_warning() {
 }
 
 #[test]
+fn every_catalog_image_is_recognised_under_its_own_name_and_openbsd_by_its_label() {
+    let dir = tempfile::tempdir().unwrap();
+    for image in boxcraft_engine::catalog::IMAGES {
+        let path = dir.path().join(image.filename);
+        fs::write(&path, []).unwrap();
+        let plan = plan_install(&path).unwrap();
+        assert_ne!(plan.config.guest, "Other", "{}", image.id);
+        assert!(!plan.config.name.is_empty() && plan.source != "Manual setup", "{}", image.id);
+        // A filename that names no architecture may leave it open, but must not suggest the wrong one.
+        assert!(plan.architecture.is_none() || plan.config.architecture == image.arch, "{}", image.id);
+    }
+    // The OpenBSD discs name the system and the architecture in the label, so a renamed copy is still known.
+    for (label, architecture) in [
+        (&b"OpenBSD/arm64   8.0 Install CD"[..], Architecture::Aarch64),
+        (b"OpenBSD/amd64   8.0 Install CD", Architecture::X86_64),
+    ] {
+        let path = dir.path().join("install.iso");
+        let mut image = vec![0; 18 * 2048];
+        let descriptor = &mut image[16 * 2048..];
+        descriptor[..7].copy_from_slice(b"\x01CD001\x01");
+        descriptor[40..40 + label.len()].copy_from_slice(label);
+        fs::write(&path, &image).unwrap();
+        let plan = plan_install(&path).unwrap();
+        assert_eq!((plan.config.guest.as_str(), plan.source), ("OpenBSD", "ISO volume label"));
+        assert_eq!(plan.config.architecture, architecture);
+        assert!(!plan.config.name.is_empty());
+        plan.config.validate().unwrap();
+    }
+}
+
+#[test]
 fn windows_arm_and_tiny11_keep_windows_installation_guidance() {
     let dir = tempfile::tempdir().unwrap();
     for (filename, architecture) in [
@@ -192,4 +223,36 @@ fn type_text_into_a_running_guest() {
     }
     // The console sends keys from its own thread. Give it time before the session closes.
     std::thread::sleep(std::time::Duration::from_secs(1));
+}
+
+#[test]
+fn arm64_with_bios_is_refused_when_made_or_edited_yet_a_saved_one_still_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.json");
+    let mut manager = Manager::open(Some(path.clone())).unwrap();
+    let with = |name: &str, architecture, firmware| Definition { architecture, firmware, ..sample(name) };
+    let refused = manager.create(with("Arm", Architecture::Aarch64, Firmware::Bios)).unwrap_err().to_string();
+    assert!(refused.contains("Arm64") && refused.contains("UEFI"), "{refused}");
+    assert!(manager.machines().is_empty());
+    // Native is whatever this computer is, so it is refused exactly where it means Arm64.
+    let native = manager.create(with("Native", Architecture::Native, Firmware::Bios));
+    assert_eq!(native.is_err(), Architecture::Native.resolved() == Architecture::Aarch64);
+    manager.create(with("PC", Architecture::X86_64, Firmware::Bios)).unwrap();
+    let id = manager.create(with("Arm", Architecture::Aarch64, Firmware::Auto)).unwrap();
+    assert!(manager.update(id, with("Arm", Architecture::Aarch64, Firmware::Bios)).is_err());
+    let json = serde_json::to_string(manager.get(id).unwrap()).unwrap().replace("\"auto\"", "\"bios\"");
+    let refusal = manager.check_raw_config(id, &json).unwrap_err();
+    assert_eq!(refusal.setting.as_deref(), Some("config.firmware"), "{refusal:?}");
+    assert_eq!(manager.get(id).unwrap().config.firmware, Firmware::Auto);
+
+    // A library saved before this rule still opens. Its machine can be renamed, and moved off BIOS.
+    let saved = fs::read_to_string(&path).unwrap();
+    let old = saved.replace("\"auto\"", "\"bios\"");
+    assert_ne!(old, saved);
+    fs::write(&path, old).unwrap();
+    let mut manager = Manager::open(Some(path)).unwrap();
+    assert_eq!(manager.get(id).unwrap().config.firmware, Firmware::Bios);
+    manager.update(id, with("Renamed", Architecture::Aarch64, Firmware::Bios)).unwrap();
+    manager.update(id, with("Renamed", Architecture::Aarch64, Firmware::Uefi)).unwrap();
+    assert!(manager.update(id, with("Renamed", Architecture::Aarch64, Firmware::Bios)).is_err());
 }

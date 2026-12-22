@@ -605,7 +605,7 @@ fn prepare(
         return Err("Device passthrough needs a Linux host".into());
     }
     if config.processor.nested == Some(true) {
-        return Err("The Windows Hypervisor Platform gives QEMU guests no nested virtualization. Turn it off in Settings → Hardware.".into());
+        return Err("The Windows Hypervisor Platform gives QEMU guests no nested virtualization. Turn it off in Settings → System.".into());
     }
     let qemu = super::windows::ready()?;
     let path = iso.to_str().ok_or("Expected a Unicode image path")?;

@@ -4,10 +4,10 @@ shot machine-menu
 click Settings…
 move 990 690
 shot settings-general
-click Hardware
+click System
 scroll 600 400 -220
 move 990 690
-shot settings-hardware
+shot settings-system
 scroll 600 400 3000
 click Display
 move 990 690

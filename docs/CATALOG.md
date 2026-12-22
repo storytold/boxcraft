@@ -45,6 +45,23 @@ The [upstream recommendations](https://gnome.pages.gitlab.gnome.org/gnome-boxes-
 
 Entries with only a web page or sign-in route are omitted. Windows 11 is the lone exception: its two rows open Microsoft’s architecture-specific download pages. Use **New → Choose ISO** after saving it. A Windows image has no pinned digest, so BoxCraft never reports it as verified. On Linux, guided setup accepts stock English (United States) x64 media only after you [compare its SHA-256 and confirm the file](GUIDED-SETUP.md#windows-11-from-unverified-media).
 
+## The VirtIO driver disc for Windows
+
+Windows brings no driver for a VirtIO network adapter, which is the adapter of every Arm64 QEMU machine. The drivers are on the **virtio-win** disc that the [Fedora Project's virtio-win packaging](https://github.com/virtio-win/virtio-win-pkg-scripts/blob/master/README.md) publishes. BoxCraft pins one release of it beside the installers, as catalog ID `virtio-win`, and fetches it only when you ask or when [guided Windows setup](GUIDED-SETUP.md#the-network-driver) says it will and you did not decline. It is not an installer, so `catalog` and **Download ISO** do not list it.
+
+```sh
+target/debug/boxcraft-cli download virtio-win ./Media
+```
+
+| Pin | Value |
+| --- | --- |
+| Release | virtio-win 0.1.302-1, the one the project's `stable-virtio` link named on 2026-12-21 |
+| URL | `https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso` |
+| Size | 877,373,440 bytes |
+| SHA-256 | `303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d` |
+
+The project publishes no checksum for the ISO: the `CHECKSUM` file in that folder lists MD5 values for the RPM packages only. The SHA-256 was computed from two downloads over HTTPS on 2026-12-21, one with curl and one through BoxCraft, which agreed. The pin therefore says that the file is the one we looked at, not that the publisher vouches for it. The download follows the catalog's rules above: HTTPS only, a byte cap, the digest checked while streaming, and no existing file replaced. BoxCraft does not include or redistribute the disc; its [contents and licences](../ATTRIBUTION.md#software-downloaded-at-your-request) are recorded with the other attributions. To move the pin, download the new release, list `NetKVM/w11/ARM64` and `NetKVM/w11/amd64` on it, read `virtio-win_license.txt`, and repeat the [install on a Mac](GUIDED-SETUP.md#windows-on-arm-on-a-mac).
+
 ## Browse the broader osinfo catalog
 
 Opening **Download ISO** also reads the included [osinfo-db 20260812 release](https://gitlab.com/libosinfo/osinfo-db/-/releases/v20260812) in the background. BoxCraft packages the original pinned metadata archive as a separate data resource. No network connection, cache, or folder selection is needed to browse it. BoxCraft reads installer references without extracting files or executing install scripts; actually downloading an ISO still needs a connection.

@@ -191,3 +191,42 @@ fn forwards_and_shares_are_refused_where_no_backend_applies_them() {
         assert!(cli(&[args[0], id, "--clear"]).status.success());
     }
 }
+
+// `disk --engine` names the engine of a new disk. A named engine that cannot run the machine is
+// refused with the reason, and no disk of the other engine is made in its place.
+#[test]
+fn disk_engine_is_refused_by_name_where_it_cannot_run_the_machine() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lab.json");
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_boxcraft-cli")).arg("--library").arg(&path).args(args).output().unwrap()
+    };
+    let create = |name: &str, architecture: &str| {
+        let made: Value =
+            serde_json::from_slice(&cli(&["create", name, "--architecture", architecture]).stdout).unwrap();
+        made["id"].as_str().unwrap().to_owned()
+    };
+    let x86 = create("Old PC", "x86");
+    let unknown = cli(&["disk", &x86, "--engine", "fastest"]);
+    assert!(!unknown.status.success() && String::from_utf8_lossy(&unknown.stderr).contains("auto, qemu or native"));
+    // A 32-bit PC is nothing Apple's framework runs, and Linux has no engine of its own.
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        let refused = cli(&["disk", &x86, "--engine", "native"]);
+        let reason = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert!(!refused.status.success(), "{reason}");
+        let expected =
+            if cfg!(target_os = "linux") { "QEMU runs every disk here" } else { "Apple Virtualization cannot run" };
+        assert!(reason.contains(expected), "{reason}");
+        let listed: Value = serde_json::from_slice(&cli(&["list"]).stdout).unwrap();
+        assert!(listed[0]["disk"].is_null(), "a refusal made no disk: {listed}");
+    }
+    // Apple's own engine by name needs no QEMU, and the answer says which engine the disk belongs to.
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let arm = create("Arm", "aarch64");
+        let made = cli(&["disk", &arm, "--engine", "native"]);
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let disk: Value = serde_json::from_slice(&made.stdout).unwrap();
+        assert_eq!(disk["engine"], "Apple Virtualization");
+        assert!(std::path::Path::new(disk["directory"].as_str().unwrap()).join("disk.raw").is_file());
+    }
+}

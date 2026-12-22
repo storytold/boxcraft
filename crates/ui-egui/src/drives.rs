@@ -28,12 +28,15 @@ pub(super) enum Page {
 }
 
 pub(super) enum Request {
-    Allocate,
+    /// Create an empty disk for the engine picked on the review page.
+    Allocate(boxcraft_engine::EngineChoice),
     Recover,
     Clone(String),
     Start {
         installer: Option<PathBuf>,
         devices: Passthrough,
+        /// The engine of the disk this start creates first, for a machine that has none.
+        engine: boxcraft_engine::EngineChoice,
     },
     /// Start from disk as `boxcraft-cli start` does. The guest runs with no console in this window.
     StartBackground {
@@ -112,7 +115,7 @@ pub(super) struct Job {
 impl Job {
     fn launch(library: PathBuf, machine: Machine, request: Request) -> Self {
         let text = match &request {
-            Request::Allocate | Request::AllocateEncrypted(_) => "Creating a virtual disk…",
+            Request::Allocate(_) | Request::AllocateEncrypted(_) => "Creating a virtual disk…",
             Request::Encryption { .. } => {
                 "Rewriting and verifying the virtual disk. Large disks may take a few minutes."
             }
@@ -190,7 +193,7 @@ fn run(
         return Err("Machine settings changed. Review them and try again.".into());
     }
     match request {
-        Request::Allocate => manager.allocate_disk(id).map(|_| Outcome::Allocated),
+        Request::Allocate(engine) => manager.allocate_disk_on(id, engine).map(|_| Outcome::Allocated),
         Request::AllocateEncrypted(passphrase) => {
             manager.allocate_encrypted_disk(id, &passphrase).map(|_| Outcome::Allocated)
         }
@@ -218,13 +221,13 @@ fn run(
             }),
         Request::Recover => manager.recover_disk(id).map(|_| Outcome::Recovered),
         Request::Clone(name) => manager.clone_machine(id, name).map(Outcome::Cloned),
-        Request::Start { installer, devices } => {
+        Request::Start { installer, devices, engine } => {
             if expected.disk.is_none() {
                 let iso = installer.as_ref().ok_or("Select installer media first.")?;
                 if !iso.is_file() || !iso.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("iso")) {
                     return Err("Choose a regular .iso file before creating the disk.".into());
                 }
-                manager.allocate_disk(id)?;
+                manager.allocate_disk_on(id, engine)?;
             }
             manager.start_desktop(id, installer.as_deref(), &devices).map(Outcome::Console)
         }
@@ -237,7 +240,9 @@ fn run(
             manager.install(id, &iso, &account, online, progress).map(Outcome::Console)
         }
         Request::InstallWindows { iso, account, answers } => {
-            manager.install_windows(id, &iso, &answers.answers(&account)).map(Outcome::Console)
+            // shortcut: no VirtIO driver disc from the desktop yet. A PC's adapters need none, and the review of
+            // an Arm64 machine says that Windows gets no network this way and that boxcraft-cli install adds it.
+            manager.install_windows(id, &iso, &answers.answers(&account), None).map(Outcome::Console)
         }
         Request::Connect => manager.reconnect(id).map(Outcome::Console),
         Request::Power(action) => manager.control(id, action).map(|()| {
@@ -362,7 +367,7 @@ impl Desktop {
         // Every start of an encrypted disk first asks for its passphrase.
         if PERSISTENT_HOST
             && let Some((installer, devices, background)) = match &request {
-                Request::Start { installer, devices } => Some((installer.clone(), devices.clone(), false)),
+                Request::Start { installer, devices, .. } => Some((installer.clone(), devices.clone(), false)),
                 Request::StartBackground { devices } => Some((None, devices.clone(), true)),
                 _ => None,
             }
@@ -408,6 +413,7 @@ impl Desktop {
             Response::SaveRules(rules) => match self.manager.set_forwards(id, rules) {
                 Ok(()) => {
                     self.page = None;
+                    self.refresh_settings(id);
                     self.message = "Port forwarding rules saved.".into();
                 }
                 Err(error) => self.message = error.to_string(),
@@ -415,6 +421,7 @@ impl Desktop {
             Response::SaveShares(shares) => match self.manager.set_shares(id, shares) {
                 Ok(()) => {
                     self.page = None;
+                    self.refresh_settings(id);
                     self.message = "Shared folders saved. Mount them from inside the guest after it starts.".into();
                 }
                 Err(error) => self.message = error.to_string(),
@@ -507,6 +514,12 @@ impl Desktop {
 
     /// Close the page. One that interrupted a start continues to the console.
     fn leave_page(&mut self, id: MachineId) {
+        // A page opened from Settings goes back to it, with the edits made there.
+        if self.editor.as_ref().is_some_and(|editor| editor.id == Some(id)) {
+            self.page = None;
+            self.refresh_settings(id);
+            return;
+        }
         let resume = matches!(&self.page, Some(Page::RemoteDisplay(page)) if page.at_start);
         self.select(Some(id));
         if resume && let Some(running) = &mut self.session {
@@ -639,6 +652,7 @@ impl Desktop {
                 editor.data_disks = machine.data_disks.clone();
                 editor.disk_usage = self.manager.disk_usage(id).ok();
             }
+            self.refresh_settings(id);
             if let Err(error) = reload {
                 self.message = format!("{}  Reload failed. {error}", self.message);
             } else if self.manager.get(id).is_err() {
@@ -718,6 +732,8 @@ impl Snapshots {
             ui,
             if HYPERV_MANAGED_HOST {
                 "A snapshot is a full copy of the powered-off disk, kept in the machine's folder. Each one takes as much space as the disk file, and large disks take a few minutes to copy."
+            } else if APPLE_MANAGED_HOST {
+                "A snapshot records the disk of a powered-off guest, inside its QCOW2 file. Power the guest off first: only a Linux host snapshots a running one."
             } else {
                 "A snapshot of a powered-off guest records its disk. One taken while the guest runs in the background also records memory and devices, and restoring it there resumes from that moment."
             },
@@ -846,9 +862,28 @@ impl Snapshots {
     }
 }
 
-pub(super) fn snapshots_supported(machine: &Machine) -> bool {
-    // A Hyper-V guest keeps no firmware variables between boots, so its disk is its whole state.
-    machine.disk.as_ref().is_some_and(|d| HYPERV_MANAGED_HOST || d.firmware == Firmware::Bios)
+/// Whether this disk takes snapshots, which its engine decides and not the host.
+pub(super) fn snapshots_supported(machine: &Machine, engine: Option<boxcraft_engine::DiskEngine>) -> bool {
+    use boxcraft_engine::DiskEngine;
+    machine.disk.as_ref().is_some_and(|d| match engine {
+        // A Hyper-V guest keeps no firmware variables between boots, so its disk is its whole state.
+        Some(DiskEngine::HyperV) => true,
+        // A QCOW2 snapshot holds the disk and not a UEFI machine's variables file.
+        Some(DiskEngine::Qemu) => d.firmware == Firmware::Bios,
+        // Apple's raw image has none.
+        Some(DiskEngine::Apple) | None => false,
+    })
+}
+
+/// Whether this disk can be copied into a clone: a QCOW2 disk or a Hyper-V VHDX, never Apple's raw image.
+pub(super) fn clone_supported(engine: Option<boxcraft_engine::DiskEngine>) -> bool {
+    matches!(engine, Some(boxcraft_engine::DiskEngine::Qemu | boxcraft_engine::DiskEngine::HyperV))
+}
+
+/// Whether BoxCraft offers this machine shared folders here: QEMU on Linux, and Apple's framework
+/// on a Mac. A QEMU disk on a Mac has none yet, and the engine refuses to start one with folders.
+pub(super) fn shares_supported(engine: Option<boxcraft_engine::DiskEngine>) -> bool {
+    PERSISTENT_HOST || (APPLE_MANAGED_HOST && engine != Some(boxcraft_engine::DiskEngine::Qemu))
 }
 
 /// `serial` is None on the serial log page, and otherwise says whether to offer that page.
@@ -1000,4 +1035,33 @@ fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manage
         }
     });
     result
+}
+
+#[test]
+fn what_a_disk_offers_follows_its_engine_and_not_the_host() {
+    use boxcraft_engine::{Architecture, Definition, Disk, DiskEngine};
+    let disk = |firmware| Machine {
+        id: MachineId::new_v4(),
+        config: Definition::default(),
+        disk: Some(Disk { id: MachineId::new_v4(), gib: 8, firmware, architecture: Architecture::X86_64 }),
+        forwards: vec![],
+        shares: vec![],
+        data_disks: vec![],
+        created: None,
+    };
+    let (bios, uefi) = (disk(Firmware::Bios), disk(Firmware::Uefi));
+    // QEMU snapshots a BIOS disk, Hyper-V any, Apple's raw image none.
+    assert!(snapshots_supported(&bios, Some(DiskEngine::Qemu)) && !snapshots_supported(&uefi, Some(DiskEngine::Qemu)));
+    assert!(snapshots_supported(&uefi, Some(DiskEngine::HyperV)));
+    assert!(!snapshots_supported(&bios, Some(DiskEngine::Apple)) && !snapshots_supported(&bios, None));
+    let mut none = bios.clone();
+    none.disk = None;
+    assert!(!snapshots_supported(&none, Some(DiskEngine::Qemu)));
+    assert!(
+        clone_supported(Some(DiskEngine::Qemu)) && !clone_supported(Some(DiskEngine::Apple)) && !clone_supported(None)
+    );
+    // On a Mac only Apple's engine serves folders, and a machine with no disk yet may still get that engine.
+    assert_eq!(shares_supported(Some(DiskEngine::Qemu)), PERSISTENT_HOST);
+    assert_eq!(shares_supported(Some(DiskEngine::Apple)), SHARES_HOST);
+    assert_eq!(shares_supported(None), SHARES_HOST);
 }
