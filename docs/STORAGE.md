@@ -8,7 +8,7 @@ On Linux, install QEMU with KVM support and `qemu-img`. UEFI guests also need a 
 
 In **New machine**, select an Arm64 UEFI installer ISO, set the disk size, then choose **Create and Install…**. Choose NAT in the machine's Network settings when the installer needs internet access. The installer opens in the embedded console and can write to the virtual disk. After it shuts down, choose **Start from disk** or clear the ISO and choose **Start VM**.
 
-**Live preview** is separate and does not attach a writable disk or network. Guided setup, snapshots, cloning and host port forwarding are not available on Apple silicon. [Shared folders](#share-a-host-folder-with-a-linux-guest) are. Outside Linux x86-64, `boxcraft-cli forward --rule` refuses to save a rule, and on Windows `share --folder` refuses a folder, because nothing would apply them. Showing and `--clear` still work, and entries saved on Linux are kept.
+**Live preview** is separate and does not attach a writable disk or network. Guided setup, snapshots, cloning and host port forwarding are not available for these Apple raw disks. [Shared folders](#share-a-host-folder-with-a-linux-guest) are. [Port forwarding](#reach-a-guest-service-over-nat) works for a [QEMU disk on a Mac](HOSTS.md#qemu-disk-machines-on-a-mac). `boxcraft-cli forward --rule` refuses to save a rule for a machine whose disk Apple's framework or Hyper-V runs, and on any host other than Linux x86-64 and Apple silicon, and on Windows `share --folder` refuses a folder, because nothing would apply them. Showing and `--clear` still work, and entries saved on Linux are kept.
 
 ## Install on Windows
 
@@ -270,7 +270,7 @@ Power off the machine before changing its network mode or rules. This example fo
 "$cli" forward "$id"
 ```
 
-Start the guest and connect to `127.0.0.1:2222` on the host once the guest SSH service is listening. Each rule binds only to IPv4 loopback. Choose TCP or UDP, a host port from 1024 to 65535 and a guest port from 1 to 65535. Each protocol and host port pair must be unique within the machine. A port in use by another process can prevent startup.
+Start the guest and connect to `127.0.0.1:2222` on the host once the guest SSH service is listening. Each rule binds only to IPv4 loopback. This works for disk guests that QEMU runs: on Linux x86-64, and on an Apple silicon Mac for a QCOW2 disk the CLI made, whether an Arm64 guest on Apple's hypervisor or an x86 guest under emulation. A machine whose disk Apple's framework or Hyper-V runs is refused with the reason, and its saved rules stay inactive. Rules apply at the next start from disk, not to a running guest. Choose TCP or UDP, a host port from 1024 to 65535 and a guest port from 1 to 65535. Each protocol and host port pair must be unique within the machine. A host port that another program or guest already uses refuses the start, and the message names the port and its rule.
 
 Each edit replaces the entire list. Repeat `--rule` in one command to save up to 32 rules, or use `"$cli" forward "$id" --clear` to remove all of them. Disconnected and Internal modes keep the rules inactive. Disposable ISO sessions and guided installation leave networking disabled.
 

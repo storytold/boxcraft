@@ -1,10 +1,35 @@
 //! NAT preferences persist independently from the currently selected network mode.
-use super::{Error, Forward, MachineId, Manager};
+use super::{DiskEngine, Error, Forward, MachineId, Manager};
+
+/// Where QEMU runs disk guests with its user-mode network, which forwards loopback ports to the guest.
+const FORWARDING_HOST: bool =
+    cfg!(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")));
+const APPLE: &str = "Port forwarding is not available for this machine: Apple's Virtualization framework runs its disk, and BoxCraft has no way to forward a port to a guest there. Machines whose disk QEMU runs, such as those made with boxcraft-cli, can forward ports. Saved rules are kept and stay inactive.";
+const HYPERV: &str = "Port forwarding is not available for this machine: Hyper-V runs its disk on the Default Switch, where this computer reaches the guest at the guest's own address. Saved rules are kept and stay inactive.";
+const DESKTOP_DISK: &str = "Port forwarding is not available for this machine yet: it has no disk, and a disk the desktop makes on a Mac runs in Apple's Virtualization framework, which cannot forward ports. Create its disk with boxcraft-cli to use port forwarding.";
+const OTHER_HOST: &str = "Port forwarding requires a Linux x86-64 host or an Apple silicon Mac, where QEMU runs the disk. Saved rules are kept and stay inactive here.";
 
 impl Manager {
-    /// Replace all rules after verifying the machine is idle and the library is current.
+    /// Whether this host applies port forwarding rules to this machine, and if not, why. Only QEMU's
+    /// user-mode network forwards ports, so the machine's disk must be one QEMU runs here.
+    pub fn forwarding(&self, id: MachineId) -> Result<(), String> {
+        self.get(id).map_err(|e| e.to_string())?;
+        match self.disk_engine(id) {
+            Some(DiskEngine::Apple) => Err(APPLE.into()),
+            Some(DiskEngine::HyperV) => Err(HYPERV.into()),
+            _ if !FORWARDING_HOST => Err(OTHER_HOST.into()),
+            None if super::storage::makes_native_disks() => Err(DESKTOP_DISK.into()),
+            Some(DiskEngine::Qemu) | None => Ok(()),
+        }
+    }
+
+    /// Replace all rules after verifying the machine is idle and the library is current. Rules are
+    /// refused where nothing would apply them. Clearing them is possible everywhere.
     pub fn set_forwards(&mut self, id: MachineId, forwards: Vec<Forward>) -> Result<(), Error> {
         let _lease = self.edit_guard(id)?;
+        if !forwards.is_empty() {
+            self.forwarding(id).map_err(Error::ManagedDisk)?;
+        }
         let mut next = self.library.clone();
         let machine = next.machines.iter_mut().find(|m| m.id == id).ok_or(Error::Missing(id))?;
         machine.forwards = forwards;
@@ -27,6 +52,12 @@ mod tests {
         let mut stale = Manager::open(Some(path.clone())).unwrap();
         let tcp = Forward { protocol: Transport::Tcp, host_port: 2222, guest_port: 22 };
         let udp = Forward { protocol: Transport::Udp, ..tcp };
+        if !super::FORWARDING_HOST {
+            // Nothing on this host would apply the rules, so none are saved.
+            assert!(manager.set_forwards(id, vec![tcp]).is_err());
+            assert!(manager.get(id).unwrap().forwards.is_empty());
+            return;
+        }
         manager.set_forwards(id, vec![tcp, udp]).unwrap();
         assert!(stale.set_forwards(id, vec![]).is_err());
         for network in [Network::Nat, Network::HostOnly, Network::Internal, Network::Disconnected] {
@@ -49,6 +80,41 @@ mod tests {
         }
         manager.set_forwards(id, vec![]).unwrap();
         assert!(!fs::read_to_string(path).unwrap().contains("forwards"));
+    }
+
+    #[test]
+    fn rules_are_offered_only_for_a_disk_qemu_runs() {
+        use crate::Disk;
+        use boxcraft_io::storage;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lab.json");
+        let mut manager = Manager::open(Some(path.clone())).unwrap();
+        let id = manager.create(Definition { name: "Lab".into(), ..Default::default() }).unwrap();
+        let config = manager.get(id).unwrap().config.clone();
+        let disk = Disk { id, gib: 1, architecture: config.architecture, firmware: config.firmware };
+        let machine = manager.library.machines.iter_mut().find(|m| m.id == id).unwrap();
+        machine.disk = Some(disk);
+        let folder = storage::directory(&path, id).unwrap();
+        for part in [folder.parent().unwrap(), &folder] {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder.create(part).unwrap();
+        }
+        fs::write(folder.join("spec.json"), b"{}").unwrap();
+        assert_eq!(manager.disk_engine(id), Some(crate::DiskEngine::Qemu));
+        assert_eq!(manager.forwarding(id).is_ok(), super::FORWARDING_HOST, "a QEMU disk");
+        // The host's own engine keeps the disk it made, and has no port forwarding.
+        let native = if cfg!(target_os = "macos") {
+            "apple-disk.json"
+        } else if cfg!(target_os = "windows") {
+            "hyperv-disk.json"
+        } else {
+            return;
+        };
+        fs::write(folder.join(native), b"{}").unwrap();
+        assert!(manager.disk_engine(id).is_some_and(|engine| engine != crate::DiskEngine::Qemu));
+        assert!(manager.forwarding(id).is_err());
     }
 
     #[test]

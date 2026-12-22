@@ -1064,10 +1064,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Forward { id, rule, clear } => {
             let mut manager = open()?;
             if clear || !rule.is_empty() {
-                // Only QEMU applies them. Clearing stays possible everywhere.
-                if !rule.is_empty() && !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-                    return Err("Port forwarding requires a Linux x86-64 host. Rules saved elsewhere are kept and stay inactive here.".into());
-                }
+                // The engine refuses rules nothing here would apply. Clearing stays possible everywhere.
                 manager.set_forwards(id, rule)?;
             }
             json!({"id":id,"forwards":manager.get(id)?.forwards})

@@ -35,6 +35,11 @@ pub fn keep_native_disks() {
     NATIVE_DISKS.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// A disk this process makes belongs to the host's own engine, not to QEMU.
+pub(crate) fn makes_native_disks() -> bool {
+    cfg!(not(target_os = "linux")) && NATIVE_DISKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// What a user confirms before a machine with a disk changes its Secure Boot setting.
 pub const SECURE_BOOT_CHANGE: &str = "Changing Secure Boot gives this machine a new UEFI variables file, because the one it has was made for the other firmware build. The boot entries, boot order and keys saved in it are lost. A guest that starts through the fallback loader on its disk still boots. The old file stays in the machine folder until the next successful start and comes back if you change the setting back before then.";
 /// An import makes a QCOW2 disk, so QEMU must be able to run this machine from a disk here with the

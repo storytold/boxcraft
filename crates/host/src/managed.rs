@@ -1685,6 +1685,9 @@ fn launch(plan: Boot<'_>, known: &[&Path], saved: Option<&suspend::Saved>) -> Re
         if error.contains("Invalid password") {
             return Err("Wrong passphrase. The machine was not started.".into());
         }
+        if let Some(taken) = taken_port(&error, plan.forwards) {
+            return Err(taken);
+        }
         return Err(format!("QEMU startup failed. {}", error.trim().chars().take(550).collect::<String>()));
     }
     // Once detached, QEMU closes stderr, so only its startup messages can be kept.
@@ -2102,6 +2105,19 @@ fn nat(forwards: &[Forward], host_only: bool) -> Result<String, String> {
     Ok(options)
 }
 
+/// QEMU cannot listen on a forwarded host port that another program, or another guest, already has.
+fn taken_port(error: &str, forwards: &[Forward]) -> Option<String> {
+    let rule = forwards.iter().find(|rule| {
+        let hostfwd = format!("{}:127.0.0.1:{}-:{}", rule.protocol, rule.host_port, rule.guest_port);
+        error.contains(&format!("Could not set up host forwarding rule '{hostfwd}'"))
+    })?;
+    let protocol = rule.protocol.to_string().to_uppercase();
+    Some(format!(
+        "{protocol} port {} on this computer is already in use, by another program or another guest, so the machine was not started. Stop what uses it, or choose another host port for the rule to guest port {} in Port forwarding.",
+        rule.host_port, rule.guest_port
+    ))
+}
+
 /// Internal guests of one library exchange Ethernet frames over a multicast group joined on the
 /// loopback interface only, so nothing leaves this computer and no host interface gets an address.
 /// The group and port come from the library's machine folder, so separate libraries do not meet.
@@ -2169,6 +2185,19 @@ fn forwarding_only_listens_on_loopback() {
         "user,id=nat0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=udp:127.0.0.1:4000-:9000"
     );
     assert_eq!(nat(&rules[..1], true).unwrap(), "user,id=nat0,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22");
+    // A host port QEMU could not listen on is named, with the rule it belongs to.
+    for (rule, other) in [(rules[0], rules[1]), (rules[1], rules[0])] {
+        let error = format!(
+            "qemu-system-aarch64: -netdev {}: Could not set up host forwarding rule '{}:127.0.0.1:{}-:{}'",
+            nat(&rules, false).unwrap(),
+            rule.protocol,
+            rule.host_port,
+            rule.guest_port
+        );
+        let taken = taken_port(&error, &rules).unwrap();
+        assert!(taken.contains(&rule.host_port.to_string()) && !taken.contains(&other.host_port.to_string()));
+    }
+    assert!(taken_port("Could not open 'disk.qcow2'", &rules).is_none());
     // An internal segment stays on loopback, is stable for a library and differs between libraries.
     let segment = internal(Path::new("/a/lab.json.machines"));
     assert!(segment.starts_with("socket,id=nat0,mcast=239.255.") && segment.ends_with(",localaddr=127.0.0.1"));

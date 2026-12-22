@@ -177,11 +177,15 @@ fn forwards_and_shares_are_refused_where_no_backend_applies_them() {
     };
     let machine: Value = serde_json::from_slice(&cli(&["create", "Sandbox"]).stdout).unwrap();
     let id = machine["id"].as_str().unwrap();
-    let mut refused = vec![["forward", id, "--rule", "tcp:2222:22"]];
-    // Apple silicon serves folders. The folder need not exist: the refusal comes before it is resolved.
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        refused.push(["share", id, "--folder", "docs=/host/folder"]);
-    }
+    let forward = ["forward", id, "--rule", "tcp:2222:22"];
+    // Apple silicon forwards ports to the QEMU disk the CLI makes, and serves folders. The folder need not
+    // exist: the refusal comes before it is resolved.
+    let refused = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        assert!(cli(&forward).status.success());
+        vec![]
+    } else {
+        vec![forward, ["share", id, "--folder", "docs=/host/folder"]]
+    };
     for args in refused {
         let output = cli(&args);
         assert!(!output.status.success());

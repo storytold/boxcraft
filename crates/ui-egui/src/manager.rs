@@ -195,6 +195,8 @@ struct ToolbarState {
     running: bool,
     /// The machine is off with its memory saved. Starting it resumes.
     suspended: bool,
+    /// This host forwards ports for this machine: QEMU runs its disk.
+    forwarding: bool,
 }
 
 impl ToolbarState {
@@ -229,6 +231,7 @@ impl ToolbarState {
             paused,
             running,
             suspended,
+            forwarding,
         } = self;
         [
             ("boxcraft.new", "New…", New, available),
@@ -264,7 +267,7 @@ impl ToolbarState {
             ("boxcraft.settings", "Settings…", Settings, idle),
             ("boxcraft.media", "Choose ISO…", Media, idle),
             ("boxcraft.eject", "Clear ISO", Eject, idle && media),
-            ("boxcraft.forwarding", "Port forwarding…", Forwarding, idle && PERSISTENT_HOST),
+            ("boxcraft.forwarding", "Port forwarding…", Forwarding, idle && forwarding),
             ("boxcraft.shares", "Shared folders…", Shares, idle && SHARES_HOST),
             // Works on a running guest too. Other hosts have no remote display, so they do not list it.
             ("boxcraft.remote-display", "Remote display…", RemoteDisplay, available && disk && PERSISTENT_HOST),
@@ -395,7 +398,7 @@ impl Desktop {
             .then(|| self.manager.disk_encrypted(id).ok())
             .flatten();
         if let (Some(editor), Ok(machine)) = (&mut self.editor, self.manager.get(id)) {
-            editor.refresh(machine, encrypted, open);
+            editor.refresh(machine, encrypted, open, self.manager.forwarding(id));
         }
     }
 
@@ -646,6 +649,7 @@ impl Desktop {
             running: selected && guest.is_some_and(|r| r.session.console().is_some()),
             suspended: idle && selection.is_some_and(|id| self.suspended.contains(&id)),
             snapshots: DISK_COPY_HOST && machine.is_some_and(snapshots_supported),
+            forwarding: selection.is_some_and(|id| self.manager.forwarding(id).is_ok()),
         }
     }
 
@@ -947,6 +951,7 @@ impl Desktop {
         let cfg = m.config.clone();
         let attached = m.disk.is_some();
         let snapshots = snapshots_supported(m);
+        let forwarding = self.manager.forwarding(id).is_ok();
         let background = self.background.contains(&id);
         let reconnect = background && BACKGROUND_HOST && self.outside.reconnectable.contains(&id);
         // Only a QEMU session reports its activity.
@@ -1187,7 +1192,8 @@ impl Desktop {
         }
         let width = ui.available_width();
         let column = if width >= 570. { (width * 0.6).floor() } else { width };
-        let network = if m.forwards.is_empty() {
+        // Rules nothing here applies are not counted.
+        let network = if m.forwards.is_empty() || !forwarding {
             cfg.network.label().to_owned()
         } else {
             let noun = if m.forwards.len() == 1 { "rule" } else { "rules" };
@@ -1487,7 +1493,7 @@ impl Desktop {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            if PERSISTENT_HOST && action(ui, "Port forwarding…", "network", Variant::SECONDARY) {
+            if forwarding && action(ui, "Port forwarding…", "network", Variant::SECONDARY) {
                 self.execute(Command::Forwarding);
             }
             if SHARES_HOST

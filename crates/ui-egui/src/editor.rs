@@ -135,6 +135,8 @@ struct Links {
     encrypted: Option<bool>,
     /// The pages this machine can open now, as the Machine menu offers them.
     open: Vec<Linked>,
+    /// Why this host does not forward ports for this machine. None where it does.
+    no_forwarding: Option<String>,
 }
 
 /// The category list's column. The widest label, Shared folders, fits on one line.
@@ -299,11 +301,18 @@ impl Editor {
 
     /// Take from the library what Settings shows and does not edit: the pages it links to, the disk and the two
     /// settings those pages save. `encrypted` and `open` are read by the caller, off the frame loop.
-    pub(super) fn refresh(&mut self, machine: &Machine, encrypted: Option<bool>, open: Vec<Linked>) {
+    pub(super) fn refresh(
+        &mut self,
+        machine: &Machine,
+        encrypted: Option<bool>,
+        open: Vec<Linked>,
+        forwarding: Result<(), String>,
+    ) {
         self.links = Links {
             rows: describe(machine).into_iter().filter(|row| Linked::of(row.place).is_some()).collect(),
             encrypted,
             open,
+            no_forwarding: forwarding.err(),
         };
         // Saved by the Remote display and Snapshots pages. Saving Settings must not put the old values back.
         self.remote_display = machine.config.remote_display;
@@ -841,21 +850,21 @@ impl Editor {
             readout(ui, "Saved network", self.network.label());
             caption(ui, "Guests on this host run offline. The saved configuration is unchanged.");
         }
-        // Only QEMU on Linux forwards ports. The line above says so on Windows.
-        if super::PERSISTENT_HOST {
-            ui.add_space(14.);
-            super::section(ui, "Port forwarding");
-            self.link(
+        // Only QEMU forwards ports, for the disks it runs on Linux and on a Mac. The line above says so on Windows.
+        if super::HYPERV_MANAGED_HOST {
+            return;
+        }
+        ui.add_space(14.);
+        super::section(ui, "Port forwarding");
+        match &self.links.no_forwarding {
+            None => self.link(
                 ui,
                 event,
                 Linked::Forwarding,
                 "Port forwarding…",
                 "Port forwarding cannot be changed for this machine right now.",
-            );
-        } else if !super::HYPERV_MANAGED_HOST {
-            ui.add_space(14.);
-            super::section(ui, "Port forwarding");
-            caption(ui, "Port forwarding is offered for QEMU disk guests on Linux x86-64.");
+            ),
+            Some(why) => caption(ui, why),
         }
     }
 
@@ -1473,7 +1482,7 @@ mod tests {
         // The Snapshots and Remote display pages save on their own while Settings waits under them.
         machine.config.auto_snapshots = 5;
         machine.config.remote_display = Some(RemoteDisplay { port: 5901, address: None });
-        editor.refresh(&machine, None, Vec::new());
+        editor.refresh(&machine, None, Vec::new(), Ok(()));
         let saved = editor.definition().unwrap();
         assert_eq!(saved.auto_snapshots, 5);
         assert_eq!(saved.remote_display.map(|remote| remote.port), Some(5901));

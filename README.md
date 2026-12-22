@@ -152,7 +152,8 @@ host; the [Status](#status) table says what Windows and macOS can do.
 - **Networking.** A machine starts disconnected. On Linux a disk guest can use NAT with TCP and
   UDP port forwards on the host's loopback address, Host-only, or an Internal segment shared with
   the library's other Internal guests. On Windows NAT uses Hyper-V's Default Switch, without port
-  forwarding. On Apple silicon NAT is optional. Bridged networking does not start on any host. On
+  forwarding. On Apple silicon NAT is optional, and a QEMU disk guest also gets loopback port
+  forwards as on Linux. Bridged networking does not start on any host. On
   Linux a running disk guest's traffic can be recorded to a pcap file for Wireshark or tcpdump.
 - **Guest integration, off until you turn it on.** On Linux a disk guest can mount host folders
   with a printed command, exchange clipboard text in the directions you allow, receive a file
@@ -305,7 +306,7 @@ BoxCraft is an experiment. Milestone M1, a first installed guest on Linux x86-64
 | --- | --- | --- | --- |
 | **Linux x86-64** | KVM through QEMU, drawn in BoxCraft's console | Everything under [What works today](#what-works-today). We installed Ubuntu Server unattended and 32-bit Alpine manually, then signed in again after a cold boot. We also booted Debian 13.8 with BIOS and UEFI and reached the FreeDOS 1.4 shell. | USB and spare VFIO GPU assignment need physical hardware tests. Secure Boot, suspend to disk and UEFI snapshots are pending. |
 | **Windows x64** | QEMU with the Windows Hypervisor Platform for live ISOs when both are present, otherwise and for every disk Hyper-V. The desktop draws the guest in BoxCraft's own console. The CLI runs a QEMU guest with no window and shows a Hyper-V guest in VMConnect. | Experimental. Live ISO boot, managed VHDX disks with BIOS or UEFI, snapshots and clones of a powered-off disk, and NAT through the Default Switch. | Guided setup, port forwarding, appliance and disk import and export, device passthrough and background running. The guest runs only while its console is open. No Secure Boot or TPM. |
-| **macOS, Apple silicon** | Apple's Virtualization framework, drawn in BoxCraft's own console in the desktop. With QEMU installed, live ISOs of x86 machines run under software emulation and Arm64 live ISOs on Apple's hypervisor, in the same console. The CLI starts a disk guest in the background with no window. | Arm64 EFI guests from an ISO or a persistent disk, with optional NAT and shared folders. x86 live ISOs under slow software emulation. | Guided setup, snapshots, clones, port forwarding and background running from the desktop. Disks and networking for x86 guests. |
+| **macOS, Apple silicon** | Apple's Virtualization framework, drawn in BoxCraft's own console in the desktop. With QEMU installed, live ISOs of x86 machines run under software emulation and Arm64 live ISOs on Apple's hypervisor, in the same console. The CLI starts a disk guest in the background with no window. | Arm64 EFI guests from an ISO or a persistent disk, with optional NAT and shared folders. x86 live ISOs under slow software emulation. | Guided setup, snapshots, clones and background running from the desktop. Disks and networking for x86 guests. Port forwarding works only for a disk QEMU runs, which the CLI creates. |
 | **Linux Arm64** | KVM | Host probe only. | Booting a guest. |
 
 **What's missing everywhere:**
