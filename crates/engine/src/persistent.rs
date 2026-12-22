@@ -278,6 +278,38 @@ mod qemu {
             }
             self.instance(id)?.send_key(key)
         }
+        /// Type text into a running background guest as key presses on a US keyboard. Nothing is typed
+        /// when the text holds a character that keyboard lacks. Returns how many characters went out.
+        pub fn type_text(&self, id: MachineId, text: &str) -> Result<usize, String> {
+            #[cfg(target_os = "macos")]
+            if let Some(dir) = self.apple_guest(id) {
+                // The same refusals and wording as for a QEMU guest, before the first key.
+                let count = boxcraft_host::typed_qcodes(text)?.len();
+                if boxcraft_host::vz::paused(&dir)? {
+                    return Err("Guest input requires a running VM".into());
+                }
+                for (key, down) in boxcraft_host::typed_keys(text)? {
+                    boxcraft_host::vz::control(&dir, Control::Key(key, down))?;
+                }
+                return Ok(count);
+            }
+            self.instance(id)?.type_text(text)
+        }
+        /// Click the primary pointer button at a pixel of the guest display, as a screenshot shows it.
+        pub fn click(&self, id: MachineId, x: u16, y: u16) -> Result<(), String> {
+            #[cfg(target_os = "macos")]
+            if let Some(dir) = self.apple_guest(id) {
+                if boxcraft_host::vz::paused(&dir)? {
+                    return Err("Guest input requires a running VM".into());
+                }
+                boxcraft_host::vz::control(&dir, Control::Pointer(x, y, 1))?;
+                return boxcraft_host::vz::control(&dir, Control::Pointer(x, y, 0));
+            }
+            // QEMU takes a position as a share of the display, so the display's size is read first.
+            let frame = self.capture(id)?;
+            let size = |pixels: usize| u32::try_from(pixels).unwrap_or(u32::MAX);
+            self.instance(id)?.click(u32::from(x), u32::from(y), size(frame.width), size(frame.height))
+        }
         pub fn control(&self, id: MachineId, action: Control) -> Result<(), String> {
             #[cfg(target_os = "macos")]
             if let Some(dir) = self.apple_guest(id) {
@@ -702,6 +734,12 @@ mod unsupported {
             all(target_os = "windows", target_arch = "x86_64")
         )))]
         pub fn control(&self, _: MachineId, _: super::Control) -> Result<(), String> {
+            unavailable()
+        }
+        pub fn type_text(&self, _: MachineId, _: &str) -> Result<usize, String> {
+            unavailable()
+        }
+        pub fn click(&self, _: MachineId, _: u16, _: u16) -> Result<(), String> {
             unavailable()
         }
         pub fn network_delay(&self, _: MachineId, _: u16) -> Result<(), String> {

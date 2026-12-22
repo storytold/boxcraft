@@ -143,7 +143,22 @@ impl LibraryTools {
                 open()?.send_key(id, key, args["confirm"] == true)?;
                 json!({"id":id,"sent":key.name()})
             }
-            "send_key" => return Err("Guest input is disabled".into()),
+            "type_text" if self.allow_input && self.machine.is_some() => {
+                let id = id()?;
+                let typed = open()?.type_text(id, args["text"].as_str().ok_or("Missing text")?)?;
+                json!({"id":id,"typed":typed})
+            }
+            "click" if self.allow_input && self.machine.is_some() => {
+                let id = id()?;
+                let axis = |name: &str| {
+                    let value = args[name].as_u64().ok_or_else(|| format!("Missing {name}"))?;
+                    u16::try_from(value).map_err(|_| format!("{name} is outside the guest display"))
+                };
+                let (x, y) = (axis("x")?, axis("y")?);
+                open()?.click(id, x, y)?;
+                json!({"id":id,"clicked":[x, y]})
+            }
+            "send_key" | "type_text" | "click" => return Err("Guest input is disabled".into()),
             // Check the grant at execution too, independently of advertised schemas.
             _ if !self.allow_write => return Err("This session is read-only".into()),
             "create_machine" if self.machine.is_some() => {

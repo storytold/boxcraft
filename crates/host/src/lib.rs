@@ -10,7 +10,7 @@ mod live;
 pub use console::{Console, Control, Frame, Notice};
 pub use devices::{Device, Gpu, GpuReadiness, GroupMember, Passthrough, devices, gpu_readiness};
 pub use emulation::{NO_QEMU, boot_emulated, emulates, find_qemu, find_qemu_for, hypervisor_qemu, live_compatibility};
-pub use keys::{GuestKey, TYPE_LIMIT, typed_keys};
+pub use keys::{GuestKey, TYPE_LIMIT, typed_keys, typed_qcodes};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use live::boot_apple_disk;
 pub use live::boot_desktop;
