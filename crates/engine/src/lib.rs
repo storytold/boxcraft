@@ -2,8 +2,8 @@
 mod existing;
 mod export;
 mod guest_tools;
-pub use existing::{Existing, ExistingKind, import_check, inspect_existing};
-pub use export::{ApplianceExport, DiskExport};
+pub use existing::{Existing, ExistingKind, import_check, import_notes, inspect_existing};
+pub use export::{ApplianceExport, ExportOptions, Exported, TPM_LOSS, export_notes, uefi_variables_note};
 pub use guest_tools::{GuestTools, PACKAGES as GUEST_PACKAGES, SCOPE as GUEST_TOOLS_SCOPE, guest_tools};
 mod autosnap;
 pub mod credits;
@@ -44,7 +44,7 @@ pub use boxcraft_host::{PointerButton, PointerStep};
 pub use boxcraft_io::catalog;
 pub use boxcraft_io::guided;
 pub use boxcraft_io::osinfo;
-pub use boxcraft_io::{Appliance, inspect};
+pub use boxcraft_io::{Appliance, Declared, inspect};
 use boxcraft_model::Library;
 pub use boxcraft_model::{
     Architecture, Clipboard, Clock, CpuModel, Definition, DiskController, DisplayAdapter, Firmware, Machine, MachineId,

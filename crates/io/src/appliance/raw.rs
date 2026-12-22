@@ -22,6 +22,7 @@ pub(crate) struct Descriptor {
     pub file: String,
     pub size: Option<u64>,
     pub capacity: Option<u64>,
+    pub declared: super::Declared,
 }
 
 pub(super) fn basename(name: &str) -> Result<&str, Error> {
@@ -85,7 +86,7 @@ pub(crate) fn read_descriptor(input: impl Read) -> Result<Descriptor, Error> {
         .attr("ovf:capacity")
         .map(|n| n.parse::<u64>().ok().and_then(|n| n.checked_mul(multiplier)).ok_or(INVALID))
         .transpose()?;
-    Ok(Descriptor { format, name, file: href.to_owned(), size, capacity })
+    Ok(Descriptor { format, name, file: href.to_owned(), size, capacity, declared: super::declared(system) })
 }
 
 pub(crate) fn check_disk(desc: &Descriptor, size: u64) -> Result<(), Error> {

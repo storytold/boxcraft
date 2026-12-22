@@ -6,6 +6,10 @@ The workspace layout follows Storytold's [CADCraft](https://github.com/storytold
 
 Oracle VirtualBox and VMware Workstation Pro are independent reference products. See [the behavior sources](docs/FEATURES.md). BoxCraft uses the host's QEMU, or one bundled with a package as a separate, unmodified program with its source published beside the release; see [bundled software](docs/BUNDLED-SOFTWARE.md) and [NOTICE](NOTICE). BoxCraft does not bundle guest tools or OS installers.
 
+## Test data for remote nodes
+
+The JSON answers in `crates/provider/src/pve.rs` (test module), `crates/ui-egui/src/remote.rs` (test module) and `scripts/smoke-node.py` were written by hand for this project from the field names and types in the published Proxmox VE 9.3.1 API viewer and manual pages (<https://pve.proxmox.com/pve-docs/>, read 2026-12-21). Every name, number and identifier in them is made up. Nothing was copied from a node, a sample output or source code. Proxmox is a trademark of Proxmox Server Solutions GmbH; no affiliation or endorsement is implied.
+
 ## App icon
 
 The BoxCraft tortoise illustration was supplied by Dylan Taylor for use as the app icon.

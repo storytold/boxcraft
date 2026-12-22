@@ -21,6 +21,8 @@ struct Form {
     name: String,
     architecture: Option<Architecture>,
     firmware: Option<Firmware>,
+    /// The guest label of a standalone disk, which records none. Empty leaves the engine's own.
+    guest: String,
     trusted: bool,
 }
 
@@ -29,6 +31,7 @@ struct Request {
     name: String,
     architecture: Architecture,
     firmware: Firmware,
+    guest: Option<String>,
 }
 
 impl Form {
@@ -42,8 +45,15 @@ impl Form {
     fn request(&self, enabled: bool) -> Option<Request> {
         let (architecture, firmware) = (self.architecture?, self.firmware?);
         let name = self.name.trim();
-        let named = !name.is_empty() && name.chars().count() <= 80 && !name.chars().any(char::is_control);
-        (enabled && self.trusted && named).then(|| Request { name: name.to_owned(), architecture, firmware })
+        let label = |text: &str| text.chars().count() <= 80 && !text.chars().any(char::is_control);
+        let named = !name.is_empty() && label(name);
+        let guest = self.guest.trim();
+        (enabled && self.trusted && named && label(guest)).then(|| Request {
+            name: name.to_owned(),
+            architecture,
+            firmware,
+            guest: (!guest.is_empty()).then(|| guest.to_owned()),
+        })
     }
 }
 
@@ -135,11 +145,21 @@ impl Review {
         section(ui, "Import a copy");
         TextField::new("Machine name", Bind::bound(&mut self.form.name)).placeholder("Machine name").show(ui);
         ui.horizontal_wrapped(|ui| {
-            // Neither a settings file nor a disk says whether the guest is 32-bit or 64-bit.
+            // Neither a settings file nor a disk says whether the guest is 32-bit or 64-bit. A disk
+            // may also be an Arm64 one. The machine files read here describe x86 machines only.
             Text::new("Architecture").show(ui);
-            for architecture in [Architecture::X86, Architecture::X86_64] {
+            let offered: &[Architecture] = if machine {
+                &[Architecture::X86, Architecture::X86_64]
+            } else {
+                &[Architecture::X86, Architecture::X86_64, Architecture::Aarch64]
+            };
+            for &architecture in offered {
                 if choice(ui, architecture.label(), self.form.architecture == Some(architecture)) {
                     self.form.architecture = Some(architecture);
+                    // The Arm board starts with UEFI only.
+                    if architecture == Architecture::Aarch64 {
+                        self.form.firmware = Some(Firmware::Uefi);
+                    }
                 }
             }
         });
@@ -153,6 +173,21 @@ impl Review {
                 }
             });
             caption(ui, "Choose the firmware the disk was installed with. The other will not find its boot loader.");
+            TextField::new("Guest label", Bind::bound(&mut self.form.guest))
+                .placeholder("Guest label, such as Windows 11 or Debian")
+                .show(ui);
+            caption(
+                ui,
+                "Optional. On Arm64 the label chooses the disk devices: one that starts with Windows gets an NVMe disk and a USB disc drive, which Windows has drivers for, and any other gets VirtIO.",
+            );
+        }
+        if let (Some(architecture), Some(firmware)) = (self.form.architecture, self.form.firmware) {
+            ui.add_space(6.);
+            section(ui, "Also not carried over");
+            for line in boxcraft_engine::import_notes(architecture, firmware, false) {
+                Text::new(line).show(ui);
+            }
+            ui.add_space(6.);
         }
         Checkbox::new(Bind::bound(&mut self.form.trusted))
             .label(if machine {
@@ -197,7 +232,13 @@ impl Review {
         self.error.clear();
         std::thread::spawn(move || {
             let result = Manager::open(Some(library)).map_err(|error| error.to_string()).and_then(|mut manager| {
-                manager.import_existing(&path, Some(request.name), request.architecture, Some(request.firmware))
+                manager.import_existing(
+                    &path,
+                    Some(request.name),
+                    request.architecture,
+                    Some(request.firmware),
+                    request.guest,
+                )
             });
             let _ = tx.send(result);
             ctx.request_repaint();
@@ -281,7 +322,9 @@ mod tests {
         (disk.architecture, disk.trusted) = (Some(Architecture::X86), true);
         assert_eq!(disk.request(true), None);
         disk.firmware = Some(Firmware::Bios);
-        assert!(disk.request(true).is_some());
+        assert_eq!(disk.request(true).unwrap().guest, None, "an empty label is left to the engine");
+        disk.guest = " Windows 11 ".into();
+        assert_eq!(disk.request(true).unwrap().guest.as_deref(), Some("Windows 11"));
     }
 
     /// The worker Import starts, on a machine written by hand and a disk made by qemu-img. Run alone:

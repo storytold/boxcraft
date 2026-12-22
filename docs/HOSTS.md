@@ -69,8 +69,8 @@ Secure Boot firmware is found only through [QEMU firmware descriptors](https://g
 | Operation | With Secure Boot on |
 | --- | --- |
 | Clone | Keeps the setting, the firmware build and a copy of the variables file, enrolled keys included. The kept old file is not copied. |
-| Snapshots, automatic snapshots, appliance export | Refused as for every UEFI disk: the variables file cannot be rolled back or exported with the disk. |
-| Disk export | Works. It writes disk sectors only, never the variables. |
+| Snapshots, automatic snapshots | Refused as for every UEFI disk: the variables file cannot be rolled back with the disk. |
+| Disk and appliance export | Work, and say what they leave out. They write disk sectors and, for an appliance, basic settings, never the variables or the Secure Boot setting: [the copy starts with Secure Boot off and new variables](STORAGE.md#export-a-powered-off-appliance). |
 | Import | An imported machine always starts with Secure Boot off. Turn it on afterwards. |
 | Trash | Moves the variables file and a kept old one with the disk. |
 | Disk encryption | Works, and the setting can be changed on an encrypted disk. Encryption does not cover the variables file. |

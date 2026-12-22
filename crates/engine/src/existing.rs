@@ -77,25 +77,52 @@ pub fn inspect_existing(path: &Path) -> Result<Existing, String> {
 /// Whether this client can import a machine with this architecture and firmware on this host, and the
 /// reason when it cannot. The import itself asks the same question again.
 pub fn import_check(name: &str, architecture: Architecture, firmware: Firmware) -> Result<(), String> {
+    super::storage::import_profile(architecture, firmware)?;
     super::storage::qemu_import(&Definition { name: name.to_owned(), architecture, firmware, ..Definition::default() })
+}
+
+/// What a machine made by an import does not get from its source, for the review before the import
+/// and its result. `tpm_left_out` is an appliance's record that its source had a TPM.
+pub fn import_notes(architecture: Architecture, firmware: Firmware, tpm_left_out: bool) -> Vec<String> {
+    let mut notes = vec![
+        "A network connection: the machine arrives powered off and disconnected. Connect it in Settings or with edit --network once you trust it.".to_owned(),
+    ];
+    if firmware == Firmware::Uefi {
+        notes.push(super::uefi_variables_note(architecture));
+    }
+    if tpm_left_out {
+        notes.push(format!(
+            "The TPM of the machine this was exported from, whose state was left out on purpose. This machine has the TPM off. {}",
+            super::TPM_LOSS
+        ));
+    }
+    notes
 }
 
 impl Manager {
     /// Import whichever kind of file this is into a new powered-off machine. A machine file brings its
-    /// own firmware. A standalone disk needs `firmware`.
+    /// own firmware. A standalone disk needs `firmware` and takes a `guest` label, which a machine
+    /// file's import does not read.
     pub fn import_existing(
         &mut self,
         path: &Path,
         name: Option<String>,
         architecture: Architecture,
         firmware: Option<Firmware>,
+        guest: Option<String>,
     ) -> Result<MachineId, String> {
-        match ExistingKind::of(path).ok_or(CHOOSE)? {
+        let kind = ExistingKind::of(path).ok_or(CHOOSE)?;
+        if kind != ExistingKind::Disk && guest.is_some() {
+            return Err(
+                "A guest label is taken for a standalone disk only. A machine file's import does not read one.".into(),
+            );
+        }
+        match kind {
             ExistingKind::VirtualBox => self.import_virtualbox(path, name, architecture),
             ExistingKind::Vmware => self.import_vmware(path, name, architecture),
             ExistingKind::Disk => {
                 let firmware = firmware.ok_or("Choose the BIOS or UEFI firmware this disk was installed with")?;
-                self.import_standalone_disk(path, name, architecture, firmware)
+                self.import_standalone_disk(path, name, architecture, firmware, guest)
             }
         }
     }
@@ -123,14 +150,16 @@ mod tests {
             std::fs::write(&path, b"not a machine").unwrap();
             assert_eq!(ExistingKind::of(&path), None, "{name}");
             assert!(inspect_existing(&path).unwrap_err().contains("Choose"), "{name}");
-            assert!(manager.import_existing(&path, None, Architecture::X86_64, Some(Firmware::Bios)).is_err());
+            assert!(manager.import_existing(&path, None, Architecture::X86_64, Some(Firmware::Bios), None).is_err());
         }
         // A file with the right name and the wrong contents is refused, and a refusal registers nothing.
         let fake = dir.path().join("disk.vdi");
         std::fs::write(&fake, b"not a disk").unwrap();
         assert!(inspect_existing(&fake).is_err());
-        assert!(manager.import_existing(&fake, None, Architecture::X86_64, None).unwrap_err().contains("firmware"));
-        assert!(manager.import_existing(&fake, None, Architecture::X86_64, Some(Firmware::Bios)).is_err());
+        assert!(
+            manager.import_existing(&fake, None, Architecture::X86_64, None, None).unwrap_err().contains("firmware")
+        );
+        assert!(manager.import_existing(&fake, None, Architecture::X86_64, Some(Firmware::Bios), None).is_err());
         assert!(manager.machines().is_empty());
         assert_eq!(std::fs::read(&fake).unwrap(), b"not a disk");
     }
