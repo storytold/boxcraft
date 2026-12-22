@@ -1121,7 +1121,15 @@ impl Desktop {
                         && state.idle
                         && action(ui, "Discard saved state…", "trash", Variant::SECONDARY))
                     .then_some(Command::DiscardState);
-                    boot.or(disk).or(settings).or(discard)
+                    // With the machine's other actions, and red: it is the one that cannot be taken back.
+                    let remove = Button::new("Remove…")
+                        .icon(IconId::new("trash"))
+                        .variant(Variant::DANGER)
+                        .enabled(state.idle && !state.suspended)
+                        .show(ui)
+                        .clicked()
+                        .then_some(Command::Remove);
+                    boot.or(disk).or(settings).or(discard).or(remove)
                 })
                 .inner;
             // A start button that is grey says why, in words beside it.
@@ -1455,9 +1463,6 @@ impl Desktop {
             }
             if has_iso && action(ui, "Clear ISO", "x_circle", Variant::GHOST) {
                 self.execute(Command::Eject);
-            }
-            if action(ui, "Remove", "trash", Variant::GHOST) {
-                self.confirm_remove = true;
             }
         });
         if let Some(devices) = &self.devices {
