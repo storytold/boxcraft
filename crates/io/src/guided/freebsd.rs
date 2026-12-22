@@ -1,6 +1,7 @@
 //! FreeBSD 15.2 disc1: bsdinstall runs /etc/installerconfig, added to the private
 //! copy of the disc, which boots with its own loader.
-use super::{Recipe, Stage, Staged, disc_with, seed_iso};
+use super::{Agent, Recipe, Stage, Staged, agent, disc_with, seed_iso};
+use boxcraft_model::Architecture;
 use zeroize::Zeroizing;
 
 pub static RECIPE: Recipe =
@@ -13,6 +14,7 @@ pub(super) const fn recipe(release: &'static str, image: &'static str, sha256: &
         release,
         image,
         sha256,
+        arch: Architecture::X86_64,
         cpus: 1,
         memory_mib: 1024,
         disk_gib: 8,
@@ -20,6 +22,7 @@ pub(super) const fn recipe(release: &'static str, image: &'static str, sha256: &
         initrd: "",
         append: "",
         online: None,
+        agent: Agent::FirstBoot("pkg.FreeBSD.org"),
         stage,
     }
 }
@@ -30,8 +33,10 @@ const LABEL: &str = "BOXCRAFT";
 // bsdinstall installs base system packages. The part after the
 // interpreter line runs inside the installed system, which reads the account
 // from the seed disc in memory; tar reads the disc without a mount, which
-// cannot be undone from inside that system. cuau0 is the first serial port without a
-// carrier wait. bsdinstall restarts afterwards, which stops the guest.
+// cannot be undone from inside that system. The disc carries no guest agent, so the
+// script leaves an rc.d job that installs it from pkg.FreeBSD.org at the first boot online.
+// cuau0 is the first serial port without a carrier wait. bsdinstall restarts afterwards,
+// which stops the guest.
 fn installerconfig() -> String {
     format!(
         "PARTITIONS=ada0
@@ -43,8 +48,10 @@ set -e
 tar -xf /dev/iso9660/{LABEL} -C /tmp account
 sh -e /tmp/account
 rm /tmp/account
+{job}
 echo {marker} >/dev/cuau0
 ",
+        job = agent::rc_d().join("\n"),
         marker = super::MARKER
     )
 }
@@ -79,6 +86,8 @@ fn answers_install_the_whole_disk_offline_and_report_completion() {
     );
     assert!(script.starts_with("set -e\n") && script.ends_with("echo BOXCRAFT_INSTALLED >/dev/cuau0\n"));
     assert!(script.contains("tar -xf /dev/iso9660/BOXCRAFT -C /tmp account\nsh -e /tmp/account\nrm /tmp/account\n"));
+    // The guest agent job is left in the installed system before completion is reported.
+    assert!(script.find("sysrc boxcraft_guest_agent_enable=YES").unwrap() < script.find("BOXCRAFT_INSTALLED").unwrap());
     let text = account("tester", "boxcraft-test", "$6$salt$hash");
     for line in [
         "echo '$6$salt$hash' | pw useradd -n tester -c tester -m -G wheel -s /bin/sh -H 0",

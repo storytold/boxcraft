@@ -24,12 +24,16 @@ pub(super) struct Raw {
 }
 
 /// The groups in page order, with the Settings button of those that have one.
-const GROUPS: [(Place, &str, &str); 5] = [
+const GROUPS: [(Place, &str, &str); 9] = [
     (Place::General, "General", "Open General settings…"),
-    (Place::Hardware, "Hardware", "Open Hardware settings…"),
+    (Place::System, "System", "Open System settings…"),
     (Place::Display, "Display", "Open Display settings…"),
     (Place::Storage, "Storage", "Open Storage settings…"),
+    (Place::Sound, "Sound", "Open Sound settings…"),
     (Place::Network, "Network", "Open Network settings…"),
+    (Place::Ports, "Serial port", "Open Serial port settings…"),
+    (Place::Devices, "Devices", "Open Devices settings…"),
+    (Place::Security, "Security", "Open Security settings…"),
 ];
 
 /// The button that opens a setting's own page, where this host has that page for this machine.
@@ -232,6 +236,7 @@ impl Raw {
             }
             caption(
                 ui,
+                // Only Linux takes them by itself before a start. Windows keeps the page and a Mac the number.
                 if DISK_COPY_HOST {
                     "Automatic snapshots are set on the Snapshots page, from the Machine menu."
                 } else {
@@ -295,7 +300,7 @@ impl Raw {
                         }
                     });
                     if let Some(qemu) = &self.qemu {
-                        ui.separator();
+                        Divider::horizontal().show(ui);
                         section(ui, "QEMU command (preview, read-only)");
                         caption(
                             ui,
@@ -313,7 +318,7 @@ impl Raw {
                 },
             );
         });
-        ui.separator();
+        Divider::horizontal().show(ui);
         if Button::new("Done").show(ui).clicked() {
             result = Response::Back;
         }

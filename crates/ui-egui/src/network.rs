@@ -87,7 +87,7 @@ impl Rules {
             ui,
             "Each protocol needs a unique host port. For example, forward TCP port 2222 to guest port 22 for SSH.",
         );
-        ui.separator();
+        Divider::horizontal().show(ui);
         let mut remove = None;
         for (i, row) in self.rows.iter_mut().enumerate() {
             if ui.push_id(row.id, |ui| row.show(ui)).inner {
@@ -113,9 +113,9 @@ impl Rules {
             }
             caption(ui, &format!("{} of {} rules", self.rows.len(), Forward::MAX_RULES));
         });
-        ui.separator();
+        Divider::horizontal().show(ui);
         if !self.error.is_empty() {
-            Text::new(self.error.clone()).show(ui);
+            problem(ui, &self.error);
         }
         let mut result = Response::None;
         ui.horizontal_wrapped(|ui| {

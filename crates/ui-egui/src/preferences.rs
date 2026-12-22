@@ -1,7 +1,7 @@
 //! The BoxCraft preferences page: what holds for every machine and library of this user. The values,
 //! their limits and the file belong to the engine, so `boxcraft-cli preferences` shows and changes the
 //! same ones. A change is saved as it is made.
-use super::{Desktop, Pick, action, caption, heading, section};
+use super::{Desktop, Pick, action, caption, gaps, heading, section};
 use boxcraft_engine::{Control, Definition, Manager, Network, OnClose, PreferenceStore, Preferences};
 use craft_dialogs::FileDialog;
 use craft_theme::Variant;
@@ -9,7 +9,7 @@ use craft_theme::variant::Tone;
 use craft_ui::buttons::Button;
 use craft_ui::choice::{Checkbox, Segmented};
 use craft_ui::contract::{Bind, Entry, FieldLayout, Props as _, Show as _, ShowContainer as _, Sizing};
-use craft_ui::display::Text;
+use craft_ui::display::{Divider, Text};
 use craft_ui::form::{Field, FieldGroup, Help};
 use craft_ui::notices::Notice;
 use craft_ui::runtime::access::Politeness;
@@ -188,7 +188,7 @@ impl Desktop {
             ui,
             "For every machine and library you use on this computer. A machine's own choices are in its Settings. A change is saved as you make it.",
         );
-        ui.add_space(8.);
+        ui.add_space(gaps(ui).item);
         for note in self.preferences.store.notes() {
             Notice::new(Tone::Warn, note.clone()).show(ui);
         }
@@ -217,15 +217,15 @@ impl Desktop {
                 self.preferences.confirm_restore = true;
             }
         });
-        ui.add_space(8.);
+        ui.add_space(gaps(ui).item);
         let categories = [
             Entry::new(Category::General, "General"),
             Entry::new(Category::NewMachines, "New machines"),
             Entry::new(Category::RunningGuests, "Running guests"),
         ];
         Segmented::new("Preferences category", Bind::bound(&mut self.preferences.category), &categories).show(ui);
-        ui.separator();
-        ui.add_space(8.);
+        Divider::horizontal().show(ui);
+        ui.add_space(gaps(ui).item);
         match self.preferences.category {
             Category::General => {
                 section(ui, "Updates");
@@ -236,7 +236,7 @@ impl Desktop {
                     ui,
                     "Off by default: BoxCraft contacts no service unless you ask. With this on, every start asks GitHub for the newest release and says nothing unless there is one. Help → Check for Updates… works either way.",
                 );
-                ui.add_space(14.);
+                ui.add_space(gaps(ui).section);
                 section(ui, "Library");
                 let open_now = self.manager.path().to_owned();
                 let readout = |ui: &mut Ui, label: &'static str, path: &Path| {
@@ -281,7 +281,7 @@ impl Desktop {
                     ui,
                     "The library is the file that lists your machines. Their disks are kept in the folder beside it. Another library opens the next time BoxCraft starts, and boxcraft-cli uses it too unless --library names one. Nothing is moved or copied.",
                 );
-                ui.add_space(14.);
+                ui.add_space(gaps(ui).section);
                 section(ui, "Preferences file");
                 match self.preferences.store.file() {
                     Some(file) => caption(
@@ -307,7 +307,7 @@ impl Desktop {
                     .show(ui, |ui, _| {
                         Segmented::new("Network mode", Bind::bound(&mut draft.new_machines.network), &modes).show(ui)
                     });
-                ui.add_space(14.);
+                ui.add_space(gaps(ui).section);
                 section(ui, "Hardware for an installer BoxCraft does not recognise");
                 let typed = &mut self.preferences.typed;
                 // One label column, so the three fields start at the same place.
@@ -348,7 +348,7 @@ impl Desktop {
                         "On this computer every guest runs inside the window, so closing it always asks before a guest loses power.",
                     );
                 }
-                ui.add_space(14.);
+                ui.add_space(gaps(ui).section);
                 section(ui, "Console");
                 Checkbox::new(Bind::bound(&mut draft.console.capture_on_click))
                     .label("Click the guest display to send it input")
@@ -359,7 +359,7 @@ impl Desktop {
                         "On by default. Off: a click on the display does nothing until you press Ctrl+G, so a stray click cannot hand the keyboard and pointer to the guest. Ctrl+Alt releases them either way.",
                     ),
                 );
-                ui.add_space(14.);
+                ui.add_space(gaps(ui).section);
                 section(ui, "Questions");
                 Checkbox::new(Bind::bound(&mut draft.confirmations.reset))
                     .label("Ask before resetting a guest")

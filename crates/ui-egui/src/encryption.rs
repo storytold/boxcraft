@@ -1,8 +1,9 @@
 //! Disk encryption page. Passphrases live in this form until a request takes them, and nowhere else.
-use super::{Passthrough, PathBuf, Ui, Variant, action, caption, heading, section};
+use super::{Divider, Passthrough, PathBuf, Ui, Variant, action, caption, heading, section};
 use crate::drives::{Request, Response};
 use crate::install::entry;
 use boxcraft_engine::Machine;
+use craft_ui::contract::Show as _;
 use zeroize::Zeroizing;
 
 pub(super) const LIMITS: &str = "Encryption covers the contents of this machine's system disk file, using LUKS inside QCOW2. It does not cover the guest's memory while it runs, the EFI variables file, TPM state, the serial log, screenshots or the machine's name and settings. BoxCraft never saves the passphrase and asks for it at every start. A lost passphrase cannot be recovered. Encrypting an existing disk writes a new file and frees the old unencrypted one without wiping it. While a disk is encrypted, snapshots, clones, resizing, export and data disks are unavailable.";
@@ -13,6 +14,8 @@ pub(super) struct Form {
     encrypted: bool,
     /// A start waiting for the passphrase: its installer disc and devices.
     start: Option<(Option<PathBuf>, Passthrough)>,
+    /// That start leaves the guest running in the background, with no console in this window.
+    pub background: bool,
     current: Zeroizing<String>,
     new: Zeroizing<String>,
     repeat: Zeroizing<String>,
@@ -52,7 +55,7 @@ impl Form {
         Ok(match choice {
             Choice::Start => {
                 let (installer, devices) = self.start.take().unwrap_or_default();
-                Request::Unlock { installer, devices, passphrase: old }
+                Request::Unlock { installer, devices, passphrase: old, background: self.background }
             }
             Choice::Create => Request::AllocateEncrypted(fresh),
             _ => Request::Encryption { old: current.then_some(old), new: new.then_some(fresh) },
@@ -60,14 +63,14 @@ impl Form {
     }
 
     pub fn show(&mut self, ui: &mut Ui, machine: &Machine, message: &mut String) -> Response {
-        heading(ui, &format!("{}   ·   Disk encryption", machine.config.name));
+        heading(ui, &format!("Disk encryption   ·   {}", machine.config.name));
         caption(ui, LIMITS);
         ui.add_space(12.);
         let mut result = Response::None;
         if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
             result = Response::Back;
         }
-        ui.separator();
+        Divider::horizontal().show(ui);
         let mut choice = None;
         // The page's first field takes the keyboard once, and Enter in a field runs the action under it.
         let focus = !std::mem::replace(&mut self.focused, true);
@@ -78,7 +81,8 @@ impl Form {
         if self.start.is_some() {
             section(ui, "This disk is encrypted");
             let enter = entry(ui, "Passphrase", &mut self.current, "Needed for this start only", true, focus);
-            if action(ui, "Start VM", "play", Variant::PRIMARY) || enter {
+            let label = if self.background { "Start in background" } else { "Start VM" };
+            if action(ui, label, "play", Variant::PRIMARY) || enter {
                 choice = Some(Choice::Start);
             }
         } else if machine.disk.is_none() {
@@ -145,8 +149,13 @@ mod tests {
         let mut form = Form::unlock(None, Default::default());
         assert!(form.submit(Choice::Start).is_err());
         form.current.push_str("only-a-fixture");
-        assert!(matches!(form.submit(Choice::Start), Ok(Request::Unlock { installer: None, .. })));
+        assert!(matches!(form.submit(Choice::Start), Ok(Request::Unlock { installer: None, background: false, .. })));
         assert!(form.current.is_empty());
+        // A start in the background keeps that choice across the passphrase page.
+        let mut form = Form::unlock(None, Default::default());
+        form.background = true;
+        form.current.push_str("only-a-fixture");
+        assert!(matches!(form.submit(Choice::Start), Ok(Request::Unlock { background: true, .. })));
         // Changing needs the current passphrase and a confirmed new one.
         let mut form = Form::new(true);
         form.current.push_str("only-a-fixture");

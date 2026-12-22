@@ -1,6 +1,6 @@
 //! Separately administered SSH host; never mix its machines with the local library.
 //! Either a BoxCraft provider or, when none answers, a node read through its own `pvesh`.
-use super::{caption, heading, section};
+use super::{action, caption, heading, problem, section};
 use boxcraft_engine::{Machine, MachineId};
 use boxcraft_provider::pve::{NOT_OFFERED, Node, NodeMachine, State, VmId};
 use boxcraft_provider::{
@@ -145,7 +145,7 @@ impl Page {
                 }
             }
             Ok(Reply::Controlled(message)) => self.notice = Some(message),
-            Err(error) => self.error = Some(error),
+            Err(error) => self.error = Some(format!("Remote request failed: {error}")),
         }
     }
 
@@ -251,12 +251,12 @@ impl Page {
         ScrollArea::vertical().show(ui, |ui| {
             egui::Frame::NONE.inner_margin(18).show(ui, |ui| {
                 ui.set_max_width(ui.available_width().min(760.));
-                if Button::new("Back to This Computer").variant(Variant::SECONDARY).show(ui).clicked() {
+                if action(ui, "Back to this computer", "arrow_left_fixed", Variant::GHOST) {
                     self.close();
                     return;
                 }
                 ui.add_space(12.);
-                heading(ui, "Remote Host");
+                heading(ui, "Remote host");
                 caption(ui, "View another computer’s machines over SSH: a BoxCraft library, or a node that answers pvesh. Local machines are unchanged.");
                 ui.add_space(10.);
                 let busy = self.pending.is_some();
@@ -282,6 +282,7 @@ impl Page {
                     self.notice = None;
                 }
                 caption(ui, "Configure SSH and verify the host key before connecting.");
+                ui.add_space(super::gaps(ui).inline);
                 let enter = field.submitted;
                 let ready = !busy && !self.alias.trim().is_empty();
                 if Button::new(if self.connected.is_some() || self.node.is_some() { "Refresh" } else { "Connect" })
@@ -293,13 +294,14 @@ impl Page {
                 {
                     self.connect(ui.ctx());
                 }
+                ui.add_space(super::gaps(ui).inline);
                 if draining {
                     caption(ui, "The previous connection is closing. You can enter a different host now.");
                 } else if busy {
                     caption(ui, "Waiting for the SSH host… Returning to this computer does not cancel a request.");
                 }
                 if let Some(error) = &self.error {
-                    Text::new(format!("Remote request failed: {error}")).show(ui);
+                    problem(ui, error);
                     caption(ui, "For connection errors, the CLI can show SSH diagnostics.");
                 }
                 if let Some(notice) = &self.notice {

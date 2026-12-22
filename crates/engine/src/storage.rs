@@ -6,33 +6,116 @@ use std::path::{Path, PathBuf};
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 const ENCRYPTION_HOST: &str = "Disk encryption requires a Linux x86-64 host";
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-const SNAPSHOT_OFFLINE: &str =
+pub(crate) const SNAPSHOT_OFFLINE: &str =
     "Power off this guest to list or change its snapshots. Only a Linux host snapshots a running guest.";
 
-/// The firmware of a new disk and whether QEMU runs it. QEMU comes first wherever it can run the
-/// machine. On a Mac and on Windows the host's own engine takes the machines QEMU cannot.
-pub(crate) fn new_disk(cfg: &super::Definition) -> Result<(super::Firmware, bool), String> {
-    #[cfg(qemu_host)]
-    let reason = match boxcraft_host::qemu_disk(cfg).and_then(|firmware| {
-        let native = cfg!(not(target_os = "linux")) && NATIVE_DISKS.load(std::sync::atomic::Ordering::Relaxed);
-        if native { Err("this client still creates the host's own disks".into()) } else { Ok(firmware) }
-    }) {
-        Ok(firmware) => return Ok((firmware, true)),
-        Err(reason) if cfg!(target_os = "linux") => return Err(reason),
-        Err(reason) => reason,
-    };
-    #[cfg(not(qemu_host))]
-    let reason = "QEMU does not run disks on this host.";
-    compatibility(cfg).map(|firmware| (firmware, false)).map_err(|native| format!("{native}. QEMU: {reason}"))
+/// Which engine a new disk is asked to use. Once the disk exists its engine never changes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EngineChoice {
+    /// QEMU wherever it can run the machine, else the host's own engine.
+    #[default]
+    Automatic,
+    Qemu,
+    /// Apple's Virtualization.framework on a Mac, Hyper-V on Windows. Linux has none.
+    Native,
 }
 
-// shortcut: the desktop on a Mac and on Windows cannot yet reconnect to a QEMU disk guest or offer its
-// actions per machine, so it keeps creating the host's own disks. Remove this with that desktop work.
-static NATIVE_DISKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+impl std::str::FromStr for EngineChoice {
+    type Err = String;
 
-/// Keep this process creating Apple and Hyper-V disks where it otherwise would create QEMU's. Linux ignores it.
-pub fn keep_native_disks() {
-    NATIVE_DISKS.store(true, std::sync::atomic::Ordering::Relaxed);
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text {
+            "auto" => Ok(Self::Automatic),
+            "qemu" => Ok(Self::Qemu),
+            "native" => Ok(Self::Native),
+            _ => Err("Expected auto, qemu or native".into()),
+        }
+    }
+}
+
+/// One engine this host has for a new disk, and the firmware the disk would get or why this engine
+/// cannot run the machine here.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EngineOffer {
+    pub engine: storage::Engine,
+    pub firmware: Result<super::Firmware, String>,
+}
+
+/// The engines of this host for a new disk of this machine, QEMU first. [`EngineChoice::Automatic`]
+/// takes the first that can run it. Each answer comes from the probe that creating the disk uses:
+/// the programs and firmware found now, never the operating system alone.
+pub fn disk_engines(cfg: &super::Definition) -> Vec<EngineOffer> {
+    let mut offers = Vec::new();
+    #[cfg(qemu_host)]
+    offers.push(EngineOffer {
+        engine: storage::Engine::Qemu,
+        firmware: match hyperv_desktop() {
+            true => Err(HYPERV_DESKTOP_REASON.into()),
+            false => boxcraft_host::qemu_disk(cfg),
+        },
+    });
+    let native = if cfg!(target_os = "macos") {
+        Some(storage::Engine::Apple)
+    } else if cfg!(target_os = "windows") {
+        Some(storage::Engine::HyperV)
+    } else {
+        None
+    };
+    offers.extend(native.map(|engine| EngineOffer { engine, firmware: compatibility(cfg) }));
+    offers
+}
+
+/// The firmware of a new disk and whether QEMU runs it, for what was asked and what the host offers.
+fn choose(choice: EngineChoice, offers: &[EngineOffer]) -> Result<(super::Firmware, bool), String> {
+    let qemu = offers.iter().find(|offer| offer.engine == storage::Engine::Qemu);
+    let native = offers.iter().find(|offer| offer.engine != storage::Engine::Qemu);
+    let taken =
+        |offer: &EngineOffer| offer.firmware.clone().map(|firmware| (firmware, offer.engine == storage::Engine::Qemu));
+    match choice {
+        EngineChoice::Qemu => match qemu {
+            Some(offer) => taken(offer).map_err(|why| format!("QEMU cannot run this machine from a disk here. {why}")),
+            None => Err("QEMU does not run disks on this host.".into()),
+        },
+        EngineChoice::Native => match native {
+            Some(offer) => {
+                taken(offer).map_err(|why| format!("{} cannot run this machine here. {why}", offer.engine.label()))
+            }
+            None => Err("This host has no engine of its own for a disk. QEMU runs every disk here.".into()),
+        },
+        EngineChoice::Automatic => match (qemu.map(taken), native.map(taken)) {
+            (Some(Ok(found)), _) | (None | Some(Err(_)), Some(Ok(found))) => Ok(found),
+            (Some(Err(reason)), None) => Err(reason),
+            (Some(Err(reason)), Some(Err(native))) => Err(format!("{native}. QEMU: {reason}")),
+            (None, Some(Err(native))) => Err(format!("{native}. QEMU: QEMU does not run disks on this host.")),
+            (None, None) => Err("No engine runs a disk on this host.".into()),
+        },
+    }
+}
+
+/// The firmware of a new disk and whether QEMU runs it. QEMU comes first wherever it can run the
+/// machine. On a Mac and on Windows the host's own engine takes the machines QEMU cannot, or every
+/// machine when it is asked for by name.
+pub(crate) fn new_disk(cfg: &super::Definition, choice: EngineChoice) -> Result<(super::Firmware, bool), String> {
+    choose(choice, &disk_engines(cfg))
+}
+
+// shortcut: the desktop on Windows cannot yet show, reconnect to or control a QEMU disk guest, which
+// there lives only as long as the program that started it. So that desktop keeps creating Hyper-V
+// disks and refuses imports, which always make a QEMU disk. Remove this with that desktop work.
+static HYPERV_DESKTOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(qemu_host)]
+const HYPERV_DESKTOP_REASON: &str =
+    "The desktop does not manage QEMU disks on this host yet. Use boxcraft-cli for a QEMU disk or an import.";
+
+/// Keep this process creating Hyper-V disks on Windows, where it otherwise would create QEMU's.
+/// Every other host ignores it: there the desktop manages QEMU disks.
+pub fn keep_hyperv_disks() {
+    HYPERV_DESKTOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(qemu_host)]
+fn hyperv_desktop() -> bool {
+    cfg!(target_os = "windows") && HYPERV_DESKTOP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// What a user confirms before a machine with a disk changes its Secure Boot setting.
@@ -42,8 +125,8 @@ pub const SECURE_BOOT_CHANGE: &str = "Changing Secure Boot gives this machine a 
 pub(super) fn qemu_import(config: &super::Definition) -> Result<(), String> {
     #[cfg(qemu_host)]
     {
-        if cfg!(not(target_os = "linux")) && NATIVE_DISKS.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err("The desktop does not manage QEMU disks on this host yet. Import with boxcraft-cli.".into());
+        if hyperv_desktop() {
+            return Err(HYPERV_DESKTOP_REASON.into());
         }
         let firmware = boxcraft_host::qemu_disk(config)?;
         if firmware != config.firmware {
@@ -85,7 +168,77 @@ pub enum DiskRemoval {
     Kept { path: PathBuf, reason: String },
 }
 
+/// A machine folder beside the library that no definition points to, with everything in it:
+/// the disk, its snapshots, firmware variables and logs. Removing a definition keeps this folder.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct KeptDisk {
+    pub id: MachineId,
+    pub path: PathBuf,
+    /// Host space the files in the folder occupy now, not the disk's capacity.
+    pub bytes_on_host: u64,
+    /// "QEMU", "Apple Virtualization" or "Hyper-V". None when the folder holds no disk identity.
+    pub engine: Option<&'static str>,
+}
+
+fn allocated(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    return std::os::unix::fs::MetadataExt::blocks(meta) * 512;
+    #[cfg(not(unix))]
+    meta.len()
+}
+
+/// Host space of the regular files in a machine folder and the folders BoxCraft keeps in it.
+/// Reads metadata only and follows no link.
+fn folder_bytes(dir: &Path, deeper: u8) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let meta = entry.metadata().ok()?;
+            Some(match (meta.is_file(), meta.is_dir() && deeper > 0) {
+                (true, _) => allocated(&meta),
+                (_, true) => folder_bytes(&entry.path(), deeper - 1),
+                _ => 0,
+            })
+        })
+        .sum()
+}
+
 impl Manager {
+    /// The folder a machine's files are in, if there is one. A definition without a disk has none.
+    pub(super) fn kept(&self, id: MachineId) -> Option<KeptDisk> {
+        let path = storage::directory(&self.path, id).ok()?;
+        std::fs::symlink_metadata(&path).ok().filter(std::fs::Metadata::is_dir)?;
+        let engine = storage::engine(&self.path, id).ok().flatten().map(storage::Engine::label);
+        Some(KeptDisk { id, bytes_on_host: folder_bytes(&path, 4), path, engine })
+    }
+
+    /// Machine folders beside this library that no definition points to, as `remove` leaves them
+    /// when it keeps the disk. Read-only: the library is read again and folder metadata is summed.
+    pub fn kept_disks(&self) -> Result<Vec<KeptDisk>, String> {
+        let library = boxcraft_io::load(&self.path).map_err(|e| e.to_string())?;
+        Ok(storage::unlisted(&self.path, &library)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|folder| KeptDisk {
+                id: folder.id,
+                bytes_on_host: folder_bytes(&folder.path, 4),
+                path: folder.path,
+                engine: folder.engine.map(storage::Engine::label),
+            })
+            .collect())
+    }
+
+    /// Move one such folder to the library's Trash, whole, and return where it is now. Nothing is
+    /// deleted and no space is freed. A folder a definition points to is refused.
+    pub fn trash_kept_disk(&self, id: MachineId) -> Result<PathBuf, String> {
+        let library = boxcraft_io::load(&self.path).map_err(|e| e.to_string())?;
+        let trash = storage::trash_unlisted(&self.path, &library, id).map_err(|e| e.to_string())?;
+        // When it went, for the list of Trash. The machine's name left with its definition.
+        crate::media_library::note_trashed(&trash, None);
+        Ok(trash)
+    }
+
     /// Which engine this machine's disk belongs to: QEMU for a QCOW2 disk, or the host's own for an Apple
     /// raw disk or a Hyper-V VHDX. It is read from the machine folder and never converted. None without a disk.
     pub fn disk_engine(&self, id: MachineId) -> Option<storage::Engine> {
@@ -104,18 +257,12 @@ impl Manager {
             return Err("No disk attached".into());
         }
         let dir = self.disk_dir(id)?;
-        let allocated = |meta: std::fs::Metadata| {
-            #[cfg(unix)]
-            return std::os::unix::fs::MetadataExt::blocks(&meta) * 512;
-            #[cfg(not(unix))]
-            meta.len()
-        };
         // DirEntry metadata does not follow links, so a stray link adds nothing.
         let bytes = std::fs::read_dir(&dir)
             .map_err(|e| e.to_string())?
             .filter_map(|entry| entry.ok()?.metadata().ok())
             .filter(std::fs::Metadata::is_file)
-            .map(allocated)
+            .map(|meta| allocated(&meta))
             .sum();
         Ok((dir, bytes))
     }
@@ -215,6 +362,10 @@ impl Manager {
             return Err("Cloning a machine with data disks is not supported. Clone copies the system disk only.".into());
         }
         self.without_encryption(id, "A clone")?;
+        // A running guest holds its image open. Say so here, before a disk tool reports the lock.
+        if self.is_running(id) {
+            return Err("Shut down the machine before cloning it".into());
+        }
         let source = self.lease(id)?;
         let mut machine = self.get(id).map_err(|e| e.to_string())?.clone();
         let new_id = MachineId::new_v4();
@@ -251,8 +402,12 @@ impl Manager {
         let firmware = firmware
             .or(raw.declared.firmware)
             .ok_or("This appliance does not say its firmware. Choose it with --firmware: bios or uefi.")?;
-        let resources = raw.declared.cpus.zip(raw.declared.memory_mib);
-        self.register_import(raw, name, architecture, firmware, resources, guest)
+        // Each comes from the descriptor on its own. One it does not state, or states in a way
+        // the reader could not use, keeps the default of a new machine.
+        let default = super::Definition::default();
+        let resources =
+            (raw.declared.cpus.unwrap_or(default.cpus), raw.declared.memory_mib.unwrap_or(default.memory_mib));
+        self.register_import(raw, name, architecture, firmware, Some(resources), guest)
     }
 
     /// Copy a standalone VDI, VHD or VMDK into a new powered-off managed machine. A disk file
@@ -355,13 +510,11 @@ impl Manager {
     /// the library's Trash. External media are not part of that directory.
     #[cfg(qemu_host)]
     pub fn remove_with_disk(&mut self, id: MachineId) -> Result<DiskRemoval, String> {
+        self.stopped(id, "Shut down the machine before moving its disk to Trash")?;
         let lease = self.lease(id)?;
-        self.not_suspended(id)?;
-        if self.machine_state(id)? != "off" {
-            return Err("Shut down the machine before moving its disk to Trash".into());
-        }
         lease.trash_destination().map_err(|e| e.to_string())?;
         self.end_live(id);
+        let owner = self.get(id).map(|machine| (machine.config.name.clone(), machine.config.guest.clone()));
         let mut next = self.library.clone();
         next.machines.retain(|m| m.id != id);
         // Publish the removal first. A stale library or failed save cannot
@@ -369,7 +522,13 @@ impl Manager {
         self.commit(next).map_err(|e| e.to_string())?;
         let path = lease.dir.clone();
         match lease.move_to_trash() {
-            Ok(path) => Ok(DiskRemoval::MovedToTrash { path }),
+            Ok(path) => {
+                // So the list of Trash can say whose disk this was.
+                if let Ok((name, guest)) = &owner {
+                    crate::media_library::note_trashed(&path, Some((name, guest)));
+                }
+                Ok(DiskRemoval::MovedToTrash { path })
+            }
             Err(err) => Ok(DiskRemoval::Kept { path, reason: err.to_string() }),
         }
     }
@@ -441,12 +600,23 @@ impl Manager {
     }
 
     pub fn allocate_disk(&mut self, id: MachineId) -> Result<Disk, String> {
-        self.attach_disk(id, false, None)
+        self.allocate_disk_on(id, EngineChoice::Automatic)
+    }
+
+    /// Create the disk for the engine asked for, or refuse with the reason that engine cannot run
+    /// this machine here. Nothing is created on a refusal, and no other engine is tried.
+    pub fn allocate_disk_on(&mut self, id: MachineId, engine: EngineChoice) -> Result<Disk, String> {
+        self.attach_disk(id, false, None, engine)
+    }
+
+    /// What [`disk_engines`] says for this machine as it is saved.
+    pub fn disk_engines(&self, id: MachineId) -> Result<Vec<EngineOffer>, String> {
+        Ok(disk_engines(&self.get(id).map_err(|e| e.to_string())?.config))
     }
 
     /// Create the new disk LUKS-encrypted. The passphrase is not saved anywhere.
     pub fn allocate_encrypted_disk(&mut self, id: MachineId, passphrase: &str) -> Result<Disk, String> {
-        self.attach_disk(id, false, Some(passphrase))
+        self.attach_disk(id, false, Some(passphrase), EngineChoice::Automatic)
     }
 
     /// Whether the system disk is encrypted, read from the image header without opening the disk.
@@ -504,17 +674,23 @@ impl Manager {
             let _ = pending.registered();
             return Ok(pending.disk);
         }
-        self.attach_disk(id, true, None)
+        self.attach_disk(id, true, None, EngineChoice::Automatic)
     }
 
-    fn attach_disk(&mut self, id: MachineId, recover: bool, key: Option<&str>) -> Result<Disk, String> {
+    fn attach_disk(
+        &mut self,
+        id: MachineId,
+        recover: bool,
+        key: Option<&str>,
+        engine: EngineChoice,
+    ) -> Result<Disk, String> {
         let mut next = self.library.clone();
         let machine = next.machines.iter_mut().find(|m| m.id == id).ok_or_else(|| Error::Missing(id).to_string())?;
         if machine.disk.is_some() {
             return Err("This machine already has a disk".into());
         }
         let cfg = &mut machine.config;
-        let (firmware, qemu) = new_disk(cfg)?;
+        let (firmware, qemu) = new_disk(cfg, engine)?;
         debug_assert!(qemu || !cfg!(target_os = "linux"), "Linux has no other engine");
         cfg.firmware = firmware;
         cfg.architecture = cfg.architecture.resolved();
@@ -568,12 +744,24 @@ impl Manager {
         if self.get(id)?.disk.is_none() {
             return if running { Err(refused()) } else { Ok(None) };
         }
-        let lease = self.lease(id).map_err(Error::ManagedDisk)?;
+        // The running guest holds the image open, so the lease would fail with the disk tool's lock error.
         if running {
             return Err(refused());
         }
+        let lease = self.lease(id).map_err(Error::ManagedDisk)?;
         lease.registered()?;
         Ok(Some(lease))
+    }
+
+    /// Refuse with `refusal` unless the guest is powered off, before any disk tool opens its image. A
+    /// running guest counts even when it gives no status, as while another client holds its command channel.
+    #[cfg(qemu_host)]
+    pub(super) fn stopped(&self, id: MachineId, refusal: &str) -> Result<(), String> {
+        self.not_suspended(id)?;
+        if self.is_running(id) || self.machine_state(id)? != "off" {
+            return Err(refusal.into());
+        }
+        Ok(())
     }
 
     /// TPM state lives beside the disk and is neither rolled back by a snapshot nor written to
@@ -641,7 +829,51 @@ impl Manager {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Definition, Manager};
+    use super::{EngineChoice, EngineOffer, choose};
+    use crate::{Definition, DiskEngine, Firmware, Manager};
+
+    #[test]
+    fn a_new_disk_takes_qemu_first_falls_back_only_when_not_asked_by_name_and_says_why() {
+        let offer =
+            |engine, firmware: Result<Firmware, &str>| EngineOffer { engine, firmware: firmware.map_err(String::from) };
+        let (qemu, apple) = (offer(DiskEngine::Qemu, Ok(Firmware::Uefi)), offer(DiskEngine::Apple, Ok(Firmware::Uefi)));
+        let missing = offer(DiskEngine::Qemu, Err("QEMU was not found"));
+        let foreign = offer(DiskEngine::Apple, Err("Apple virtualization requires native-architecture UEFI media"));
+        // Both can run it: QEMU unless the host's own engine is named.
+        let both = [qemu.clone(), apple.clone()];
+        assert_eq!(choose(EngineChoice::Automatic, &both), Ok((Firmware::Uefi, true)));
+        assert_eq!(choose(EngineChoice::Qemu, &both), Ok((Firmware::Uefi, true)));
+        assert_eq!(choose(EngineChoice::Native, &both), Ok((Firmware::Uefi, false)));
+        // QEMU missing: Automatic falls back, and QEMU by name is refused with the probe's reason.
+        let fallback = [missing.clone(), apple];
+        assert_eq!(choose(EngineChoice::Automatic, &fallback), Ok((Firmware::Uefi, false)));
+        assert!(choose(EngineChoice::Qemu, &fallback).unwrap_err().contains("QEMU was not found"));
+        // An x86 machine on a Mac: only QEMU, and the host's own engine by name is refused, never swapped.
+        let emulated = [offer(DiskEngine::Qemu, Ok(Firmware::Bios)), foreign.clone()];
+        assert_eq!(choose(EngineChoice::Automatic, &emulated), Ok((Firmware::Bios, true)));
+        let refusal = choose(EngineChoice::Native, &emulated).unwrap_err();
+        assert!(refusal.contains("Apple Virtualization") && refusal.contains("native-architecture"), "{refusal}");
+        // Neither: both reasons are given.
+        let neither = choose(EngineChoice::Automatic, &[missing.clone(), foreign]).unwrap_err();
+        assert!(neither.contains("QEMU was not found") && neither.contains("native-architecture"), "{neither}");
+        // Linux has one engine.
+        assert_eq!(choose(EngineChoice::Automatic, &[missing]), Err("QEMU was not found".into()));
+        assert!(choose(EngineChoice::Native, &[qemu]).is_err());
+    }
+
+    #[test]
+    fn this_host_offers_qemu_first_and_its_own_engine_where_it_has_one() {
+        let offers = super::disk_engines(&Definition::default());
+        let engines: Vec<_> = offers.iter().map(|offer| offer.engine).collect();
+        if cfg!(target_os = "linux") {
+            assert!(engines.iter().all(|engine| *engine == DiskEngine::Qemu));
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert_eq!(engines, [DiskEngine::Qemu, DiskEngine::Apple]);
+        } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            assert_eq!(engines, [DiskEngine::Qemu, DiskEngine::HyperV]);
+        }
+        assert!("native".parse::<EngineChoice>() == Ok(EngineChoice::Native) && "vz".parse::<EngineChoice>().is_err());
+    }
 
     #[test]
     fn a_data_disk_needs_a_system_disk_and_a_saved_disc_stays_beside_the_library() {
@@ -668,6 +900,39 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before, "the portable inventory holds no media path");
     }
 
+    /// The folder stands in for a QEMU disk: its identity file and some image bytes. Nothing opens the image.
+    #[cfg(qemu_host)]
+    #[test]
+    fn a_removed_definition_reports_the_folder_it_keeps_which_is_then_listed_and_can_go_to_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+        let named = |name: &str| Definition { name: name.into(), ..Default::default() };
+        let (id, plain) = (manager.create(named("Lab")).unwrap(), manager.create(named("Plain")).unwrap());
+        let folder = manager.disk_dir(id).unwrap();
+        let mut private = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+        private.recursive(true).create(&folder).unwrap();
+        let spec = format!(
+            r#"{{"version":1,"machine":"{id}","disk":{{"id":"{plain}","gib":1,"architecture":"x86_64","firmware":"bios"}},"code":null}}"#
+        );
+        std::fs::write(folder.join("spec.json"), spec).unwrap();
+        std::fs::write(folder.join("disk.qcow2"), vec![7; 1 << 16]).unwrap();
+
+        assert!(manager.kept_disks().unwrap().is_empty(), "a definition points to the only folder");
+        assert!(manager.trash_kept_disk(id).is_err(), "and that folder is not moved");
+        assert_eq!(manager.remove(plain).unwrap(), None, "no folder, nothing kept");
+        let kept = manager.remove(id).unwrap().expect("the kept folder is reported");
+        assert_eq!((kept.id, &kept.path, kept.engine), (id, &folder, Some("QEMU")));
+        assert!(kept.bytes_on_host >= 1 << 16, "{kept:?}");
+        assert!(folder.join("disk.qcow2").is_file());
+        assert_eq!(manager.kept_disks().unwrap(), [kept]);
+
+        let trash = manager.trash_kept_disk(id).unwrap();
+        assert_eq!(std::fs::read(trash.join("disk.qcow2")).unwrap(), vec![7; 1 << 16]);
+        assert!(!folder.exists() && manager.kept_disks().unwrap().is_empty());
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     #[ignore = "requires qemu-img"]
@@ -690,7 +955,11 @@ mod tests {
         }
         let (folder, moved) = (lease.dir.clone(), lease.data[1].clone());
         drop(lease);
-        assert_eq!(folder.read_dir().unwrap().count(), 5, "disk, spec, three data disks and no staging file");
+        assert_eq!(
+            folder.read_dir().unwrap().count(),
+            6,
+            "disk, spec, the snapshot record, three data disks and no staging file"
+        );
         let argv = manager.qemu_preview(id).unwrap().join(" ");
         assert!(argv.contains("bus=ide.1,unit=0,drive=data0") && argv.contains("bus=ide.5,unit=0,drive=data2"));
         // What does not cover data disks refuses them instead of leaving them behind.

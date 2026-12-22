@@ -197,6 +197,37 @@ impl Architecture {
             other => other,
         }
     }
+
+    /// Why a machine of this architecture cannot have BIOS firmware on this computer, when it cannot.
+    /// Arm64 has no BIOS anywhere, and Native is Arm64 on an Arm64 computer.
+    pub fn no_bios(self) -> Option<&'static str> {
+        match self {
+            Self::Aarch64 => Some(
+                "Arm64 guests start with UEFI firmware, not BIOS. Choose UEFI or Auto firmware, or an x86 architecture.",
+            ),
+            Self::Native if self.resolved() == Self::Aarch64 => Some(
+                "Native is Arm64 on this computer, and Arm64 guests start with UEFI firmware, not BIOS. Choose UEFI or Auto firmware, or an x86 architecture.",
+            ),
+            _ => None,
+        }
+    }
+
+    /// Why a machine of this architecture cannot have UEFI firmware, when it cannot. No disk profile
+    /// starts 32-bit x86 with UEFI, so such a machine could never get a disk.
+    pub fn no_uefi(self) -> Option<&'static str> {
+        (self == Self::X86).then_some(
+            "32-bit x86 guests start with BIOS firmware here, not UEFI. Choose BIOS or Auto firmware, or x86-64.",
+        )
+    }
+
+    /// Why this architecture cannot have this firmware, when it cannot.
+    pub fn firmware_refusal(self, firmware: Firmware) -> Option<&'static str> {
+        match firmware {
+            Firmware::Bios => self.no_bios(),
+            Firmware::Uefi => self.no_uefi(),
+            Firmware::Auto => None,
+        }
+    }
 }
 
 /// Opt-in text clipboard sharing with the embedded console, one choice per direction.
@@ -408,6 +439,8 @@ pub enum Invalid {
     SecureBoot,
     #[error("{0}")]
     Monitors(&'static str),
+    #[error("{0}")]
+    Firmware(&'static str),
     #[error("A machine with this name already exists")]
     Duplicate,
     #[error("Missing, duplicate or invalid managed disk identity")]
@@ -496,6 +529,13 @@ impl Definition {
             _ => return Err(Invalid::Monitors("Choose 1 or 2 monitors")),
         }
         Ok(())
+    }
+
+    /// Whether this computer has the chosen firmware for the chosen architecture. Asked when a definition
+    /// is created or edited and not when a library is read, so a library saved before this rule, or on a
+    /// computer where Native is x86-64, still opens.
+    pub fn check_firmware(&self) -> Result<(), Invalid> {
+        self.architecture.firmware_refusal(self.firmware).map_or(Ok(()), |why| Err(Invalid::Firmware(why)))
     }
 }
 

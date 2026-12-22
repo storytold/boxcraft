@@ -700,7 +700,7 @@ impl Running {
                     if Command::manager(ui, options) {
                         command = Some(Command::Manager);
                     }
-                    ui.separator();
+                    Divider::vertical().show(ui);
                     if width > 510. {
                         if width >= 760. {
                             Icon::new(IconId::new("monitor").into()).show(ui);
@@ -720,7 +720,7 @@ impl Running {
                     if width >= 760. {
                         caption(ui, &format!("{:02}:{:02}:{:02}", elapsed / 3600, (elapsed / 60) % 60, elapsed % 60));
                     }
-                    ui.separator();
+                    Divider::vertical().show(ui);
                     let (open, choice) = view.menus(ui, options);
                     self.menu_open = open && choice.is_none();
                     block_input |= open || choice.is_some();
@@ -811,7 +811,7 @@ impl Running {
                     if let Some(address) = &self.exposed {
                         Icon::new(IconId::new("warning").into()).show(ui);
                         Text::new(format!("Remote display on {address}")).show(ui);
-                        ui.separator();
+                        Divider::vertical().show(ui);
                     }
                     Icon::new(IconId::new("keyboard").into()).show(ui);
                     let hint = if self.confirm.is_some() || self.closing || self.transfer.is_some() || self.typing.is_some() {
@@ -831,7 +831,7 @@ impl Running {
                     };
                     Text::new(commands::host_keys(hint)).show(ui);
                     if let Some(frame) = self.frame.as_ref() {
-                        ui.separator();
+                        Divider::vertical().show(ui);
                         let scale = if view.actual() {
                             "Actual size"
                         } else if view.follow() {
@@ -875,12 +875,15 @@ impl Running {
                         Text::new(description).shade(Shade::Muted).elide(Elide::End).show(ui);
                     }
                 });
+                // What just happened or went wrong, in the normal text colour: it is the answer to a command.
                 if !self.info.is_empty() {
-                    Text::new(self.info.clone()).shade(Shade::Muted).elide(Elide::End).show(ui);
+                    Text::new(self.info.clone()).elide(Elide::End).show(ui);
                 }
             });
         });
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| {
+        // design: allow[raw-colour](the guest's screen: black around its picture in every theme, as a monitor is)
+        let screen = egui::Frame::NONE.fill(Color32::BLACK);
+        egui::CentralPanel::default().frame(screen).show(ui, |ui| {
             let Some(texture) = &self.texture else {
                 ui.centered_and_justified(|ui| {
                     Text::new("Connecting to the display…").show(ui);
@@ -909,10 +912,12 @@ impl Running {
                 texture,
                 rect,
                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                Color32::WHITE,
+                Color32::WHITE, // design: allow(no tint: the guest's pixels are painted as they are)
             );
             if paused {
-                ui.painter().rect_filled(rect.intersect(area), 0., Color32::from_black_alpha(125));
+                // The theme's scrim, the cover it puts behind a modal surface: the guest waits behind Resume.
+                let scrim = craft_ui::runtime::env::Env::of(ui).tokens.color.surface.scrim;
+                ui.painter().rect_filled(rect.intersect(area), 0., craft_ui::style::rgba_color(scrim));
                 ui.add_space((area.height() * 0.5 - 17.).max(0.));
                 if self.confirm.is_none() && !self.closing {
                     ui.vertical_centered(|ui| {

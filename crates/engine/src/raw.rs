@@ -31,6 +31,7 @@ fn setting_of(invalid: &Invalid, edited: &Machine) -> Option<String> {
         Invalid::NetworkDelay => "config.network_delay_ms",
         Invalid::SecureBoot => "config.secure_boot",
         Invalid::Monitors(_) => "config.monitors",
+        Invalid::Firmware(_) => "config.firmware",
         Invalid::RemotePort => "config.remote_display",
         Invalid::DiskProfile => match &edited.disk {
             Some(disk) if disk.architecture != edited.config.architecture => "config.architecture",
@@ -188,6 +189,7 @@ impl Manager {
         let slot = next.machines.iter_mut().find(|m| m.id == id).ok_or_else(|| Refusal::plain("Machine not found"))?;
         *slot = edited.clone();
         next.validate()
+            .and_then(|()| super::firmware_change(Some(&current.config), &edited.config))
             .map_err(|invalid| Refusal { setting: setting_of(&invalid, &edited), message: invalid.to_string() })?;
         Ok(edited)
     }

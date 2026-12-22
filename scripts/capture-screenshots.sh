@@ -75,6 +75,7 @@ cli forward "$alpine" --rule tcp:2222:22 --rule tcp:8080:80 >/dev/null
 echo hello >"$work/Shared/notes.txt"
 cli share "$alpine" --folder "docs=$work/Shared" >/dev/null
 cli snapshot "$alpine" create "Fresh install" >/dev/null
+cli snapshot "$alpine" create "Before updates" >/dev/null
 cli edit "$alpine" --notes "Test box for the docs. Login: demo." >/dev/null
 cli edit "$(id Debian)" --group Lab >/dev/null
 cli edit "$(id FreeDOS)" --group Lab --favorite true >/dev/null

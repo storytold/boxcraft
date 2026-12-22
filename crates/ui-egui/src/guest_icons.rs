@@ -76,7 +76,7 @@ impl PaintGlyph for Logo {
                 texture.id(),
                 fit_rect(rect, texture.size_vec2()),
                 Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
-                Color32::WHITE,
+                Color32::WHITE, // design: allow(no tint: the artwork is painted in its own colours)
             );
         }
     }
@@ -202,6 +202,7 @@ pub(super) fn icon(name: &str) -> IconSpec<'static> {
     spec(badge(name), name)
 }
 
+#[expect(clippy::disallowed_methods, reason = "the colour is data: each guest family's own mark colour")]
 fn spec((mark, (r, g, b)): (Mark, Color), name: &str) -> IconSpec<'static> {
     let icon = match mark {
         Artwork(logo) => return IconSpec::glyph(logo),
