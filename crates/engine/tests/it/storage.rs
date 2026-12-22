@@ -390,9 +390,16 @@ fn secure_boot_needs_uefi_and_a_machine_without_a_disk_just_saves_it() {
     use boxcraft_engine::SecureBoot;
     let tmp = tempfile::tempdir().unwrap();
     let mut owner = Manager::open(Some(tmp.path().join("library.json"))).unwrap();
-    let id = owner.create(Definition { name: "Lab".into(), firmware: Firmware::Bios, ..Default::default() }).unwrap();
+    // x86-64, which has BIOS on every host. Native is Arm64 on an Arm64 computer, where BIOS is refused.
+    let lab = |firmware| Definition {
+        name: "Lab".into(),
+        architecture: Architecture::X86_64,
+        firmware,
+        ..Default::default()
+    };
+    let id = owner.create(lab(Firmware::Bios)).unwrap();
     assert!(owner.set_secure_boot(id, SecureBoot::Capable, false).unwrap_err().contains("needs UEFI"));
-    owner.update(id, Definition { name: "Lab".into(), firmware: Firmware::Uefi, ..Default::default() }).unwrap();
+    owner.update(id, lab(Firmware::Uefi)).unwrap();
     // No disk, so no variables file to replace and nothing to confirm.
     owner.set_secure_boot(id, SecureBoot::Enforcing, false).unwrap();
     assert_eq!(owner.get(id).unwrap().config.secure_boot, SecureBoot::Enforcing);

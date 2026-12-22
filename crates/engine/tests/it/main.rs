@@ -193,3 +193,35 @@ fn type_text_into_a_running_guest() {
     // The console sends keys from its own thread. Give it time before the session closes.
     std::thread::sleep(std::time::Duration::from_secs(1));
 }
+
+#[test]
+fn arm64_with_bios_is_refused_when_made_or_edited_yet_a_saved_one_still_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.json");
+    let mut manager = Manager::open(Some(path.clone())).unwrap();
+    let with = |name: &str, architecture, firmware| Definition { architecture, firmware, ..sample(name) };
+    let refused = manager.create(with("Arm", Architecture::Aarch64, Firmware::Bios)).unwrap_err().to_string();
+    assert!(refused.contains("Arm64") && refused.contains("UEFI"), "{refused}");
+    assert!(manager.machines().is_empty());
+    // Native is whatever this computer is, so it is refused exactly where it means Arm64.
+    let native = manager.create(with("Native", Architecture::Native, Firmware::Bios));
+    assert_eq!(native.is_err(), Architecture::Native.resolved() == Architecture::Aarch64);
+    manager.create(with("PC", Architecture::X86_64, Firmware::Bios)).unwrap();
+    let id = manager.create(with("Arm", Architecture::Aarch64, Firmware::Auto)).unwrap();
+    assert!(manager.update(id, with("Arm", Architecture::Aarch64, Firmware::Bios)).is_err());
+    let json = serde_json::to_string(manager.get(id).unwrap()).unwrap().replace("\"auto\"", "\"bios\"");
+    let refusal = manager.check_raw_config(id, &json).unwrap_err();
+    assert_eq!(refusal.setting.as_deref(), Some("config.firmware"), "{refusal:?}");
+    assert_eq!(manager.get(id).unwrap().config.firmware, Firmware::Auto);
+
+    // A library saved before this rule still opens. Its machine can be renamed, and moved off BIOS.
+    let saved = fs::read_to_string(&path).unwrap();
+    let old = saved.replace("\"auto\"", "\"bios\"");
+    assert_ne!(old, saved);
+    fs::write(&path, old).unwrap();
+    let mut manager = Manager::open(Some(path)).unwrap();
+    assert_eq!(manager.get(id).unwrap().config.firmware, Firmware::Bios);
+    manager.update(id, with("Renamed", Architecture::Aarch64, Firmware::Bios)).unwrap();
+    manager.update(id, with("Renamed", Architecture::Aarch64, Firmware::Uefi)).unwrap();
+    assert!(manager.update(id, with("Renamed", Architecture::Aarch64, Firmware::Bios)).is_err());
+}

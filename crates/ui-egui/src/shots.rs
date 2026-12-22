@@ -297,3 +297,34 @@ fn a_disabled_start_says_why_and_machine_keys_run_only_the_commands_that_are_on(
     drop(fixture);
     let _ = std::fs::remove_dir_all(folder);
 }
+
+/// Arm64 has no BIOS, so the New machine form turns that choice off and says why, and turns it back on for x86-64.
+#[test]
+fn the_bios_choice_is_off_with_a_reason_while_the_architecture_is_arm64() {
+    use boxcraft_engine::{Architecture, Definition};
+    let folder = std::env::temp_dir().join(format!("boxcraft-arm-bios-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("scratch folder");
+    let app = Rc::new(RefCell::new(Late(None, folder.join("library.json"))));
+    let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
+    fixture.window(egui::vec2(1000., 900.));
+    fixture.settle();
+    let mut form = |architecture| {
+        let config = Definition { architecture, ..Default::default() };
+        app.borrow_mut().0.as_mut().expect("desktop").editor = Some(crate::editor::Editor::new(None, config));
+        fixture.settle();
+        let tree = fixture.tree();
+        let bios = tree.keys().into_iter().find(|key| tree.name_of(*key) == Some("BIOS")).expect("BIOS choice");
+        let off = tree.is_disabled_key(bios);
+        fixture.frame(vec![egui::Event::PointerMoved(fixture.target(bios).expect("BIOS on screen").center())]);
+        fixture.advance(1.5);
+        fixture.idle(3);
+        let tree = fixture.tree();
+        let why =
+            tree.keys().into_iter().filter_map(|key| tree.name_of(key)).any(|name| name.contains("UEFI firmware"));
+        (off, why)
+    };
+    assert_eq!(form(Architecture::Aarch64), (true, true));
+    assert_eq!(form(Architecture::X86_64), (false, false));
+    drop(fixture);
+    let _ = std::fs::remove_dir_all(folder);
+}

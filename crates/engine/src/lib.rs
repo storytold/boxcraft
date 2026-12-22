@@ -94,6 +94,7 @@ impl Manager {
     }
 
     pub fn create(&mut self, config: Definition) -> Result<MachineId, Error> {
+        firmware_change(None, &config).map_err(boxcraft_io::Error::from)?;
         let id = MachineId::new_v4();
         let mut next = self.library.clone();
         next.machines.push(Machine {
@@ -122,6 +123,7 @@ impl Manager {
             ..c.clone()
         };
         let current = self.get(id)?;
+        firmware_change(Some(&current.config), &config).map_err(boxcraft_io::Error::from)?;
         if current.disk.is_some() && current.config.secure_boot != config.secure_boot {
             return Err(Error::ManagedDisk(SECURE_BOOT_OWN_STEP.into()));
         }
@@ -159,6 +161,15 @@ impl Manager {
         }
         Err(boxcraft_io::Error::Conflict.into())
     }
+}
+
+/// Refuse a new or edited definition whose architecture has no such firmware here. A machine saved that way
+/// before this rule keeps its other settings editable until its architecture or firmware is changed.
+fn firmware_change(saved: Option<&Definition>, next: &Definition) -> Result<(), boxcraft_model::Invalid> {
+    if saved.is_some_and(|saved| (saved.architecture, saved.firmware) == (next.architecture, next.firmware)) {
+        return Ok(());
+    }
+    next.check_firmware()
 }
 
 /// The change from `previous` to `next` applied to `fresh`, the library another writer saved meanwhile.

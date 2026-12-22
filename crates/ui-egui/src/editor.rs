@@ -7,7 +7,7 @@ use boxcraft_engine::{
 use craft_theme::Variant;
 use craft_ui::buttons::Button;
 use craft_ui::choice::{Checkbox, Segmented};
-use craft_ui::contract::{Bind, Entry, Props as _, Show as _, Sizing};
+use craft_ui::contract::{Bind, Entry, Props as _, Show as _, Sizing, TooltipSpec};
 use craft_ui::display::Text;
 use craft_ui::pickers::ComboBox;
 use craft_ui::text::TextField;
@@ -840,7 +840,11 @@ impl Editor {
             caption(ui, "Architecture and firmware are fixed for the attached virtual disk.");
         } else {
             choices(ui, "Architecture", &mut self.architecture, Architecture::ALL, Architecture::label);
-            choices(ui, "Firmware", &mut self.firmware, Firmware::ALL, Firmware::label);
+            // Arm64 has no BIOS. The choice is off and says so, and stays shown so the form does not jump.
+            let no_bios = self.architecture.no_bios();
+            choices_where(ui, "Firmware", &mut self.firmware, Firmware::ALL, Firmware::label, |firmware| {
+                no_bios.filter(|_| firmware == Firmware::Bios)
+            });
         }
         field(ui, "Virtual CPUs", &mut self.cpus, "Count");
         // Only QEMU reads the processor settings. Hyper-V and Apple guests get the count alone.
@@ -968,16 +972,29 @@ fn choices<T: Copy + PartialEq>(
     all: &[T],
     title: fn(T) -> &'static str,
 ) {
+    choices_where(ui, label, current, all, title, |_| None);
+}
+
+/// Choices of which some may be off. `off` gives the reason a choice cannot be made, shown when it is pointed at.
+fn choices_where<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    label: &'static str,
+    current: &mut T,
+    all: &[T],
+    title: fn(T) -> &'static str,
+    off: impl Fn(T) -> Option<&'static str>,
+) {
     ui.horizontal_wrapped(|ui| {
         field_label(ui, label);
         for &choice in all {
             let selected = choice == *current;
-            if Button::new(title(choice))
+            let mut button = Button::new(title(choice))
                 .variant(if selected { Variant::PRIMARY } else { Variant::SECONDARY })
-                .selected(selected)
-                .show(ui)
-                .clicked()
-            {
+                .selected(selected);
+            if let Some(reason) = off(choice) {
+                button = button.enabled(false).tooltip(TooltipSpec::new(title(choice)).disabled_text(reason));
+            }
+            if button.show(ui).clicked() {
                 *current = choice;
             }
         }
