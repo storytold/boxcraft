@@ -389,6 +389,56 @@ impl Instance {
         execute(&mut stream, json!({"execute":"send-key","arguments":{"keys":keys,"hold-time":60}})).map_err(text)?;
         Ok(())
     }
+    /// Type `text` on a US keyboard, one key after another. Returns how many characters went out.
+    pub fn type_text(&self, typed: &str) -> Result<usize, String> {
+        // Each key is released before the next goes down, so a doubled letter is two presses.
+        const HOLD_MS: u64 = 30;
+        let keys = crate::keys::typed_qcodes(typed)?;
+        let _guard = lock(&self.dir, "command.lock")?;
+        let mut stream = self.monitor("commands").map_err(text)?;
+        if request(&mut stream, "query-status").map_err(text)?["status"] != "running" {
+            return Err("Guest input requires a running VM".into());
+        }
+        for (code, shift) in &keys {
+            let mut held = Vec::new();
+            if *shift {
+                held.push(json!({"type":"qcode","data":"shift"}));
+            }
+            held.push(json!({"type":"qcode","data":code}));
+            execute(&mut stream, json!({"execute":"send-key","arguments":{"keys":held,"hold-time":HOLD_MS}}))
+                .map_err(text)?;
+            std::thread::sleep(Duration::from_millis(HOLD_MS + 20));
+        }
+        Ok(keys.len())
+    }
+    /// Press and release the primary pointer button at a pixel of a display `width` by `height` pixels.
+    /// Needs the absolute pointer device every QEMU machine BoxCraft starts with a tablet has.
+    pub fn click(&self, x: u32, y: u32, width: u32, height: u32) -> Result<(), String> {
+        if x >= width || y >= height {
+            return Err(format!("The point is outside the guest display of {width} by {height} pixels"));
+        }
+        let _guard = lock(&self.dir, "command.lock")?;
+        let mut stream = self.monitor("commands").map_err(text)?;
+        if request(&mut stream, "query-status").map_err(text)?["status"] != "running" {
+            return Err("Guest input requires a running VM".into());
+        }
+        // QEMU's absolute axes run from 0 to 0x7fff across the display.
+        let axis = |value: u32, size: u32| u64::from(value) * 0x7fff / u64::from(size.saturating_sub(1).max(1));
+        let send = |stream: &mut Monitor, events: Value| {
+            execute(stream, json!({"execute":"input-send-event","arguments":{"events":events}})).map_err(text)
+        };
+        send(
+            &mut stream,
+            json!([
+                {"type":"abs","data":{"axis":"x","value":axis(x, width)}},
+                {"type":"abs","data":{"axis":"y","value":axis(y, height)}}
+            ]),
+        )?;
+        send(&mut stream, json!([{"type":"btn","data":{"down":true,"button":"left"}}]))?;
+        std::thread::sleep(Duration::from_millis(60));
+        send(&mut stream, json!([{"type":"btn","data":{"down":false,"button":"left"}}]))?;
+        Ok(())
+    }
     pub fn control(&self, action: Control) -> Result<(), String> {
         let _lock = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(text)?;

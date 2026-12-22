@@ -318,3 +318,83 @@ fn console_keysyms_map_to_windows_virtual_keys() {
     assert_eq!(virtual_key(0xffe1), Some(0x10));
     assert_eq!(virtual_key(0x1f600), None);
 }
+
+/// Each character of `text` as the QEMU key that types it on a US keyboard, and whether Shift is held.
+/// A line break is Enter. Refuses text that is empty, longer than [`TYPE_LIMIT`] or holds anything
+/// a US keyboard cannot type, before any key goes out.
+pub fn typed_qcodes(text: &str) -> Result<Vec<(&'static str, bool)>, String> {
+    const LETTERS: [&str; 26] = [
+        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v",
+        "w", "x", "y", "z",
+    ];
+    const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    // The shifted character, then the character of the key that carries it.
+    const SHIFTED: &str = "!1@2#3$4%5^6&7*8(9)0_-+={[}]|\\:;\"'<,>.?/~`";
+    let plain = |c: char| {
+        Some(match c {
+            'a'..='z' => LETTERS[c as usize - 'a' as usize],
+            '0'..='9' => DIGITS[c as usize - '0' as usize],
+            ' ' => "spc",
+            '\n' => "ret",
+            '\t' => "tab",
+            '-' => "minus",
+            '=' => "equal",
+            '[' => "bracket_left",
+            ']' => "bracket_right",
+            '\\' => "backslash",
+            ';' => "semicolon",
+            '\'' => "apostrophe",
+            ',' => "comma",
+            '.' => "dot",
+            '/' => "slash",
+            '`' => "grave_accent",
+            _ => return None,
+        })
+    };
+    let text = text.replace("\r\n", "\n");
+    if text.is_empty() {
+        return Err("There is no text to type".into());
+    }
+    if text.chars().count() > TYPE_LIMIT {
+        return Err(format!("The text is longer than {TYPE_LIMIT} characters and was not typed"));
+    }
+    let shifted: Vec<char> = SHIFTED.chars().collect();
+    text.chars()
+        .map(|c| {
+            let upper = c.is_ascii_uppercase().then(|| c.to_ascii_lowercase());
+            let symbol = shifted.chunks(2).find(|pair| pair[0] == c).map(|pair| pair[1]);
+            let (key, shift) = match upper.or(symbol) {
+                Some(base) => (plain(base), true),
+                None => (plain(c), false),
+            };
+            key.map(|key| (key, shift)).ok_or_else(|| {
+                format!("The text has a character a US keyboard cannot type ({}) and was not typed", c.escape_default())
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn text_becomes_us_keyboard_keys_or_is_refused_whole() {
+    assert_eq!(
+        typed_qcodes("aZ 9!\n").unwrap(),
+        [("a", false), ("z", true), ("spc", false), ("9", false), ("1", true), ("ret", false)]
+    );
+    assert_eq!(
+        typed_qcodes("\\|~`\"").unwrap(),
+        [
+            ("backslash", false),
+            ("backslash", true),
+            ("grave_accent", true),
+            ("grave_accent", false),
+            ("apostrophe", true)
+        ]
+    );
+    assert!(typed_qcodes("").is_err());
+    assert!(typed_qcodes("caf\u{e9}").unwrap_err().contains("cannot type"));
+    assert!(typed_qcodes(&"a".repeat(TYPE_LIMIT + 1)).unwrap_err().contains("longer"));
+    // Everything this accepts, the console's own typing accepts too, so the two paths agree.
+    let printable: String = (' '..='~').collect();
+    assert_eq!(typed_qcodes(&printable).unwrap().len(), printable.len());
+    assert!(typed_keys(&printable).is_ok());
+}

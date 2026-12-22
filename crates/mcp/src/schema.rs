@@ -79,6 +79,23 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             }),&["id","key"]),
             Effect::Files,
         ));
+        tools.push(tool(
+            "type_text",
+            "Type text into the guest",
+            "Type text into the selected running guest as key presses on a US keyboard: printable ASCII, Tab and line breaks, up to 2,000 characters. A line break presses Enter, so a shell runs each line as it arrives. Nothing is typed when the text holds any other character. A guest set to another keyboard layout receives different characters for some keys. This may change guest data. Check the screen and get user approval before typing.",
+            object(json!({"id":id(),"text":string("Text to type")}), &["id", "text"]),
+            Effect::Files,
+        ));
+        tools.push(tool(
+            "click",
+            "Click in the guest",
+            "Click the primary pointer button at a pixel of the selected running guest's display, counted from the top left of a full-size screenshot. Take a screenshot first: a large frame is sampled down for the image, so scale the position back to the display's own size. This may change guest data. Check the screen and get user approval before clicking.",
+            object(
+                json!({"id":id(),"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0}}),
+                &["id", "x", "y"],
+            ),
+            Effect::Files,
+        ));
     }
     if allow_write {
         let create = object(

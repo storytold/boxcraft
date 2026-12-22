@@ -359,6 +359,12 @@ enum Command {
         #[arg(long)]
         confirm: bool,
     },
+    /// Type text into a running background guest as key presses on a US keyboard: printable ASCII, Tab and
+    /// line breaks, up to 2,000 characters. A line break presses Enter. Nothing is typed when the text holds
+    /// any other character.
+    TypeText { id: MachineId, text: String },
+    /// Click the primary pointer button at a pixel of a running background guest's display, as `capture` shows it.
+    Click { id: MachineId, x: u16, y: u16 },
     /// Save a guest-only PNG without interrupting the desktop console.
     Capture { id: MachineId, file: PathBuf },
     /// Record a running disk guest's network traffic as a pcap file for tcpdump or Wireshark (Linux x86-64).
@@ -973,6 +979,11 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::SendKey { id, key, confirm } => {
             open()?.send_key(id, key, confirm)?;
             json!({"id":id,"sent":key.name()})
+        }
+        Command::TypeText { id, text } => json!({"id":id,"typed":open()?.type_text(id, &text)?}),
+        Command::Click { id, x, y } => {
+            open()?.click(id, x, y)?;
+            json!({"id":id,"clicked":[x, y]})
         }
         Command::Device { id, action } => {
             let control = match action {
