@@ -166,10 +166,7 @@ pub(crate) fn arm_display(config: &Definition) -> &'static str {
 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 fn arm(config: &Definition, qemu: &Path, iso: &str, display: &str) -> Result<Command, String> {
     let share = qemu.parent().and_then(Path::parent).ok_or("Unexpected QEMU location")?.join("share/qemu");
-    let (code, vars) = (share.join("edk2-aarch64-code.fd"), share.join("edk2-arm-vars.fd"));
-    if let Some(missing) = [&code, &vars].into_iter().find(|file| !file.is_file()) {
-        return Err(format!("QEMU's Arm UEFI firmware {} is missing. Reinstall QEMU.", missing.display()));
-    }
+    let boxcraft_model::firmware::Pair { code, vars, .. } = boxcraft_model::firmware::arm_pair_in(&share)?;
     let adapter = arm_display(config);
     let media = format!("if=none,id=cd,media=cdrom,readonly=on,format=raw,file={}", iso.replace(',', ",,"));
     let flash = |unit: u8, file: &Path, mode: &str| {

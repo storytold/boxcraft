@@ -134,9 +134,76 @@ impl Manager {
         self.commit(next)
     }
 
-    fn commit(&mut self, next: Library) -> Result<(), Error> {
-        boxcraft_io::save(&self.path, &self.library, &next)?;
-        self.library = next;
-        Ok(())
+    fn commit(&mut self, mut next: Library) -> Result<(), Error> {
+        // Another BoxCraft may have saved since this one read the library. Its change and this one are kept
+        // when they touch different machines. Disk operations do not come through here and still refuse.
+        for _ in 0..3 {
+            match boxcraft_io::save(&self.path, &self.library, &next) {
+                Err(boxcraft_io::Error::Conflict) => {
+                    let fresh = boxcraft_io::load(&self.path)?;
+                    next = rebase(&self.library, &next, &fresh).ok_or(boxcraft_io::Error::Conflict)?;
+                    self.library = fresh;
+                }
+                result => {
+                    result?;
+                    self.library = next;
+                    return Ok(());
+                }
+            }
+        }
+        Err(boxcraft_io::Error::Conflict.into())
+    }
+}
+
+/// The change from `previous` to `next` applied to `fresh`, the library another writer saved meanwhile.
+/// None when both changed the same machine, or when the change set a machine to what the stale copy already
+/// had: nothing then says which machine it was for.
+fn rebase(previous: &Library, next: &Library, fresh: &Library) -> Option<Library> {
+    if previous == next {
+        return None;
+    }
+    let find = |library: &Library, id| library.machines.iter().position(|m: &Machine| m.id == id);
+    let mut merged = fresh.clone();
+    for old in &previous.machines {
+        let new = find(next, old.id).map(|at| &next.machines[at]);
+        if new == Some(old) {
+            continue;
+        }
+        let at = find(&merged, old.id).filter(|&at| merged.machines[at] == *old)?;
+        match new {
+            Some(new) => merged.machines[at] = new.clone(),
+            None => drop(merged.machines.remove(at)),
+        }
+    }
+    merged.machines.extend(next.machines.iter().filter(|m| find(previous, m.id).is_none()).cloned());
+    Some(merged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_writer_keeps_both_changes_unless_they_touch_the_same_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.json");
+        let named = |name: &str| Definition { name: name.into(), ..Default::default() };
+        let mut first = Manager::open(Some(path.clone())).unwrap();
+        let a = first.create(named("A")).unwrap();
+        // Both read the same library, then each saves its own change.
+        let mut second = Manager::open(Some(path.clone())).unwrap();
+        let b = first.create(named("B")).unwrap();
+        let c = second.create(named("C")).unwrap();
+        second.update(a, named("A2")).unwrap();
+        first.remove(b).unwrap();
+        let saved = Manager::open(Some(path)).unwrap();
+        let names: Vec<_> = saved.machines().iter().map(|m| m.config.name.as_str()).collect();
+        assert_eq!(names, ["A2", "C"]);
+        assert_eq!(first.machines(), saved.machines());
+        // The first writer still holds the old A, so its edit of A is refused and nothing is lost.
+        second.update(a, named("A3")).unwrap();
+        assert!(matches!(first.update(a, named("mine")), Err(Error::Storage(boxcraft_io::Error::Conflict))));
+        assert_eq!(Manager::open(Some(first.path.clone())).unwrap().get(a).unwrap().config.name, "A3");
+        let _ = c;
     }
 }

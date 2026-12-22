@@ -44,6 +44,10 @@ fn start_maximized(spec: &AppSpec) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The update helper starts this binary again after an update. It finishes here and opens no window.
+    if let Some(done) = boxcraft_ui_egui::finish_update(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
+        return done.map_err(Into::into);
+    }
     let args = Args::parse();
     if args.serve_provider {
         return boxcraft_provider::serve(args.library, args.allow_provider_power);

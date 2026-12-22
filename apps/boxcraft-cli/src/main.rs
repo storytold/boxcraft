@@ -497,6 +497,8 @@ enum Command {
 
 #[derive(Args)]
 struct Options {
+    /// Guest OS label, such as Debian, Windows 11 or FreeDOS. A new machine takes it from --iso when the media
+    /// is recognized, and is labelled Other otherwise.
     #[arg(long)]
     guest: Option<String>,
     #[arg(long)]
@@ -1135,7 +1137,9 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::Create { name, iso, options } => {
             let mut manager = open()?;
-            let defaults = iso.as_deref().map(plan_install).transpose()?.map(|plan| plan.config).unwrap_or_default();
+            // Without media or --guest nothing says what will run, so the label claims no system.
+            let unknown = || Definition { guest: "Other".into(), ..Default::default() };
+            let defaults = iso.as_deref().map(plan_install).transpose()?.map_or_else(unknown, |plan| plan.config);
             let id = manager.create(options.apply(defaults, Some(name)))?;
             json!(manager.get(id)?)
         }

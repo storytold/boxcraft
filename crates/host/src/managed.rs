@@ -203,6 +203,13 @@ impl Drop for Writer {
 
 type Monitor = BufReader<UnixStream>;
 
+const SLOW: &str = "QEMU did not answer in time. The machine may be busy: try again.";
+
+// A socket read that ran out of time is WouldBlock on Unix and TimedOut on Windows.
+fn is_timeout(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+}
+
 fn read_message(reader: &mut Monitor) -> io::Result<Value> {
     read_limited(reader, 1024 * 1024)
 }
@@ -359,6 +366,9 @@ impl Instance {
                     std::thread::sleep(Duration::from_millis(40));
                     attempts += 1;
                 }
+                // A busy QEMU greets late. Each try already waited two seconds, so one more is the limit.
+                Err(e) if attempts < 3 && is_timeout(&e) => attempts += 3,
+                Err(e) if is_timeout(&e) => return Err(io::Error::new(io::ErrorKind::TimedOut, SLOW)),
                 Err(e) => return Err(e),
                 Ok(_) => return Err(io::Error::other("No QMP greeting")),
             }

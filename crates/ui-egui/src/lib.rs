@@ -17,6 +17,8 @@ mod raw;
 mod remote;
 mod remote_display;
 mod shares;
+mod updates;
+pub use updates::{UPDATE_APP, finish_update};
 #[cfg(test)]
 mod shots;
 mod viewer;
@@ -112,6 +114,8 @@ pub struct Desktop {
     devices: Option<Vec<Device>>,
     selected_devices: Passthrough,
     about: bool,
+    /// Help → Check for Updates… and its dialogs.
+    updates: updates::Updates,
     /// How the About page lists the contributors.
     credits: credits::View,
     /// Shown in place of About: the scope, the gathered bundle and its preview or the error.
@@ -196,6 +200,7 @@ impl Desktop {
             devices: None,
             selected_devices: Passthrough::default(),
             about: false,
+            updates: Default::default(),
             credits: Default::default(),
             support: None,
             notices: None,
@@ -419,7 +424,10 @@ impl Desktop {
             caption(ui, detail);
         }
         if let Some(qemu) = &self.host.qemu {
-            caption(ui, &qemu.summary());
+            ui.horizontal(|ui| {
+                Icon::new(IconId::new("check").into()).tone(Tone::Good).show(ui);
+                Text::new(qemu.status_line()).show(ui);
+            });
         }
         // Why guests run in Hyper-V rather than QEMU. Its steps come first: QEMU needs only that feature.
         let fallback = self.host.fallback.clone();
@@ -939,6 +947,15 @@ impl ShellApp for Desktop {
     }
 
     fn ui(&mut self, ui: &mut Ui) {
+        self.draw(ui);
+        // Over every page, the console included. Nothing installs while a guest runs here or a job works.
+        let idle = self.session.is_none() && !self.busy();
+        self.updates.show(ui, idle);
+    }
+}
+
+impl Desktop {
+    fn draw(&mut self, ui: &mut Ui) {
         if self.remote.is_open() {
             egui::CentralPanel::default().show(ui, |ui| self.remote.show(ui));
             return;

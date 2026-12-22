@@ -15,6 +15,7 @@ enum Command {
     Reload,
     Remove,
     About,
+    Updates,
     Start,
     StartDisk,
     Install,
@@ -245,6 +246,7 @@ impl Desktop {
             Command::Home => self.select(None),
             Command::Reload => self.reload(),
             Command::About => self.about = true,
+            Command::Updates => self.updates.check_now(),
             Command::Support => self.show_support(selected),
             Command::Remove => self.confirm_remove = true,
             Command::Console => {
@@ -575,6 +577,7 @@ impl Desktop {
                         }),
                         MenuTitle::new("&Help", |ui| {
                             item(ui, "About BoxCraft", About, available);
+                            item(ui, "Check for Updates…", Updates, available);
                             item(ui, "Support bundle…", Support, available);
                         }),
                     ],
@@ -1281,6 +1284,7 @@ fn native_command(id: &str, blocked: bool, state: ToolbarState) -> Option<Comman
         "boxcraft.inspect" if !blocked => Some(Inspect),
         "boxcraft.reload" if !blocked => Some(Reload),
         "boxcraft.about" | "boxcraft.help" if !blocked => Some(About),
+        "boxcraft.updates" if !blocked => Some(Updates),
         "boxcraft.support" if !blocked => Some(Support),
         id => state
             .machine_items()
@@ -1330,7 +1334,11 @@ fn native_layout(state: ToolbarState) -> craft_menu::Layout {
         }),
         Menu::new(
             "Help",
-            vec![item("boxcraft.help", "Keyboard Shortcuts"), item("boxcraft.support", "Support Bundle…")],
+            vec![
+                item("boxcraft.help", "Keyboard Shortcuts"),
+                item("boxcraft.updates", "Check for Updates…"),
+                item("boxcraft.support", "Support Bundle…"),
+            ],
         )
         .role(MenuRole::Help),
     ]);

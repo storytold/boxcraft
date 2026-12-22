@@ -7,7 +7,7 @@ fn sample(name: &str) -> Definition {
 }
 
 #[test]
-fn validates_then_commits_and_rejects_stale_writers() {
+fn validates_then_commits_and_refuses_a_stale_change_to_the_same_machine() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/library.json");
     let open = || Manager::open(Some(path.clone())).unwrap();
@@ -15,8 +15,9 @@ fn validates_then_commits_and_rejects_stale_writers() {
     let mut cli = open();
     let id = desktop.create(sample("Lab")).unwrap();
     let before = fs::read(&path).unwrap();
-    assert!(cli.create(sample("Stale")).is_err());
-    assert!(cli.machines().is_empty());
+    // A stale writer's new machine is added to what is on disk, unless the other writer took its name.
+    assert!(cli.create(sample("lab")).is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
     assert!(desktop.create(sample("lab")).is_err());
     for invalid in [
         sample(" "),
