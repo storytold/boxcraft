@@ -12,7 +12,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 /// The desktop needs the fixture's context, which exists only once the fixture does.
-pub(crate) struct Late(pub(crate) Option<Desktop>, pub(crate) PathBuf);
+/// The library, and the preferences folder when the desktop is to read and save preferences at all.
+pub(crate) struct Late(pub(crate) Option<Desktop>, pub(crate) PathBuf, pub(crate) Option<PathBuf>);
 impl ShellApp for Late {
     fn frame_input(&mut self) -> FrameInput {
         self.0.as_mut().map_or_else(|| FrameInput::new(Default::default()), ShellApp::frame_input)
@@ -22,7 +23,16 @@ impl ShellApp for Late {
     }
     fn logic(&mut self, ctx: &Context) {
         self.0
-            .get_or_insert_with(|| Desktop::new(ctx, Manager::open(Some(self.1.clone())).expect("library"), None))
+            .get_or_insert_with(|| {
+                let manager = Manager::open(Some(self.1.clone())).expect("library");
+                match &self.2 {
+                    Some(folder) => {
+                        let preferences = boxcraft_engine::PreferenceStore::open_at(folder);
+                        Desktop::with_preferences(ctx, manager, None, preferences, None)
+                    }
+                    None => Desktop::new(ctx, manager, None),
+                }
+            })
             .logic(ctx);
     }
     fn ui(&mut self, ui: &mut Ui) {
@@ -49,6 +59,12 @@ fn find(fixture: &craft_ui::testing::Fixture, label: &str, enabled: bool) -> Opt
     named.first().map(|(_, target)| *target).or_else(|| fixture.by_label(label).filter(|_| !enabled))
 }
 
+/// Whether a pointer step at this target reaches the app. One outside the window lands nowhere, so the
+/// walk logs it instead of carrying on as if the app had ignored the click.
+fn on_screen(fixture: &craft_ui::testing::Fixture, target: &craft_ui::testing::Target) -> bool {
+    fixture.ctx().content_rect().contains(target.center())
+}
+
 #[test]
 #[ignore = "writes screenshots: set BOXCRAFT_SHOTS, BOXCRAFT_SHOTS_LIBRARY and BOXCRAFT_SHOTS_SCRIPT"]
 fn walk_the_desktop_offscreen() {
@@ -56,7 +72,9 @@ fn walk_the_desktop_offscreen() {
     let library = PathBuf::from(std::env::var_os("BOXCRAFT_SHOTS_LIBRARY").expect("BOXCRAFT_SHOTS_LIBRARY"));
     let script = std::fs::read_to_string(std::env::var_os("BOXCRAFT_SHOTS_SCRIPT").expect("script")).expect("script");
     std::fs::create_dir_all(&out).expect("output folder");
-    let app = Rc::new(RefCell::new(Late(None, library)));
+    // A walk can name a scratch preferences folder. Without one nothing is read or saved.
+    let preferences = std::env::var_os("BOXCRAFT_SHOTS_PREFERENCES").map(PathBuf::from);
+    let app = Rc::new(RefCell::new(Late(None, library, preferences)));
     let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
     fixture.window(egui::vec2(1000., 700.));
     fixture.record_paint();
@@ -91,6 +109,7 @@ fn walk_the_desktop_offscreen() {
                 std::fs::write(out.join(format!("{rest}.txt")), names.join("\n")).expect("labels");
             }
             "click" | "rclick" => match find(&fixture, rest, false) {
+                Some(target) if !on_screen(&fixture, &target) => log += &format!("OFF SCREEN {rest}\n"),
                 Some(target) if step == "click" => {
                     fixture.click(&target);
                     fixture.settle();
@@ -105,6 +124,7 @@ fn walk_the_desktop_offscreen() {
                 None => log += &format!("NOT FOUND {rest}\n"),
             },
             "double" => match fixture.by_label(rest) {
+                Some(target) if !on_screen(&fixture, &target) => log += &format!("OFF SCREEN {rest}\n"),
                 Some(target) => {
                     let pos = target.center();
                     // Apart from any click before it, so the two count as one double click.
@@ -267,7 +287,7 @@ fn a_disabled_start_says_why_and_machine_keys_run_only_the_commands_that_are_on(
     let library = folder.join("library.json");
     let mut manager = Manager::open(Some(library.clone())).expect("library");
     manager.create(boxcraft_engine::Definition { name: "Keys".into(), ..Default::default() }).expect("machine");
-    let app = Rc::new(RefCell::new(Late(None, library)));
+    let app = Rc::new(RefCell::new(Late(None, library, None)));
     let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
     fixture.window(egui::vec2(1000., 700.));
     fixture.settle();
@@ -294,6 +314,103 @@ fn a_disabled_start_says_why_and_machine_keys_run_only_the_commands_that_are_on(
     fixture.settle();
     assert_eq!(asked(&app), (false, true));
     assert_eq!(app.borrow().0.as_ref().expect("desktop").manager.machines().len(), 1);
+    drop(fixture);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// Arm64 has no BIOS, so the New machine form turns that choice off and says why, and turns it back on for x86-64.
+#[test]
+fn the_bios_choice_is_off_with_a_reason_while_the_architecture_is_arm64() {
+    use boxcraft_engine::{Architecture, Definition};
+    let folder = std::env::temp_dir().join(format!("boxcraft-arm-bios-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("scratch folder");
+    let app = Rc::new(RefCell::new(Late(None, folder.join("library.json"), None)));
+    let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
+    fixture.window(egui::vec2(1000., 900.));
+    fixture.settle();
+    let mut form = |architecture| {
+        let config = Definition { architecture, ..Default::default() };
+        app.borrow_mut().0.as_mut().expect("desktop").editor = Some(crate::editor::Editor::new(None, config));
+        fixture.settle();
+        let tree = fixture.tree();
+        let bios = tree.keys().into_iter().find(|key| tree.name_of(*key) == Some("BIOS")).expect("BIOS choice");
+        let off = tree.is_disabled_key(bios);
+        fixture.frame(vec![egui::Event::PointerMoved(fixture.target(bios).expect("BIOS on screen").center())]);
+        fixture.advance(1.5);
+        fixture.idle(3);
+        let tree = fixture.tree();
+        let why =
+            tree.keys().into_iter().filter_map(|key| tree.name_of(key)).any(|name| name.contains("UEFI firmware"));
+        (off, why)
+    };
+    assert_eq!(form(Architecture::Aarch64), (true, true));
+    assert_eq!(form(Architecture::X86_64), (false, false));
+    drop(fixture);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// Every action of a machine's page is in the row under its name: Shared folders follows Settings,
+/// Remove ends the row, nothing is left under the sections, and a narrow window wraps the row.
+#[test]
+fn a_machines_actions_are_one_row_under_its_name_and_wrap_in_a_narrow_window() {
+    let folder = std::env::temp_dir().join(format!("boxcraft-actions-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("scratch folder");
+    let library = folder.join("library.json");
+    let mut manager = Manager::open(Some(library.clone())).expect("library");
+    manager.create(boxcraft_engine::Definition { name: "Actions".into(), ..Default::default() }).expect("machine");
+    let app = Rc::new(RefCell::new(Late(None, library, None)));
+    let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
+    for width in [1000., 640.] {
+        fixture.window(egui::vec2(width, 700.));
+        fixture.settle();
+        let tree = fixture.tree();
+        let bounds = |role: &str, name: &str| -> Vec<egui::Rect> {
+            let named = tree.keys().into_iter().filter(|key| tree.name_of(*key) == Some(name));
+            let of_role =
+                named.filter(|key| tree.role_of(*key).is_some_and(|found| format!("{found:?}").contains(role)));
+            of_role.filter_map(|key| Some(fixture.target(key)?.rect)).collect()
+        };
+        // The page is to the right of the machine list, and its first section is under the row.
+        let general = bounds("Label", "General").pop().expect("General section");
+        let rows = tree.keys().into_iter().filter(|key| format!("{:?}", tree.role_of(*key)).contains("ListItem"));
+        let list = rows.filter_map(|key| Some(fixture.target(key)?.rect)).next().expect("the machine's row");
+        let mut page: Vec<(&str, egui::Rect)> = tree
+            .keys()
+            .into_iter()
+            .filter(|key| tree.role_of(*key).is_some_and(|role| format!("{role:?}").contains("Button")))
+            .filter_map(|key| Some((tree.name_of(key)?, fixture.target(key)?.rect)))
+            .filter(|(_, rect)| rect.left() > list.right())
+            .collect();
+        // A section may carry its own button, as Shared folders does. No machine action is down there.
+        let in_section = |name: &str| ["Add a folder…", "Change shared folders…"].contains(&name);
+        let under: Vec<_> = page
+            .iter()
+            .filter(|(name, rect)| rect.top() > general.top() && !in_section(name))
+            .map(|(name, _)| *name)
+            .collect();
+        assert!(under.is_empty(), "{width}: buttons under the sections: {under:?}");
+        if crate::SHARES_HOST {
+            // Shared folders is a section of its own with its button in it, not an action of the row.
+            let section = bounds("Label", "Shared folders").pop().expect("Shared folders section");
+            let add = bounds("Button", "Add a folder…").pop().expect("the section's button");
+            assert!(section.top() > general.top() && add.top() > section.bottom(), "{width}: {section:?} {add:?}");
+        }
+        // The row itself: under the toolbar's buttons, which share one line.
+        let toolbar = bounds("Button", "New").pop().expect("toolbar");
+        page.retain(|(_, rect)| rect.top() > toolbar.bottom());
+        page.sort_by(|a, b| (a.1.top(), a.1.left()).partial_cmp(&(b.1.top(), b.1.left())).expect("finite"));
+        page.retain(|(name, _)| !in_section(name));
+        let names: Vec<_> = page.iter().map(|(name, _)| *name).collect();
+        assert!(names.contains(&"Settings") && !names.contains(&"Shared folders…"), "{width}: {names:?}");
+        assert_eq!(names.last(), Some(&"Remove…"), "{width}: {names:?}");
+        let window = fixture.ctx().content_rect();
+        for (name, rect) in &page {
+            assert!(window.contains_rect(*rect), "{width}: {name} is cut off at {rect:?}");
+        }
+        if width < 1000. {
+            assert!(page.last().expect("row").1.top() > page[0].1.bottom(), "{width}: the row did not wrap");
+        }
+    }
     drop(fixture);
     let _ = std::fs::remove_dir_all(folder);
 }

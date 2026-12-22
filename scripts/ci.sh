@@ -6,6 +6,8 @@
 # Linux needs qemu-img and OVMF, and for the provider smoke test a usable /dev/kvm with
 # qemu-system-x86_64 and SeaBIOS (it skips without KVM).
 set -euo pipefail
+# No preferences file of the person running this decides what a new machine gets.
+export BOXCRAFT_CONFIG_DIR=
 cd "$(dirname "$0")/.."
 
 if [[ "$(uname -s)" != Linux ]]; then
@@ -35,6 +37,8 @@ if [[ -n "${GITHUB_ACTIONS:-}" && -c /dev/kvm ]]; then
 else
   python3 scripts/smoke-rest.py "$cli" --skip-no-kvm
 fi
+step 'Read and control a fake pvesh node through a stand-in for ssh'
+python3 scripts/smoke-node.py "$cli"
 step 'Compare imported OVA and OVF disk contents'
 python3 scripts/smoke-appliance.py "$cli"
 step 'Verify standalone VDI import'
@@ -47,6 +51,7 @@ cargo test --locked -p boxcraft-engine --test it managed_disk_trash_preserves_ow
 cargo build --locked --workspace
 cargo xtask layers
 cargo xtask parity
+cargo xtask widgets
 
 step 'Verify standalone sparse VMDK import'
 python3 scripts/smoke-vmdk-import.py "$cli"

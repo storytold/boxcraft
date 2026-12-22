@@ -1,9 +1,12 @@
 //! Unattended install recipes, one file each, offline unless a recipe is marked online. Labels and filenames are never proof of eligibility.
+mod agent;
 mod boot;
 mod kickstart;
+pub use agent::Agent;
 pub use boot::{BootModes, boot_modes};
 
 use crate::catalog;
+use boxcraft_model::Architecture;
 use std::{
     fmt::Write as _,
     fs::{self, File},
@@ -18,7 +21,9 @@ mod alma;
 mod alpine;
 mod arch;
 mod debian;
+mod debian_arm;
 mod fedora;
+mod fedora_arm;
 mod freebsd;
 mod freebsd151;
 mod leap;
@@ -26,10 +31,14 @@ mod leap160;
 mod rocky;
 mod ubuntu;
 mod ubuntu_2604;
+mod ubuntu_2604_arm;
 mod ubuntu_2610;
+mod ubuntu_arm;
 mod ubuntu_desktop;
 mod ubuntu_desktop_2604;
+mod ubuntu_desktop_2604_arm;
 mod ubuntu_desktop_2610;
+mod ubuntu_desktop_arm;
 
 macro_rules! recipes {
     ($($file:ident),*) => {
@@ -53,7 +62,13 @@ recipes!(
     fedora,
     arch,
     freebsd,
-    freebsd151
+    freebsd151,
+    debian_arm,
+    ubuntu_arm,
+    ubuntu_2604_arm,
+    ubuntu_desktop_arm,
+    ubuntu_desktop_2604_arm,
+    fedora_arm
 );
 // Not a recipe: its media has no pinned digest. See docs/GUIDED-SETUP.md.
 pub mod windows;
@@ -70,7 +85,10 @@ pub struct Recipe {
     /// installer nobody tested.
     pub image: &'static str,
     pub sha256: &'static str,
-    /// Minimum hardware. Every recipe so far needs x86-64 with BIOS.
+    /// The image's architecture, which is the machine's. An x86-64 recipe runs on a PC with BIOS on
+    /// Linux x86-64. An Arm64 recipe runs on the `virt` board with UEFI on an Apple silicon Mac.
+    pub arch: Architecture,
+    /// Minimum hardware.
     pub cpus: u16,
     pub memory_mib: u32,
     pub disk_gib: u32,
@@ -83,6 +101,8 @@ pub struct Recipe {
     /// installer outbound NAT and downloads packages from that server, so the installed
     /// system is not pinned by any checksum here. The user must agree before it starts.
     pub online: Option<&'static str>,
+    /// Where the installed guest gets the QEMU guest agent.
+    pub agent: Agent,
     /// Writes the answer file into private memory-backed storage.
     stage: fn(&Stage) -> Result<Staged, String>,
 }
@@ -93,6 +113,28 @@ pub struct Account<'a> {
     pub password: &'a str,
 }
 
+/// The devices the installer sees, which its answer file names. They follow from the machine
+/// BoxCraft builds for the recipe's architecture, see `managed::command` in the host crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Devices {
+    /// The new disk's kernel name: an IDE disk on the PC, a VirtIO disk on the Arm board.
+    disk: &'static str,
+    /// The first serial port, which carries the completion line: the PC's 16550 or the Arm board's PL011.
+    serial: &'static str,
+    /// The kernel driver of a later NAT adapter: the PC's e1000 or the Arm board's VirtIO adapter.
+    nic: &'static str,
+    /// The machine starts with UEFI, so the boot loader goes on an EFI system partition.
+    uefi: bool,
+}
+
+impl Devices {
+    const PC: Self = Self { disk: "sda", serial: "ttyS0", nic: "e1000", uefi: false };
+    const ARM: Self = Self { disk: "vda", serial: "ttyAMA0", nic: "virtio_net", uefi: true };
+    fn of(arch: Architecture) -> Self {
+        if arch == Architecture::Aarch64 { Self::ARM } else { Self::PC }
+    }
+}
+
 /// What a recipe gets to stage its answers. `hash` is a salted SHA-512 crypt of the password.
 struct Stage<'a> {
     dir: &'a Path,
@@ -101,6 +143,7 @@ struct Stage<'a> {
     initrd: &'a Path,
     account: &'a Account<'a>,
     hash: &'a str,
+    devices: Devices,
 }
 
 /// Files the recipe wrote under `Stage::dir`: a second disc, a replacement initrd, or both.
@@ -114,7 +157,8 @@ impl Recipe {
     pub fn name(&self) -> String {
         format!("{} {}", self.os, self.release)
     }
-    fn media(&self) -> Option<&'static catalog::Image> {
+    /// The catalog image this recipe installs, pinned by both.
+    pub fn media(&self) -> Option<&'static catalog::Image> {
         catalog::IMAGES.iter().find(|i| i.id == self.image && i.iso_sha256 == self.sha256)
     }
     /// What the user must read and accept before an online recipe starts.
@@ -126,9 +170,28 @@ impl Recipe {
             )
         })
     }
+    /// What the review says about the QEMU guest agent, so a download at first boot is never a surprise.
+    pub fn agent_notice(&self) -> String {
+        const USES: &str = "BoxCraft uses it to read the guest's addresses, set its clock and shut it down cleanly, and to copy files and run commands where the distribution's agent allows them.";
+        match (self.agent, self.online) {
+            (Agent::Setup, None) => format!("{} setup installs the QEMU guest agent from the disc. {USES}", self.os),
+            (Agent::Setup, Some(server)) => {
+                format!("{} setup installs the QEMU guest agent from {server} with the other packages. {USES}", self.os)
+            }
+            (Agent::FirstBoot(server), _) => format!(
+                "The {os} disc does not carry the QEMU guest agent. At its first boot with a network, the guest downloads it from {server}, starts it and removes the job that did this; a boot without a network leaves the job for the next one. BoxCraft does not pin that package: the guest's package manager checks its signature. {USES}",
+                os = self.os
+            ),
+        }
+    }
     pub fn requirements(&self) -> String {
+        let machine = if self.arch == Architecture::Aarch64 {
+            "an Arm64 QEMU disk machine with UEFI on an Apple silicon Mac"
+        } else {
+            "x86-64, BIOS"
+        };
         format!(
-            "{} guided setup needs x86-64, BIOS, {} CPU{}, {} MiB memory and a {} GiB disk or larger.",
+            "{} guided setup needs {machine}, {} CPU{}, {} MiB memory and a {} GiB disk or larger.",
             self.os,
             self.cpus,
             if self.cpus == 1 { "" } else { "s" },
@@ -136,6 +199,46 @@ impl Recipe {
             self.disk_gib
         )
     }
+    /// Why this computer cannot run the recipe, naming the recipe for the same system that it can.
+    /// `None` where it can: x86-64 recipes on Linux x86-64 and Arm64 recipes on an Apple silicon Mac.
+    pub fn host_refusal(&self) -> Option<String> {
+        let host = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            Some(Architecture::X86_64)
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            Some(Architecture::Aarch64)
+        } else {
+            None
+        };
+        refusal(self, host)
+    }
+}
+
+fn refusal(recipe: &Recipe, host: Option<Architecture>) -> Option<String> {
+    if host == Some(recipe.arch) {
+        return None;
+    }
+    let instead = host
+        .and_then(|host| RECIPES.iter().find(|other| other.os == recipe.os && other.arch == host))
+        .map(|other| format!(" Use the {} image instead.", other.name()))
+        .unwrap_or_default();
+    Some(match (host, recipe.arch) {
+        (Some(Architecture::Aarch64), _) => format!(
+            "{} is not an Arm64 image. On this Mac, guided setup installs Arm64 images on an Arm64 QEMU disk machine.{instead}",
+            recipe.name()
+        ),
+        (Some(_), Architecture::Aarch64) => format!(
+            "{} is an Arm64 image, which guided setup installs on an Apple silicon Mac. On this computer it installs x86-64 images.{instead}",
+            recipe.name()
+        ),
+        (_, Architecture::Aarch64) => format!("Guided install of {} requires an Apple silicon Mac.", recipe.name()),
+        _ => format!("Guided install of {} requires Linux x86-64.", recipe.name()),
+    })
+}
+
+/// A private directory for answer files that hold the password or its hash: memory-backed on Linux.
+/// A Mac has no such folder, so there it is in the account's own temporary folder, on disk.
+fn answer_dir() -> Result<TempDir, String> {
+    if cfg!(target_os = "linux") { private_dir(Path::new("/dev/shm")) } else { private_dir(&std::env::temp_dir()) }
 }
 
 /// A cheap candidate by exact size. Only the digest check in `prepare` authorizes an install.
@@ -231,7 +334,7 @@ fn password_hash(password: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     Ok(encoded)
 }
 
-fn run_xorriso(dir: &Path, args: &[&str]) -> Result<(), String> {
+pub(crate) fn run_xorriso(dir: &Path, args: &[&str]) -> Result<(), String> {
     let status = boxcraft_model::tools::command(boxcraft_model::tools::Tool::Xorriso)
         .current_dir(dir)
         .arg("-no_rc")
@@ -291,7 +394,7 @@ fn initrd_with(stage: &Stage, files: &[(&str, &[u8])]) -> Result<PathBuf, String
         }
     }
     let path = stage.dir.join("initrd");
-    fs::write(&path, data).map_err(|_| "Cannot write a private initial RAM disk in /dev/shm.")?;
+    fs::write(&path, data).map_err(|_| "Cannot write a private initial RAM disk to temporary storage.")?;
     Ok(path)
 }
 
@@ -301,7 +404,8 @@ fn disc_with(stage: &Stage, files: &[(&str, &[u8])]) -> Result<(), String> {
     let iso = stage.iso.to_str().ok_or("Use UTF-8 paths")?;
     let mut args = vec!["-dev", iso, "-boot_image", "any", "keep"];
     for (name, data) in files {
-        fs::write(stage.dir.join("disc"), data).map_err(|_| "Cannot write a private answer file in /dev/shm.")?;
+        fs::write(stage.dir.join("disc"), data)
+            .map_err(|_| "Cannot write a private answer file to temporary storage.")?;
         args.extend(["-map", "disc", name]);
     }
     run_xorriso(stage.dir, &args)?;
@@ -315,8 +419,8 @@ pub fn prepare(
     progress: &mut dyn FnMut(&str) -> bool,
 ) -> Result<Prepared, String> {
     validate(account.user, account.hostname, account.password)?;
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        return Err("Guided install currently requires Linux x86-64.".into());
+    if let Some(refusal) = recipe.host_refusal() {
+        return Err(refusal);
     }
     let image = recipe.media().filter(|_| iso.is_file()).ok_or_else(media_error)?;
     let source = File::open(iso).map_err(|e| format!("Cannot open installer ({e})"))?;
@@ -375,10 +479,11 @@ pub fn prepare(
     if !progress("Preparing private installation media") {
         return Err("Cancelled".into());
     }
-    let answers = private_dir(Path::new("/dev/shm"))?;
+    let answers = answer_dir()?;
     let encoded = password_hash(account.password)?;
     let hash = std::str::from_utf8(&encoded).map_err(|_| "Invalid OpenSSL output.")?;
-    let staged = (recipe.stage)(&Stage { dir: answers.path(), iso: &iso, initrd: &initrd, account, hash })?;
+    let devices = Devices::of(recipe.arch);
+    let staged = (recipe.stage)(&Stage { dir: answers.path(), iso: &iso, initrd: &initrd, account, hash, devices })?;
     if !progress("Installation media ready") {
         return Err("Cancelled".into());
     }
@@ -396,6 +501,20 @@ pub fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_review_says_where_each_guest_gets_its_agent() {
+        for recipe in RECIPES {
+            let notice = recipe.agent_notice();
+            assert!(notice.contains("QEMU guest agent"), "{notice}");
+            match recipe.agent {
+                Agent::FirstBoot(server) => {
+                    assert!(notice.contains(server) && notice.contains("first boot"), "{notice}")
+                }
+                Agent::Setup => assert!(!notice.contains("first boot"), "{notice}"),
+            }
+        }
+    }
 
     #[test]
     fn reject_ambiguous_identity_and_unusable_passwords() {
@@ -437,7 +556,7 @@ mod tests {
         for recipe in RECIPES {
             let image = catalog::IMAGES.iter().find(|image| image.id == recipe.image).unwrap();
             assert_eq!(image.iso_sha256, recipe.sha256, "{}", recipe.name());
-            assert_eq!(image.arch, boxcraft_model::Architecture::X86_64);
+            assert_eq!(image.arch, recipe.arch, "{}", recipe.name());
             // Size picks the candidate recipe, so no two recipes may share one.
             assert!(sizes.insert(image.iso_size));
             assert!(
@@ -475,7 +594,8 @@ mod tests {
         let initrd = dir.path().join("source");
         fs::write(&initrd, b"12345").unwrap();
         let account = Account { user: "tester", hostname: "lab", password: "" };
-        let stage = Stage { dir: dir.path(), iso: &initrd, initrd: &initrd, account: &account, hash: "" };
+        let stage =
+            Stage { dir: dir.path(), iso: &initrd, initrd: &initrd, account: &account, hash: "", devices: Devices::PC };
         let data = fs::read(initrd_with(&stage, &[("preseed.cfg", b"abc")]).unwrap()).unwrap();
         assert!(data.starts_with(b"12345\0\0\x00070701") && data.len().is_multiple_of(4));
         let header = std::str::from_utf8(&data[8..118]).unwrap();
@@ -486,10 +606,31 @@ mod tests {
         assert!(data[136..].windows(11).any(|name| name == b"TRAILER!!!\0"));
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn each_host_runs_the_recipes_for_its_own_architecture_and_names_the_one_to_use() {
+        let debian = |arch| RECIPES.iter().find(|r| r.os == "Debian" && r.arch == arch).unwrap();
+        let (pc, arm) = (debian(Architecture::X86_64), debian(Architecture::Aarch64));
+        assert_eq!((refusal(pc, Some(Architecture::X86_64)), refusal(arm, Some(Architecture::Aarch64))), (None, None));
+        // The other architecture's image is refused with the name of the one this computer takes.
+        let on_mac = refusal(pc, Some(Architecture::Aarch64)).unwrap();
+        assert!(on_mac.contains("not an Arm64 image") && on_mac.contains(&arm.name()), "{on_mac}");
+        let on_pc = refusal(arm, Some(Architecture::X86_64)).unwrap();
+        assert!(on_pc.contains("Apple silicon Mac") && on_pc.contains(&pc.name()), "{on_pc}");
+        // A system with no recipe for this computer names none.
+        let arch_linux = RECIPES.iter().find(|r| r.os == "Arch Linux").unwrap();
+        assert!(!refusal(arch_linux, Some(Architecture::Aarch64)).unwrap().contains("instead"));
+        // Elsewhere nothing runs.
+        assert!(refusal(arm, None).is_some() && refusal(pc, None).is_some());
+        // The requirements name the machine each one needs.
+        assert!(arm.requirements().contains("Arm64") && !arm.requirements().contains("BIOS"));
+        assert!(pc.requirements().contains("x86-64, BIOS"));
+    }
+
     #[test]
     fn misleading_name_and_cancellation_never_authorize_extraction() {
-        let recipe = RECIPES[0];
+        let Some(recipe) = RECIPES.iter().copied().find(|recipe| recipe.host_refusal().is_none()) else {
+            return;
+        };
         let image = recipe.media().unwrap();
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join(image.filename);

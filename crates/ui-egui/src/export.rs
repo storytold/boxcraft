@@ -4,6 +4,7 @@ use super::*;
 use crate::drives::{Request, Response};
 use boxcraft_engine::{ApplianceExport, DiskEngine, ExportOptions, export_notes};
 use craft_ui::choice::Checkbox;
+use craft_ui::display::Elide;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Kind {
@@ -174,13 +175,14 @@ impl Form {
         }
         match &self.target {
             Some(target) => {
-                Text::new(target.path.display().to_string()).show(ui);
+                // A path has no spaces to wrap at. Cut on one line, it keeps its file name and shows whole when pointed at.
+                Text::new(target.path.display().to_string()).elide(Elide::Path).show(ui);
                 caption(ui, target.describe());
             }
             None => caption(ui, "No file chosen yet. The file name's ending chooses the format."),
         }
         if !self.error.is_empty() {
-            Text::new(self.error.clone()).show(ui);
+            problem(ui, &self.error);
         }
         let tpm = machine.config.tpm;
         if tpm {

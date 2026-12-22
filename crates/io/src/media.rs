@@ -61,6 +61,19 @@ pub fn optical(library: &Path, id: MachineId) -> Result<Option<PathBuf>, Error> 
     Ok(read(library)?.optical.remove(&id))
 }
 
+/// Every disc and floppy image saved on this computer, by machine.
+#[derive(Default)]
+pub struct SavedMedia {
+    pub optical: BTreeMap<MachineId, PathBuf>,
+    pub floppy: BTreeMap<MachineId, Floppy>,
+}
+
+/// What every machine has saved in its drives. The files are not opened.
+pub fn saved(library: &Path) -> Result<SavedMedia, Error> {
+    let saved = read(library)?;
+    Ok(SavedMedia { optical: saved.optical, floppy: saved.floppy })
+}
+
 /// A saved disc must be an existing regular file named .iso. A link to one is accepted.
 pub fn check_iso(path: &Path) -> Result<(), Error> {
     if !path.is_absolute()

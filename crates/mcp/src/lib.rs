@@ -269,8 +269,15 @@ impl LibraryTools {
             "list_snapshots" => {
                 let manager = open()?;
                 let id = id()?;
-                let snapshots = if manager.get(id)?.disk.is_some() { manager.snapshots(id)? } else { Vec::new() };
-                json!({"id":id, "snapshots":snapshots})
+                let tree = if manager.get(id)?.disk.is_some() {
+                    manager.snapshot_tree(id)?
+                } else {
+                    let current = boxcraft_engine::CurrentState { parent: None, parent_known: true };
+                    boxcraft_engine::SnapshotTree { current, ..Default::default() }
+                };
+                let mut listing = boxcraft_engine::snapshot_listing(&tree);
+                listing["id"] = json!(id);
+                listing
             }
             "screenshot" | "wait_for_display" | "serial_log" if !self.allow_capture => {
                 return Err("Guest capture is disabled".into());
@@ -472,12 +479,18 @@ impl LibraryTools {
                 }
                 let mut manager = open()?;
                 manager.set_shares(id, folders)?;
-                let shares: Vec<_> = manager.get(id)?.shares.iter().map(|share| json!({"tag":share.tag, "path":share.path, "read_only":share.read_only, "guest_mount":share.mount_command()})).collect();
+                let virtiofs = manager.shares_over_virtiofs(id);
+                let shares: Vec<_> = manager.get(id)?.shares.iter().map(|share| json!({"tag":share.tag, "path":share.path, "read_only":share.read_only, "guest_mount":share.mount_command(virtiofs)})).collect();
                 json!({"id":id, "shares":shares})
             }
             "allocate_disk" => {
                 let id = id()?;
-                json!({"id":id, "disk":open()?.allocate_disk(id)?})
+                let engine = args
+                    .get("engine")
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto")
+                    .parse::<boxcraft_engine::EngineChoice>()?;
+                json!({"id":id, "disk":open()?.allocate_disk_on(id, engine)?})
             }
             "start_machine" => {
                 let id = id()?;

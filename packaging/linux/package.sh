@@ -81,6 +81,7 @@ done
 install -m644 "$OSINFO"/*.tar.xz "$STAGE/usr/lib/boxcraft/osinfo-db/"
 # QEMU, when a bundle is given, in lib/boxcraft/qemu where crates/model's tools lookup finds it.
 add_qemu_bundle "$STAGE/usr/lib/boxcraft"
+add_virtio_win "$STAGE/usr/lib/boxcraft"
 install -Dm644 "$HERE/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
 mkdir -p "$STAGE/usr/share/metainfo"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@DATE@/$BOXCRAFT_BUILD_DATE/g" \

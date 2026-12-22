@@ -1,11 +1,14 @@
-//! Separately administered SSH provider; never mix its machines with the local library.
-use super::{caption, heading, section};
+//! Separately administered SSH host; never mix its machines with the local library.
+//! Either a BoxCraft provider or, when none answers, a node read through its own `pvesh`.
+use super::{action, caption, heading, problem, section};
 use boxcraft_engine::{Machine, MachineId};
+use boxcraft_provider::pve::{NOT_OFFERED, Node, NodeMachine, State, VmId};
 use boxcraft_provider::{
-    BackendStatus, Destination, HostReport, MachineStatus, RemoteControl, machine_status, overview,
+    BackendStatus, Destination, HostReport, MachineStatus, Remote, RemoteControl, detect, machine_status,
 };
 use craft_theme::{TypeRole, Variant};
 use craft_ui::buttons::Button;
+use craft_ui::choice::Checkbox;
 use craft_ui::contract::{Bind, Props as _, Show as _, Sizing};
 use craft_ui::display::Text;
 use craft_ui::runtime::focus::FocusRequest;
@@ -23,6 +26,7 @@ pub(super) struct Page {
     generation: u64,
     alias: String,
     connected: Option<Connected>,
+    node: Option<NodeHost>,
     pending: Option<Pending>,
     error: Option<String>,
     notice: Option<String>,
@@ -45,14 +49,26 @@ struct Checked {
     at: Instant,
 }
 
+/// A host without BoxCraft that answered `pvesh`. Power stays off until the user allows it here.
+struct NodeHost {
+    node: Node,
+    machines: Vec<NodeMachine>,
+    checked: Option<(NodeMachine, Instant)>,
+    allow_power: bool,
+}
+
 enum Intent {
     Check(MachineId),
     Control(MachineId, RemoteControl),
+    NodeCheck(VmId),
+    NodeControl(VmId, RemoteControl),
 }
 
 enum Reply {
     Connected(Connected),
     Checked(Checked),
+    Node(NodeHost),
+    NodeChecked(NodeMachine, Instant),
     Controlled(String),
 }
 
@@ -79,6 +95,7 @@ impl Page {
         self.visible = false;
         self.alias.clear();
         self.connected = None;
+        self.node = None;
         self.error = None;
         self.notice = None;
         self.generation = self.generation.wrapping_add(1);
@@ -121,13 +138,20 @@ impl Page {
                     host.checked = Some(checked);
                 }
             }
+            Ok(Reply::Node(host)) => self.node = Some(host),
+            Ok(Reply::NodeChecked(machine, at)) => {
+                if let Some(host) = &mut self.node {
+                    host.checked = Some((machine, at));
+                }
+            }
             Ok(Reply::Controlled(message)) => self.notice = Some(message),
-            Err(error) => self.error = Some(error),
+            Err(error) => self.error = Some(format!("Remote request failed: {error}")),
         }
     }
 
     fn connect(&mut self, ctx: &Context) {
         self.connected = None;
+        self.node = None;
         let destination: Destination = match self.alias.trim().parse() {
             Ok(destination) => destination,
             Err(error) => {
@@ -136,8 +160,14 @@ impl Page {
             }
         };
         self.start(ctx, move || {
-            let (report, machines) = overview(&destination).map_err(|error| error.to_string())?;
-            Ok(Reply::Connected(Connected { destination, report, machines, checked: None }))
+            Ok(match detect(&destination, None).map_err(|error| error.to_string())? {
+                Remote::Provider(report, machines) => {
+                    Reply::Connected(Connected { destination, report, machines, checked: None })
+                }
+                Remote::Node(node, machines) => {
+                    Reply::Node(NodeHost { node, machines, checked: None, allow_power: false })
+                }
+            })
         });
     }
 
@@ -145,9 +175,15 @@ impl Page {
         if self.pending.is_some() {
             return;
         }
+        let intent = match intent {
+            Intent::NodeCheck(id) => return self.check_node(ctx, id),
+            Intent::NodeControl(id, control) => return self.control_node(ctx, id, control),
+            other => other,
+        };
         let Some(host) = &mut self.connected else { return };
         let destination = host.destination.clone();
         match intent {
+            Intent::NodeCheck(_) | Intent::NodeControl(..) => {}
             Intent::Check(id) => {
                 host.checked = None;
                 self.start(ctx, move || {
@@ -181,17 +217,47 @@ impl Page {
         }
     }
 
+    fn check_node(&mut self, ctx: &Context, id: VmId) {
+        let Some(host) = &mut self.node else { return };
+        host.checked = None;
+        let node = host.node.clone();
+        self.start(ctx, move || {
+            node.status(id)
+                .map(|machine| Reply::NodeChecked(machine, Instant::now()))
+                .map_err(|error| error.to_string())
+        });
+    }
+
+    fn control_node(&mut self, ctx: &Context, id: VmId, control: RemoteControl) {
+        let Some(host) = &mut self.node else { return };
+        let Some(target) = host.control_target(id, control, Instant::now()) else {
+            self.error = Some("Check current machine status before sending a command.".into());
+            return;
+        };
+        let label = node_control_label(control);
+        let (node, allow) = (host.node.clone(), host.allow_power);
+        // As for a provider: an old status cannot enable a second command.
+        host.checked = None;
+        self.start(ctx, move || {
+            node.power(id, control.into(), allow, false)
+                .map(|()| Reply::Controlled(format!("{label} requested for {target}. Check status to confirm.")))
+                .map_err(|error| {
+                    format!("{label} was not confirmed for {target}: {error}. Check status before trying again.")
+                })
+        });
+    }
+
     pub(super) fn show(&mut self, ui: &mut Ui) {
         ScrollArea::vertical().show(ui, |ui| {
             egui::Frame::NONE.inner_margin(18).show(ui, |ui| {
                 ui.set_max_width(ui.available_width().min(760.));
-                if Button::new("Back to This Computer").variant(Variant::SECONDARY).show(ui).clicked() {
+                if action(ui, "Back to this computer", "arrow_left_fixed", Variant::GHOST) {
                     self.close();
                     return;
                 }
                 ui.add_space(12.);
-                heading(ui, "Remote Host");
-                caption(ui, "View another BoxCraft library over SSH. Local machines are unchanged.");
+                heading(ui, "Remote host");
+                caption(ui, "View another computer’s machines over SSH: a BoxCraft library, or a node that answers pvesh. Local machines are unchanged.");
                 ui.add_space(10.);
                 let busy = self.pending.is_some();
                 let draining = self.pending.as_ref().is_some_and(|pending| pending.generation != self.generation);
@@ -211,13 +277,15 @@ impl Page {
                     .inner;
                 if before != self.alias {
                     self.connected = None;
+                    self.node = None;
                     self.error = None;
                     self.notice = None;
                 }
                 caption(ui, "Configure SSH and verify the host key before connecting.");
+                ui.add_space(super::gaps(ui).inline);
                 let enter = field.submitted;
                 let ready = !busy && !self.alias.trim().is_empty();
-                if Button::new(if self.connected.is_some() { "Refresh" } else { "Connect" })
+                if Button::new(if self.connected.is_some() || self.node.is_some() { "Refresh" } else { "Connect" })
                     .variant(Variant::PRIMARY)
                     .enabled(ready)
                     .show(ui)
@@ -226,13 +294,14 @@ impl Page {
                 {
                     self.connect(ui.ctx());
                 }
+                ui.add_space(super::gaps(ui).inline);
                 if draining {
                     caption(ui, "The previous connection is closing. You can enter a different host now.");
                 } else if busy {
-                    caption(ui, "Waiting for the SSH provider… Returning to this computer does not cancel a request.");
+                    caption(ui, "Waiting for the SSH host… Returning to this computer does not cancel a request.");
                 }
                 if let Some(error) = &self.error {
-                    Text::new(format!("Remote request failed: {error}")).show(ui);
+                    problem(ui, error);
                     caption(ui, "For connection errors, the CLI can show SSH diagnostics.");
                 }
                 if let Some(notice) = &self.notice {
@@ -244,8 +313,134 @@ impl Page {
                         self.dispatch(ui.ctx(), intent);
                     }
                 }
+                if let Some(host) = &mut self.node {
+                    ui.add_space(15.);
+                    if let Some(intent) = host.show(ui, busy) {
+                        self.dispatch(ui.ctx(), intent);
+                    }
+                }
             });
         });
+    }
+}
+
+fn node_control_label(control: RemoteControl) -> &'static str {
+    match control {
+        // A node starts a VM as it is configured, not from a BoxCraft disk.
+        RemoteControl::Start => "Start",
+        other => control_label(other),
+    }
+}
+
+fn node_state(state: Option<State>) -> &'static str {
+    match state {
+        Some(State::Running) => "running",
+        Some(State::Paused) => "paused",
+        Some(State::Off) => "powered off",
+        None => "not reported",
+    }
+}
+
+impl NodeHost {
+    fn controls(&self, id: VmId, now: Instant) -> &[RemoteControl] {
+        use RemoteControl::{Pause, Resume, Shutdown, Start};
+        if !self.allow_power {
+            return &[];
+        }
+        let Some((machine, at)) = &self.checked else { return &[] };
+        if machine.id != id || now.saturating_duration_since(*at) >= STATUS_MAX_AGE {
+            return &[];
+        }
+        // A template cannot run, and a lock means the node is working on the VM.
+        if machine.template || machine.lock.is_some() {
+            return &[];
+        }
+        match machine.state {
+            Some(State::Off) => &[Start],
+            Some(State::Running) => &[Pause, Shutdown],
+            Some(State::Paused) => &[Resume],
+            None => &[],
+        }
+    }
+
+    fn control_target(&self, id: VmId, control: RemoteControl, now: Instant) -> Option<String> {
+        if !self.controls(id, now).contains(&control) {
+            return None;
+        }
+        Some(format!("VM {id} on {}", self.node.destination().as_str()))
+    }
+
+    fn show(&mut self, ui: &mut Ui, busy: bool) -> Option<Intent> {
+        section(ui, "Remote node");
+        let version = &self.node.version.version;
+        Text::new(format!("{}   ·   pvesh   ·   version {version}", self.node.name.as_str()))
+            .role(TypeRole::Title)
+            .show(ui);
+        caption(
+            ui,
+            "No BoxCraft provider answered on this host. It answered pvesh, the command line of Proxmox VE, so BoxCraft reads its virtual machines through that command.",
+        );
+        caption(ui, "This was written from the published documentation and has not been run against a real node yet.");
+        caption(ui, &format!("Not offered here: {}. Stop and reset are in the CLI only.", NOT_OFFERED.join(", ")));
+        Checkbox::new(Bind::bound(&mut self.allow_power)).label("Allow power controls for this host").show(ui);
+        caption(
+            ui,
+            "Off until you turn it on, and off again after Refresh or leaving this page. The node’s own permissions for the SSH account still apply.",
+        );
+        ui.add_space(12.);
+        section(ui, "Remote machines");
+        if self.machines.is_empty() {
+            caption(ui, "No remote machines.");
+        }
+        let mut intent = None;
+        let now = Instant::now();
+        for machine in &self.machines {
+            ui.push_id(machine.id, |ui| {
+                egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
+                    let number = format!("VM {}", machine.id);
+                    Text::new(machine.name.clone().unwrap_or_else(|| number.clone())).role(TypeRole::Title).show(ui);
+                    // Only what the node reported: a missing member leaves its part out.
+                    let mut facts: Vec<String> = machine.name.is_some().then_some(number).into_iter().collect();
+                    facts.extend(machine.cpus.map(|cpus| format!("{cpus} {}", if cpus == 1 { "CPU" } else { "CPUs" })));
+                    facts.extend(machine.memory_mib.map(|mib| format!("{mib} MiB")));
+                    facts.push(format!("Listed as {}", node_state(machine.state)));
+                    facts.extend(machine.template.then(|| "Template".to_owned()));
+                    facts.extend(machine.lock.as_ref().map(|lock| format!("Locked: {lock}")));
+                    caption(ui, &facts.join("   ·   "));
+                    if Button::new("Check status").variant(Variant::SECONDARY).enabled(!busy).show(ui).clicked() {
+                        intent = Some(Intent::NodeCheck(machine.id));
+                    }
+                    if let Some((checked, at)) = &self.checked
+                        && checked.id == machine.id
+                    {
+                        let age = now.saturating_duration_since(*at);
+                        let state = node_state(checked.state);
+                        if age < STATUS_MAX_AGE {
+                            ui.ctx().request_repaint_after(STATUS_MAX_AGE - age);
+                            caption(ui, &format!("Last checked: {state}"));
+                        } else {
+                            caption(ui, &format!("Previously {state}. Check status again."));
+                        }
+                    }
+                    let controls = self.controls(machine.id, now);
+                    if !controls.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            for &control in controls {
+                                if Button::new(node_control_label(control))
+                                    .variant(Variant::SECONDARY)
+                                    .enabled(!busy)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    intent = Some(Intent::NodeControl(machine.id, control));
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+        }
+        intent
     }
 }
 
@@ -453,6 +648,52 @@ mod tests {
             machines: vec![def(id), def(second)],
             checked: None,
         }
+    }
+
+    #[test]
+    fn node_controls_need_the_allowance_a_recent_status_and_an_unlocked_vm() {
+        use RemoteControl::{Pause, Resume, Shutdown, Start};
+        let machines = boxcraft_provider::pve::parse_list(
+            br#"[{"vmid":100,"status":"running","qmpstatus":"running"},{"vmid":101,"status":"stopped"}]"#,
+        )
+        .unwrap();
+        let (id, other) = (machines[0].id, machines[1].id);
+        let now = Instant::now();
+        let mut page = Page::default();
+        page.open();
+        let (send, reply) = mpsc::channel();
+        page.pending = Some(Pending { generation: page.generation, reply });
+        send.send(Ok(Reply::NodeChecked(machines[0].clone(), now))).unwrap();
+        page.poll();
+        assert!(page.node.is_none(), "a status reply cannot create a host");
+        let mut host = NodeHost {
+            node: boxcraft_provider::pve::Node::for_test("example-host".parse().unwrap(), "lab1".parse().unwrap()),
+            checked: Some((machines[0].clone(), now)),
+            machines,
+            allow_power: false,
+        };
+        assert!(host.controls(id, now).is_empty(), "power was not allowed");
+        host.allow_power = true;
+        assert_eq!(host.controls(id, now), [Pause, Shutdown]);
+        assert!(host.controls(other, now).is_empty(), "wrong machine");
+        assert!(host.controls(id, now + STATUS_MAX_AGE).is_empty(), "stale status");
+        assert!(host.control_target(id, Start, now).is_none(), "not offered for a running VM");
+        assert!(host.control_target(id, Shutdown, now).unwrap().contains("example-host"));
+        let checked = &mut host.checked.as_mut().unwrap().0;
+        checked.state = Some(State::Paused);
+        assert_eq!(host.controls(id, now), [Resume]);
+        let checked = &mut host.checked.as_mut().unwrap().0;
+        checked.state = Some(State::Off);
+        assert_eq!(host.controls(id, now), [Start]);
+        let checked = &mut host.checked.as_mut().unwrap().0;
+        checked.lock = Some("backup".into());
+        assert!(host.controls(id, now).is_empty(), "locked");
+        let checked = &mut host.checked.as_mut().unwrap().0;
+        (checked.lock, checked.template) = (None, true);
+        assert!(host.controls(id, now).is_empty(), "template");
+        let checked = &mut host.checked.as_mut().unwrap().0;
+        (checked.template, checked.state) = (false, None);
+        assert!(host.controls(id, now).is_empty(), "unknown state");
     }
 
     #[test]

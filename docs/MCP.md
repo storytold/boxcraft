@@ -33,7 +33,7 @@ The parent process chooses the library and grants when it starts the server. By 
 | `get_machine` | `id` | Saved definition and disk metadata |
 | `machine_status` | `id` | Persistent guest power and guided installation state |
 | `machine_activity` | `id` | Live or paused VM state, vCPUs, configured RAM in bytes, network adapter (`nat` is true in any connected mode), optical media and cumulative system disk bytes read and written since launch |
-| `list_snapshots` | `id` | Snapshot names for a BIOS disk, running or off, or an empty list for a definition without a disk |
+| `list_snapshots` | `id` | The [snapshot tree](STORAGE.md#the-snapshot-tree) of a BIOS disk, running or off: `snapshots` and `automatic` with the names, `tree` with one object per snapshot (`name`, `parent`, `parent_known`, `taken`, `memory`, `automatic`, `depth`), `current` with the parent of the present disk state, and a `note` when parents are unknown. Empty for a definition without a disk. It writes nothing |
 | `installer_catalog` | None | Bundled ISO catalog with URLs, sizes and digests. No downloads |
 | `machine_log` | `id` | The troubleshooting log of a disk guest as lines, as `boxcraft-cli log` prints: start requests, start failures with the hypervisor's startup messages, stop requests and exits. Read it first when a start fails |
 | `explain_settings` | `id` | Every setting with its label, value, a short explanation, where a person changes it and whether only a Linux host reads it, as `config --explain` prints |
