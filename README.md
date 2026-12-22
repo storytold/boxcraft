@@ -291,7 +291,9 @@ typed text, clicks, drags and the wheel. Only grant these permissions to a clien
 **Use another computer as a provider.** Build the standalone server with
 `cargo build --locked -p boxcraft-server`. The [SSH provider guide](docs/REMOTE.md) explains
 connecting the CLI to another computer, supported controls, Windows setup and host-key
-verification.
+verification. A host without BoxCraft that answers `pvesh`, the command line of Proxmox VE, can be
+[listed and powered over the same SSH setup](docs/REMOTE.md#a-host-without-boxcraft-that-answers-pvesh).
+That part was written from the published documentation and has not been run against a real node.
 
 ## Status
 

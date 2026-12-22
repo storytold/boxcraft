@@ -7,6 +7,7 @@ use boxcraft_engine::{
     check_vm_creation, inspect, plan_install,
 };
 use boxcraft_engine::{Control, SnapshotAction};
+use boxcraft_provider::pve::{NodePower, VmId};
 use boxcraft_provider::{self as remote, Power};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::io::{IsTerminal, Read};
@@ -526,14 +527,18 @@ enum Command {
         #[arg(long, requires = "trash_disk")]
         confirm: bool,
     },
-    /// Use an SSH-configured BoxCraft host instead of this computer.
+    /// Use an SSH-configured host instead of this computer: a BoxCraft provider, or a node that
+    /// answers pvesh (compatible with Proxmox VE; untested against a real node).
     Remote {
         destination: remote::Destination,
         /// Use this OpenSSH configuration in place of the default.
         #[arg(long)]
         ssh_config: Option<PathBuf>,
+        /// Allow start and power requests to a pvesh node. A BoxCraft provider is allowed on its server.
+        #[arg(long)]
+        allow_power: bool,
         #[command(subcommand)]
-        request: remote::Operation,
+        request: RemoteRequest,
     },
     /// Serve read-only, line-delimited JSON-RPC on stdin and stdout.
     Rpc,
@@ -1292,11 +1297,11 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!({"removed": id})
         }
         Command::Remove { .. } => return Err("--trash-disk requires --confirm".into()),
-        Command::Remote { destination, request, ssh_config } => {
+        Command::Remote { destination, request, ssh_config, allow_power } => {
             if cli.library.is_some() {
                 return Err("For remote access, the library is selected on the server.".into());
             }
-            remote::request(&destination, ssh_config.as_deref(), request)?
+            remote_request(&destination, ssh_config.as_deref(), allow_power, request)?
         }
         Command::Rest { port, token_file, machine, allow_write } => {
             rest::serve(cli.library, machine, allow_write, port, &token_file)?;
@@ -1308,6 +1313,119 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
     };
     Ok(Some(value))
+}
+
+/// A machine on a remote host: a UUID in a BoxCraft library, or a VM number on a pvesh node.
+#[derive(Clone)]
+enum RemoteId {
+    Machine(MachineId),
+    Vm(VmId),
+}
+
+impl std::str::FromStr for RemoteId {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value
+            .parse()
+            .map(Self::Machine)
+            .or_else(|_| value.parse().map(Self::Vm))
+            .map_err(|_| "Supply a machine UUID, or for a pvesh node a VM number from 100 to 999999999.")
+    }
+}
+
+#[derive(Subcommand)]
+enum RemoteRequest {
+    /// Inspect the host: its kind, platform and supported remote operations.
+    Host {},
+    /// List the machines stored on the host.
+    List {},
+    /// Read the state of one machine.
+    Status { id: RemoteId },
+    /// Start a machine. A provider needs its server's approval, a pvesh node needs --allow-power.
+    Start { id: RemoteId },
+    /// Send power control. Off and reset require --confirm.
+    Power {
+        id: RemoteId,
+        action: Power,
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+/// A UUID can only name a BoxCraft machine and a VM number only a pvesh node's, so those go
+/// straight to their kind. `host` and `list` name nothing: they ask the provider, then the node.
+fn remote_request(
+    destination: &remote::Destination,
+    ssh_config: Option<&std::path::Path>,
+    allow_power: bool,
+    request: RemoteRequest,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    use RemoteId::{Machine, Vm};
+    let provider = |operation| {
+        if allow_power {
+            return Err("--allow-power is for a pvesh node. A BoxCraft provider is allowed on its server.".into());
+        }
+        remote::request(destination, ssh_config, operation)
+    };
+    let node = || remote::pve::Node::probe(destination, ssh_config);
+    let neither = |first: Box<dyn std::error::Error>, second: Box<dyn std::error::Error>| {
+        format!("No BoxCraft provider answered ({first}), and the host did not answer as a pvesh node ({second})")
+    };
+    Ok(match request {
+        RemoteRequest::Host {} => match remote::request(destination, ssh_config, remote::Operation::Host {}) {
+            Ok(value) => value,
+            Err(first) => {
+                let node = node().map_err(|second| neither(first, second))?;
+                json!({
+                    "kind": "pvesh",
+                    "node": node.name.as_str(),
+                    "version": node.version,
+                    "verified_against_real_node": false,
+                    "operations": {
+                        "list": true, "status": true, "managed_state": true, "start": allow_power,
+                        "power": allow_power, "interactive_console": false,
+                    },
+                    "not_offered": remote::pve::NOT_OFFERED,
+                })
+            }
+        },
+        RemoteRequest::List {} => match remote::request(destination, ssh_config, remote::Operation::List {}) {
+            Ok(value) => value,
+            Err(first) => json!(node().and_then(|node| node.list()).map_err(|second| neither(first, second))?),
+        },
+        RemoteRequest::Status { id: Machine(id) } => provider(remote::Operation::Status { id })?,
+        RemoteRequest::Start { id: Machine(id) } => provider(remote::Operation::Start { id })?,
+        RemoteRequest::Power { id: Machine(id), action, confirm } => {
+            provider(remote::Operation::Power { id, action, confirm })?
+        }
+        RemoteRequest::Status { id: Vm(id) } => json!(node()?.status(id)?),
+        RemoteRequest::Start { id: Vm(id) } => {
+            node_power(destination, ssh_config, id, NodePower::Start, allow_power, false)?
+        }
+        RemoteRequest::Power { id: Vm(id), action, confirm } => {
+            node_power(destination, ssh_config, id, action.into(), allow_power, confirm)?
+        }
+    })
+}
+
+fn node_power(
+    destination: &remote::Destination,
+    ssh_config: Option<&std::path::Path>,
+    id: VmId,
+    power: NodePower,
+    allow: bool,
+    confirm: bool,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    // Refuse before the first connection: the same checks run again where the command is built.
+    if !allow {
+        return Err("Remote power is not allowed for this host. Add --allow-power before the subcommand.".into());
+    }
+    if matches!(power, NodePower::Stop | NodePower::Reset) && !confirm {
+        return Err("Unsaved changes may be lost. Add --confirm to continue.".into());
+    }
+    remote::pve::Node::probe(destination, ssh_config)?.power(id, power, allow, confirm)?;
+    Ok(json!({"id": id, "requested": format!("{power:?}")}))
 }
 
 fn main() -> std::process::ExitCode {
