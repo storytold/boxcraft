@@ -460,7 +460,10 @@ impl Desktop {
                 if let Some(id) = selected
                     && let Ok(m) = self.manager.get(id)
                 {
-                    self.page = Some(drives::Page::Shares(shares::Folders::new(&m.shares)));
+                    self.page = Some(drives::Page::Shares(shares::Folders::new(
+                        &m.shares,
+                        self.manager.shares_over_virtiofs(id),
+                    )));
                 }
             }
             Command::RemoteDisplay => {

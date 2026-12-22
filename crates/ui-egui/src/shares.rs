@@ -9,6 +9,8 @@ pub(super) struct Folders {
     rows: Vec<Row>,
     next_id: usize,
     error: String,
+    /// This machine's engine serves folders over virtiofs. Otherwise it serves them over 9p.
+    virtiofs: bool,
 }
 
 struct Row {
@@ -17,8 +19,8 @@ struct Row {
 }
 
 impl Folders {
-    pub fn new(saved: &[Share]) -> Self {
-        let mut folders = Self::default();
+    pub fn new(saved: &[Share], virtiofs: bool) -> Self {
+        let mut folders = Self { virtiofs, ..Self::default() };
         for share in saved {
             folders.push(share.clone());
         }
@@ -52,8 +54,9 @@ impl Folders {
     }
 
     pub fn show(&mut self, ui: &mut Ui, machine: &Machine) -> Response {
+        let virtiofs = self.virtiofs;
         heading(ui, &format!("Shared folders   ·   {}", machine.config.name));
-        let kind = if cfg!(target_os = "macos") { "virtiofs" } else { "9p" };
+        let kind = if virtiofs { "virtiofs" } else { "9p" };
         caption(
             ui,
             &format!(
@@ -69,7 +72,7 @@ impl Folders {
         ui.separator();
         let mut remove = None;
         for (i, row) in self.rows.iter_mut().enumerate() {
-            if ui.push_id(row.id, |ui| row.show(ui)).inner {
+            if ui.push_id(row.id, |ui| row.show(ui, virtiofs)).inner {
                 remove = Some(i);
             }
         }
@@ -117,7 +120,7 @@ impl Folders {
 }
 
 impl Row {
-    fn show(&mut self, ui: &mut Ui) -> bool {
+    fn show(&mut self, ui: &mut Ui, virtiofs: bool) -> bool {
         let share = &mut self.share;
         ui.horizontal_wrapped(|ui| {
             for (label, text, width) in [("Tag", &mut share.tag, 140.), ("Host folder", &mut share.path, 380.)] {
@@ -131,7 +134,7 @@ impl Row {
             }
             Checkbox::new(Bind::bound(&mut share.read_only)).label("Read-only").show(ui);
         });
-        let command = share.validate().is_ok().then(|| share.mount_command());
+        let command = share.validate().is_ok().then(|| share.mount_command(virtiofs));
         if let Some(command) = &command {
             caption(ui, &format!("In the guest:  {command}"));
         }

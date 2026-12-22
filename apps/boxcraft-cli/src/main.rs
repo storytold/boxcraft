@@ -1059,7 +1059,8 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 }
                 manager.set_shares(id, folder)?;
             }
-            let shares: Vec<_> = manager.get(id)?.shares.iter().map(|share| json!({"tag":share.tag,"path":share.path,"read_only":share.read_only,"guest_mount":share.mount_command()})).collect();
+            let virtiofs = manager.shares_over_virtiofs(id);
+            let shares: Vec<_> = manager.get(id)?.shares.iter().map(|share| json!({"tag":share.tag,"path":share.path,"read_only":share.read_only,"guest_mount":share.mount_command(virtiofs)})).collect();
             json!({"id":id,"shares":shares})
         }
         Command::SendKey { id, key, confirm } => {

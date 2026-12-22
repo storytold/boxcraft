@@ -112,7 +112,7 @@ A traffic capture adds a QEMU `filter-dump` object to a running Linux disk guest
 
 ### Shared folders
 
-A Linux disk boot passes each saved share to QEMU as a virtio-9p export with `security_model=none` and `readonly=on` unless the share is writable. No helper daemon or elevated privilege is involved, so virtiofs is out of scope for now. The engine resolves links when saving. Launch refuses a folder that no longer resolves to itself. Guided installation and live ISO runs receive no exports. The guest mounts a share itself, and BoxCraft only prints the command. On Apple silicon a disk boot hands the same list to the Swift helper as `BOXCRAFT_SHARE_n` variables after the same check, and the helper adds one Virtualization framework virtiofs device per folder, each a single shared directory with the framework's read-only flag unless the share is writable.
+A QEMU disk boot, on Linux and on a Mac, passes each saved share to QEMU as a virtio-9p export with `security_model=none` and `readonly=on` unless the share is writable. No helper daemon or elevated privilege is involved, so virtiofs is out of scope for now. The engine resolves links when saving. Launch refuses a folder that no longer resolves to itself. Guided installation and live ISO runs receive no exports. The guest mounts a share itself, and BoxCraft only prints the command. The mount command shown follows the engine that runs the machine's disk. On Apple silicon a boot of an Apple raw disk hands the same list to the Swift helper as `BOXCRAFT_SHARE_n` variables after the same check, and the helper adds one Virtualization framework virtiofs device per folder, each a single shared directory with the framework's read-only flag unless the share is writable.
 
 ## Protocols and formats
 

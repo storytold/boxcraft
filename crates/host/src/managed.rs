@@ -1338,11 +1338,12 @@ fn accelerated(cfg: &Definition) -> (Command, &'static str, String, String) {
 }
 
 /// What a QEMU disk guest has on Linux only so far. Each is refused by name instead of being left out.
+/// QEMU for macOS serves 9p folders as it does on Linux. QEMU for Windows has no such backend.
 fn unavailable_here(plan: &Boot<'_>, run: &Instance) -> Result<(), String> {
     let cfg = plan.config;
     let refused = [
         (plan.key.is_some(), "Disk encryption"),
-        (!plan.shares.is_empty() && plan.setup.is_none(), "Shared folders"),
+        (!plan.shares.is_empty() && plan.setup.is_none() && cfg!(not(target_os = "macos")), SHARES),
         (!plan.devices.is_empty(), "Device passthrough"),
         (run.floppy, "A floppy drive"),
         (two_monitors(plan), "A second monitor"),
@@ -1359,11 +1360,14 @@ fn unavailable_here(plan: &Boot<'_>, run: &Instance) -> Result<(), String> {
     ];
     match refused.iter().find(|(wanted, _)| *wanted) {
         Some((_, what)) => Err(format!(
-            "{what} for a QEMU disk guest needs a Linux x86-64 host so far. Turn it off in this machine's settings to start it here."
+            "{what} for a QEMU disk guest {} a Linux x86-64 host so far. Turn it off in this machine's settings to start it here.",
+            if *what == SHARES { "need" } else { "needs" }
         )),
         None => Ok(()),
     }
 }
+
+const SHARES: &str = "Shared folders";
 
 /// Windows on Arm has drivers for NVMe and USB storage and none for VirtIO until the user adds them.
 fn windows_arm(cfg: &Definition) -> bool {
@@ -2805,4 +2809,18 @@ fn an_arm_disk_guest_gets_the_virt_board_with_virtio_drives_and_boot_indexes_and
     assert!(
         unavailable_here(&plan(true), &balloon).unwrap_err().starts_with("The memory balloon for a QEMU disk guest")
     );
+    // QEMU serves folders over 9p on a Mac as on Linux. Elsewhere they are refused, in the plural.
+    let folder = dir.path().canonicalize().unwrap();
+    let shares = [Share { tag: "docs".into(), path: folder.to_str().unwrap().into(), read_only: true }];
+    let shared = Boot { shares: &shares, ..plan(false) };
+    let refused = unavailable_here(&shared, &run);
+    assert_eq!(refused.is_ok(), cfg!(target_os = "macos"), "{refused:?}");
+    match refused {
+        Ok(()) => {
+            let cmd = command(&shared, &run).unwrap();
+            let export = "mount_tag=docs,security_model=none,readonly=on";
+            assert!(cmd.get_args().any(|arg| arg.to_string_lossy().contains(export)));
+        }
+        Err(refused) => assert!(refused.starts_with("Shared folders for a QEMU disk guest need a "), "{refused}"),
+    }
 }

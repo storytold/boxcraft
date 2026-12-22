@@ -304,19 +304,19 @@ On Linux x86-64 and on Apple silicon, a disk guest can be offered up to 8 host f
 "$cli" share "$id"
 ```
 
-The output lists each share with a `guest_mount` command. BoxCraft does not mount anything in the guest. After the next start from disk, run that command inside a Linux guest. On a Linux host the guest's kernel needs 9p over virtio (the `9p` and `9pnet_virtio` modules):
+The output lists each share with a `guest_mount` command. BoxCraft does not mount anything in the guest. After the next start from disk, run that command inside a Linux guest. The command depends on [the engine that runs the machine's disk](#which-engine-a-disk-belongs-to), and `share` and the Shared folders page print the one for this machine. QEMU, on Linux and on a Mac, serves the folders over 9p, so the guest's kernel needs 9p over virtio (the `9p` and `9pnet_virtio` modules):
 
 ```sh
 sudo mkdir -p /mnt/docs && sudo mount -t 9p -o trans=virtio,version=9p2000.L,ro docs /mnt/docs
 ```
 
-On macOS, Apple's Virtualization framework serves the folders over virtiofs, so the guest's kernel needs the `virtiofs` module and the command is:
+Apple's Virtualization framework, which runs a Mac's raw disks, serves the folders over virtiofs, so the guest's kernel needs the `virtiofs` module and the command is:
 
 ```sh
 sudo mkdir -p /mnt/docs && sudo mount -t virtiofs -o ro docs /mnt/docs
 ```
 
-In the desktop, choose **Machine → Shared folders…**, add folders, then copy the command shown under each row. Each edit replaces the entire list, and `--clear` removes all of it. BoxCraft resolves links when saving and stores the real folder. A folder that is missing, replaced by a link or moved blocks the next start until you review the list. Tags and folders must be unique within the machine, and `/` cannot be shared. QEMU and Apple's framework enforce read-only on the host side, so remounting in the guest does not make it writable. On macOS, files the guest creates in a writable folder belong to your account. Clones start with no shared folders. Live ISO sessions and guided installation never receive host folders. Windows guests, automatic mounting and the Hyper-V host are not supported.
+In the desktop, choose **Machine → Shared folders…**, add folders, then copy the command shown under each row. Each edit replaces the entire list, and `--clear` removes all of it. BoxCraft resolves links when saving and stores the real folder. A folder that is missing, replaced by a link or moved blocks the next start until you review the list. Tags and folders must be unique within the machine, and `/` cannot be shared. QEMU and Apple's framework enforce read-only on the host side, so remounting in the guest does not make it writable. On macOS, files the guest creates in a writable folder belong to your account, under either engine. On macOS 27 with Homebrew's QEMU 11.2, an Alpine 3.25 Arm64 guest on a QCOW2 disk read a host file from a read-only share, could not write to or delete from it even after remounting it read-write, and wrote a file to a writable share that the host then read. Clones start with no shared folders. Live ISO sessions and guided installation never receive host folders. Windows guests, automatic mounting and the Hyper-V host are not supported.
 
 A writable folder lets the guest create, change and delete files there with your host account's permissions. Files keep the numeric owner the host assigns, so guest users may see unfamiliar owners. Links the guest creates appear as real links on the host. See [security boundaries](../SECURITY.md).
 
