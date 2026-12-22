@@ -21,9 +21,10 @@ const TAIL: usize = 64 * 1024;
 // QEMU's file backend has no size limit, so QEMU writes to a FIFO and this detached helper copies
 // it into a file it replaces at 1 MiB. It ends when QEMU closes the FIFO. Copying one `dd` block
 // at a time flushes each write to `serial.log` while QEMU holds the FIFO open (unlike `head -c`,
-// whose stdio buffer hides output until the FIFO closes or fills). A background job of a
+// whose stdio buffer hides output until the FIFO closes or fills), and writing via open descriptor
+// 4 isolates each helper from a later boot rotating `serial.log`. A background job of a
 // non-interactive shell reads /dev/null, hence the spare descriptor.
-const DRAIN: &str = "umask 077; exec 3<&0; (s=0; while :; do b=$((1048576 - s)); if [ \"$b\" -le 0 ]; then mv -f serial.log serial.log.1; s=0; b=1048576; fi; [ \"$b\" -gt 65536 ] && b=65536; dd bs=\"$b\" count=1 >>serial.log 2>/dev/null || break; ns=$(wc -c <serial.log 2>/dev/null || echo 0); [ \"$ns\" -le \"$s\" ] && break; s=$ns; done) <&3 3<&- >/dev/null 2>&1 &";
+const DRAIN: &str = "umask 077; exec 3<&0; (exec 4>serial.log; s=0; while :; do b=$((1048576 - s)); if [ \"$b\" -le 0 ]; then mv -f serial.log serial.log.1; exec 4>serial.log; s=0; b=1048576; fi; [ \"$b\" -gt 65536 ] && b=65536; n=$(($(dd bs=\"$b\" count=1 2>/dev/null | tee -a /dev/fd/4 | wc -c) + 0)); [ \"$n\" -le 0 ] && break; s=$((s + n)); done) <&3 3<&- >/dev/null 2>&1 &";
 
 pub(super) fn args(port: Serial) -> &'static [&'static str] {
     match port {
