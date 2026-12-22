@@ -330,19 +330,28 @@ fn a_machines_actions_are_one_row_under_its_name_and_wrap_in_a_narrow_window() {
             .filter_map(|key| Some((tree.name_of(key)?, fixture.target(key)?.rect)))
             .filter(|(_, rect)| rect.left() > list.right())
             .collect();
-        let under: Vec<_> = page.iter().filter(|(_, rect)| rect.top() > general.top()).map(|(name, _)| *name).collect();
+        // A section may carry its own button, as Shared folders does. No machine action is down there.
+        let in_section = |name: &str| ["Add a folder…", "Change shared folders…"].contains(&name);
+        let under: Vec<_> = page
+            .iter()
+            .filter(|(name, rect)| rect.top() > general.top() && !in_section(name))
+            .map(|(name, _)| *name)
+            .collect();
         assert!(under.is_empty(), "{width}: buttons under the sections: {under:?}");
+        if crate::SHARES_HOST {
+            // Shared folders is a section of its own with its button in it, not an action of the row.
+            let section = bounds("Label", "Shared folders").pop().expect("Shared folders section");
+            let add = bounds("Button", "Add a folder…").pop().expect("the section's button");
+            assert!(section.top() > general.top() && add.top() > section.bottom(), "{width}: {section:?} {add:?}");
+        }
         // The row itself: under the toolbar's buttons, which share one line.
         let toolbar = bounds("Button", "New").pop().expect("toolbar");
         page.retain(|(_, rect)| rect.top() > toolbar.bottom());
         page.sort_by(|a, b| (a.1.top(), a.1.left()).partial_cmp(&(b.1.top(), b.1.left())).expect("finite"));
+        page.retain(|(name, _)| !in_section(name));
         let names: Vec<_> = page.iter().map(|(name, _)| *name).collect();
-        let at = |name: &str| names.iter().position(|found| *found == name);
-        let settings = at("Settings").unwrap_or_else(|| panic!("{width}: {names:?}"));
+        assert!(names.contains(&"Settings") && !names.contains(&"Shared folders…"), "{width}: {names:?}");
         assert_eq!(names.last(), Some(&"Remove…"), "{width}: {names:?}");
-        if crate::SHARES_HOST {
-            assert_eq!(at("Shared folders…"), Some(settings + 1), "{width}: {names:?}");
-        }
         let window = fixture.ctx().content_rect();
         for (name, rect) in &page {
             assert!(window.contains_rect(*rect), "{width}: {name} is cut off at {rect:?}");
