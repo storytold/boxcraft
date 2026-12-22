@@ -31,11 +31,17 @@ fn main() {
 }
 
 /// Compile `boxcraft-vz`, sign it locally with the virtualization entitlement and put it where the
-/// adapter looks: beside the executables, and beside the test binaries in `deps`.
+/// adapter looks: beside the executables. A test binary finds it there too, from its own folder.
 fn apple_helper(source: &Path, entitlements: &Path, arch: &str) -> Result<(), String> {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
-    // OUT_DIR is <target>/<profile>/build/<package>-<hash>/out.
-    let profile = out.ancestors().nth(3).ok_or("the target folder has an unexpected layout")?;
+    // OUT_DIR is <target>/<profile>/build/<package>-<hash>/out, or with a newer Cargo
+    // <target>/<profile>/build/<package>/<hash>/out, so the profile folder is the one holding `build`.
+    let profile = out
+        .ancestors()
+        .skip(1)
+        .find(|folder| folder.file_name().is_some_and(|name| name == "build"))
+        .and_then(Path::parent)
+        .ok_or("the target folder has an unexpected layout")?;
     let built = out.join("boxcraft-vz");
     let swift_arch = if arch == "aarch64" { "arm64" } else { arch };
     let optimize = if std::env::var("PROFILE").is_ok_and(|profile| profile == "release") { "-O" } else { "-Onone" };
@@ -48,14 +54,11 @@ fn apple_helper(source: &Path, entitlements: &Path, arch: &str) -> Result<(), St
     let mut sign = Command::new("codesign");
     sign.args(["--force", "--sign", "-", "--entitlements"]).arg(entitlements).arg(&built);
     run(sign, "codesign")?;
-    for folder in [profile.to_owned(), profile.join("deps")] {
-        // Copy to a private name and rename, so a helper that is running is never half written.
-        let (staged, dest) = (folder.join(".boxcraft-vz.new"), folder.join("boxcraft-vz"));
-        std::fs::create_dir_all(&folder)
-            .and_then(|()| std::fs::copy(&built, &staged))
-            .and_then(|_| std::fs::rename(&staged, &dest))
-            .map_err(|e| format!("{}: {e}", dest.display()))?;
-    }
+    // Copy to a private name and rename, so a helper that is running is never half written.
+    let (staged, dest) = (profile.join(".boxcraft-vz.new"), profile.join("boxcraft-vz"));
+    std::fs::copy(&built, &staged)
+        .and_then(|_| std::fs::rename(&staged, &dest))
+        .map_err(|e| format!("{}: {e}", dest.display()))?;
     Ok(())
 }
 
