@@ -48,7 +48,7 @@ For example, run `boxcraft-cli mcp --machine UUID --allow-capture` to let a clie
 | `drag` | `id`, `from_x`, `from_y`, `to_x`, `to_y` | Press the left button at one pixel, move to another through points between them and release there |
 | `scroll` | `id`, `x`, `y`, `dy` | Turn the wheel over a pixel by `dy` notches, at most 30: down for a positive number and up for a negative one |
 
-`type_text` types what a US keyboard can: printable ASCII, Tab and line breaks, up to 2,000 characters, and refuses the whole text when it holds anything else. A line break presses Enter. A guest set to another keyboard layout receives different characters for some keys.
+`type_text` types what a US keyboard can: printable ASCII, Tab and line breaks, up to 2,000 characters, and refuses the whole text when it holds anything else. Each key is pressed and released before the next, at about 35 characters a second, so 2,000 take about a minute. When the guest stops taking keys partway, the call fails and says how many characters went out, with no key left held. A line break presses Enter. A guest set to another keyboard layout receives different characters for some keys.
 
 The pointer tools count pixels from the top left of the display at its own size, and refuse a position outside it before anything is pressed. `screenshot` samples a large frame down, so multiply a position read from its image by the `scale` it reports. A reply means the guest's pointer device took the events. Check the next screenshot to see the result. A horizontal wheel, a drag with another button and holding a button or key across calls are not offered.
 

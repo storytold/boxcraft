@@ -62,6 +62,12 @@ pub struct Boot<'a> {
     pub setup: Option<Setup<'a>>,
 }
 
+/// How long a typed key stays down: long enough for a guest that polls its USB keyboard, far short of
+/// any guest's key repeat delay.
+const TYPE_HOLD: Duration = Duration::from_millis(15);
+/// The pause after each release, before the next key goes down.
+const TYPE_GAP: Duration = Duration::from_millis(8);
+
 #[derive(Serialize, Deserialize)]
 pub struct Instance {
     #[serde(skip)]
@@ -395,25 +401,41 @@ impl Instance {
     }
     /// Type `text` on a US keyboard, one key after another. Returns how many characters went out.
     pub fn type_text(&self, typed: &str) -> Result<usize, String> {
-        // Each key is released before the next goes down, so a doubled letter is two presses.
-        const HOLD_MS: u64 = 30;
         let keys = crate::keys::typed_qcodes(typed)?;
         let _guard = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(text)?;
         if request(&mut stream, "query-status").map_err(text)?["status"] != "running" {
             return Err("Guest input requires a running VM".into());
         }
-        for (code, shift) in &keys {
-            let mut held = Vec::new();
-            if *shift {
-                held.push(json!({"type":"qcode","data":"shift"}));
+        // `send-key` goes through QEMU's input queue, which drops events once about 50 wait: past a
+        // few hundred characters a release was lost and the guest's key repeat took over. Each
+        // press and release is sent here as its own event, after the one before it was taken, and
+        // a key is always released before the next goes down, so a doubled letter is two presses.
+        let event =
+            |code: &str, down: bool| json!({"type":"key","data":{"down":down,"key":{"type":"qcode","data":code}}});
+        let send = |stream: &mut _, events: Vec<serde_json::Value>| {
+            execute(stream, json!({"execute":"input-send-event","arguments":{"events":events}})).map_err(text)
+        };
+        let mut typed = 0;
+        let result = keys.iter().try_for_each(|(code, shift)| {
+            let codes: Vec<&str> = if *shift { vec!["shift", code] } else { vec![code] };
+            for code in &codes {
+                send(&mut stream, vec![event(code, true)])?;
             }
-            held.push(json!({"type":"qcode","data":code}));
-            execute(&mut stream, json!({"execute":"send-key","arguments":{"keys":held,"hold-time":HOLD_MS}}))
-                .map_err(text)?;
-            std::thread::sleep(Duration::from_millis(HOLD_MS + 20));
+            std::thread::sleep(TYPE_HOLD);
+            for code in codes.iter().rev() {
+                send(&mut stream, vec![event(code, false)])?;
+            }
+            std::thread::sleep(TYPE_GAP);
+            typed += 1;
+            Ok::<_, String>(())
+        });
+        if let Err(error) = result {
+            // Nothing is left held when the channel stops taking keys partway.
+            let _ = send(&mut stream, vec![event("shift", false)]);
+            return Err(format!("{error} {typed} of {} characters were typed.", keys.len()));
         }
-        Ok(keys.len())
+        Ok(typed)
     }
     /// Replay a pointer gesture on a display `width` by `height` pixels: a click, a drag or the wheel.
     /// Needs the absolute pointer device every QEMU machine BoxCraft starts with a tablet has.
