@@ -61,21 +61,26 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
         tools.push(tool(
             "screenshot",
             "Guest screenshot",
-            "Capture a PNG from a running or paused managed VM. May reveal private guest data.",
+            "Capture a PNG from a running or paused managed VM. The text beside the image is JSON with the display's own size, the image's size and the scale between them: a large display is sampled down, so multiply an image position by the scale before passing it to a pointer tool. May reveal private guest data.",
             machine(),
             Effect::ReadOnly,
         ));
     }
     if allow_input {
-        let keys: Vec<_> = boxcraft_engine::GuestKey::names().collect();
+        let names = boxcraft_engine::GuestKey::names().collect::<Vec<_>>().join(", ");
+        let key = format!(
+            "One key, or modifiers joined to one key with +, such as shift+f10, ctrl+c, alt+f4, ctrl+alt+f3 or super. Modifiers: {}. Keys: a lowercase letter, a digit, one of - = [ ] \\ ; ' , . / ` or one of {names}. A capital or shifted symbol is shift plus its key. The earlier names alt-tab, ctrl-esc and ctrl-alt-del still work.",
+            boxcraft_engine::GuestKey::modifiers().collect::<Vec<_>>().join(", ")
+        );
+        let pixel = |what: &str| json!({"type":"integer","minimum":0,"description":what});
         tools.push(tool(
             "send_key",
             "Press a guest key",
-            "Send one named key or shortcut to the selected running guest. This may change guest data. Check the screen and get user approval before sending.",
+            "Press one key in the selected running guest, alone or with ctrl, alt, shift or super held. Only named keys and US-keyboard character keys are accepted, never key codes. This may change guest data. Check the screen and get user approval before sending.",
             object(json!({
                 "id":id(),
-                "key":{"type":"string","enum": keys},
-                "confirm":{"type":"boolean","description":"Required for ctrl-alt-del, which can restart the guest"}
+                "key":string(&key),
+                "confirm":{"type":"boolean","description":"Required for ctrl+alt+delete in any spelling, which can restart the guest"}
             }),&["id","key"]),
             Effect::Files,
         ));
@@ -89,10 +94,47 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
         tools.push(tool(
             "click",
             "Click in the guest",
-            "Click the primary pointer button at a pixel of the selected running guest's display, counted from the top left of a full-size screenshot. Take a screenshot first: a large frame is sampled down for the image, so scale the position back to the display's own size. This may change guest data. Check the screen and get user approval before clicking.",
+            "Click a pointer button at a pixel of the selected running guest's display, counted from the top left of the display at its own size. Take a screenshot first: its text gives the display size and the scale to multiply an image position by. The left button is pressed once unless button and count say otherwise: right opens a context menu, count 2 is a double click. This may change guest data. Check the screen and get user approval before clicking.",
             object(
-                json!({"id":id(),"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0}}),
+                json!({
+                    "id":id(),
+                    "x":pixel("Display pixels from the left edge"),
+                    "y":pixel("Display pixels from the top edge"),
+                    "button":{"type":"string","enum":boxcraft_engine::PointerButton::NAMES,"description":"Defaults to left"},
+                    "count":{"type":"integer","minimum":1,"maximum":3,"description":"Presses in quick succession. Defaults to 1"}
+                }),
                 &["id", "x", "y"],
+            ),
+            Effect::Files,
+        ));
+        tools.push(tool(
+            "drag",
+            "Drag in the guest",
+            "Press the left pointer button at one pixel of the selected running guest's display, move to another and release there, as for moving a window, selecting text or dragging a slider. Positions count in display pixels as for click. This may change guest data. Check the screen and get user approval before dragging.",
+            object(
+                json!({
+                    "id":id(),
+                    "from_x":pixel("Where the button goes down, from the left edge"),
+                    "from_y":pixel("Where the button goes down, from the top edge"),
+                    "to_x":pixel("Where the button is released, from the left edge"),
+                    "to_y":pixel("Where the button is released, from the top edge")
+                }),
+                &["id", "from_x", "from_y", "to_x", "to_y"],
+            ),
+            Effect::Files,
+        ));
+        tools.push(tool(
+            "scroll",
+            "Scroll in the guest",
+            "Turn the pointer wheel over a pixel of the selected running guest's display. Positions count in display pixels as for click. A positive dy turns the wheel down, toward later content, and a negative dy turns it up, by up to 30 notches. A scroll can change a value under the pointer. Check the screen and get user approval before scrolling.",
+            object(
+                json!({
+                    "id":id(),
+                    "x":pixel("Display pixels from the left edge"),
+                    "y":pixel("Display pixels from the top edge"),
+                    "dy":{"type":"integer","minimum":-30,"maximum":30,"description":"Wheel notches: positive down, negative up, never 0"}
+                }),
+                &["id", "x", "y", "dy"],
             ),
             Effect::Files,
         ));

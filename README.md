@@ -263,8 +263,8 @@ capabilities, machines, power and setup status, activity, snapshots and the ISO 
 resources expose the library and catalog. Add `--allow-capture` to share guest screens or
 `--allow-write` to allow machine creation, disk allocation, boot, power and snapshot operations.
 Each grant covers the selected library unless you limit the server to one VM with
-`--machine UUID`. To navigate a guest menu, combine `--machine UUID` with `--allow-input` for
-named keys. Only grant these permissions to a client you trust. See the
+`--machine UUID`. To operate a guest, combine `--machine UUID` with `--allow-input` for keys,
+typed text, clicks, drags and the wheel. Only grant these permissions to a client you trust. See the
 [client configuration and tool list](docs/MCP.md).
 
 **Use another computer as a provider.** Build the standalone server with

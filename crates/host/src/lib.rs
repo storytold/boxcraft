@@ -7,6 +7,7 @@ mod emulation;
 mod hyperv;
 mod keys;
 mod live;
+pub mod pointer;
 pub use console::{Console, Control, Frame, Notice};
 pub use devices::{Device, Gpu, GpuReadiness, GroupMember, Passthrough, devices, gpu_readiness};
 pub use emulation::{NO_QEMU, boot_emulated, emulates, find_qemu, find_qemu_for, hypervisor_qemu, live_compatibility};
@@ -25,6 +26,7 @@ mod platform;
 #[cfg(target_os = "windows")]
 mod windows;
 pub use live::LiveSession;
+pub use pointer::{PointerButton, PointerStep};
 /// The QEMU that runs guests with the Windows Hypervisor Platform, or why Hyper-V runs them instead.
 #[cfg(target_os = "windows")]
 pub use windows::{private_dir, ready as qemu_engine};

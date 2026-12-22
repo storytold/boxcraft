@@ -307,7 +307,7 @@ impl Instance {
         // The prompt is up within a second. Later presses reach the Windows loader, which ignores them.
         for _ in 0..3 {
             std::thread::sleep(Duration::from_secs(1));
-            self.send_key("enter".parse()?)?;
+            self.send_key(&"enter".parse()?)?;
         }
         Ok(())
     }
@@ -379,7 +379,7 @@ impl Instance {
         }
         Ok(reader)
     }
-    pub fn send_key(&self, key: crate::GuestKey) -> Result<(), String> {
+    pub fn send_key(&self, key: &crate::GuestKey) -> Result<(), String> {
         let _guard = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(text)?;
         if request(&mut stream, "query-status").map_err(text)?["status"] != "running" {
@@ -411,33 +411,59 @@ impl Instance {
         }
         Ok(keys.len())
     }
-    /// Press and release the primary pointer button at a pixel of a display `width` by `height` pixels.
+    /// Replay a pointer gesture on a display `width` by `height` pixels: a click, a drag or the wheel.
     /// Needs the absolute pointer device every QEMU machine BoxCraft starts with a tablet has.
-    pub fn click(&self, x: u32, y: u32, width: u32, height: u32) -> Result<(), String> {
-        if x >= width || y >= height {
-            return Err(format!("The point is outside the guest display of {width} by {height} pixels"));
-        }
+    pub fn pointer(&self, steps: &[crate::PointerStep], width: usize, height: usize) -> Result<(), String> {
+        use crate::{PointerButton, PointerStep};
+        crate::pointer::inside(steps, width, height)?;
         let _guard = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(text)?;
         if request(&mut stream, "query-status").map_err(text)?["status"] != "running" {
             return Err("Guest input requires a running VM".into());
         }
         // QEMU's absolute axes run from 0 to 0x7fff across the display.
-        let axis = |value: u32, size: u32| u64::from(value) * 0x7fff / u64::from(size.saturating_sub(1).max(1));
-        let send = |stream: &mut Monitor, events: Value| {
-            execute(stream, json!({"execute":"input-send-event","arguments":{"events":events}})).map_err(text)
+        let axis = |value: u16, size: usize| u64::from(value) * 0x7fff / (size.saturating_sub(1).max(1) as u64);
+        let button = |name: &str, down: bool| json!({"type":"btn","data":{"down":down,"button":name}});
+        // A button that is down when a step fails is let go, so the guest is not left mid-drag.
+        let mut held = None;
+        let mut replay = || -> Result<(), String> {
+            for (index, step) in steps.iter().enumerate() {
+                if index > 0 {
+                    std::thread::sleep(crate::pointer::STEP_PAUSE);
+                }
+                let events = match *step {
+                    PointerStep::Move(x, y) => json!([
+                        {"type":"abs","data":{"axis":"x","value":axis(x, width)}},
+                        {"type":"abs","data":{"axis":"y","value":axis(y, height)}}
+                    ]),
+                    PointerStep::Button(which, down) => {
+                        let name = match which {
+                            PointerButton::Left => "left",
+                            PointerButton::Middle => "middle",
+                            PointerButton::Right => "right",
+                        };
+                        held = down.then_some(name);
+                        json!([button(name, down)])
+                    }
+                    // The wheel is a button to QEMU: a notch is one press.
+                    PointerStep::Wheel(down) => {
+                        let name = if down { "wheel-down" } else { "wheel-up" };
+                        json!([button(name, true), button(name, false)])
+                    }
+                };
+                execute(&mut stream, json!({"execute":"input-send-event","arguments":{"events":events}}))
+                    .map_err(text)?;
+            }
+            Ok(())
         };
-        send(
-            &mut stream,
-            json!([
-                {"type":"abs","data":{"axis":"x","value":axis(x, width)}},
-                {"type":"abs","data":{"axis":"y","value":axis(y, height)}}
-            ]),
-        )?;
-        send(&mut stream, json!([{"type":"btn","data":{"down":true,"button":"left"}}]))?;
-        std::thread::sleep(Duration::from_millis(60));
-        send(&mut stream, json!([{"type":"btn","data":{"down":false,"button":"left"}}]))?;
-        Ok(())
+        let done = replay();
+        if let (Err(_), Some(name)) = (&done, held) {
+            let _ = execute(
+                &mut stream,
+                json!({"execute":"input-send-event","arguments":{"events":[button(name, false)]}}),
+            );
+        }
+        done
     }
     pub fn control(&self, action: Control) -> Result<(), String> {
         let _lock = lock(&self.dir, "command.lock")?;

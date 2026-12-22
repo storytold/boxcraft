@@ -35,6 +35,7 @@ pub use boxcraft_host::{
     nested_virtualization, open_hypervisor_setup, secure_boot_available, tpm_available, typed_keys,
 };
 pub use boxcraft_host::{CAPTURE_LIMIT, TrafficCapture};
+pub use boxcraft_host::{PointerButton, PointerStep};
 pub use boxcraft_io::catalog;
 pub use boxcraft_io::guided;
 pub use boxcraft_io::osinfo;

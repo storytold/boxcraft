@@ -352,7 +352,9 @@ enum Command {
         #[arg(long)]
         loose_ovf: bool,
     },
-    /// Press one guest key, such as enter, up, esc or f12. Ctrl-alt-del requires --confirm.
+    /// Press one guest key, such as enter, up, esc or f12, alone or with ctrl, alt, shift or super held:
+    /// shift+f10, ctrl+c, alt+f4, ctrl+alt+f3, super. A key is a name, a lowercase letter, a digit or
+    /// an unshifted US-keyboard symbol. Ctrl+alt+delete requires --confirm.
     SendKey {
         id: MachineId,
         key: boxcraft_engine::GuestKey,
@@ -363,8 +365,30 @@ enum Command {
     /// line breaks, up to 2,000 characters. A line break presses Enter. Nothing is typed when the text holds
     /// any other character.
     TypeText { id: MachineId, text: String },
-    /// Click the primary pointer button at a pixel of a running background guest's display, as `capture` shows it.
-    Click { id: MachineId, x: u16, y: u16 },
+    /// Click a pointer button at a pixel of a running background guest's display, as `capture` shows it.
+    Click {
+        id: MachineId,
+        x: u16,
+        y: u16,
+        /// left, middle or right.
+        #[arg(long, default_value = "left")]
+        button: boxcraft_engine::PointerButton,
+        /// Presses in quick succession: 2 is a double click.
+        #[arg(long, default_value_t = 1)]
+        count: u8,
+    },
+    /// Press the left pointer button at one pixel of a running background guest's display, move to
+    /// another and release there.
+    Drag { id: MachineId, from_x: u16, from_y: u16, to_x: u16, to_y: u16 },
+    /// Turn the pointer wheel over a pixel of a running background guest's display: NOTCHES down when
+    /// positive, up when negative, at most 30.
+    Scroll {
+        id: MachineId,
+        x: u16,
+        y: u16,
+        #[arg(allow_negative_numbers = true)]
+        notches: i32,
+    },
     /// Save a guest-only PNG without interrupting the desktop console.
     Capture { id: MachineId, file: PathBuf },
     /// Record a running disk guest's network traffic as a pcap file for tcpdump or Wireshark (Linux x86-64).
@@ -977,13 +1001,21 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!({"id":id,"shares":shares})
         }
         Command::SendKey { id, key, confirm } => {
-            open()?.send_key(id, key, confirm)?;
+            open()?.send_key(id, &key, confirm)?;
             json!({"id":id,"sent":key.name()})
         }
         Command::TypeText { id, text } => json!({"id":id,"typed":open()?.type_text(id, &text)?}),
-        Command::Click { id, x, y } => {
-            open()?.click(id, x, y)?;
-            json!({"id":id,"clicked":[x, y]})
+        Command::Click { id, x, y, button, count } => {
+            open()?.click(id, x, y, button, count)?;
+            json!({"id":id,"clicked":[x, y],"button":button.name(),"count":count})
+        }
+        Command::Drag { id, from_x, from_y, to_x, to_y } => {
+            open()?.drag(id, (from_x, from_y), (to_x, to_y))?;
+            json!({"id":id,"dragged":{"from":[from_x, from_y],"to":[to_x, to_y]}})
+        }
+        Command::Scroll { id, x, y, notches } => {
+            open()?.scroll(id, x, y, notches)?;
+            json!({"id":id,"scrolled":[x, y],"dy":notches})
         }
         Command::Device { id, action } => {
             let control = match action {

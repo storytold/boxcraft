@@ -81,16 +81,61 @@ pub fn control(dir: &std::path::Path, action: Control) -> Result<(), String> {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub fn send_key(dir: &std::path::Path, key: crate::GuestKey) -> Result<(), String> {
+pub fn send_key(dir: &std::path::Path, key: &crate::GuestKey) -> Result<(), String> {
     if paused(dir)? {
         return Err("Guest input requires a running VM".into());
     }
     ask(dir, &key_lines(key)).map(drop)
 }
 
+/// Replay a pointer gesture in a detached guest: a click, a drag or the wheel.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn pointer(dir: &std::path::Path, steps: &[crate::PointerStep]) -> Result<(), String> {
+    if paused(dir)? {
+        return Err("Guest input requires a running VM".into());
+    }
+    let frame = capture(dir)?;
+    crate::pointer::inside(steps, frame.width, frame.height)?;
+    let lines = pointer_lines(steps);
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            std::thread::sleep(crate::pointer::STEP_PAUSE);
+        }
+        ask(dir, line)?;
+    }
+    Ok(())
+}
+
+/// One helper line per step: the position, then the buttons held as left 1, middle 2 and right 4,
+/// with 8 or 16 added for one wheel notch up or down. Every gesture ends with no button held.
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+fn pointer_lines(steps: &[crate::PointerStep]) -> Vec<String> {
+    use crate::{PointerButton, PointerStep};
+    let (mut x, mut y, mut held) = (0, 0, 0u8);
+    steps
+        .iter()
+        .map(|step| {
+            let mut wheel = 0;
+            match *step {
+                PointerStep::Move(to_x, to_y) => (x, y) = (to_x, to_y),
+                PointerStep::Button(button, down) => {
+                    let bit = match button {
+                        PointerButton::Left => 1,
+                        PointerButton::Middle => 2,
+                        PointerButton::Right => 4,
+                    };
+                    held = if down { held | bit } else { held & !bit };
+                }
+                PointerStep::Wheel(down) => wheel = if down { 16 } else { 8 },
+            }
+            format!("pointer {x} {y} {}\n", held | wheel)
+        })
+        .collect()
+}
+
 /// Every key of a named combination goes down in order and comes up in reverse.
 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
-fn key_lines(key: crate::GuestKey) -> String {
+fn key_lines(key: &crate::GuestKey) -> String {
     let codes = key.codes().iter().filter_map(|code| crate::keys::mac_code(code));
     let down = codes.clone().map(|code| format!("key {code} 1\n"));
     down.chain(codes.rev().map(|code| format!("key {code} 0\n"))).collect()
@@ -182,11 +227,29 @@ fn reads_frames_and_notices_and_stops_at_a_bad_header() {
 
 #[test]
 fn a_named_key_is_pressed_in_order_and_released_in_reverse() {
-    assert_eq!(key_lines("enter".parse().unwrap()), "key 36 1\nkey 36 0\n");
+    assert_eq!(key_lines(&"enter".parse().unwrap()), "key 36 1\nkey 36 0\n");
     assert_eq!(
-        key_lines("ctrl-alt-del".parse().unwrap()),
+        key_lines(&"ctrl-alt-del".parse().unwrap()),
         "key 59 1\nkey 58 1\nkey 117 1\nkey 117 0\nkey 58 0\nkey 59 0\n"
     );
+}
+
+#[test]
+fn key_combinations_and_gestures_become_helper_lines() {
+    // Shift goes down before F10 and comes up after it. Super is the Command key.
+    assert_eq!(key_lines(&"shift+f10".parse().unwrap()), "key 56 1\nkey 109 1\nkey 109 0\nkey 56 0\n");
+    assert_eq!(key_lines(&"super".parse().unwrap()), "key 55 1\nkey 55 0\n");
+    assert_eq!(key_lines(&"ctrl+c".parse().unwrap()), "key 59 1\nkey 8 1\nkey 8 0\nkey 59 0\n");
+    let lines = |steps: Vec<crate::PointerStep>| pointer_lines(&steps).concat();
+    let right = crate::pointer::click(9, 8, crate::PointerButton::Right, 2).unwrap();
+    assert_eq!(lines(right), "pointer 9 8 0\npointer 9 8 4\npointer 9 8 0\npointer 9 8 4\npointer 9 8 0\n");
+    assert_eq!(lines(crate::pointer::scroll(9, 8, -2).unwrap()), "pointer 9 8 0\npointer 9 8 8\npointer 9 8 8\n");
+    assert_eq!(lines(crate::pointer::scroll(9, 8, 1).unwrap()), "pointer 9 8 0\npointer 9 8 16\n");
+    // The primary button stays down for the whole way and is let go at the end.
+    let drag = pointer_lines(&crate::pointer::drag((0, 0), (80, 16)).unwrap());
+    assert_eq!(drag.first().map(String::as_str), Some("pointer 0 0 0\n"));
+    assert_eq!(drag.last().map(String::as_str), Some("pointer 80 16 0\n"));
+    assert!(drag[1..drag.len() - 1].iter().all(|line| line.ends_with(" 1\n")));
 }
 
 #[test]

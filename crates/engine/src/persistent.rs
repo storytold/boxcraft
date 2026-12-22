@@ -268,7 +268,8 @@ mod qemu {
         pub fn reconnect(&self, id: MachineId) -> Result<LiveSession, String> {
             self.instance(id)?.attach()
         }
-        pub fn send_key(&self, id: MachineId, key: crate::GuestKey, confirm: bool) -> Result<(), String> {
+        /// Press one key, alone or with modifiers held. Ctrl+Alt+Delete needs `confirm`.
+        pub fn send_key(&self, id: MachineId, key: &crate::GuestKey, confirm: bool) -> Result<(), String> {
             if key.needs_confirmation() && !confirm {
                 return Err("Ctrl+Alt+Del can restart a guest. Get approval and confirm before sending.".into());
             }
@@ -295,20 +296,34 @@ mod qemu {
             }
             self.instance(id)?.type_text(text)
         }
-        /// Click the primary pointer button at a pixel of the guest display, as a screenshot shows it.
-        pub fn click(&self, id: MachineId, x: u16, y: u16) -> Result<(), String> {
+        /// Press a pointer button one to three times at a pixel of the guest display, as a full-size
+        /// screenshot shows it.
+        pub fn click(
+            &self,
+            id: MachineId,
+            x: u16,
+            y: u16,
+            button: crate::PointerButton,
+            count: u8,
+        ) -> Result<(), String> {
+            self.pointer(id, &boxcraft_host::pointer::click(x, y, button, count)?)
+        }
+        /// Press the primary button at one pixel, move to another and release there.
+        pub fn drag(&self, id: MachineId, from: (u16, u16), to: (u16, u16)) -> Result<(), String> {
+            self.pointer(id, &boxcraft_host::pointer::drag(from, to)?)
+        }
+        /// Turn the wheel over a pixel: `notches` down when positive, up when negative.
+        pub fn scroll(&self, id: MachineId, x: u16, y: u16, notches: i32) -> Result<(), String> {
+            self.pointer(id, &boxcraft_host::pointer::scroll(x, y, notches)?)
+        }
+        fn pointer(&self, id: MachineId, steps: &[crate::PointerStep]) -> Result<(), String> {
             #[cfg(target_os = "macos")]
             if let Some(dir) = self.apple_guest(id) {
-                if boxcraft_host::vz::paused(&dir)? {
-                    return Err("Guest input requires a running VM".into());
-                }
-                boxcraft_host::vz::control(&dir, Control::Pointer(x, y, 1))?;
-                return boxcraft_host::vz::control(&dir, Control::Pointer(x, y, 0));
+                return boxcraft_host::vz::pointer(&dir, steps);
             }
             // QEMU takes a position as a share of the display, so the display's size is read first.
             let frame = self.capture(id)?;
-            let size = |pixels: usize| u32::try_from(pixels).unwrap_or(u32::MAX);
-            self.instance(id)?.click(u32::from(x), u32::from(y), size(frame.width), size(frame.height))
+            self.instance(id)?.pointer(steps, frame.width, frame.height)
         }
         pub fn control(&self, id: MachineId, action: Control) -> Result<(), String> {
             #[cfg(target_os = "macos")]
@@ -726,7 +741,7 @@ mod unsupported {
             all(target_os = "macos", target_arch = "aarch64"),
             all(target_os = "windows", target_arch = "x86_64")
         )))]
-        pub fn send_key(&self, _: MachineId, _: crate::GuestKey, _: bool) -> Result<(), String> {
+        pub fn send_key(&self, _: MachineId, _: &crate::GuestKey, _: bool) -> Result<(), String> {
             unavailable()
         }
         #[cfg(not(any(
@@ -739,7 +754,13 @@ mod unsupported {
         pub fn type_text(&self, _: MachineId, _: &str) -> Result<usize, String> {
             unavailable()
         }
-        pub fn click(&self, _: MachineId, _: u16, _: u16) -> Result<(), String> {
+        pub fn click(&self, _: MachineId, _: u16, _: u16, _: crate::PointerButton, _: u8) -> Result<(), String> {
+            unavailable()
+        }
+        pub fn drag(&self, _: MachineId, _: (u16, u16), _: (u16, u16)) -> Result<(), String> {
+            unavailable()
+        }
+        pub fn scroll(&self, _: MachineId, _: u16, _: u16, _: i32) -> Result<(), String> {
             unavailable()
         }
         pub fn network_delay(&self, _: MachineId, _: u16) -> Result<(), String> {

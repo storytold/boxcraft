@@ -114,6 +114,11 @@ impl LibraryTools {
             }
             Ok(id)
         };
+        // A pixel of the guest display. The engine checks it against the display's size.
+        let axis = |name: &str| {
+            let value = args[name].as_u64().ok_or_else(|| format!("Missing {name}"))?;
+            u16::try_from(value).map_err(|_| format!("{name} is outside the guest display"))
+        };
         let data = match name {
             "host_capabilities" => json!(Host::probe()),
             "list_machines" => self.inventory()?,
@@ -137,28 +142,45 @@ impl LibraryTools {
             }
             "screenshot" if self.allow_capture => return Ok(Output::Frame(open()?.capture(id()?)?)),
             "screenshot" => return Err("Guest capture is disabled".into()),
-            "send_key" if self.allow_input && self.machine.is_some() => {
+            "send_key" | "type_text" | "click" | "drag" | "scroll" if !self.allow_input || self.machine.is_none() => {
+                return Err("Guest input is disabled".into());
+            }
+            "send_key" => {
                 let id = id()?;
                 let key: boxcraft_engine::GuestKey = args["key"].as_str().ok_or("Missing key")?.parse()?;
-                open()?.send_key(id, key, args["confirm"] == true)?;
+                open()?.send_key(id, &key, args["confirm"] == true)?;
                 json!({"id":id,"sent":key.name()})
             }
-            "type_text" if self.allow_input && self.machine.is_some() => {
+            "type_text" => {
                 let id = id()?;
                 let typed = open()?.type_text(id, args["text"].as_str().ok_or("Missing text")?)?;
                 json!({"id":id,"typed":typed})
             }
-            "click" if self.allow_input && self.machine.is_some() => {
+            "click" => {
                 let id = id()?;
-                let axis = |name: &str| {
-                    let value = args[name].as_u64().ok_or_else(|| format!("Missing {name}"))?;
-                    u16::try_from(value).map_err(|_| format!("{name} is outside the guest display"))
-                };
                 let (x, y) = (axis("x")?, axis("y")?);
-                open()?.click(id, x, y)?;
-                json!({"id":id,"clicked":[x, y]})
+                let button: boxcraft_engine::PointerButton = args["button"].as_str().unwrap_or("left").parse()?;
+                let count = match &args["count"] {
+                    Value::Null => 1,
+                    count => count.as_u64().and_then(|count| u8::try_from(count).ok()).unwrap_or(0),
+                };
+                open()?.click(id, x, y, button, count)?;
+                json!({"id":id,"clicked":[x, y],"button":button.name(),"count":count})
             }
-            "send_key" | "type_text" | "click" => return Err("Guest input is disabled".into()),
+            "drag" => {
+                let id = id()?;
+                let (from, to) = ((axis("from_x")?, axis("from_y")?), (axis("to_x")?, axis("to_y")?));
+                open()?.drag(id, from, to)?;
+                json!({"id":id,"dragged":{"from":[from.0, from.1],"to":[to.0, to.1]}})
+            }
+            "scroll" => {
+                let id = id()?;
+                let (x, y) = (axis("x")?, axis("y")?);
+                let notches = args["dy"].as_i64().ok_or("Missing dy")?;
+                // Outside i32 is outside the engine's limit too, which then refuses it by name.
+                open()?.scroll(id, x, y, i32::try_from(notches).unwrap_or(i32::MAX))?;
+                json!({"id":id,"scrolled":[x, y],"dy":notches})
+            }
             // Check the grant at execution too, independently of advertised schemas.
             _ if !self.allow_write => return Err("This session is read-only".into()),
             "create_machine" if self.machine.is_some() => {
@@ -245,7 +267,9 @@ fn image(frame: Frame) -> Result<Value, Box<dyn std::error::Error>> {
     }
     let mut png = Vec::new();
     craft_png::write_8bit(&mut png, w as u32, h as u32, craft_png::Layout::Rgb, &rgb)?;
-    Ok(image_result(&png, "image/png", format!("Guest display {width}×{height}, captured at {w}×{h}.")))
+    // Pointer tools count in display pixels: a position read from the image is multiplied by the scale.
+    let sizes = json!({"display":{"width":width,"height":height},"image":{"width":w,"height":h},"scale":stride});
+    Ok(image_result(&png, "image/png", sizes.to_string()))
 }
 
 impl Tools for LibraryTools {

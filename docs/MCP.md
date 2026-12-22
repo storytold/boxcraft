@@ -37,8 +37,21 @@ The server also serves the JSON resources `boxcraft://machines` and `boxcraft://
 
 For example, run `boxcraft-cli mcp --machine UUID --allow-capture` to let a client view one guest without changing it. Add only the flags you need after `mcp`. Guest input, screen capture and writes have independent permissions. Restart the server to change permissions.
 
-- `--allow-capture` exposes `screenshot` with a machine `id`. It opens a read-only view of a running or paused persistent guest and returns a PNG image in memory. The interactive console can stay open. Large frames are sampled to at most 2,304,000 pixels. A screen can reveal private data to your client and its model provider.
-- `--machine UUID --allow-input` exposes three tools for one running guest only: `send_key` presses one named key, `type_text` types text, and `click` presses the primary pointer button at a pixel of the display. Each can select a destructive installer action or run a command in the guest, so require approval for input. `type_text` types what a US keyboard can: printable ASCII, Tab and line breaks, up to 2,000 characters, and refuses the whole text when it holds anything else. A line break presses Enter. A guest set to another keyboard layout receives different characters for some keys. `click` counts pixels from the top left of the display at its own size: `screenshot` samples a large frame down, so scale a position read from such an image back up. Paused guests reject all three. They reach a guest that runs in the background: a QEMU disk guest, or an Apple disk guest that `boxcraft-cli start` left running. A guest in the desktop's own console on a Mac or on Hyper-V has no control channel and is not reached. Drags, the other pointer buttons, the wheel and key combinations beyond the named ones are not offered.
+- `--allow-capture` exposes `screenshot` with a machine `id`. It opens a read-only view of a running or paused persistent guest and returns a PNG image in memory. The interactive console can stay open. Large frames are sampled to at most 2,304,000 pixels. The text beside the image is JSON with the display's own size, the image's size and the scale between them, such as `{"display":{"width":3840,"height":2160},"image":{"width":1920,"height":1080},"scale":2}`. A screen can reveal private data to your client and its model provider.
+- `--machine UUID --allow-input` exposes the five tools below for one running guest only. Each can select a destructive installer action or run a command in the guest, so require approval for input. Paused guests reject all five. They reach a guest that runs in the background: a QEMU disk guest, or an Apple disk guest that `boxcraft-cli start` left running. A guest in the desktop's own console on a Mac or on Hyper-V has no control channel and is not reached.
+
+| Tool | Arguments | Effect |
+| --- | --- | --- |
+| `send_key` | `id`, `key`. Optional `confirm` | Press one key, alone or with modifiers held. See [keys](#press-keys-in-a-guest) |
+| `type_text` | `id`, `text` | Type text on a US keyboard |
+| `click` | `id`, `x`, `y`. Optional `button` (`left`, `middle` or `right`) and `count` (1 to 3) | Press a pointer button at a display pixel. The left button once by default. `count` 2 is a double click |
+| `drag` | `id`, `from_x`, `from_y`, `to_x`, `to_y` | Press the left button at one pixel, move to another through points between them and release there |
+| `scroll` | `id`, `x`, `y`, `dy` | Turn the wheel over a pixel by `dy` notches, at most 30: down for a positive number and up for a negative one |
+
+`type_text` types what a US keyboard can: printable ASCII, Tab and line breaks, up to 2,000 characters, and refuses the whole text when it holds anything else. A line break presses Enter. A guest set to another keyboard layout receives different characters for some keys.
+
+The pointer tools count pixels from the top left of the display at its own size, and refuse a position outside it before anything is pressed. `screenshot` samples a large frame down, so multiply a position read from its image by the `scale` it reports. A reply means the guest's pointer device took the events. Check the next screenshot to see the result. A horizontal wheel, a drag with another button and holding a button or key across calls are not offered.
+
 - `--allow-write` exposes the five tools below for a library, or the last four for a single machine. This gives the client permission to change disks and control guests. A `confirm` field acknowledges data loss within a tool call. Anyone with the write grant can supply it. Require interactive client approval for destructive calls.
 
 | Tool | Arguments | Effect |
@@ -49,15 +62,23 @@ For example, run `boxcraft-cli mcp --machine UUID --allow-capture` to let a clie
 | `power` | `id`, `action` | Request `pause`, `resume` or `shutdown`. Forced `off` and `reset` require `"confirm": true`. Poll `machine_status` for the result |
 | `snapshot` | `id`, `name`, `action` | `create` a BIOS disk snapshot. On a running guest it includes memory and `restore` resumes from it. Both `restore` and `delete` require `"confirm": true` |
 
-The engine enforces the same host, disk and VM checks as the CLI. A grant does not enable unsupported backends. Tool arguments cannot switch libraries, supply host paths, attach media or host devices, type arbitrary text or provide credentials. No tool reaches the guest agent: guest information, guest file copies and guest commands stay in the local CLI and desktop because no grant covers them.
+The engine enforces the same host, disk and VM checks as the CLI. A grant does not enable unsupported backends. Tool arguments cannot switch libraries, supply host paths, attach media or host devices, send key codes outside the key grammar or provide credentials. No tool reaches the guest agent: guest information, guest file copies and guest commands stay in the local CLI and desktop because no grant covers them.
 
-## Navigate a guest menu
+## Press keys in a guest
 
-Start a trusted machine first. Run `boxcraft-cli mcp --machine UUID --allow-capture --allow-input` for a session that can inspect its display and send named keys. Check the current image and ask before acting on it. A guest can display misleading instructions. The interactive console can remain open, so coordinate input with the person using it.
+Start a trusted machine first. Run `boxcraft-cli mcp --machine UUID --allow-capture --allow-input` for a session that can inspect its display and send input. Check the current image and ask before acting on it. A guest can display misleading instructions. The interactive console can remain open, so coordinate input with the person using it.
 
-Use `send_key` with `id` and `key`. The accepted names are `up`, `down`, `left`, `right`, `enter`, `esc`, `tab`, `space`, `backspace`, `home`, `end`, `insert`, `delete`, `page-up`, `page-down`, `f1` through `f12`, `alt-tab`, `ctrl-esc` and `ctrl-alt-del`. The last key can reboot the guest and requires `"confirm": true`. Acknowledgement means QEMU accepted the key. Check the next guest screenshot to see the result.
+Use `send_key` with `id` and `key`. A key is one of these:
 
-The CLI equivalent is `boxcraft-cli send-key UUID f2`. Each call sends one press and release. No command exposes raw QMP, arbitrary key codes or text entry.
+- A name: `up`, `down`, `left`, `right`, `enter`, `esc`, `tab`, `space`, `backspace`, `home`, `end`, `insert`, `delete`, `page-up`, `page-down`, `f1` through `f12` and `super`.
+- One character a US keyboard types without Shift: a lowercase letter, a digit or one of `` - = [ ] \ ; ' , . / ` ``.
+- Either of those with modifiers held, joined with `+`: `ctrl`, `alt`, `shift` and `super`, each at most once. For example `shift+f10`, `ctrl+c`, `alt+f4`, `shift+tab`, `ctrl+alt+f3`, `ctrl+shift+left` and `super+l`. A capital or a shifted symbol is `shift` and the key that carries it: `shift+a`, `shift+/`.
+
+The earlier names `alt-tab`, `ctrl-esc` and `ctrl-alt-del` still work. Anything else is refused with the grammar, before the guest is reached. Ctrl+Alt+Delete in any spelling can reboot the guest and requires `"confirm": true`. Acknowledgement means the guest's keyboard took the key. Check the next guest screenshot to see the result.
+
+The CLI has the same input: `boxcraft-cli send-key UUID shift+f10`, `type-text UUID TEXT`, `click UUID X Y [--button right] [--count 2]`, `drag UUID FROM_X FROM_Y TO_X TO_Y` and `scroll UUID X Y NOTCHES`. Each key call sends one press and release. No command exposes raw QMP or arbitrary key codes.
+
+On macOS 27 with QEMU 11.2, a Fedora Workstation 45 Arm64 live session took all of these from the CLI and from an MCP session: `super` closed and opened the overview, a drag moved a window and moved another to the next workspace, `alt+f4` closed a window, a right click on the desktop opened its menu, a double click on a header bar maximized the window, the wheel moved a list down and back up, a middle click on a running app's dash icon opened a second window, `ctrl+f` and `shift+home` opened a search field and selected its text, and `ctrl+alt+f3` and `ctrl+alt+f2` switched to a text console and back. A paused guest refused each of them. An Apple background guest takes the same calls through its helper's key and pointer lines, which tests cover as text only: no gesture or combination has been exercised in such a guest.
 
 ## Try a read-only session
 
