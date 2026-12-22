@@ -529,7 +529,7 @@ This importer was built from the public `.vmx` key names and checked against han
 
 ## Remove a machine
 
-**Remove definition only** leaves all disk files where they were. On Linux x86-64, a stopped machine with a BoxCraft-managed disk also offers **Remove and trash disk…**. Confirm the next step to move its disk, data disks, internal snapshots, EFI variables, TPM state and BoxCraft session files together. Attached or downloaded ISOs outside the managed disk directory are never moved.
+**Remove definition only** leaves all disk files where they were. On Linux x86-64, a stopped machine with a BoxCraft-managed disk also offers **Remove and trash disk…**. Confirm the next step to move its disk, data disks, internal snapshots, EFI variables, TPM state and BoxCraft session files together. Attached or downloaded ISOs outside the managed disk directory are never moved. A machine that has run moves like one that never started: what its last session left in the folder (the control sockets, `runtime.json`, `launch.json`, the logs and lock files) goes along. A folder that holds anything else, or one of these names as a link or another kind of file, is not moved, and the message names the entry so you can move it elsewhere first.
 
 BoxCraft keeps the complete disk directory as a private sibling ending in `.trash`. This is not the operating system's Trash: the files remain recoverable and the move does not immediately free space. Inspect the reported path before manually discarding the folder. If moving the disk fails after the definition is removed, BoxCraft reports where the files were kept.
 

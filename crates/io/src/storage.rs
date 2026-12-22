@@ -940,6 +940,44 @@ mod platform {
         Ok(())
     }
 
+    /// Refuse a machine folder that holds anything but what BoxCraft keeps there: the disks, their
+    /// metadata and what a session leaves behind once its QEMU has stopped. Never collect arbitrary
+    /// files or follow a link. A PID file, even a stale one, requires separate stopped-state
+    /// verification, and a saved state is refused by the engine before this.
+    fn session_entries(dir: &Path, efi: bool, data: &[PathBuf]) -> Result<(), Error> {
+        for result in fs::read_dir(dir)? {
+            let entry = result?;
+            let meta = fs::symlink_metadata(entry.path())?;
+            let kind_ok = match entry.file_name().to_str() {
+                Some(
+                    IMAGE | SPEC | PENDING_CLONE | "runtime.json" | "launch.json" | "install.log" | "startup.lock"
+                    | "console.lock" | "command.lock" | "agent.lock" | "boxcraft.log" | "boxcraft.log.1" | "qemu.err"
+                    | "serial.log" | "serial.log.1",
+                ) => meta.is_file(),
+                Some(VARS) if efi => meta.is_file(),
+                Some(name) if efi && KEPT_VARS.iter().any(|(_, kept)| *kept == name) => meta.is_file(),
+                Some(_) if data.contains(&entry.path()) => meta.is_file(),
+                Some("display" | "display2" | "monitor" | "commands" | "agent" | "tpm.sock" | "serial") => {
+                    os::is_socket(&meta)
+                }
+                // Recorded traffic stays with the machine.
+                Some("captures") => meta.is_dir(),
+                // The serial log helper's pipe; nothing is queued in it once QEMU has stopped.
+                Some("serial.fifo") => os::is_fifo(&meta),
+                // swtpm's state folder travels with the disk it belongs to.
+                Some(TPM_STATE) => meta.is_dir(),
+                _ => false,
+            };
+            if !kind_ok || !os::owned(&meta) || (!os::unlinked(&meta) && !meta.is_dir()) {
+                return Err(Error::Disk(format!(
+                    "Unexpected entry {:?} in the machine folder. BoxCraft moves only what it keeps there: move it elsewhere and try again. The managed disk was not moved.",
+                    entry.file_name().to_string_lossy()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     impl DiskLease {
         /// Retire a clone record left behind after a successful inventory rename.
         /// The caller must first verify this disk is registered in the current inventory.
@@ -967,39 +1005,7 @@ mod platform {
                     return Err(Error::Disk("Expected the original private managed disk directory".into()));
                 }
             }
-            // Never collect arbitrary files or follow a link. A PID file,
-            // even a stale one, requires separate stopped-state verification.
-            for result in fs::read_dir(&self.dir)? {
-                let entry = result?;
-                let meta = fs::symlink_metadata(entry.path())?;
-                let kind_ok = match entry.file_name().to_str() {
-                    Some(
-                        IMAGE | SPEC | PENDING_CLONE | "runtime.json" | "install.log" | "startup.lock" | "console.lock"
-                        | "command.lock" | "agent.lock" | "boxcraft.log" | "boxcraft.log.1" | "qemu.err" | "serial.log"
-                        | "serial.log.1",
-                    ) => meta.is_file(),
-                    Some(VARS) if self.efi.is_some() => meta.is_file(),
-                    Some(name) if self.efi.is_some() && KEPT_VARS.iter().any(|(_, kept)| *kept == name) => {
-                        meta.is_file()
-                    }
-                    Some(_) if self.data.contains(&entry.path()) => meta.is_file(),
-                    Some("display" | "display2" | "monitor" | "commands" | "agent" | "tpm.sock" | "serial") => {
-                        os::is_socket(&meta)
-                    }
-                    // Recorded traffic stays with the machine.
-                    Some("captures") => meta.is_dir(),
-                    // The serial log helper's pipe; nothing is queued in it once QEMU has stopped.
-                    Some("serial.fifo") => os::is_fifo(&meta),
-                    // swtpm's state folder travels with the disk it belongs to.
-                    Some(TPM_STATE) => meta.is_dir(),
-                    _ => false,
-                };
-                if !kind_ok || !os::owned(&meta) || (!os::unlinked(&meta) && !meta.is_dir()) {
-                    return Err(Error::Disk(
-                        "Unexpected files or session state. The managed disk was not moved.".into(),
-                    ));
-                }
-            }
+            session_entries(&self.dir, self.efi.is_some(), &self.data)?;
             recheck(self)?;
             let trash = self.dir.with_extension("trash");
             match fs::symlink_metadata(&trash) {
@@ -1617,6 +1623,46 @@ mod platform {
             assert_eq!(crate::load(&path).unwrap(), changed);
             assert_eq!(fs::read(published.join("spec.json")).unwrap(), b"pending");
             crate::save(&path, &changed, &changed).unwrap(); // the inventory lock was released
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_folder_a_session_ran_in_can_be_moved_and_a_foreign_entry_is_named() {
+            use super::session_entries;
+            use std::os::unix::net::UnixListener;
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            // What a stopped QEMU session leaves beside the disk, as a start and a power off write it.
+            for name in ["disk.qcow2", "spec.json", "runtime.json", "launch.json", "boxcraft.log"] {
+                fs::write(dir.join(name), b"{}").unwrap();
+            }
+            for name in ["startup.lock", "command.lock", "console.lock", "agent.lock"] {
+                fs::write(dir.join(name), b"").unwrap();
+            }
+            let sockets =
+                ["display", "monitor", "commands", "agent"].map(|name| UnixListener::bind(dir.join(name)).unwrap());
+            session_entries(dir, false, &[]).unwrap();
+            drop(sockets);
+            session_entries(dir, false, &[]).unwrap();
+            let refused = |name: &str| {
+                let Err(Error::Disk(message)) = session_entries(dir, false, &[]) else { panic!("{name} was accepted") };
+                assert!(message.contains(name), "{message}");
+            };
+            // Someone else's file, and BoxCraft's own names in a form it never writes.
+            fs::write(dir.join("notes.txt"), b"mine").unwrap();
+            refused("notes.txt");
+            fs::remove_file(dir.join("notes.txt")).unwrap();
+            let outside = tempfile::NamedTempFile::new().unwrap();
+            fs::remove_file(dir.join("launch.json")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), dir.join("launch.json")).unwrap();
+            refused("launch.json");
+            fs::remove_file(dir.join("launch.json")).unwrap();
+            fs::hard_link(dir.join("runtime.json"), dir.join("launch.json")).unwrap();
+            assert!(session_entries(dir, false, &[]).is_err());
+            fs::remove_file(dir.join("launch.json")).unwrap();
+            fs::remove_file(dir.join("display")).unwrap();
+            fs::write(dir.join("display"), b"not a socket").unwrap();
+            refused("display");
         }
 
         #[cfg(unix)]

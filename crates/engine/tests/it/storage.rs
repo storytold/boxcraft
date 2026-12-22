@@ -213,6 +213,11 @@ fn managed_disk_trash_preserves_owned_data_and_refuses_collisions() {
     fs::remove_file(trash.join("untouched")).unwrap();
     fs::remove_dir(&trash).unwrap();
 
+    // A file BoxCraft does not keep there stops the move and is named; a start's own record does not.
+    fs::write(dir.join("notes.txt"), b"not BoxCraft's").unwrap();
+    assert!(mgr.remove_with_disk(id).unwrap_err().contains("notes.txt"));
+    fs::remove_file(dir.join("notes.txt")).unwrap();
+    fs::write(dir.join("launch.json"), b"{}").unwrap();
     let result = mgr.remove_with_disk(id).unwrap();
     assert!(matches!(result, DiskRemoval::MovedToTrash { path } if path == trash));
     assert!(mgr.get(id).is_err());
