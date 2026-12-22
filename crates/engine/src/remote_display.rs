@@ -1,4 +1,4 @@
-//! The opt-in remote display of a Linux disk guest. Only the port and address are saved.
+//! The opt-in remote display of a QEMU disk guest on Linux x86-64 or an Apple silicon Mac. Only the port and address are saved.
 //! The password is asked for each time the listener is opened and goes straight to QEMU.
 use super::{Error, MachineId, Manager, RemoteDisplay};
 
@@ -8,6 +8,10 @@ impl Manager {
     /// Save or clear the port and address. QEMU reads neither at start, so this works while the
     /// guest runs and opens nothing by itself.
     pub fn set_remote_display(&mut self, id: MachineId, setting: Option<RemoteDisplay>) -> Result<(), Error> {
+        // A Mac has it for the disks QEMU runs only. Turning it off works everywhere.
+        if setting.is_some() && cfg!(target_os = "macos") {
+            self.remote_display_offered(id).map_err(Error::ManagedDisk)?;
+        }
         let mut next = self.library.clone();
         let machine = next.machines.iter_mut().find(|m| m.id == id).ok_or(Error::Missing(id))?;
         // Leave the default address out, so the file says the same thing in one way.
@@ -40,7 +44,15 @@ impl Manager {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Manager {
+    /// Whether a start from this machine's disk can open a remote display here, and if not, why. QEMU has one
+    /// for the disks it runs on Linux x86-64 and on an Apple silicon Mac.
+    pub fn remote_display_offered(&self, id: MachineId) -> Result<(), String> {
+        self.qemu_disk_feature(id, "The remote display is")
+    }
+}
+
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
 impl Manager {
     /// Where other VNC clients can reach a running guest right now, read from QEMU. None while closed.
     pub fn remote_display(&self, id: MachineId) -> Result<Option<String>, String> {
@@ -55,7 +67,7 @@ impl Manager {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))))]
 impl Manager {
     pub fn remote_display(&self, _: MachineId) -> Result<Option<String>, String> {
         Err(UNSUPPORTED.into())
@@ -67,8 +79,8 @@ impl Manager {
         Err(UNSUPPORTED.into())
     }
 }
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-const UNSUPPORTED: &str = "A remote display requires a Linux x86-64 host.";
+#[cfg(not(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))))]
+const UNSUPPORTED: &str = "A remote display requires a Linux x86-64 host or an Apple silicon Mac.";
 
 #[cfg(test)]
 mod tests {
@@ -86,6 +98,12 @@ mod tests {
         assert!(manager.open_remote_display(id, "synth-01", true).unwrap_err().contains("is off"));
         // 127.0.0.1 is the default and is not written.
         let local = RemoteDisplay { port: 5901, address: Some(RemoteDisplay::LOOPBACK) };
+        // A Mac without QEMU gives this machine an Apple disk, which has no remote display: saving one is refused.
+        if cfg!(target_os = "macos") && manager.remote_display_offered(id).is_err() {
+            assert!(manager.set_remote_display(id, Some(local)).is_err());
+            assert_eq!(fs::read(&path).unwrap(), untouched);
+            return;
+        }
         manager.set_remote_display(id, Some(local)).unwrap();
         manager.reload().unwrap();
         assert_eq!(manager.get(id).unwrap().config.remote_display, Some(RemoteDisplay { port: 5901, address: None }));

@@ -346,7 +346,7 @@ enum Command {
     /// Set the memory target in MiB of a running Linux disk guest started with --balloon true, between a quarter
     /// of its memory (256 MiB at least) and all of it. Prints what the guest holds right after; `activity` follows it.
     Memory { id: MachineId, mib: u32 },
-    /// Show, set or turn off the remote display of a Linux disk guest: a VNC listener for other clients.
+    /// Show, set or turn off the remote display of a QEMU disk guest on Linux or an Apple silicon Mac: a VNC listener for other clients.
     /// VNC's password is weak (8 characters) and the traffic is not encrypted, so keep 127.0.0.1 and use an SSH
     /// tunnel. --port saves the setting and opens nothing. --password-stdin opens it on a running guest with one
     /// 8-character line from a pipe, and is needed again after each start: the password is never saved.

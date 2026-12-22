@@ -229,6 +229,8 @@ struct ToolbarState {
     snapshots: bool,
     /// The engine of this machine's disk copies it into a clone.
     clone: bool,
+    /// A start from this machine's disk can open a remote display on this computer.
+    remote_display: bool,
     /// This machine's guest runs outside this window and takes power requests from here.
     connect: bool,
     /// That guest has a console this window can open.
@@ -284,6 +286,7 @@ impl ToolbarState {
             suspended,
             forwarding,
             no_console,
+            remote_display,
             macos,
         } = self;
         [
@@ -336,8 +339,8 @@ impl ToolbarState {
             ("boxcraft.eject", "Clear ISO", Eject, idle && media),
             ("boxcraft.forwarding", "Port forwarding…", Forwarding, idle && forwarding),
             ("boxcraft.shares", "Shared folders…", Shares, idle && SHARES_HOST),
-            // Works on a running guest too. Other hosts have no remote display, so they do not list it.
-            ("boxcraft.remote-display", "Remote display…", RemoteDisplay, available && disk && PERSISTENT_HOST),
+            // Works on a running guest too. Only QEMU on Linux and on a Mac has one, so other hosts do not list it.
+            ("boxcraft.remote-display", "Remote display…", RemoteDisplay, available && disk && remote_display),
             ("boxcraft.raw-config", "Configuration…", RawConfig, idle),
             ("boxcraft.snapshots", "Snapshots…", Snapshots, (manage || connect) && snapshots),
             ("boxcraft.clone", "Clone…", Clone, manage && disk && clone),
@@ -351,7 +354,11 @@ impl ToolbarState {
             ("boxcraft.remove", "Remove…", Remove, idle || running || (available && background)),
         ]
         .into_iter()
-        .filter(|item| PERSISTENT_HOST || !matches!(item.2, RemoteDisplay | Captures))
+        .filter(|item| match item.2 {
+            Captures => PERSISTENT_HOST,
+            RemoteDisplay => PERSISTENT_HOST || APPLE_MANAGED_HOST,
+            _ => true,
+        })
         .collect()
     }
 
@@ -568,6 +575,7 @@ impl Desktop {
                     editor.no_serial_port = self.manager.serial_port(id).err();
                     editor.no_data_disks = self.manager.data_disks(id).err();
                     editor.no_floppy = self.manager.floppy_drive(id).err();
+                    editor.no_remote_display = self.manager.remote_display_offered(id).err();
                     editor.kept_disc = self.manager.kept_disc(id).is_ok();
                     editor.disk_usage = self.manager.disk_usage(id).ok();
                     editor.iso = self.media.get(&id).cloned();
@@ -805,6 +813,7 @@ impl Desktop {
             snapshots: machine.is_some_and(|m| snapshots_supported(m, engine)),
             clone: clone_supported(engine),
             forwarding: selection.is_some_and(|id| self.manager.forwarding(id).is_ok()),
+            remote_display: selection.is_some_and(|id| self.manager.remote_display_offered(id).is_ok()),
         }
     }
 

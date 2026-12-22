@@ -269,6 +269,8 @@ pub struct Editor {
     pub no_data_disks: Option<String>,
     /// Why this machine has no floppy drive here, read when Settings opens. None where it has one.
     pub no_floppy: Option<String>,
+    /// Why a start from this machine's disk has no remote display here, read when Settings opens.
+    pub no_remote_display: Option<String>,
     /// Whether this computer keeps the chosen disc for the next starts, read when Settings opens.
     pub kept_disc: bool,
     /// Folder and host bytes of the attached disk, read when Settings opens.
@@ -384,6 +386,9 @@ impl Editor {
                 "A floppy drive is offered for x86 QEMU disk guests on Linux x86-64 and on an Apple silicon Mac.".into()
             }),
             kept_disc: super::PERSISTENT_HOST,
+            no_remote_display: (!super::PERSISTENT_HOST).then(|| {
+                "Remote display is offered for QEMU disk guests on Linux x86-64 and on an Apple silicon Mac.".into()
+            }),
             disk_usage: None,
             data_disks: Vec::new(),
             data_disk_limit: 0,
@@ -1152,15 +1157,15 @@ impl Editor {
         self.acceleration(ui);
         ui.add_space(14.);
         super::section(ui, "Remote display");
-        let why = if !super::PERSISTENT_HOST {
-            "Remote display is offered for QEMU disk guests on Linux x86-64."
-        } else {
-            "Remote display needs a disk. Create one from the machine overview."
-        };
-        if super::PERSISTENT_HOST {
-            self.link(ui, event, Linked::RemoteDisplay, "Remote display…", why);
-        } else {
-            caption(ui, why);
+        match self.no_remote_display.clone() {
+            None => self.link(
+                ui,
+                event,
+                Linked::RemoteDisplay,
+                "Remote display…",
+                "Remote display needs a disk. Create one from the machine overview.",
+            ),
+            Some(why) => caption(ui, &why),
         }
     }
 

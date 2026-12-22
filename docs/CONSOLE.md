@@ -94,7 +94,7 @@ On Windows the desktop console sends the pointer to Hyper-V's synthetic mouse: a
 
 ## Remote display
 
-On Linux, **Machine → Remote display…** lets another VNC client see and control a disk guest while it runs. It is off for every machine until you turn it on, and the menu item is not shown on Windows or macOS.
+On Linux, and on an Apple silicon Mac for a disk QEMU runs, **Machine → Remote display…** lets another VNC client see and control a disk guest while it runs. It is off for every machine until you turn it on. On a Mac the menu item is unavailable for a disk run by Apple's Virtualization framework, and Settings → Display says why. It is not shown on Windows.
 
 The protection is weak. VNC's password check uses 8 characters at most, a recorded sign-in can be cracked offline, nothing slows down guessing and the connection is not encrypted. Keep the address `127.0.0.1`, which only programs on this computer can reach, and connect from another computer through an SSH tunnel such as `ssh -L 5901:127.0.0.1:5901 you@this-computer`. Any other address needs a tick box on the page, or `--expose-to-network`, every time the listener is opened.
 

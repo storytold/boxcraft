@@ -47,7 +47,7 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn a_serial_port_data_disks_a_floppy_and_a_kept_disc_are_offered_only_for_a_disk_qemu_runs() {
+    fn qemu_disk_features_are_offered_only_for_a_disk_qemu_runs() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lab.json");
         let mut manager = Manager::open(Some(path.clone())).unwrap();
@@ -62,7 +62,8 @@ mod tests {
             fs::set_permissions(part, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         }
         fs::write(folder.join("spec.json"), b"{}").unwrap();
-        // Linux x86-64 and an Apple silicon Mac give a QEMU disk guest its serial port and data disks.
+        // Linux x86-64 and an Apple silicon Mac give a QEMU disk guest a serial port, data disks, a kept disc and a
+        // remote display.
         let host = cfg!(any(
             all(target_os = "linux", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
@@ -71,10 +72,11 @@ mod tests {
         assert_eq!(manager.serial_port(id).is_ok(), host && qemu);
         assert_eq!(manager.data_disks(id).is_ok(), host && qemu);
         assert_eq!(manager.kept_disc(id).is_ok(), host && qemu);
+        assert_eq!(manager.remote_display_offered(id).is_ok(), host && qemu);
         // The Arm board has no floppy controller.
         let arm = config.architecture.resolved() == crate::Architecture::Aarch64;
         assert_eq!(manager.floppy_drive(id).is_ok(), host && qemu && !arm);
-        // The host's own engine keeps the disk it made, and gives it neither.
+        // The host's own engine keeps the disk it made, and gives it none of them.
         let native = if cfg!(target_os = "macos") {
             "apple-disk.json"
         } else if cfg!(target_os = "windows") {
@@ -84,8 +86,13 @@ mod tests {
         };
         fs::write(folder.join(native), b"{}").unwrap();
         assert!(manager.disk_engine(id).is_some_and(|engine| engine != crate::DiskEngine::Qemu));
-        let refused =
-            [manager.serial_port(id), manager.data_disks(id), manager.kept_disc(id), manager.floppy_drive(id)];
+        let refused = [
+            manager.serial_port(id),
+            manager.data_disks(id),
+            manager.kept_disc(id),
+            manager.floppy_drive(id),
+            manager.remote_display_offered(id),
+        ];
         for why in refused.into_iter().map(Result::unwrap_err) {
             assert!(why.contains("runs this machine's disk"), "{why}");
         }

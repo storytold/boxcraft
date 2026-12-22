@@ -1561,7 +1561,8 @@ pub fn unsupported(cfg: &Definition) -> Vec<(&'static str, String)> {
         // A Mac's QEMU relays it over the display connection as on Linux. QEMU for Windows is untried.
         (!cfg.clipboard.is_off() && !cfg!(target_os = "macos"), "clipboard", "Clipboard sharing"),
         (cfg.balloon, "balloon", "The memory balloon"),
-        (cfg.remote_display.is_some(), "remote_display", "The remote display"),
+        // QEMU's VNC server listens on a Mac too. QEMU for Windows has not been checked.
+        (cfg.remote_display.is_some() && !cfg!(target_os = "macos"), "remote_display", "The remote display"),
         // A Mac has the FIFO and the Unix socket the port writes to. QEMU for Windows has not been checked.
         (cfg.serial != Default::default() && !cfg!(target_os = "macos"), "serial", "A serial port"),
         (cfg.network == Network::Internal, "network", "The Internal network"),

@@ -680,7 +680,10 @@ impl Desktop {
                 Ok(Outcome::Console(session)) => {
                     self.starts = self.manager.last_starts();
                     // A saved remote display stays closed until its password is given for this session.
-                    let ask = started && PERSISTENT_HOST && session.persistent() && !session.installing();
+                    let ask = started
+                        && session.persistent()
+                        && !session.installing()
+                        && self.manager.remote_display_offered(id).is_ok();
                     let mut running = Running::new(id, name, session);
                     if ask
                         && self.selection == Some(id)
