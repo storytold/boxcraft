@@ -647,6 +647,7 @@ dependencies = [
  "kvm-ioctls",
  "serde",
  "serde_json",
+ "sysinfo",
  "tempfile",
  "uds_windows",
  "win32job",

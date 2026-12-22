@@ -88,6 +88,14 @@ pub(crate) fn console(config: &Definition, iso: &Path) -> Result<LiveSession, St
 /// The checked command. `headless` leaves the display to the caller's private sockets.
 pub(crate) fn prepare(config: &Definition, iso: &Path, qemu: &Path, headless: bool) -> Result<Command, String> {
     config.validate().map_err(|error| error.to_string())?;
+    crate::cpus_fit(config)?;
+    crate::memory_exists(config)?;
+    if config.display.is_3d() {
+        return Err(format!(
+            "{} needs QEMU on a Linux host with KVM. Software emulation and QEMU on Apple's hypervisor have no 3D display. Choose VirtIO in Settings → Display.",
+            config.display.label()
+        ));
+    }
     crate::no_secure_boot(config)?;
     let (machine, cpu) = match (config.architecture.resolved(), config.firmware) {
         (Architecture::X86, Firmware::Auto | Firmware::Bios) => ("pc", "qemu32"),

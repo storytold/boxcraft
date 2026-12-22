@@ -9,6 +9,22 @@ const ENCRYPTION_HOST: &str = "Disk encryption requires a Linux x86-64 host";
 pub(crate) const SNAPSHOT_OFFLINE: &str =
     "Power off this guest to list or change its snapshots. Only a Linux host snapshots a running guest.";
 
+const GIB: u64 = 1 << 30;
+
+/// Why a disk of `gib`, whose files already hold `held` bytes of the host, cannot fill up within `free` bytes.
+/// A sparse disk takes host space only as the guest writes, so this compares what it may still take.
+fn shortfall(gib: u32, held: u64, free: u64) -> Option<String> {
+    let free_gib = match free / GIB {
+        0 => "less than 1 GiB".to_owned(),
+        whole => format!("{whole} GiB"),
+    };
+    ((u64::from(gib) * GIB).saturating_sub(held) > free).then(|| {
+        format!(
+            "A {gib} GiB disk does not fit: the library's volume has {free_gib} free. Choose a smaller size or free up space."
+        )
+    })
+}
+
 /// Which engine a new disk is asked to use. Once the disk exists its engine never changes.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum EngineChoice {
@@ -62,6 +78,17 @@ pub fn disk_engines(cfg: &super::Definition) -> Vec<EngineOffer> {
         None
     };
     offers.extend(native.map(|engine| EngineOffer { engine, firmware: compatibility(cfg) }));
+    // Only Apple's framework runs macOS, and only on a Mac with Apple silicon.
+    if crate::is_macos(cfg) {
+        for offer in &mut offers {
+            if offer.engine != storage::Engine::Apple {
+                offer.firmware =
+                    Err(format!("{} does not run macOS guests. {}", offer.engine.label(), crate::MACOS_HOST));
+            } else if !cfg!(target_arch = "aarch64") {
+                offer.firmware = Err(crate::MACOS_HOST.into());
+            }
+        }
+    }
     offers
 }
 
@@ -246,6 +273,19 @@ impl Manager {
         storage::engine(&self.path, id).ok().flatten()
     }
 
+    /// Free bytes on the volume that holds the library and its disks, or `None` where they cannot be read.
+    pub fn free_bytes(&self) -> Option<u64> {
+        let folder = std::path::absolute(&self.path).ok()?;
+        storage::free_bytes(folder.parent()?)
+    }
+
+    /// Why a new disk of `gib` cannot be created now: it is larger than the free space of the library's
+    /// volume. `None` when it fits or the free space cannot be read. Saving a definition allocates nothing,
+    /// so a client shows this as a warning there, and creating or growing a disk refuses with it.
+    pub fn disk_space_shortfall(&self, gib: u32) -> Option<String> {
+        shortfall(gib, 0, self.free_bytes()?)
+    }
+
     pub fn disk_dir(&self, id: MachineId) -> Result<PathBuf, String> {
         self.get(id).map_err(|e| e.to_string())?;
         storage::directory(&self.path, id).map_err(|e| e.to_string())
@@ -324,6 +364,9 @@ impl Manager {
             self.not_suspended(id)?;
             if self.machine_state(id)? != "off" {
                 return Err("Shut down the machine before adding a disk".into());
+            }
+            if let Some(reason) = self.disk_space_shortfall(gib) {
+                return Err(reason);
             }
             storage::add_data_disk(&self.path, &self.library, &next, id).map_err(|e| e.to_string())?;
             self.library = next;
@@ -548,6 +591,11 @@ impl Manager {
         if gib <= disk.gib {
             return Err(format!("This disk already has {} GiB. A disk can grow but never shrink.", disk.gib));
         }
+        // What the disk already holds is not asked of the volume a second time.
+        let held = self.disk_usage(id).map_or(0, |usage| usage.1);
+        if let Some(reason) = self.free_bytes().and_then(|free| shortfall(gib, held, free)) {
+            return Err(reason);
+        }
         disk.gib = gib;
         machine.config.disk_gib = gib;
         let disk = disk.clone();
@@ -690,7 +738,12 @@ impl Manager {
             return Err("This machine already has a disk".into());
         }
         let cfg = &mut machine.config;
+        // An engine that cannot run the machine is the first reason, as no free space would make it run.
         let (firmware, qemu) = new_disk(cfg, engine)?;
+        // A recovery registers a disk that already exists, so only a new one is checked.
+        if !recover && let Some(reason) = self.disk_space_shortfall(cfg.disk_gib) {
+            return Err(reason);
+        }
         debug_assert!(qemu || !cfg!(target_os = "linux"), "Linux has no other engine");
         cfg.firmware = firmware;
         cfg.architecture = cfg.architecture.resolved();
@@ -873,6 +926,19 @@ mod tests {
             assert_eq!(engines, [DiskEngine::Qemu, DiskEngine::HyperV]);
         }
         assert!("native".parse::<EngineChoice>() == Ok(EngineChoice::Native) && "vz".parse::<EngineChoice>().is_err());
+    }
+
+    #[test]
+    fn a_disk_fits_only_while_what_it_may_still_take_is_within_the_free_space() {
+        use super::{GIB, shortfall};
+        let free = 10 * GIB;
+        assert_eq!(shortfall(10, 0, free), None);
+        let refusal = shortfall(11, 0, free).unwrap();
+        assert!(refusal.contains("11 GiB") && refusal.contains("10 GiB free"), "{refusal}");
+        // A disk that already holds host space asks only for the rest.
+        assert_eq!(shortfall(15, 5 * GIB, free), None);
+        assert!(shortfall(16, 5 * GIB, free).is_some());
+        assert!(shortfall(1, 0, GIB - 1).unwrap().contains("less than 1 GiB free"));
     }
 
     #[test]

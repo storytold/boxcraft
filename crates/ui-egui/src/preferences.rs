@@ -443,6 +443,46 @@ mod tests {
         fixture.settle();
     }
 
+    /// The names of the widgets that are switched off, as the walk's accessibility listing marks them.
+    fn disabled(fixture: &craft_ui::testing::Fixture) -> Vec<String> {
+        let tree = fixture.tree();
+        tree.keys()
+            .into_iter()
+            .filter(|key| tree.is_disabled_key(*key))
+            .filter_map(|key| tree.name_of(key).map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn the_machine_buttons_are_off_on_a_page_about_the_whole_library_as_on_the_preferences() {
+        let (_folder, app, mut fixture) = desktop("");
+        let with = |app: &Rc<RefCell<Late>>, act: &dyn Fn(&mut Desktop)| act(app.borrow_mut().0.as_mut().unwrap());
+        with(&app, &|desktop| {
+            let id = desktop.manager.machines().first().map(|m| m.id).expect("a machine");
+            desktop.select(Some(id));
+        });
+        fixture.settle();
+        assert!(!disabled(&fixture).iter().any(|name| name == "Settings"), "a selected machine has Settings");
+
+        fixture.chord(Chord::new(Mods::CMD, Key::Comma));
+        fixture.settle();
+        let preferences = disabled(&fixture);
+        assert!(preferences.iter().any(|name| name == "Settings"), "{preferences:?}");
+
+        with(&app, &|desktop| {
+            desktop.preferences.open = false;
+            desktop.open_media_library();
+        });
+        fixture.settle();
+        let media = disabled(&fixture);
+        for name in ["Settings", "Start VM"] {
+            assert_eq!(preferences.contains(&name.to_owned()), media.contains(&name.to_owned()), "{name}: {media:?}");
+        }
+        assert!(media.iter().any(|name| name == "Settings"), "{media:?}");
+        #[cfg(target_os = "macos")]
+        with(&app, &|desktop| assert!(!desktop.choose_native_menu_item("boxcraft.settings")));
+    }
+
     #[test]
     fn a_change_on_the_page_is_saved_at_once_refused_when_out_of_range_and_undone_by_restore_defaults() {
         let (folder, app, mut fixture) = desktop("");

@@ -47,8 +47,10 @@ pub fn serve(
     let engine = Mutex::new(());
     let api = Api { library, machine, allow_write, token, port, timeout: TIMEOUT, engine };
     // The token itself is never printed, logged or accepted as an argument.
-    println!("{}", json!({ "listening": format!("http://127.0.0.1:{port}"), "token_file": token_file }));
-    std::io::stdout().flush()?;
+    crate::emit(&format!(
+        "{}\n",
+        json!({ "listening": format!("http://127.0.0.1:{port}"), "token_file": token_file })
+    ))?;
     api.run(listener);
     Ok(())
 }

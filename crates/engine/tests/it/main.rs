@@ -107,7 +107,7 @@ fn every_catalog_image_is_recognised_under_its_own_name_and_openbsd_by_its_label
         fs::write(&path, []).unwrap();
         let plan = plan_install(&path).unwrap();
         assert_ne!(plan.config.guest, "Other", "{}", image.id);
-        assert!(!plan.config.name.is_empty() && plan.source != "Manual setup", "{}", image.id);
+        assert!(!plan.config.name.is_empty() && !plan.source.starts_with("Not recognised"), "{}", image.id);
         // A filename that names no architecture may leave it open, but must not suggest the wrong one.
         assert!(plan.architecture.is_none() || plan.config.architecture == image.arch, "{}", image.id);
     }
@@ -123,7 +123,7 @@ fn every_catalog_image_is_recognised_under_its_own_name_and_openbsd_by_its_label
         descriptor[40..40 + label.len()].copy_from_slice(label);
         fs::write(&path, &image).unwrap();
         let plan = plan_install(&path).unwrap();
-        assert_eq!((plan.config.guest.as_str(), plan.source), ("OpenBSD", "ISO volume label"));
+        assert_eq!((plan.config.guest.as_str(), plan.source), ("OpenBSD", "Recognised from its volume label"));
         assert_eq!(plan.config.architecture, architecture);
         assert!(!plan.config.name.is_empty());
         plan.config.validate().unwrap();
@@ -158,7 +158,7 @@ fn windows_arm_and_tiny11_keep_windows_installation_guidance() {
         let other_media = (mac && !mac_guided) || (cfg!(all(target_os = "linux", target_arch = "x86_64")) && !guided);
         assert_eq!(plan.guidance.contains("cannot install Windows 11"), !guided && !mac_guided && !other_media);
         assert_eq!(plan.guidance.contains("media only"), other_media);
-        assert_eq!(plan.guidance.contains("or `boxcraft-cli install`) can install"), mac_guided);
+        assert_eq!(plan.guidance.contains("or boxcraft-cli install) can install"), mac_guided);
         assert_eq!(plan.guidance.contains("skip that check"), mac_guided);
         assert_eq!(plan.guidance.contains("guided setup can install"), guided && !secure);
         assert_eq!(plan.guidance.contains("Windows Setup runs its own checks"), secure);
@@ -176,7 +176,7 @@ fn windows_arm_and_tiny11_keep_windows_installation_guidance() {
     assert_eq!(plan.config.guest, "Windows 11");
     // The volume label decides, not the filename: only an Apple silicon Mac installs this Arm64 image.
     let mac = cfg!(all(target_os = "macos", target_arch = "aarch64"));
-    assert_eq!(plan.guidance.contains("or `boxcraft-cli install`) can install"), mac);
+    assert_eq!(plan.guidance.contains("or boxcraft-cli install) can install"), mac);
     assert!(!plan.guidance.contains("guided setup can install"));
     assert_eq!(fs::read(&path).unwrap(), image);
 
@@ -282,6 +282,75 @@ fn type_text_into_a_running_guest() {
     }
     // The console sends keys from its own thread. Give it time before the session closes.
     std::thread::sleep(std::time::Duration::from_secs(1));
+}
+
+#[test]
+fn virtual_cpus_past_the_host_count_are_refused_on_create_and_edit_and_kept_when_already_saved() {
+    let Some(host) =
+        boxcraft_engine::Host::probe().parallelism.and_then(|n| u16::try_from(n).ok()).filter(|&n| n < 1024)
+    else {
+        return;
+    };
+    let (dir, over) = (tempfile::tempdir().unwrap(), host + 1);
+    let path = dir.path().join("library.json");
+    let mut manager = Manager::open(Some(path.clone())).unwrap();
+    let names = |refused: String| {
+        assert!(refused.contains(&format!("has {host} CPU")) && refused.contains(&format!("not {over}")), "{refused}");
+    };
+    names(manager.create(Definition { cpus: over, ..sample("Big") }).unwrap_err().to_string());
+    assert!(manager.machines().is_empty());
+    let id = manager.create(Definition { cpus: host, ..sample("Lab") }).unwrap();
+    names(manager.update(id, Definition { cpus: over, ..sample("Lab") }).unwrap_err().to_string());
+    let raw = manager.raw_config(id).unwrap();
+    let edited = raw.replacen(&format!("\"cpus\": {host}"), &format!("\"cpus\": {over}"), 1);
+    let refusal = manager.check_raw_config(id, &edited).unwrap_err();
+    assert_eq!(refusal.setting.as_deref(), Some("config.cpus"));
+    names(refusal.message);
+    assert_eq!(manager.get(id).unwrap().config.cpus, host);
+
+    // A library from a computer with more CPUs still opens, lists and takes other edits.
+    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["library"]["machines"][0]["config"]["cpus"] = over.into();
+    fs::write(&path, saved.to_string()).unwrap();
+    manager.reload().unwrap();
+    assert_eq!(manager.get(id).unwrap().config.cpus, over);
+    manager.update(id, Definition { cpus: over, ..sample("Renamed") }).unwrap();
+    assert_eq!(manager.get(id).unwrap().config.name, "Renamed");
+    manager.update(id, Definition { cpus: host, ..sample("Renamed") }).unwrap();
+}
+
+#[test]
+fn memory_past_what_the_host_has_is_refused_on_create_and_edit_and_kept_when_already_saved() {
+    let total = boxcraft_engine::host_memory().total_mib.and_then(|mib| u32::try_from(mib).ok());
+    let Some(total) = total.filter(|&mib| mib < 16_777_216) else {
+        return;
+    };
+    let (dir, over) = (tempfile::tempdir().unwrap(), total + 1);
+    let path = dir.path().join("library.json");
+    let mut manager = Manager::open(Some(path.clone())).unwrap();
+    let names = |refused: String| {
+        assert!(refused.contains(&format!("has {total} MiB")) && refused.contains(&format!("not {over}")), "{refused}");
+    };
+    names(manager.create(Definition { memory_mib: over, ..sample("Big") }).unwrap_err().to_string());
+    assert!(manager.machines().is_empty());
+    let id = manager.create(Definition { memory_mib: total, ..sample("Lab") }).unwrap();
+    names(manager.update(id, Definition { memory_mib: over, ..sample("Lab") }).unwrap_err().to_string());
+    let mut edited: serde_json::Value = serde_json::from_str(&manager.raw_config(id).unwrap()).unwrap();
+    edited["config"]["memory_mib"] = over.into();
+    let refusal = manager.check_raw_config(id, &edited.to_string()).unwrap_err();
+    assert_eq!(refusal.setting.as_deref(), Some("config.memory_mib"));
+    names(refusal.message);
+    assert_eq!(manager.get(id).unwrap().config.memory_mib, total);
+
+    // A library from a computer with more memory still opens, lists and takes other edits.
+    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["library"]["machines"][0]["config"]["memory_mib"] = over.into();
+    fs::write(&path, saved.to_string()).unwrap();
+    manager.reload().unwrap();
+    assert_eq!(manager.get(id).unwrap().config.memory_mib, over);
+    manager.update(id, Definition { memory_mib: over, ..sample("Renamed") }).unwrap();
+    assert_eq!(manager.get(id).unwrap().config.name, "Renamed");
+    manager.update(id, Definition { memory_mib: total, ..sample("Renamed") }).unwrap();
 }
 
 #[test]

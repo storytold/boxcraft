@@ -318,6 +318,104 @@ fn a_disabled_start_says_why_and_machine_keys_run_only_the_commands_that_are_on(
     let _ = std::fs::remove_dir_all(folder);
 }
 
+/// Save changes says every refusal beside the field it is about, in the category that holds it, with the focus there
+/// and an alert for a screen reader, and the status line repeats it. A refusal about no field is said above Save.
+#[test]
+fn a_refused_save_is_said_beside_its_field_and_reads_out() {
+    let folder = std::env::temp_dir().join(format!("boxcraft-refused-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("scratch folder");
+    let library = folder.join("library.json");
+    let mut manager = Manager::open(Some(library.clone())).expect("library");
+    manager.create(boxcraft_engine::Definition { name: "Zed".into(), ..Default::default() }).expect("machine");
+    manager.create(boxcraft_engine::Definition { name: "Fedora lab".into(), ..Default::default() }).expect("machine");
+    let app = Rc::new(RefCell::new(Late(None, library.clone(), None)));
+    let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
+    fixture.window(egui::vec2(1000., 700.));
+    fixture.settle();
+    let click = |fixture: &mut craft_ui::testing::Fixture, label: &str| {
+        // Save changes sits below the window on a long page, and the categories above it once scrolled down. The
+        // page shows between the toolbar and the status line.
+        let page = egui::Rect::from_x_y_ranges(0.0..=1000., 100.0..=650.);
+        for wheel in [2000., -2000.] {
+            if find(fixture, label, false).is_some_and(|target| page.contains(target.center())) {
+                break;
+            }
+            fixture.frame(vec![egui::Event::PointerMoved(egui::pos2(600., 400.))]);
+            fixture.frame(vec![craft_ui::testing::pointer::wheel(wheel)]);
+            fixture.settle();
+        }
+        let target = find(fixture, label, false).unwrap_or_else(|| panic!("{label} on screen"));
+        fixture.click(&target);
+        fixture.settle();
+    };
+    let replace = |fixture: &mut craft_ui::testing::Fixture, field: &str, text: &str| {
+        click(fixture, field);
+        fixture.key(egui::Key::A, egui::Modifiers::COMMAND);
+        fixture.type_text(text);
+        fixture.settle();
+    };
+    // What the page says: the alerts, the category rows marked, the focused field and the status line.
+    let said = |fixture: &craft_ui::testing::Fixture, app: &Rc<RefCell<Late>>| {
+        let tree = fixture.tree();
+        let named = |role: &str| -> Vec<String> {
+            tree.keys()
+                .into_iter()
+                .filter(|key| tree.role_of(*key).is_some_and(|r| format!("{r:?}").contains(role)))
+                .filter_map(|key| tree.name_of(key).map(str::to_owned))
+                .collect()
+        };
+        let categories = ["General", "System"];
+        let marked: Vec<String> = named("ListItem")
+            .into_iter()
+            .filter(|name| categories.iter().any(|c| name.starts_with(&format!("{c},"))))
+            .collect();
+        let rect = fixture.ctx().memory(|m| m.focused()).and_then(|id| fixture.ctx().read_response(id)).map(|r| r.rect);
+        let focused = tree
+            .keys()
+            .into_iter()
+            .filter(|key| tree.role_of(*key).is_some_and(|r| format!("{r:?}").contains("TextInput")))
+            .find(|key| fixture.target(*key).zip(rect).is_some_and(|(target, rect)| rect.contains(target.center())))
+            .and_then(|key| tree.name_of(key).map(str::to_owned));
+        let status = app.borrow().0.as_ref().expect("desktop").message.clone();
+        (named("Alert"), marked, focused, status)
+    };
+    click(&mut fixture, "Settings");
+    replace(&mut fixture, "Name", "Fedora lab");
+    click(&mut fixture, "Save changes");
+    let (alerts, marked, focused, status) = said(&fixture, &app);
+    assert!(status.contains("already exists"), "{status}");
+    assert_eq!(alerts, std::slice::from_ref(&status), "the refusal is on the page as an alert");
+    assert!(marked.len() == 1 && marked[0].starts_with("General"), "{marked:?}");
+    assert_eq!(focused.as_deref(), Some("Name"));
+    let names: Vec<_> =
+        app.borrow().0.as_ref().expect("desktop").manager.machines().iter().map(|m| m.config.name.clone()).collect();
+    assert_eq!(names, ["Zed", "Fedora lab"], "nothing was saved");
+
+    // A field of another category: that category is selected and its field takes the focus.
+    replace(&mut fixture, "Name", "Zed");
+    click(&mut fixture, "System");
+    replace(&mut fixture, "Memory (MiB)", "abc");
+    click(&mut fixture, "General");
+    click(&mut fixture, "Save changes");
+    let (alerts, marked, focused, status) = said(&fixture, &app);
+    assert!(!status.is_empty() && alerts == std::slice::from_ref(&status), "{alerts:?} {status}");
+    assert!(marked.len() == 1 && marked[0].starts_with("System"), "{marked:?}");
+    assert_eq!(focused.as_deref(), Some("Memory (MiB)"));
+    assert!(find(&fixture, "Memory (MiB)", false).is_some(), "System is shown");
+
+    // A refusal about no field: the machine went away under the open page.
+    replace(&mut fixture, "Memory (MiB)", "2048");
+    let mut other = Manager::open(Some(library)).expect("library");
+    let zed = other.machines()[0].id;
+    other.remove(zed).expect("removed elsewhere");
+    click(&mut fixture, "Save changes");
+    let (alerts, marked, _, status) = said(&fixture, &app);
+    assert!(!status.is_empty() && alerts == std::slice::from_ref(&status), "{alerts:?} {status}");
+    assert!(marked.is_empty(), "{marked:?}");
+    drop(fixture);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
 /// Arm64 has no BIOS, so the New machine form turns that choice off and says why, and turns it back on for x86-64.
 #[test]
 fn the_bios_choice_is_off_with_a_reason_while_the_architecture_is_arm64() {
@@ -411,6 +509,53 @@ fn a_machines_actions_are_one_row_under_its_name_and_wrap_in_a_narrow_window() {
             assert!(page.last().expect("row").1.top() > page[0].1.bottom(), "{width}: the row did not wrap");
         }
     }
+    drop(fixture);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// Removing a running guest names the folder that stays, as the question for a powered-off one does, and offers
+/// to power off and remove only the definition.
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
+#[test]
+fn removing_a_running_machine_names_the_folder_that_stays() {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let folder = std::env::temp_dir().join(format!("boxcraft-remove-running-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("scratch folder");
+    let library = folder.join("library.json");
+    let (id, disk) = (boxcraft_engine::MachineId::new_v4(), boxcraft_engine::MachineId::new_v4());
+    let profile = r#""gib": 8, "architecture": "x86_64", "firmware": "bios""#;
+    std::fs::write(
+        &library,
+        format!(
+            r#"{{"version": 2, "library": {{"machines": [{{"id": "{id}", "config": {{"name": "Busy", "guest": "Other", "cpus": 1, "memory_mib": 512, "disk_gib": 8, "network": "disconnected", "architecture": "x86_64", "firmware": "bios"}}, "disk": {{"id": "{disk}", {profile}}}}}]}}}}"#
+        ),
+    )
+    .expect("library");
+    let dir = folder.join("library.json.machines").join(id.to_string());
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).expect("machine folder");
+    std::fs::write(dir.join("disk.qcow2"), [0; 4096]).expect("disk");
+    let app = Rc::new(RefCell::new(Late(None, library, None)));
+    let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
+    fixture.window(egui::vec2(1000., 700.));
+    fixture.settle();
+    {
+        let mut app = app.borrow_mut();
+        let desktop = app.0.as_mut().expect("desktop");
+        assert_eq!(desktop.selection, Some(id));
+        // As the probe finds a guest that runs outside this window, and no probe comes before the question is read.
+        desktop.background.insert(id);
+        desktop.next_probe = Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+        desktop.confirm_remove = true;
+    }
+    fixture.settle();
+    let tree = fixture.tree();
+    let names: Vec<_> = tree.keys().into_iter().filter_map(|key| tree.name_of(key)).collect();
+    assert!(names.iter().any(|name| name.contains("Power off")), "not the running question: {names:?}");
+    let shown = std::path::absolute(&dir).expect("absolute").display().to_string();
+    assert!(names.iter().any(|name| name.contains(&shown)), "{shown} is not named: {names:?}");
+    assert!(names.contains(&"Power off and remove definition only"), "{names:?}");
+    // Nothing is powered off or removed until a choice is made.
+    assert!(app.borrow().0.as_ref().expect("desktop").remove_when_off.is_none());
     drop(fixture);
     let _ = std::fs::remove_dir_all(folder);
 }

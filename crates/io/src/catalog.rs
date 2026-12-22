@@ -15,6 +15,8 @@ pub use images::IMAGES;
 
 mod direct_iso;
 pub use direct_iso::{download_iso, iso_filename};
+mod restore;
+pub use restore::{download_restore, restore_filename, restore_size};
 
 /// Publisher URLs for rolling images without an immutable checksum pin.
 pub const ROLLING_INSTALLERS: &[(&str, Architecture, &str)] = &[

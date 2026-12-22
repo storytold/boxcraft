@@ -364,6 +364,13 @@ pub fn media(iso: &Path) -> Option<Media> {
     }
 }
 
+/// Whether this is Microsoft's 64-bit media, in any language, that boots with UEFI. Its disc loader
+/// shows "Press any key to boot from CD or DVD" for about five seconds and gives up without a key.
+pub fn waits_for_key(iso: &Path) -> bool {
+    let label = crate::volume_id(iso).ok().flatten().unwrap_or_default().to_ascii_uppercase();
+    ["X64FRE", "A64FRE"].iter().any(|kind| label.contains(kind)) && boot_modes(iso).is_some_and(|modes| modes.uefi)
+}
+
 /// Whether this is stock x64 media, which the hosts with a desktop review install.
 pub fn fits(iso: &Path) -> bool {
     media(iso) == Some(Media::X64)
@@ -633,6 +640,15 @@ mod tests {
         // Arm64 media boots with UEFI only, and is never taken for x64 media or the other way round.
         image_for(b"CCCOMA_A64FRE_EN-US_DV9", true, 0xef);
         assert_eq!((media(&path), fits(&path)), (Some(Media::Arm64), false));
+        // Only Microsoft's media that boots with UEFI waits for a key, whatever its language.
+        assert!(waits_for_key(&path));
+        for (label, platform) in [(&b"CCCOMA_X64FRE_DE-DE_DV9"[..], 0xef), (b"CCCOMA_X64FRE_EN-US_DV9", 0)] {
+            image_for(label, true, platform);
+            assert_eq!(waits_for_key(&path), platform == 0xef);
+        }
+        image_for(b"DEBIAN 13.8.0 AMD64 N", true, 0xef);
+        assert!(!waits_for_key(&path));
+        image_for(b"CCCOMA_A64FRE_EN-US_DV9", true, 0xef);
         assert!(
             matches!(prepare(&path, &confirmed, Target::Bios, false), Err(e) if e.contains("This is Arm64 Windows media"))
         );

@@ -30,7 +30,10 @@ with open(os.path.join(root, "calls.log"), "a") as log:
 if "--" not in args:
     sys.exit(255)
 words = args[args.index("--") + 2:]
-if "-s" in args or os.path.exists(os.path.join(root, "unreachable")):
+if os.path.exists(os.path.join(root, "unreachable")):
+    sys.stderr.write("ssh: connect to host lab port 22: Connection refused\n")
+    sys.exit(255)
+if "-s" in args:
     sys.stderr.write("fake ssh: subsystem request failed\n")
     sys.exit(255)
 # The far shell would split one joined line. Anything it could misread fails the check.
@@ -193,7 +196,12 @@ def main(cli):
             refused("list", text="did not answer as a pvesh node")
         state.write_text(json.dumps(STATE))
         (root / "unreachable").touch()
-        refused("host", text="No BoxCraft provider answered")
+        before = len(sent())
+        refused("host", text="refused the SSH connection")
+        assert len(sent()) == before + 1, "a host SSH cannot reach is not asked for pvesh"
+        done = run("host")
+        assert "Connection refused" not in done.stderr and "--diagnostics" in done.stderr, done.stderr
+        assert "Connection refused" in run("--diagnostics", "host").stderr
     print("pvesh node smoke passed against a fake node (no real node was used)")
 
 

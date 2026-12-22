@@ -38,6 +38,9 @@ pub(super) struct Launch {
     /// The disc in the drive at start, which is not always the saved one.
     pub(super) optical: Option<PathBuf>,
     pub(super) installer: bool,
+    /// The start kept a serial log to answer the disc's key prompt, which is part of its hardware.
+    #[serde(default)]
+    pub(super) disc_prompt: bool,
     /// Why this session cannot be suspended, as the end of "because …".
     blocker: Option<String>,
 }
@@ -141,6 +144,7 @@ impl Launch {
                 .collect(),
             optical: plan.optical.map(Path::to_path_buf),
             installer: plan.installer,
+            disc_prompt: plan.disc_prompt,
             blocker,
         }
     }
@@ -328,6 +332,7 @@ fn launch(args: &[&str]) -> Launch {
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
         optical: None,
         installer: false,
+        disc_prompt: false,
         blocker: None,
     }
 }

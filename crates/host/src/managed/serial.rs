@@ -10,7 +10,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-const NAME: &str = "serial.log";
+pub(super) const NAME: &str = "serial.log";
 const OLD: &str = "serial.log.1";
 const FIFO: &str = "serial.fifo";
 pub const SOCKET: &str = "serial";

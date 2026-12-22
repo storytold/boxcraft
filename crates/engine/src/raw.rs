@@ -19,6 +19,21 @@ impl Refusal {
 /// The member a model rule is about.
 fn setting_of(invalid: &Invalid, edited: &Machine) -> Option<String> {
     let setting = match invalid {
+        Invalid::DiskProfile => match &edited.disk {
+            Some(disk) if disk.architecture != edited.config.architecture => "config.architecture",
+            Some(disk) if disk.firmware != edited.config.firmware => "config.firmware",
+            _ => "config.disk_gib",
+        },
+        other => rule_setting(other)?,
+    };
+    Some(setting.into())
+}
+
+/// The member of a machine a model rule is about, such as `config.cpus`, so a form can show the refusal beside the
+/// field that edits it. An attached disk's profile is about its capacity here; [`Refusal`] also names the
+/// architecture or firmware when the edited JSON changed those.
+pub fn rule_setting(invalid: &Invalid) -> Option<&'static str> {
+    Some(match invalid {
         Invalid::Label("Name") | Invalid::Duplicate => "config.name",
         Invalid::Label("Guest OS") => "config.guest",
         Invalid::Label(_) => "config.group",
@@ -31,21 +46,18 @@ fn setting_of(invalid: &Invalid, edited: &Machine) -> Option<String> {
         Invalid::NetworkDelay => "config.network_delay_ms",
         Invalid::SecureBoot => "config.secure_boot",
         Invalid::Monitors(_) => "config.monitors",
+        Invalid::Display(_) => "config.display",
+        Invalid::RenderNode => "config.render_node",
         Invalid::Firmware(_) => "config.firmware",
         Invalid::RemotePort => "config.remote_display",
-        Invalid::DiskProfile => match &edited.disk {
-            Some(disk) if disk.architecture != edited.config.architecture => "config.architecture",
-            Some(disk) if disk.firmware != edited.config.firmware => "config.firmware",
-            _ => "config.disk_gib",
-        },
+        Invalid::DiskProfile => "config.disk_gib",
         Invalid::ForwardFormat | Invalid::ForwardPorts | Invalid::ForwardLimit | Invalid::ForwardConflict(..) => {
             "forwards"
         }
         Invalid::Share(_) => "shares",
         Invalid::DataDisk(_) => "data_disks",
         Invalid::DiskIdentity | Invalid::Identity | Invalid::Full => return None,
-    };
-    Some(setting.into())
+    })
 }
 
 /// The member that holds the given line and column of the text, such as `config.processor.sockets`.
@@ -185,6 +197,12 @@ impl Manager {
         if self.is_running(id) {
             return Err(Refusal::plain("Shut down the machine before editing its configuration"));
         }
+        if edited.config.cpus != current.config.cpus {
+            boxcraft_host::cpus_fit(&edited.config).map_err(|message| fixed("config.cpus", &message))?;
+        }
+        if edited.config.memory_mib != current.config.memory_mib {
+            boxcraft_host::memory_exists(&edited.config).map_err(|message| fixed("config.memory_mib", &message))?;
+        }
         let mut next = self.library.clone();
         let slot = next.machines.iter_mut().find(|m| m.id == id).ok_or_else(|| Refusal::plain("Machine not found"))?;
         *slot = edited.clone();
@@ -226,6 +244,7 @@ impl Manager {
             devices: &Default::default(),
             optical: None,
             installer: false,
+            disc_prompt: false,
             floppy: None,
             setup: None,
         })
@@ -346,8 +365,8 @@ mod tests {
             // Saving gives the same answer, and the check alone never writes.
             assert_eq!(manager.set_raw_config(id, &edited).unwrap_err(), refusal.message);
         }
-        let accepted = manager.check_raw_config(id, &raw.replacen("\"cpus\": 1", "\"cpus\": 4", 1)).unwrap();
-        assert_eq!(accepted.config.cpus, 4);
+        let accepted = manager.check_raw_config(id, &raw.replacen("\"cpus\": 1", "\"cpus\": 2", 1)).unwrap();
+        assert_eq!(accepted.config.cpus, 2);
         assert_eq!(manager.get(id).unwrap().config.cpus, 1);
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
