@@ -196,13 +196,25 @@ mod tests {
         }
     }
 
+    fn test_spec() -> crate::profile_root::AppProfileSpec {
+        // scripts/ci.sh exports BOXCRAFT_CONFIG_DIR= (empty) to isolate test runs from user config;
+        // filesystem validation tests use a spec without forbidden_env_vars so they exercise the
+        // path checks directly.
+        crate::profile_root::AppProfileSpec { forbidden_env_vars: &[], ..spec() }
+    }
+
     #[test]
     fn failed_profile_preparation_does_not_start_with_stable() {
         let tmp = Fixture::new();
         let root = tmp.path().join("not-a-directory");
         std::fs::write(&root, b"an ordinary file").unwrap();
         let argv = craft_nightly::launch_arguments(&root, &[]);
-        let result = crate::launch_profile::prepare_launch(BuildFlavor::NightlyV1, argv);
+        let result = craft_nightly::prepare_launch(
+            BuildFlavor::NightlyV1,
+            &test_spec(),
+            argv,
+            &craft_nightly::StartupOptions::default(),
+        );
         assert!(matches!(result, Err(ProfileError::NotADirectory(_))));
         assert_eq!(std::fs::read(&root).unwrap(), b"an ordinary file");
     }
@@ -272,7 +284,7 @@ mod tests {
     #[test]
     fn nightly_profile_creates_reopens_and_enforces_folder_only_entries() {
         let fixture = Fixture::new();
-        let spec = spec();
+        let spec = test_spec();
         let private = fixture.path().join("nightly-reopen");
 
         assert_eq!(validate_and_prepare_root(&private, &spec).unwrap(), private);
@@ -302,7 +314,13 @@ mod tests {
     fn stable_library_paths_and_symlinks_into_stable_roots_are_refused() {
         let fixture = Fixture::new();
         let home = fixture.path().join("home");
-        let stable = home.join(".local/share/boxcraft");
+        let stable = if cfg!(target_os = "macos") {
+            home.join("Library/Application Support/boxcraft")
+        } else if cfg!(target_os = "windows") {
+            home.join("AppData/Local/boxcraft")
+        } else {
+            home.join(".local/share/boxcraft")
+        };
         std::fs::create_dir_all(&stable).unwrap();
         let stable_lib = stable.join("library.boxcraft.json");
         std::fs::write(&stable_lib, b"stable library").unwrap();
@@ -315,7 +333,6 @@ mod tests {
             env.insert("LOCALAPPDATA".into(), home.join("AppData/Local").into_os_string());
         }
         let forbidden = forbidden_stable_roots_with_env(&|key| env.get(key).cloned());
-        #[cfg(all(unix, not(target_os = "macos")))]
         assert!(check_library_path(&stable_lib, &forbidden).is_err());
 
         // Direct explicit forbidden root check across all OSes.
@@ -367,7 +384,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let fixture = Fixture::new();
-        let spec = spec();
+        let spec = test_spec();
         let outside = fixture.path().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         let outside_file = outside.join("stable.json");
