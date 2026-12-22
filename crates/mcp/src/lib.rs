@@ -207,6 +207,11 @@ impl LibraryTools {
             "power" => {
                 let id = id()?;
                 let control = match args["action"].as_str() {
+                    // Not a console control: QEMU saves the guest's memory and then stops.
+                    Some("suspend") => {
+                        open()?.suspend(id)?;
+                        return Ok(Output::Json(json!({"id":id, "requested":"suspend"})));
+                    }
                     Some("pause") => Control::Pause,
                     Some("resume") => Control::Resume,
                     Some("shutdown") => Control::Shutdown,

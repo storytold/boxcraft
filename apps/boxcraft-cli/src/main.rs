@@ -341,6 +341,14 @@ enum Command {
         #[arg(long)]
         confirm: bool,
     },
+    /// Suspend a running QEMU disk guest to disk: save its memory and devices in its folder and stop it.
+    /// `start UUID` resumes it where it was. --discard deletes the saved state of a suspended guest
+    /// instead, which then starts from its disk as after a power cut. Not for Apple or Hyper-V disks.
+    Suspend {
+        id: MachineId,
+        #[arg(long)]
+        discard: bool,
+    },
     /// Make an independent, powered-off copy of a disk guest without snapshot history.
     Clone { id: MachineId, name: String },
     /// Export a stopped QEMU disk as VDI, VHD or VMDK, selected by the filename extension.
@@ -472,7 +480,8 @@ enum Command {
         #[command(flatten)]
         options: Options,
     },
-    /// Print one machine's definition as JSON. Replace its settings from a file, or preview the QEMU arguments.
+    /// Print one machine's definition as JSON. Replace its settings from a file, explain each setting in plain
+    /// words, or preview the QEMU arguments.
     Config {
         id: MachineId,
         /// Validate this JSON file and save it. The ID, disk entry, creation time and shared folders must stay as printed.
@@ -481,6 +490,10 @@ enum Command {
         /// Preview the QEMU arguments for a start from disk (Linux x86-64). Nothing is launched.
         #[arg(long)]
         qemu: bool,
+        /// List every setting with its label, value, a short explanation and where to change it, as the
+        /// desktop's Configuration page shows them.
+        #[arg(long, conflicts_with_all = ["qemu", "set"])]
+        explain: bool,
     },
     /// Forget a definition by UUID, optionally moving its own managed disk to BoxCraft Trash.
     Remove {
@@ -800,6 +813,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Start { id, installer, usb, gpu, passphrase_stdin } => {
             let manager = open()?;
             let devices = boxcraft_engine::Passthrough { usb, gpu };
+            let resumed = manager.is_suspended(id);
             let session = if passphrase_stdin {
                 manager.start_encrypted(id, installer.as_deref(), &devices, &passphrases(1)?[0])?
             } else {
@@ -822,7 +836,12 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                      `boxcraft-cli power {id} shutdown` or `boxcraft-cli power {id} off --confirm`."
                 );
             }
-            json!({"id":id,"state":manager.machine_state(id)?,"boot":if installer.is_some(){"installer"}else{"disk"}})
+            let boot = match (resumed, &installer) {
+                (true, _) => "saved state",
+                (false, Some(_)) => "installer",
+                (false, None) => "disk",
+            };
+            json!({"id":id,"state":manager.machine_state(id)?,"boot":boot})
         }
         Command::Install {
             id,
@@ -1045,6 +1064,15 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             }
             done
         }
+        Command::Suspend { id, discard } => {
+            let manager = open()?;
+            if discard {
+                manager.discard_suspend(id)?;
+            } else {
+                manager.suspend(id)?;
+            }
+            json!({"id":id,"state":manager.machine_state(id)?,"requested":if discard {"discard"} else {"suspend"}})
+        }
         Command::ExportDisk { id, destination } => {
             json!(open()?.export_disk(id, &destination)?)
         }
@@ -1196,6 +1224,13 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::Config { id, qemu: true, .. } => {
             json!({"id": id, "preview": true, "excludes": "installer media, passthrough devices and the per-start session token", "argv": open()?.qemu_preview(id)?})
+        }
+        Command::Config { id, explain: true, .. } => {
+            let settings: Vec<_> = boxcraft_engine::describe(open()?.get(id)?)
+                .into_iter()
+                .map(|s| json!({"setting": s.key, "label": s.label, "value": s.value, "about": s.about, "change": s.place.label(), "linux_only": s.linux_only}))
+                .collect();
+            json!({"id": id, "settings": settings})
         }
         Command::Config { id, set, .. } => {
             let mut manager = open()?;

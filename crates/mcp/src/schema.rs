@@ -157,7 +157,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
         let power = object(
             json!({
                 "id":id(),
-                "action":{"type":"string","enum":["pause","resume","shutdown","reset","off"]},
+                "action":{"type":"string","enum":["pause","resume","shutdown","suspend","reset","off"]},
                 "confirm":confirm,
             }),
             &["id", "action"],
@@ -196,7 +196,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             tool(
                 "power",
                 "Change power state",
-                "Request a power action. Reset and forced off require confirm. Check machine_status afterward.",
+                "Request a power action. Reset and forced off require confirm. Suspend saves a running QEMU disk guest's memory to its folder and stops it: start_machine resumes it, and off with confirm discards the saved state. Check machine_status afterward.",
                 power,
                 Effect::Files,
             ),

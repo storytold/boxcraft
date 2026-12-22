@@ -4,6 +4,8 @@
 
 ## Available in the experiment
 
+![An empty BoxCraft library on Linux offering New machine, Download an OS, Open appliance and Remote host](get-started.png)
+
 Choose **New → Choose ISO**, use [Download ISO](CATALOG.md) or run `boxcraft-cli plan FILE.iso`. A local probe reads up to 16 volume descriptor sectors starting at sector 16, using the [ECMA-119 volume identifier layout](https://wiki.osdev.org/ISO_9660). A recognizable label has priority over the filename. The planner returns the evidence source, tentative architecture, proposed name, guest OS, CPU, memory and disk settings. Known profiles include Ubuntu, Fedora, Debian, Windows 10 and 11, Windows Server, FreeBSD, FreeDOS, MS-DOS and several other Linux distributions. Values are starting points. They do not assert vendor minimums, media authenticity or bootability.
 
 Recognized media gets a compact hardware summary with **Customize hardware**. Changing the installer updates fields that still match the previous defaults. A user can start from a blank form or defer choosing media. Unknown images stay on the manual path. See the [Debian comparison](REFERENCE-AUDIT.md#interoperability-findings).
@@ -13,6 +15,10 @@ Recognized media gets a compact hardware summary with **Customize hardware**. Ch
 For an existing powered-off machine, **Settings** separates General, Hardware, Storage and Network. Name, guest label, CPU and memory can be changed without replacing the VM. An attached disk locks its architecture and firmware. On Linux x86-64 its capacity can [grow](STORAGE.md#grow-a-disk) from Storage, never shrink. Persistent disk and network controls apply only to supported hosts; the live ISO path stays offline.
 
 ![BoxCraft proposing editable hardware for a verified Debian installer based on its ISO volume label](guided-setup.png)
+
+![The General tab of Machine settings on Linux with name, guest OS, group, notes, favorite and the clipboard permissions](settings-general.png)
+
+![The Hardware tab of Machine settings on Linux with CPU sockets, CPU model, nested virtualization, memory, the memory balloon and the TPM option](settings-hardware.png)
 
 ### Install Ubuntu Server unattended
 
@@ -63,6 +69,8 @@ printf '%s\n' "$guest_password" | "$cli" install "$id" /path/to/debian-13.8.0-am
 The same steps install **Alpine Linux 3.25.1 Extended** for x86-64 from **Download ISO**. It needs x86-64, BIOS, one CPU, 1024 MiB RAM and a new disk of at least 2 GiB. **Install Alpine Linux** boots the disc's kernel with a second disc labelled `cidata`. Alpine's [tiny-cloud](https://gitlab.alpinelinux.org/alpine/cloud/tiny-cloud) finds it, creates the account from an `#alpine-config` document and runs [`setup-disk`](https://wiki.alpinelinux.org/wiki/Alpine_setup_scripts#setup-disk) in `sys` mode on `/dev/sda`.
 
 The install runs with no network and takes about a minute. The result is a console system with the account you entered in the wheel group, `doas` that asks for its password, a locked root account, a swap partition, the US keyboard and UTC. The SSH server is switched off and tiny-cloud stays installed with its services disabled. The first Ethernet adapter uses DHCP, so a later NAT boot is online. The disc is the only package source during setup and is commented out afterwards; run `doas setup-apkrepos -1` once on NAT to add the Alpine mirror.
+
+![The console of an Alpine Linux guest during a guided install on Linux, with Guided install and Offline in the status line](guided-install.png)
 
 The Alpine Standard images cannot be installed this way. Their disc carries no kernel or boot loader package, so `setup-disk` stops at `syslinux (no such package)` without a network. The 32-bit Extended image is not covered either, because every recipe needs an x86-64 machine.
 
@@ -194,6 +202,8 @@ Limits of the current shape, to extend when a recipe needs them:
 ## Windows 11 from unverified media
 
 On Linux x86-64, **Guided setup** and `boxcraft-cli install` can install Windows 11 from stock 64-bit English (United States) Microsoft media. Windows is not a recipe, because its image has no pinned digest. It follows the media rule below instead. The code is `crates/io/src/guided/windows.rs` and `Manager::install_windows`.
+
+![The Windows 11 guided setup review on Linux asking for an account, edition and product key, with the licence terms left unticked and the note that the file cannot be verified](windows-setup.png)
 
 **What it does.** On KVM, with at least 2 CPUs, 4096 MiB and a new disk of 64 GiB or more, the guest boots the installer disc's own loader with a second read-only disc holding `autounattend.xml`. The machine is either BIOS, or UEFI with [Secure Boot](HOSTS.md#secure-boot) on and a [TPM 2.0 device](STORAGE.md#add-a-tpm): the next paragraph says what differs. The [answer file](https://learn.microsoft.com/en-us/windows-hardware/customize/desktop/unattend/) wipes disk 0 and installs there, on one NTFS partition for BIOS, or on Microsoft's UEFI layout of a 260 MiB EFI system partition, a 16 MiB reserved partition and NTFS for the rest. It sets the computer name, US English and UTC, and creates one local administrator from the name and password entered. That account signs in once automatically. Its first commands turn automatic sign-in off again, write `BOXCRAFT_INSTALLED` to COM1 and shut down. Completion is therefore detected the same way as for Linux, and the line only appears if the new account could sign in. The guest has no network adapter during setup.
 

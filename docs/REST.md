@@ -40,7 +40,7 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 | `GET /v1/machines/UUID/state` | None | Power state and guided installation state |
 | `GET /v1/machines/UUID/activity` | None | State, vCPUs, memory, adapter, optical media and system disk counters of a running or paused guest |
 | `POST /v1/machines/UUID/start` | `--allow-write` | Boot the existing managed disk with the saved network settings and no passthrough. No body |
-| `POST /v1/machines/UUID/power` | `--allow-write` | Body `{"action": "pause"}`, `resume`, `shutdown`, `reset` or `off`. `reset` and `off` also need `"confirm": true`. Poll `state` for the result |
+| `POST /v1/machines/UUID/power` | `--allow-write` | Body `{"action": "pause"}`, `resume`, `shutdown`, `suspend`, `reset` or `off`. `reset` and `off` also need `"confirm": true`. `suspend` [saves a running QEMU disk guest to disk](STORAGE.md#suspend-a-guest-to-disk): its state then reads `suspended`, a start resumes it and a confirmed `off` discards the saved state. Poll `state` for the result |
 
 Replies are JSON with the same fields as the matching MCP tool. A failure is `{"error": "..."}` with one of these statuses.
 

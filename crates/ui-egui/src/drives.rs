@@ -50,6 +50,8 @@ pub(super) enum Request {
     Snapshot(SnapshotAction, String),
     Rename(String, String),
     Power(Control),
+    /// Save the running guest's memory to its folder and stop it.
+    Suspend,
     Resize(u32),
     AddDataDisk(u32),
     RemoveDataDisk(MachineId),
@@ -72,6 +74,7 @@ pub(super) enum Request {
 enum Outcome {
     /// The request and, after a resume, what happened to the guest clock.
     Power(Control, String),
+    Suspended,
     Allocated,
     Recovered,
     Resized(u32),
@@ -110,6 +113,7 @@ impl Job {
             Request::List => "Reading disk snapshots…",
             Request::Snapshot(..) | Request::Rename(..) => "Updating disk snapshots…",
             Request::Power(_) => "Sending the power request…",
+            Request::Suspend => "Saving the guest's memory to disk…",
             Request::Resize(_) => "Resizing the virtual disk. Large disks may take a few minutes.",
             Request::AddDataDisk(_) => "Creating a data disk…",
             Request::RemoveDataDisk(_) => "Removing the data disk…",
@@ -217,13 +221,15 @@ fn run(
         Request::Power(action) => manager.control(id, action).map(|()| {
             // A paused guest's clock stood still.
             let clock = match action {
-                Control::Resume => {
+                // Only a QEMU session has the guest agent that sets the clock.
+                Control::Resume if manager.can_reconnect(id) => {
                     manager.sync_time(id).map_or_else(|e| e, |()| "Guest clock set from this computer.".into())
                 }
                 _ => String::new(),
             };
             Outcome::Power(action, clock)
         }),
+        Request::Suspend => manager.suspend(id).map(|()| Outcome::Suspended),
         Request::Resize(gib) => manager.resize_disk(id, gib).map(|disk| Outcome::Resized(disk.gib)),
         Request::AddDataDisk(gib) => manager
             .add_data_disk(id, gib)
@@ -244,6 +250,9 @@ fn run(
     }
 }
 
+/// What the manager says once a guest's memory is saved and its QEMU has stopped.
+pub(super) const SUSPENDED: &str = "Machine suspended. Start it to resume where it stopped.";
+
 impl Desktop {
     pub(super) fn busy(&self) -> bool {
         self.editor.is_some()
@@ -255,15 +264,15 @@ impl Desktop {
     }
 
     pub(super) fn status(&self, id: MachineId) -> &'static str {
-        if let Some(r) = self.session.as_ref().filter(|r| r.id == id) {
+        if let Some(r) = self.guest(id) {
             return r.status();
         }
         if self.job.as_ref().is_some_and(|job| job.machine.id == id) {
             return "Working";
         }
         if !self.background.contains(&id) {
-            "Powered off"
-        } else if self.selection == Some(id) && self.meter.paused() {
+            if self.suspended.contains(&id) { "Suspended" } else { "Powered off" }
+        } else if self.paused(id) {
             "Paused"
         } else {
             "In background"
@@ -278,7 +287,13 @@ impl Desktop {
     }
 
     pub(super) fn begin(&mut self, id: MachineId, request: Request) {
-        if self.session.is_some() || self.job.is_some() {
+        if self.job.is_some() {
+            self.message = "Wait for the current operation to finish.".into();
+            return;
+        }
+        // A suspend stops the guest of the open console itself, so it does not wait for that session to end.
+        let own = matches!(request, Request::Suspend) && self.session.as_ref().is_some_and(|r| r.id == id);
+        if !BACKGROUND_HOST && self.session.is_some() && !own {
             self.message = "Finish or detach the current session first.".into();
             return;
         }
@@ -316,7 +331,7 @@ impl Desktop {
                 log_view(ui, log, &m.config.name, Some(m.config.serial == boxcraft_engine::Serial::Log))
             }
             Some(Page::Serial(log)) => log_view(ui, log, &m.config.name, None),
-            Some(Page::Raw(raw)) => raw.show(ui, &m.config.name),
+            Some(Page::Raw(raw)) => raw.show(ui, &self.manager, m),
             Some(Page::RemoteDisplay(page)) => page.show(ui, m),
             Some(Page::Export(form)) => form.show(ui, m, self.manager.disk_engine(id)),
             None => return,
@@ -416,6 +431,7 @@ impl Desktop {
                     (Err(error), _) => self.message = error,
                 }
             }
+            Response::Open(place) => self.open_owner(place),
             Response::Back => self.leave_page(id),
             Response::None => {}
         }
@@ -431,6 +447,14 @@ impl Desktop {
     }
 
     pub(super) fn poll_storage(&mut self, ctx: &Context) {
+        // Console → Suspend. The manager shows the progress and then the suspended machine.
+        if let Some(active) = &mut self.session
+            && std::mem::take(&mut active.suspend_request)
+        {
+            let id = active.id;
+            active.visible = false;
+            self.begin(id, Request::Suspend);
+        }
         if let Some(job) = self.job.as_ref() {
             ctx.request_repaint_after(Duration::from_millis(100));
             if ctx.input(|i| i.viewport().close_requested()) {
@@ -484,6 +508,9 @@ impl Desktop {
                         self.page = Some(Page::RemoteDisplay(page));
                         running.visible = false;
                     }
+                    // The guest that was in front keeps running behind this one.
+                    self.set_aside();
+                    self.outside.forget_picture(id);
                     self.session = Some(running);
                     String::new()
                 }
@@ -491,9 +518,19 @@ impl Desktop {
                     self.page = Some(Page::Snapshots(Snapshots { names, ..Default::default() }));
                     String::new()
                 }
+                Ok(Outcome::Suspended) => {
+                    self.meter = Default::default();
+                    self.suspended.insert(id);
+                    SUSPENDED.into()
+                }
                 Ok(Outcome::Power(action, clock)) => {
                     self.meter = Default::default();
+                    // Cutting the power of a suspended guest discards its saved state.
+                    let discarded = action == Control::PowerOff && self.suspended.remove(&id);
+                    // The guest did what was asked. The next probe confirms it.
+                    self.outside.settle(id, action == Control::Pause);
                     let done = match action {
+                        _ if discarded => "Saved state discarded. The machine starts from its disk.",
                         Control::Pause => "Machine paused. It keeps its memory and its disk open.",
                         Control::Resume => "Machine resumed.",
                         Control::Shutdown => "Shutdown requested. The guest decides when to power off.",
@@ -526,23 +563,34 @@ impl Desktop {
         }
         if self.next_probe.is_none_or(|when| Instant::now() >= when) {
             self.background.clear();
+            self.outside.reconnectable.clear();
+            self.suspended.clear();
             // A live guest started by the CLI has no disk and is reconnected the same way.
             for m in self.manager.machines() {
-                if !self.session.as_ref().is_some_and(|r| r.id == m.id) && self.manager.is_running(m.id) {
-                    self.background.insert(m.id);
+                if self.manager.is_suspended(m.id) {
+                    self.suspended.insert(m.id);
                 }
+                if self.session.iter().chain(&self.parked).all(|r| r.id != m.id) && self.manager.is_running(m.id) {
+                    self.background.insert(m.id);
+                    if self.manager.can_reconnect(m.id) {
+                        self.outside.reconnectable.insert(m.id);
+                    }
+                }
+            }
+            if BACKGROUND_HOST {
+                self.outside.ask_paused(ctx, &self.manager, &self.background);
             }
             self.next_probe = Some(Instant::now() + Duration::from_secs(2));
             // A background guest that was asked to power off for removal has now stopped.
             if let Some(id) = self.remove_when_off
                 && self.job.is_none()
                 && !self.background.contains(&id)
-                && !self.session.as_ref().is_some_and(|r| r.id == id)
+                && self.guest(id).is_none()
             {
                 self.remove_stopped();
             }
         }
-        if PERSISTENT_HOST && !self.manager.machines().is_empty() {
+        if BACKGROUND_HOST && !self.manager.machines().is_empty() {
             ctx.request_repaint_after(Duration::from_secs(2));
         }
     }
@@ -558,6 +606,8 @@ pub(super) enum Response {
     RevealCaptures,
     SaveAuto(u8),
     SaveRaw(String),
+    /// Leave the configuration page for the place that changes a setting.
+    Open(boxcraft_engine::Place),
     SaveLog,
     /// Ask where to write the export.
     ChooseExport,

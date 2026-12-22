@@ -12,6 +12,7 @@ mod existing;
 mod export;
 mod guest_icons;
 mod guest_tools;
+mod guests;
 mod install;
 mod manager;
 mod network;
@@ -51,6 +52,10 @@ const PERSISTENT_HOST: bool = cfg!(all(target_os = "linux", target_arch = "x86_6
 // Read once: the kernel module parameter changes only when the module is reloaded.
 static NESTED: std::sync::LazyLock<Result<&'static str, String>> =
     std::sync::LazyLock::new(boxcraft_engine::nested_virtualization);
+// A guest can run without this window and be shown, controlled and, when QEMU runs it, opened from
+// here: QEMU disk guests on Linux and on Apple silicon, and detached Apple guests. The window also
+// holds several consoles at once on these hosts. A Hyper-V guest lives inside its one console.
+const BACKGROUND_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST;
 // Linux has the existing QEMU-only device, snapshot and forwarding features.
 // Apple silicon can run a managed disk via the native console.
 const APPLE_MANAGED_HOST: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
@@ -117,6 +122,10 @@ pub struct Desktop {
     /// The review of a machine or disk made elsewhere, shown in place of the selected machine.
     existing: Option<existing::Review>,
     session: Option<Running>,
+    /// Guests whose console this window holds while another one is in front. They keep running.
+    parked: Vec<Running>,
+    /// What the guests running outside this window said about themselves.
+    outside: guests::Outside,
     views: HashMap<MachineId, viewer::View>,
     catalog: Option<download::Catalog>,
     devices: Option<Vec<Device>>,
@@ -133,6 +142,8 @@ pub struct Desktop {
     page: Option<drives::Page>,
     job: Option<drives::Job>,
     background: std::collections::HashSet<MachineId>,
+    /// Machines whose saved state waits for the next start, refreshed with `background`.
+    suspended: std::collections::HashSet<MachineId>,
     next_probe: Option<std::time::Instant>,
     /// Results of the starts made when the window opened, then the names started and the failures so far.
     autostart: Option<(AutostartResults, Vec<String>, Vec<String>)>,
@@ -203,6 +214,8 @@ impl Desktop {
             media: HashMap::new(),
             dialogs: Dialogs::new(Wake::new(move || ctx.request_repaint())),
             session: None,
+            parked: Vec::new(),
+            outside: Default::default(),
             views: HashMap::new(),
             catalog: None,
             devices: None,
@@ -215,6 +228,7 @@ impl Desktop {
             page: None,
             job: None,
             background: Default::default(),
+            suspended: Default::default(),
             next_probe: None,
             preview: None,
             existing: None,
@@ -270,6 +284,10 @@ impl Desktop {
         self.existing = None;
         self.page = None;
         self.selection = id;
+        // The selected machine's own console is the one in front.
+        if let Some(id) = id {
+            self.front(id);
+        }
         self.editor = None;
         self.devices = None;
         self.selected_devices = Passthrough::default();
@@ -540,9 +558,9 @@ impl Desktop {
             Ok(false) => "Floppy saved for the next start".to_owned(),
             Err(error) => error,
         };
-        match &mut self.session {
-            Some(active) if active.id == id => active.note(text),
-            _ => self.message = text,
+        match self.session.iter_mut().chain(&mut self.parked).find(|active| active.id == id) {
+            Some(active) => active.note(text),
+            None => self.message = text,
         }
     }
 
@@ -792,7 +810,9 @@ impl Desktop {
                 self.preview = None;
             }
         } else if let Some(editor) = &mut self.editor {
-            let event = ui.push_id(editor.id, |ui| editor.show(ui, &self.host.status, self.session.is_some())).inner;
+            let event = ui
+                .push_id(editor.id, |ui| editor.show(ui, &self.host.status, !BACKGROUND_HOST && self.session.is_some()))
+                .inner;
             match event {
                 Some(Event::Catalog) => self.catalog = Some(Default::default()),
                 Some(Event::ChooseIso) => self.choose_iso(None),
@@ -924,6 +944,7 @@ impl ShellApp for Desktop {
         self.poll_storage(ctx);
         self.poll_appliance_import(ctx);
         self.poll_existing_import(ctx);
+        self.poll_parked(ctx);
         if let Some(active) = &mut self.session {
             // The saved choice answers the close question before it is asked.
             if ctx.input(|i| i.viewport().close_requested())
@@ -933,42 +954,13 @@ impl ShellApp for Desktop {
                 active.keep_running();
             }
             active.update(ctx);
-            match active.session.try_wait() {
-                Ok(None) => {
-                    ctx.request_repaint_after(Duration::from_millis(if active.visible { 20 } else { 350 }));
-                    return;
-                }
-                Ok(Some(status)) if status.success() || active.stopping.is_some() => {
-                    self.message = if active.session.installing() {
-                        if self.manager.install_finished(active.id) {
-                            self.media.remove(&active.id);
-                            if PERSISTENT_HOST {
-                                let _ = self.manager.set_optical(active.id, None);
-                            }
-                            "Installer finished. Choose Start from disk to check the guest login.".into()
-                        } else {
-                            "Installation stopped before completion. The disk has been kept.".into()
-                        }
-                    } else if active.session.has_disk() {
-                        "Machine powered off. Changes are saved on the virtual disk.".into()
-                    } else {
-                        "Live session ended".into()
-                    }
-                }
-                Ok(Some(status)) => {
-                    self.message = match active.start_error() {
-                        Some(reason) => reason.to_owned(),
-                        None => format!("Console ended ({status}). Check firmware, device access and media."),
-                    }
-                }
-                Err(err) => self.message = err.to_string(),
+            let result = active.session.try_wait();
+            if matches!(result, Ok(None)) {
+                ctx.request_repaint_after(Duration::from_millis(if active.visible { 20 } else { 350 }));
+                return;
             }
-            active.finished(ctx);
-            let ended = active.id;
-            self.session = None;
-            self.next_probe = None;
-            if self.remove_when_off == Some(ended) {
-                self.remove_stopped();
+            if let Some(active) = self.session.take() {
+                self.ended(ctx, active, result);
             }
         }
     }
@@ -976,12 +968,51 @@ impl ShellApp for Desktop {
     fn ui(&mut self, ui: &mut Ui) {
         self.draw(ui);
         // Over every page, the console included. Nothing installs while a guest runs here or a job works.
-        let idle = self.session.is_none() && !self.busy();
+        let idle = !self.hosts_guests() && !self.busy();
         self.updates.show(ui, idle);
     }
 }
 
 impl Desktop {
+    /// A guest in this window has stopped: say how, and finish what waited for it.
+    fn ended(&mut self, ctx: &Context, mut active: Running, result: std::io::Result<Option<std::process::ExitStatus>>) {
+        match result {
+            Ok(None) => {}
+            Ok(Some(status)) if status.success() || active.stopping.is_some() => {
+                self.message = if active.session.installing() {
+                    if self.manager.install_finished(active.id) {
+                        self.media.remove(&active.id);
+                        if PERSISTENT_HOST {
+                            let _ = self.manager.set_optical(active.id, None);
+                        }
+                        "Installer finished. Choose Start from disk to check the guest login.".into()
+                    } else {
+                        "Installation stopped before completion. The disk has been kept.".into()
+                    }
+                } else if self.manager.is_suspended(active.id) {
+                    drives::SUSPENDED.into()
+                } else if active.session.has_disk() {
+                    "Machine powered off. Changes are saved on the virtual disk.".into()
+                } else {
+                    "Live session ended".into()
+                }
+            }
+            Ok(Some(status)) => {
+                self.message = match active.start_error() {
+                    Some(reason) => reason.to_owned(),
+                    None => format!("Console ended ({status}). Check firmware, device access and media."),
+                }
+            }
+            Err(err) => self.message = err.to_string(),
+        }
+        active.finished(ctx);
+        let ended = active.id;
+        self.next_probe = None;
+        if self.remove_when_off == Some(ended) {
+            self.remove_stopped();
+        }
+    }
+
     fn draw(&mut self, ui: &mut Ui) {
         if self.remote.is_open() {
             egui::CentralPanel::default().show(ui, |ui| self.remote.show(ui));

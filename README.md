@@ -188,6 +188,10 @@ host; the [Status](#status) table says what Windows and macOS can do.
     <td width="50%" valign="top"><img alt="An installed Ubuntu Server guest showing the persistent file after a restart, with the Console menu and host shortcuts visible" src="docs/guest-ubuntu.png"><br><sub>An Ubuntu Server guest installed by guided setup, after a restart from disk</sub></td>
     <td width="50%" valign="top"><img alt="FreeDOS 1.4 LiveCD running in BoxCraft on the legacy x86 BIOS profile" src="docs/guest-freedos.png"><br><sub>The FreeDOS 1.4 LiveCD on the legacy x86 BIOS profile</sub></td>
   </tr>
+  <tr>
+    <td width="50%" valign="top"><img alt="The context menu of a powered-off machine in the BoxCraft manager on Linux, from Start VM and Settings to Snapshots, Clone, Disk encryption and Remove" src="docs/machine-menu.png"><br><sub>Right-click a machine for everything it can do</sub></td>
+    <td width="50%" valign="top"><img alt="The Snapshots page on Linux with a name field, the automatic snapshot choices and one disk snapshot offering Restore, Rename and Delete" src="docs/snapshots.png"><br><sub>Snapshots, with automatic ones before each start if you want them</sub></td>
+  </tr>
 </table>
 
 ### What the Screenshot button saves
@@ -246,6 +250,8 @@ cli=target/debug/boxcraft-cli
 "$cli" list
 "$cli" edit UUID --memory-mib 8192
 "$cli" guest-tools UUID
+# Every saved setting in plain words, with where to change it
+"$cli" config UUID --explain
 # Advanced: print the stored definition, then save an edited copy
 "$cli" config UUID > machine.json
 "$cli" config UUID --set machine.json

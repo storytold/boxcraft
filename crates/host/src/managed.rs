@@ -1203,8 +1203,22 @@ pub mod capture;
 pub mod log;
 pub mod remote;
 pub mod serial;
+pub mod suspend;
 
 pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
+    begin(plan, None)
+}
+
+/// Start a suspended guest from its saved state. It gets the disc it was started with, whatever
+/// `plan` names, and is refused when anything else about its hardware or its disk has changed.
+/// Until the state is loaded and deleted the guest does not run, so a failure leaves both as they were.
+pub fn resume(plan: Boot<'_>) -> Result<LiveSession, String> {
+    let saved = suspend::Saved::load(plan.dir)?;
+    let plan = Boot { optical: saved.launch.optical.as_deref(), installer: saved.launch.installer, ..plan };
+    begin(plan, Some(&saved))
+}
+
+fn begin(plan: Boot<'_>, saved: Option<&suspend::Saved>) -> Result<LiveSession, String> {
     let (dir, cfg) = (plan.dir, plan.config);
     let mut known = vec![plan.image];
     known.extend(plan.data.iter().map(PathBuf::as_path));
@@ -1234,7 +1248,10 @@ pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
         }
     );
     log::record(dir, &known, &summary);
-    let result = launch(plan, &known);
+    if saved.is_some() {
+        log::record(dir, &known, "Resuming from the saved state.");
+    }
+    let result = launch(plan, &known, saved);
     if let Err(error) = &result {
         log::record(dir, &known, &format!("Start failed. {error}"));
     }
@@ -1309,6 +1326,11 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     // The legacy PC has the IDE ports. A 64-bit guest that asks for IDE gets it with its own processor and pointer.
     let ide = cfg.legacy_pc();
     cmd.current_dir(plan.dir).args(["-no-user-config", "-nodefaults"]);
+    // A detached QEMU is a forked process that never ran exec. Saving the state of Apple's interrupt
+    // controller there first uses a system class, which the Objective-C runtime answers by ending the
+    // process unless this is set. Without it a suspend to disk would cut the guest's power.
+    #[cfg(target_os = "macos")]
+    cmd.env("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "YES");
     // QEMU for Windows cannot detach. There it stays a child of the client that started it.
     #[cfg(unix)]
     cmd.arg("-daemonize");
@@ -1526,7 +1548,7 @@ pub fn preview(plan: &Boot<'_>) -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
+fn launch(plan: Boot<'_>, known: &[&Path], saved: Option<&suspend::Saved>) -> Result<LiveSession, String> {
     let cfg = plan.config;
     preflight(cfg, plan.setup.is_some())?;
     if Instance::load(plan.dir, plan.id).is_ok_and(|run| run.running()) {
@@ -1549,6 +1571,11 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
         unavailable_here(&plan, &run)?;
     }
     let mut cmd = command(&plan, &run)?;
+    let record = suspend::Launch::new(&plan, &run, &cmd);
+    if let Some(saved) = saved {
+        saved.fits(&record, &suspend::written(plan.image, plan.data, plan.efi))?;
+        cmd.args(suspend::INCOMING);
+    }
     if run.guided {
         checked_path(plan.dir, "install.log", false).map_err(text)?;
     }
@@ -1590,6 +1617,20 @@ fn launch(plan: Boot<'_>, known: &[&Path]) -> Result<LiveSession, String> {
     // Once detached, QEMU closes stderr, so only its startup messages can be kept.
     let warnings = String::from_utf8_lossy(&output.stderr);
     log::record(plan.dir, known, &format!("QEMU started. {}", warnings.trim()));
+    record.record(plan.dir);
+    if let Some(saved) = saved
+        && let Err(error) = saved.restore(&run)
+    {
+        // This QEMU holds the guest stopped. Never leave it behind to be taken for a running guest.
+        let _ = run.quit();
+        for _ in 0..200 {
+            if !run.running() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        return Err(error);
+    }
     if let Some(pipe) = serial_pipe
         && let Err(error) = serial::drain(plan.dir, pipe)
     {

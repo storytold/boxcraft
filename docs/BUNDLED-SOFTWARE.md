@@ -87,6 +87,8 @@ The package scripts enforce the first two mechanically: given a bundle without i
 - **In every package.** `NOTICE` beside BoxCraft's licences, and in the bundle `share/doc/boxcraft-qemu`: `COMPONENTS`, `LIBRARIES`, `SOURCE-OFFER`, `CONFIGURE`, `BUILD-INFO` and `licenses/`, which holds QEMU's `COPYING`, `COPYING.LIB` and `LICENSE`, `pc-bios/README`, `edk2-licenses.txt`, the SeaBIOS, iPXE and EDK II licence files from the source tree, and each library's own copyright file.
 - **Trademark.** QEMU is a trademark of Fabrice Bellard (QEMU's `LICENSE`). BoxCraft names it to say what it runs and implies no endorsement.
 
+![The Third-party software page on Linux in a build from source: no QEMU is bundled, and the page names the installed QEMU it runs](third-party.png)
+
 ## Rust crates
 
 BoxCraft's own code is MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`), and so is every BoxCraft crate. Neither BoxCraft nor the shared Craft release workflow generates a third-party notice file for the Rust crates compiled into BoxCraft today; [ATTRIBUTION.md](../ATTRIBUTION.md) asks for a review of transitive licences before binary distribution. One sibling app uses [cargo-about](https://github.com/EmbarkStudios/cargo-about) for this. That is a separate, open item, not part of the QEMU bundle.
