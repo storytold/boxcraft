@@ -215,7 +215,8 @@ fn run(
             manager.install(id, &iso, &account, online, progress).map(Outcome::Console)
         }
         Request::InstallWindows { iso, account, answers } => {
-            manager.install_windows(id, &iso, &answers.answers(&account)).map(Outcome::Console)
+            // The desktop installs Windows on a PC only, whose network adapters need no added driver.
+            manager.install_windows(id, &iso, &answers.answers(&account), None).map(Outcome::Console)
         }
         Request::Connect => manager.reconnect(id).map(Outcome::Console),
         Request::Power(action) => manager.control(id, action).map(|()| {
@@ -322,7 +323,7 @@ impl Desktop {
         let response = match &mut self.page {
             Some(Page::Forwarding(rules)) => rules.show(ui, m),
             Some(Page::Shares(folders)) => folders.show(ui, m),
-            Some(Page::Install(review)) => review.show(ui, m, self.manager.path()),
+            Some(Page::Install(review)) => review.show(ui, m, self.manager.path(), self.manager.disk_engine(id)),
             Some(Page::Captures(list, confirm)) => captures_view(ui, list, confirm, &m.config.name),
             Some(Page::Snapshots(view)) => view.show(ui, m),
             Some(Page::Clone(name)) => clone_view(ui, name, m, &self.manager),
@@ -340,6 +341,7 @@ impl Desktop {
             Response::SaveRules(rules) => match self.manager.set_forwards(id, rules) {
                 Ok(()) => {
                     self.page = None;
+                    self.refresh_settings(id);
                     self.message = "Port forwarding rules saved.".into();
                 }
                 Err(error) => self.message = error.to_string(),
@@ -347,6 +349,7 @@ impl Desktop {
             Response::SaveShares(shares) => match self.manager.set_shares(id, shares) {
                 Ok(()) => {
                     self.page = None;
+                    self.refresh_settings(id);
                     self.message = "Shared folders saved. Mount them from inside the guest after it starts.".into();
                 }
                 Err(error) => self.message = error.to_string(),
@@ -439,6 +442,12 @@ impl Desktop {
 
     /// Close the page. One that interrupted a start continues to the console.
     fn leave_page(&mut self, id: MachineId) {
+        // A page opened from Settings goes back to it, with the edits made there.
+        if self.editor.as_ref().is_some_and(|editor| editor.id == Some(id)) {
+            self.page = None;
+            self.refresh_settings(id);
+            return;
+        }
         let resume = matches!(&self.page, Some(Page::RemoteDisplay(page)) if page.at_start);
         self.select(Some(id));
         if resume && let Some(running) = &mut self.session {
@@ -554,6 +563,7 @@ impl Desktop {
                 editor.data_disks = machine.data_disks.clone();
                 editor.disk_usage = self.manager.disk_usage(id).ok();
             }
+            self.refresh_settings(id);
             if let Err(error) = reload {
                 self.message = format!("{}  Reload failed. {error}", self.message);
             } else if self.manager.get(id).is_err() {
@@ -883,7 +893,7 @@ fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manage
     Text::new(format!(
         "{} GiB {}   ·   {} MiB memory   ·   {} {}",
         source.config.disk_gib,
-        super::DISK_FORMAT,
+        super::disk_format(manager.disk_engine(source.id)),
         source.config.memory_mib,
         source.config.cpus,
         super::virtual_cpus(source.config.cpus)

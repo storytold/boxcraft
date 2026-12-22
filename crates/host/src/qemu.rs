@@ -270,10 +270,12 @@ pub(crate) fn attach(
             }
             // The buttons last sent with movement, which QMP takes as presses and releases.
             let mut held = 0;
+            let mut letters = Letters::default();
             while let Ok(cmd) = rx.recv() {
                 use Control::*;
                 let request = match cmd {
                     Key(sym, down) => {
+                        let sym = letters.sym(sym, down);
                         let mut msg = [4, down as u8, 0, 0, 0, 0, 0, 0];
                         msg[4..].copy_from_slice(&sym.to_be_bytes());
                         display.write_all(&msg)?;
@@ -426,6 +428,56 @@ fn movement(dx: i16, dy: i16, buttons: u8, changed: u8) -> Option<Value> {
     let presses = presses.map(|(bit, button)| json!({"type":"btn","data":{"down":buttons & bit != 0,"button":button}}));
     let events: Vec<_> = moves.chain(presses).collect();
     (!events.is_empty()).then(|| json!({"execute":"input-send-event","arguments":{"events":events}}))
+}
+
+/// The case of the letters sent to QEMU's display. QEMU compares a letter's case with Shift to guess the
+/// guest's Caps Lock, and presses Caps Lock in the guest when the two disagree. The console names a letter key
+/// by its lowercase letter, so with Shift held the capital is sent, and the same one is released later.
+#[derive(Default)]
+struct Letters {
+    /// Which Shift keys are down: left, right.
+    shift: [bool; 2],
+    /// One bit for each letter that went down as a capital.
+    capitals: u32,
+}
+
+impl Letters {
+    fn sym(&mut self, sym: u32, down: bool) -> u32 {
+        const SHIFTS: [u32; 2] = [0xffe1, 0xffe2];
+        if let Some(side) = SHIFTS.iter().position(|shift| *shift == sym) {
+            self.shift[side] = down;
+            return sym;
+        }
+        let Some(bit) = sym.checked_sub(u32::from(b'a')).filter(|letter| *letter < 26).map(|letter| 1 << letter) else {
+            return sym;
+        };
+        let capital = if down { self.shift.contains(&true) } else { self.capitals & bit != 0 };
+        if down && capital {
+            self.capitals |= bit;
+        } else if !down {
+            self.capitals &= !bit;
+        }
+        if capital { sym - 32 } else { sym }
+    }
+}
+
+#[test]
+fn a_letter_typed_with_shift_reaches_qemu_as_its_capital_and_is_released_as_one() {
+    const SHIFT: u32 = 0xffe1;
+    let mut letters = Letters::default();
+    let mut sent = |sym: u32, down: bool| letters.sym(sym, down);
+    assert_eq!([sent(0x61, true), sent(0x61, false)], [0x61, 0x61]);
+    // Shift and a letter: a lowercase letter here would make QEMU press Caps Lock in the guest.
+    assert_eq!([sent(SHIFT, true), sent(0x72, true)], [SHIFT, 0x52]);
+    // Shift let go first: the key that went down is the one that comes up.
+    assert_eq!([sent(SHIFT, false), sent(0x72, false)], [SHIFT, 0x52]);
+    assert_eq!(sent(0x72, true), 0x72);
+    assert_eq!(sent(0x72, false), 0x72);
+    // The right Shift counts, and digits, symbols and named keys pass as they are.
+    assert_eq!(
+        [sent(0xffe2, true), sent(0x7a, true), sent(0x34, true), sent(0xff0d, true)],
+        [0xffe2, 0x5a, 0x34, 0xff0d]
+    );
 }
 
 fn handshake(s: &mut UnixStream, clipboard: bool) -> io::Result<(usize, usize)> {

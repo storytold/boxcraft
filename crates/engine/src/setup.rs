@@ -37,6 +37,10 @@ fn profile(hint: &str) -> Option<(&'static str, u16, u32, u32)> {
         ("archlinux", "Arch Linux", 2, 2048, 30),
         ("alpine", "Alpine Linux", 1, 1024, 8),
         ("freebsd", "FreeBSD", 2, 2048, 30),
+        ("openbsd", "OpenBSD", 2, 2048, 30), // labelled OpenBSD/arm64 or OpenBSD/amd64, then the release
+        ("rocky", "Rocky Linux", 2, 4096, 40),
+        ("almalinux", "AlmaLinux", 2, 4096, 40),
+        ("kdelinux", "KDE Linux", 2, 4096, 40),
         ("rhel", "Red Hat Enterprise Linux", 2, 4096, 40),
     ]
     .into_iter()

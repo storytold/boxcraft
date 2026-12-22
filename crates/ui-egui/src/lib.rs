@@ -72,6 +72,28 @@ const DISK_FORMAT: &str = if HYPERV_MANAGED_HOST {
 } else {
     "QCOW2"
 };
+/// What a machine's disk is, as shown beside its capacity. A disk that exists is named by the engine that
+/// runs it, which is QEMU for a disk the CLI made on a Mac or on Windows. A disk still to be made is this host's.
+fn disk_format(engine: Option<boxcraft_engine::DiskEngine>) -> &'static str {
+    use boxcraft_engine::DiskEngine;
+    match engine {
+        Some(DiskEngine::Qemu) => "QCOW2",
+        Some(DiskEngine::Apple) => "raw image",
+        Some(DiskEngine::HyperV) => "VHDX",
+        None => DISK_FORMAT,
+    }
+}
+
+#[test]
+fn an_existing_disk_is_named_by_its_own_engine_and_a_new_one_by_this_host() {
+    use boxcraft_engine::DiskEngine;
+    // A QEMU disk on a Mac was shown as a raw image, which is what Apple's framework runs.
+    assert_eq!(disk_format(Some(DiskEngine::Qemu)), "QCOW2");
+    assert_ne!(disk_format(Some(DiskEngine::Apple)), disk_format(Some(DiskEngine::Qemu)));
+    assert_ne!(disk_format(Some(DiskEngine::HyperV)), disk_format(Some(DiskEngine::Qemu)));
+    assert_eq!(disk_format(None), DISK_FORMAT);
+}
+
 fn virtual_cpus(cpus: u16) -> &'static str {
     if cpus == 1 { "virtual CPU" } else { "virtual CPUs" }
 }
@@ -131,6 +153,8 @@ pub struct Desktop {
     devices: Option<Vec<Device>>,
     selected_devices: Passthrough,
     about: bool,
+    /// Shown in place of About: the keyboard shortcuts.
+    shortcuts: bool,
     /// Help → Check for Updates… and its dialogs.
     updates: updates::Updates,
     /// How the About page lists the contributors.
@@ -221,6 +245,7 @@ impl Desktop {
             devices: None,
             selected_devices: Passthrough::default(),
             about: false,
+            shortcuts: false,
             updates: Default::default(),
             credits: Default::default(),
             support: None,
@@ -293,6 +318,7 @@ impl Desktop {
         self.selected_devices = Passthrough::default();
         self.catalog = None;
         self.about = false;
+        self.shortcuts = false;
         self.notices = None;
         self.confirm_remove = false;
         self.confirm_disk_trash = None;
@@ -665,6 +691,27 @@ impl Desktop {
         self.about = true;
     }
 
+    fn shortcuts_page(&mut self, ui: &mut Ui) {
+        heading(ui, "Keyboard shortcuts");
+        if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
+            self.shortcuts = false;
+            return;
+        }
+        for (group, rows) in manager::shortcuts() {
+            ui.add_space(10.);
+            section(ui, group);
+            // The keys column is the same width in every group, in control heights, so the groups line up.
+            const COLUMNS: &[craft_behavior::ColumnWidth] =
+                &[craft_behavior::ColumnWidth::Controls(7.), craft_behavior::ColumnWidth::Content];
+            craft_ui::layout_components::Grid::new(COLUMNS).fit(craft_ui::layout::GridFit::Fixed).show(ui, |ui, _| {
+                for (keys, what) in &rows {
+                    Text::new(keys.clone()).show(ui);
+                    Text::new(*what).show(ui);
+                }
+            });
+        }
+    }
+
     fn notices_page(&mut self, ui: &mut Ui) {
         heading(ui, "Third-party software");
         if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
@@ -777,25 +824,25 @@ impl Desktop {
             }
         } else if self.about && self.support.is_some() {
             self.support_page(ui);
+        } else if self.about && self.shortcuts {
+            self.shortcuts_page(ui);
         } else if self.about && self.notices.is_some() {
             self.notices_page(ui);
         } else if self.about {
             heading(ui, "About BoxCraft");
-            caption(ui, "Rust desktop virtualization   ·   Experimental build");
-            Text::new(format!("Version {}   ·   {}", env!("CARGO_PKG_VERSION"), self.host.backend)).show(ui);
-            caption(
-                ui,
-                &commands::host_keys(
-                    "Click the display or press Ctrl+G to send input. Ctrl+Alt releases it. Press F10 for console shortcuts or F11 for full screen.",
-                ),
-            );
-            caption(ui, &manager::shortcut_help());
-            if let Some(qemu) = &self.host.qemu {
-                caption(ui, &qemu.summary());
-            }
+            Text::new(format!("Version {}   ·   Experimental build", env!("CARGO_PKG_VERSION"))).show(ui);
+            let engines = match &self.host.qemu {
+                Some(qemu) => format!("{}   ·   {}", self.host.backend, qemu.status_line()),
+                None => self.host.backend.to_string(),
+            };
+            caption(ui, &engines);
+            ui.add_space(6.);
             ui.horizontal_wrapped(|ui| {
                 if action(ui, "Back", "arrow_left_fixed", Variant::SECONDARY) {
                     self.about = false;
+                }
+                if action(ui, "Keyboard shortcuts", "keyboard", Variant::SECONDARY) {
+                    self.shortcuts = true;
                 }
                 if action(ui, "Third-party software", "info", Variant::SECONDARY) {
                     self.notices = Some((boxcraft_engine::third_party::third_party(), None));
@@ -817,6 +864,7 @@ impl Desktop {
                 Some(Event::Catalog) => self.catalog = Some(Default::default()),
                 Some(Event::ChooseIso) => self.choose_iso(None),
                 Some(Event::ChooseFloppy) => self.choose_floppy(None),
+                Some(Event::Open(page)) => self.open_linked(page),
                 Some(Event::AddDataDisk(gib)) => {
                     if let Some(id) = self.editor.as_ref().and_then(|editor| editor.id) {
                         self.begin(id, drives::Request::AddDataDisk(gib));

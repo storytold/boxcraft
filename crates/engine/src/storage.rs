@@ -55,6 +55,27 @@ pub(super) fn qemu_import(config: &super::Definition) -> Result<(), String> {
     Err(format!("Importing {} needs QEMU on Linux x86-64, an Apple silicon Mac or Windows x64", config.name))
 }
 
+/// The disk profiles an import can make: the ones a managed disk can have. Whether this host can
+/// run one is [`qemu_import`]'s question.
+pub(super) fn import_profile(architecture: super::Architecture, firmware: super::Firmware) -> Result<(), String> {
+    use super::{Architecture, Firmware};
+    match (architecture, firmware) {
+        (Architecture::X86, Firmware::Bios)
+        | (Architecture::X86_64, Firmware::Bios | Firmware::Uefi)
+        | (Architecture::Aarch64, Firmware::Uefi) => Ok(()),
+        (Architecture::Aarch64, _) => {
+            Err("An Arm64 machine starts with UEFI firmware. Choose UEFI (--firmware uefi).".into())
+        }
+        (Architecture::X86, Firmware::Uefi) => {
+            Err("A 32-bit x86 machine starts with BIOS here. Choose BIOS, or x86_64 for a 64-bit system.".into())
+        }
+        (Architecture::Native, _) => {
+            Err("Choose the architecture the disk was installed for: x86, x86_64 or aarch64.".into())
+        }
+        (_, Firmware::Auto) => Err("Choose the firmware the disk was installed with: bios or uefi.".into()),
+    }
+}
+
 /// The definition was removed. Disk bytes are either in the library's Trash
 /// or still at their original path if the final filesystem move failed.
 #[derive(Debug, serde::Serialize)]
@@ -194,6 +215,10 @@ impl Manager {
             return Err("Cloning a machine with data disks is not supported. Clone copies the system disk only.".into());
         }
         self.without_encryption(id, "A clone")?;
+        // A running guest holds its image open. Say so here, before a disk tool reports the lock.
+        if self.is_running(id) {
+            return Err("Shut down the machine before cloning it".into());
+        }
         let source = self.lease(id)?;
         let mut machine = self.get(id).map_err(|e| e.to_string())?.clone();
         let new_id = MachineId::new_v4();
@@ -213,28 +238,43 @@ impl Manager {
         Ok(new_id)
     }
 
-    /// Install a private copy of a trusted supported appliance; never power it on.
+    /// Install a private copy of a trusted supported appliance; never power it on. What the caller
+    /// leaves unsaid comes from the descriptor, and an appliance that does not say it either is refused.
     pub fn import_appliance(
         &mut self,
         path: &Path,
         name: Option<String>,
-        architecture: super::Architecture,
-        firmware: super::Firmware,
+        architecture: Option<super::Architecture>,
+        firmware: Option<super::Firmware>,
+        guest: Option<String>,
     ) -> Result<MachineId, String> {
         let raw = storage::open_raw_appliance(path).map_err(|err| err.to_string())?;
-        self.register_import(raw, name, architecture, firmware, None)
+        let architecture = architecture.or(raw.declared.architecture).ok_or(
+            "This appliance does not say its architecture. Choose it with --architecture: x86, x86_64 or aarch64.",
+        )?;
+        let firmware = firmware
+            .or(raw.declared.firmware)
+            .ok_or("This appliance does not say its firmware. Choose it with --firmware: bios or uefi.")?;
+        // Each comes from the descriptor on its own. One it does not state, or states in a way
+        // the reader could not use, keeps the default of a new machine.
+        let default = super::Definition::default();
+        let resources =
+            (raw.declared.cpus.unwrap_or(default.cpus), raw.declared.memory_mib.unwrap_or(default.memory_mib));
+        self.register_import(raw, name, architecture, firmware, Some(resources), guest)
     }
 
-    /// Copy a standalone VDI or VHD into a new powered-off managed machine.
+    /// Copy a standalone VDI, VHD or VMDK into a new powered-off managed machine. A disk file
+    /// records no settings, so `guest` is the only way to say which devices its system expects.
     pub fn import_standalone_disk(
         &mut self,
         path: &Path,
         name: Option<String>,
         architecture: super::Architecture,
         firmware: super::Firmware,
+        guest: Option<String>,
     ) -> Result<MachineId, String> {
         let raw = storage::open_standalone_disk(path).map_err(|err| err.to_string())?;
-        self.register_import(raw, name, architecture, firmware, None)
+        self.register_import(raw, name, architecture, firmware, None, guest)
     }
 
     /// Copy the validated disk and settings of a trusted powered-off VirtualBox machine.
@@ -251,6 +291,7 @@ impl Manager {
             architecture,
             settings.firmware,
             Some((settings.cpus, settings.memory_mib)),
+            None,
         )
     }
 
@@ -268,6 +309,7 @@ impl Manager {
             architecture,
             settings.firmware,
             Some((settings.cpus, settings.memory_mib)),
+            None,
         )
     }
 
@@ -278,17 +320,16 @@ impl Manager {
         architecture: super::Architecture,
         firmware: super::Firmware,
         resources: Option<(u16, u32)>,
+        guest: Option<String>,
     ) -> Result<MachineId, String> {
-        use super::{Architecture, Definition, Firmware, Machine};
-        if !matches!(architecture, Architecture::X86 | Architecture::X86_64)
-            || !matches!(firmware, Firmware::Bios | Firmware::Uefi)
-        {
-            return Err("Choose the appliance's x86 or x86_64 architecture and BIOS or UEFI firmware".into());
-        }
+        use super::{Definition, Machine};
+        import_profile(architecture, firmware)?;
         let id = MachineId::new_v4();
         let mut config = Definition {
             name: name.unwrap_or_else(|| raw.name.clone()),
-            guest: "Imported appliance".to_owned(),
+            // The label decides the devices of some machines: Windows on the Arm board gets the
+            // disk and disc drive it has drivers for. A choice made here wins over the appliance's.
+            guest: guest.or_else(|| raw.declared.guest.clone()).unwrap_or_else(|| "Imported appliance".to_owned()),
             architecture,
             firmware,
             disk_gib: u32::try_from(raw.bytes.div_ceil(1024 * 1024 * 1024)).map_err(|err| err.to_string())?,
@@ -300,6 +341,7 @@ impl Manager {
             config.cpus = cpus;
             config.memory_mib = memory_mib;
         }
+        config.validate().map_err(|e| e.to_string())?;
         qemu_import(&config)?;
         let disk = Disk { id: MachineId::new_v4(), gib: config.disk_gib, architecture, firmware };
         let mut next = self.library.clone();
@@ -321,11 +363,8 @@ impl Manager {
     /// the library's Trash. External media are not part of that directory.
     #[cfg(qemu_host)]
     pub fn remove_with_disk(&mut self, id: MachineId) -> Result<DiskRemoval, String> {
+        self.stopped(id, "Shut down the machine before moving its disk to Trash")?;
         let lease = self.lease(id)?;
-        self.not_suspended(id)?;
-        if self.machine_state(id)? != "off" {
-            return Err("Shut down the machine before moving its disk to Trash".into());
-        }
         lease.trash_destination().map_err(|e| e.to_string())?;
         self.end_live(id);
         let mut next = self.library.clone();
@@ -534,12 +573,24 @@ impl Manager {
         if self.get(id)?.disk.is_none() {
             return if running { Err(refused()) } else { Ok(None) };
         }
-        let lease = self.lease(id).map_err(Error::ManagedDisk)?;
+        // The running guest holds the image open, so the lease would fail with the disk tool's lock error.
         if running {
             return Err(refused());
         }
+        let lease = self.lease(id).map_err(Error::ManagedDisk)?;
         lease.registered()?;
         Ok(Some(lease))
+    }
+
+    /// Refuse with `refusal` unless the guest is powered off, before any disk tool opens its image. A
+    /// running guest counts even when it gives no status, as while another client holds its command channel.
+    #[cfg(qemu_host)]
+    pub(super) fn stopped(&self, id: MachineId, refusal: &str) -> Result<(), String> {
+        self.not_suspended(id)?;
+        if self.is_running(id) || self.machine_state(id)? != "off" {
+            return Err(refusal.into());
+        }
+        Ok(())
     }
 
     /// TPM state lives beside the disk and is neither rolled back by a snapshot nor written to
@@ -664,7 +715,9 @@ mod tests {
             manager.snapshot(id, "After", SnapshotAction::Create).unwrap_err(),
             manager.snapshot(id, "Before", SnapshotAction::Restore).unwrap_err(),
             manager.clone_machine(id, "Copy".into()).unwrap_err(),
-            manager.export_appliance(id, &dir.path().join("out.ova"), ApplianceExport::Ova).unwrap_err(),
+            manager
+                .export_appliance(id, &dir.path().join("out.ova"), ApplianceExport::Ova, Default::default())
+                .unwrap_err(),
         ] {
             assert!(error.contains("data disks"), "{error}");
         }
@@ -707,8 +760,11 @@ mod tests {
             manager.clone_machine(id, "Copy".into()).map(drop).unwrap_err(),
             manager.resize_disk(id, 2).map(drop).unwrap_err(),
             manager.add_data_disk(id, 1).map(drop).unwrap_err(),
-            manager.export_disk(id, &dir.path().join("out.vdi")).map(drop).unwrap_err(),
-            manager.export_appliance(id, &dir.path().join("out.ova"), ApplianceExport::Ova).map(drop).unwrap_err(),
+            manager.export_disk(id, &dir.path().join("out.vdi"), Default::default()).map(drop).unwrap_err(),
+            manager
+                .export_appliance(id, &dir.path().join("out.ova"), ApplianceExport::Ova, Default::default())
+                .map(drop)
+                .unwrap_err(),
             manager.start(id, None, &Default::default()).map(drop).unwrap_err(),
         ] {
             assert!(error.contains("encrypted"), "{error}");

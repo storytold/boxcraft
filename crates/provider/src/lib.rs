@@ -14,6 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod pve;
+
 #[derive(Clone, Copy, ValueEnum, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Power {
@@ -157,11 +159,34 @@ pub fn request(destination: &Destination, ssh_config: Option<&Path>, operation: 
     transact_client(&mut command, operation, TIMEOUT)
 }
 
-/// Inspect a provider without changing its inventory. Each request has its own deadline.
-pub fn overview(destination: &Destination) -> Result<(HostReport, Vec<Machine>), Error> {
-    let host = serde_json::from_value(request(destination, None, Operation::Host {})?)?;
-    let machines = serde_json::from_value(request(destination, None, Operation::List {})?)?;
-    Ok((host, machines))
+/// What a host turned out to be when asked. Never inferred from its name.
+pub enum Remote {
+    /// BoxCraft's own provider answered.
+    Provider(HostReport, Vec<Machine>),
+    /// No BoxCraft provider, but the host answered `pvesh get /version`.
+    Node(pve::Node, Vec<pve::NodeMachine>),
+}
+
+/// Ask for BoxCraft's provider first, as before. Only when that fails, ask whether the host is a
+/// `pvesh` node. Both probes are read-only.
+pub fn detect(destination: &Destination, ssh_config: Option<&Path>) -> Result<Remote, Error> {
+    let provider = (|| -> Result<Remote, Error> {
+        let host = serde_json::from_value(request(destination, ssh_config, Operation::Host {})?)?;
+        let machines = serde_json::from_value(request(destination, ssh_config, Operation::List {})?)?;
+        Ok(Remote::Provider(host, machines))
+    })();
+    let first = match provider {
+        Ok(remote) => return Ok(remote),
+        Err(error) => error,
+    };
+    let node = pve::Node::probe(destination, ssh_config).and_then(|node| {
+        let machines = node.list()?;
+        Ok(Remote::Node(node, machines))
+    });
+    node.map_err(|second| {
+        format!("No BoxCraft provider answered ({first}), and the host did not answer as a pvesh node ({second})")
+            .into()
+    })
 }
 
 #[derive(Deserialize)]

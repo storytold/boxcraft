@@ -35,6 +35,8 @@ if [[ -n "${GITHUB_ACTIONS:-}" && -c /dev/kvm ]]; then
 else
   python3 scripts/smoke-rest.py "$cli" --skip-no-kvm
 fi
+step 'Read and control a fake pvesh node through a stand-in for ssh'
+python3 scripts/smoke-node.py "$cli"
 step 'Compare imported OVA and OVF disk contents'
 python3 scripts/smoke-appliance.py "$cli"
 step 'Verify standalone VDI import'
