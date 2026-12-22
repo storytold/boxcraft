@@ -27,7 +27,7 @@ pub const SCOPE: &str = if cfg!(target_os = "windows") { HYPERV_SCOPE } else { Q
 
 const HYPERV_SCOPE: &str = "BoxCraft only detects a key-value daemon that reports in a running guest. Current Linux kernels and Windows include the Hyper-V drivers themselves.";
 
-const QEMU_SCOPE: &str = "BoxCraft only detects a qemu-guest-agent that answers in a running disk guest, and never spice-vdagent. A feature that needs one also needs its channel on the virtual machine.";
+const QEMU_SCOPE: &str = "BoxCraft only detects a qemu-guest-agent that answers in a running disk guest, and never spice-vdagent. A feature that needs one also needs its channel on the virtual machine. A Linux or FreeBSD guest made by guided setup gets qemu-guest-agent by itself, during setup or from its distribution's archive at its first boot with a network, as the install review says.";
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct GuestTools {
@@ -76,7 +76,7 @@ const FAMILIES: &[(&[&str], GuestTools)] = &[
         GuestTools {
             family: "Fedora and RHEL family",
             commands: "sudo dnf install qemu-guest-agent spice-vdagent",
-            note: "",
+            note: "Rocky Linux, AlmaLinux and RHEL let the agent answer only some requests, which leave out copying files and running commands. To allow those, run `sudo sed -i 's/^FILTER_RPC_ARGS/#&/' /etc/sysconfig/qemu-ga` and `sudo systemctl restart qemu-guest-agent`. SELinux still confines what the agent does.",
         },
     ),
     (
@@ -104,10 +104,47 @@ const FAMILIES: &[(&[&str], GuestTools)] = &[
         GuestTools {
             family: "Windows",
             commands: "Invoke-WebRequest https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/latest-virtio/virtio-win-guest-tools.exe -OutFile virtio-win-guest-tools.exe\n.\\virtio-win-guest-tools.exe",
-            note: "Run in PowerShell inside the guest. The virtio-win guest tools installer adds the QEMU guest agent, the SPICE agent and virtio drivers.",
+            note: "Run in PowerShell inside the guest. The virtio-win guest tools installer adds the QEMU guest agent, the SPICE agent and virtio drivers. It is for x64 Windows: on Windows on Arm the QEMU guest agent it carries failed to install (0.1.302, 2026-12-22), and the disc has no Arm64 guest agent. A guest with no network yet takes its drivers from the same project's driver disc instead: `boxcraft-cli download virtio-win DIRECTORY` fetches it and checks its SHA-256.",
         },
     ),
 ];
+
+/// How a Windows guest whose adapter is VirtIO gets its network driver from the pinned driver disc.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct NetworkDriver {
+    pub disc: &'static str,
+    pub url: &'static str,
+    pub sha256: &'static str,
+    pub bytes: u64,
+    /// Run on this computer, one command per line, with the machine powered off.
+    pub host_commands: String,
+    /// Typed at an administrator Command Prompt inside the guest.
+    pub guest_command: String,
+    pub note: &'static str,
+}
+
+/// The driver disc steps for an installed Windows guest on an Arm64 machine, whose adapter is VirtIO.
+/// None for every other guest: a PC's adapters are ones Windows knows.
+pub fn network_driver(id: boxcraft_model::MachineId, config: &boxcraft_model::Definition) -> Option<NetworkDriver> {
+    use boxcraft_io::{catalog, guided::windows};
+    let arm = config.architecture.resolved() == boxcraft_model::Architecture::Aarch64;
+    if cfg!(target_os = "windows") || !arm || !config.guest.to_lowercase().contains("windows") {
+        return None;
+    }
+    let disc = catalog::virtio_win();
+    Some(NetworkDriver {
+        disc: disc.name,
+        url: disc.url,
+        sha256: disc.iso_sha256,
+        bytes: disc.iso_size,
+        host_commands: format!(
+            "boxcraft-cli download {} DIRECTORY\nboxcraft-cli start {id} --installer DIRECTORY/{}",
+            disc.id, disc.filename
+        ),
+        guest_command: windows::add_drivers(windows::Media::Arm64),
+        note: "Guided setup does this by itself for a new machine. For a guest installed without the disc: the disc is not bootable, so the start goes on to the disk with the disc in a USB drive. Sign in, open Command Prompt as administrator and type the guest command, which adds every driver of the disc, VirtIO graphics among them. Then `boxcraft-cli edit ID --display virtio` gives the guest screen sizes other than 800 × 600. BoxCraft cannot run it for you: a guest without a network driver has no channel to this computer. The disc is the Fedora Project's and is downloaded from it, not included in BoxCraft.",
+    })
+}
 
 /// Commands for the machine's guest label, or None when the label names no family with a known package manager.
 pub fn guest_tools(guest: &str) -> Option<&'static GuestTools> {
@@ -123,6 +160,26 @@ fn tools_from(families: &'static [(&[&str], GuestTools)], guest: &str) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_windows_on_an_arm_machine_is_given_the_network_driver_steps() {
+        use boxcraft_model::{Architecture, Definition, MachineId};
+        let config = |guest: &str, architecture| Definition { guest: guest.into(), architecture, ..Default::default() };
+        let id = MachineId::nil();
+        for (guest, architecture) in
+            [("Windows 11", Architecture::X86_64), ("Debian", Architecture::Aarch64), ("", Architecture::Aarch64)]
+        {
+            assert_eq!(network_driver(id, &config(guest, architecture)), None, "{guest}");
+        }
+        let steps = network_driver(id, &config("Windows 11", Architecture::Aarch64));
+        // A Hyper-V host has no VirtIO adapter to drive.
+        assert_eq!(steps.is_none(), cfg!(target_os = "windows"));
+        let Some(steps) = steps else { return };
+        // The host commands fetch the pinned disc by its catalog ID and attach that same file.
+        assert!(steps.host_commands.contains("download virtio-win") && steps.host_commands.contains(&id.to_string()));
+        assert!(steps.url.ends_with(steps.host_commands.rsplit('/').next().unwrap()));
+        assert!(steps.guest_command.contains("ARM64") && steps.guest_command.contains("pnputil /add-driver"));
+    }
 
     #[test]
     fn labels_map_to_families() {
@@ -155,6 +212,8 @@ mod tests {
         for label in ["Ubuntu Server", "Fedora", "Windows 11"] {
             assert_eq!(tools_from(HYPERV_FAMILIES, label), None, "{label}");
         }
+        // Windows is pointed at the driver disc, which needs no network in the guest.
+        assert!(tools_from(FAMILIES, "Windows 11").unwrap().note.contains("download virtio-win"));
         assert_eq!(
             guest_tools("Debian").is_some_and(|tools| tools.commands.contains("hyperv")),
             cfg!(target_os = "windows")

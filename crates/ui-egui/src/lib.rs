@@ -15,6 +15,7 @@ mod guest_tools;
 mod guests;
 mod install;
 mod manager;
+mod media_library;
 mod network;
 mod raw;
 mod remote;
@@ -39,8 +40,10 @@ use craft_theme::variant::Tone;
 use craft_theme::{AppDefaults, AppId, ComponentSet, ModeChoice, Size, ThemeId, ThemePair, TypeRole, Variant};
 use craft_ui::buttons::Button;
 use craft_ui::contract::{Bind, PopupKind, Props as _, Show as _, ShowContainer as _, Sizing, Trigger};
-use craft_ui::display::{Badge, Icon, Shade, Text};
+use craft_ui::display::{Badge, Elide, Icon, Shade, Text};
 use craft_ui::menu::{Menu, MenuItem};
+use craft_ui::notices::Notice;
+use craft_ui::runtime::access::Politeness;
 use craft_ui::runtime::frame::FrameInput;
 use craft_ui::sections::Section;
 use craft_ui::shell::{SuiteFollow, app::ShellApp};
@@ -57,11 +60,13 @@ static NESTED: std::sync::LazyLock<Result<&'static str, String>> =
 // holds several consoles at once on these hosts. A Hyper-V guest lives inside its one console.
 const BACKGROUND_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST;
 // Linux has the existing QEMU-only device, snapshot and forwarding features.
-// Apple silicon can run a managed disk via the native console.
+// Apple silicon runs a managed disk in QEMU or in Apple's framework, whichever created that disk:
+// what a page offers there follows the machine's own engine (`Manager::disk_engine`), not the host.
 const APPLE_MANAGED_HOST: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 // Hyper-V runs a managed disk in BoxCraft's own console, with NAT on the Default Switch and no forwarding.
 const HYPERV_MANAGED_HOST: bool = cfg!(all(target_os = "windows", target_arch = "x86_64"));
-// QEMU offers host folders over virtio-9p and Apple's framework over virtiofs. Hyper-V has neither.
+// QEMU offers host folders over virtio-9p on Linux and on a Mac, and Apple's framework over virtiofs.
+// Hyper-V has neither.
 const SHARES_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST;
 const MANAGED_DISK_HOST: bool = PERSISTENT_HOST || APPLE_MANAGED_HOST || HYPERV_MANAGED_HOST;
 /// What this host's managed disk is, as shown beside its capacity.
@@ -97,7 +102,8 @@ fn an_existing_disk_is_named_by_its_own_engine_and_a_new_one_by_this_host() {
 fn virtual_cpus(cpus: u16) -> &'static str {
     if cpus == 1 { "virtual CPU" } else { "virtual CPUs" }
 }
-// Offline snapshots and full clones: QCOW2 on Linux, whole VHDX copies on Windows.
+// Every disk here takes offline snapshots and full clones: QCOW2 on Linux, whole VHDX copies on Windows.
+// A Mac has them for its QEMU disks only, so there each machine's own engine says (`drives::snapshots_supported`).
 const DISK_COPY_HOST: bool = PERSISTENT_HOST || HYPERV_MANAGED_HOST;
 const DISK_NETWORK_HOST: bool = MANAGED_DISK_HOST;
 
@@ -125,6 +131,8 @@ pub struct Desktop {
     appearance: SuiteFollow,
     selection: Option<MachineId>,
     editor: Option<Editor>,
+    /// What the editor's footer asked for this frame, handled with the page's own events.
+    editor_action: Option<editor::Event>,
     filter: String,
     /// List order for this window. Not saved.
     sort: Sort,
@@ -138,6 +146,8 @@ pub struct Desktop {
     /// Samples the selected background guest. Reset it whenever the selection changes.
     meter: activity::Meter,
     message: String,
+    /// The status line as it was last read out, so a new one is announced once.
+    announced: String,
     media: HashMap<MachineId, PathBuf>,
     dialogs: Dialogs<Pick>,
     preview: Option<appliance::Preview>,
@@ -150,9 +160,13 @@ pub struct Desktop {
     outside: guests::Outside,
     views: HashMap<MachineId, viewer::View>,
     catalog: Option<download::Catalog>,
+    /// The Disks and media page, shown in place of the selected machine.
+    files: Option<media_library::Page>,
     devices: Option<Vec<Device>>,
     selected_devices: Passthrough,
     about: bool,
+    /// Shown in place of About: the keyboard shortcuts.
+    shortcuts: bool,
     /// Help → Check for Updates… and its dialogs.
     updates: updates::Updates,
     /// How the About page lists the contributors.
@@ -225,6 +239,7 @@ impl Desktop {
             appearance,
             selection,
             editor: None,
+            editor_action: None,
             filter: String::new(),
             sort: Sort::default(),
             confirm_remove: false,
@@ -233,6 +248,7 @@ impl Desktop {
             remove_when_off: None,
             meter: Default::default(),
             message: String::new(),
+            announced: String::new(),
             media: HashMap::new(),
             dialogs: Dialogs::new(Wake::new(move || ctx.request_repaint())),
             session: None,
@@ -240,9 +256,11 @@ impl Desktop {
             outside: Default::default(),
             views: HashMap::new(),
             catalog: None,
+            files: None,
             devices: None,
             selected_devices: Passthrough::default(),
             about: false,
+            shortcuts: false,
             updates: Default::default(),
             credits: Default::default(),
             support: None,
@@ -256,8 +274,9 @@ impl Desktop {
             existing: None,
             autostart: None,
         };
-        // Off Linux the desktop cannot yet reconnect to a QEMU disk guest, so its new disks stay the host's own.
-        boxcraft_engine::keep_native_disks();
+        // shortcut: on Windows this window cannot yet show or control a QEMU disk guest, so its new disks
+        // stay Hyper-V's. A Mac and Linux ignore the call.
+        boxcraft_engine::keep_hyperv_disks();
         // Only a QEMU guest on Linux keeps running without a console. No console opens and the selection stays.
         if PERSISTENT_HOST && desktop.manager.machines().iter().any(|m| m.config.autostart) {
             let (sender, results) = std::sync::mpsc::channel();
@@ -288,11 +307,11 @@ impl Desktop {
     fn remove_stopped(&mut self) {
         let Some(id) = self.remove_when_off.take() else { return };
         match self.manager.remove(id) {
-            Ok(()) => {
+            Ok(kept) => {
                 self.media.remove(&id);
                 self.views.remove(&id);
                 self.select(self.manager.machines().first().map(|m| m.id));
-                self.message = "Machine powered off and its definition removed. Files were kept.".into();
+                self.message = format!("Machine powered off and its definition removed. {}", manager::kept_note(kept));
             }
             Err(error) => self.message = format!("Machine powered off, but it was not removed. {error}"),
         }
@@ -314,7 +333,9 @@ impl Desktop {
         self.devices = None;
         self.selected_devices = Passthrough::default();
         self.catalog = None;
+        self.files = None;
         self.about = false;
+        self.shortcuts = false;
         self.notices = None;
         self.confirm_remove = false;
         self.confirm_disk_trash = None;
@@ -345,7 +366,8 @@ impl Desktop {
         ui.horizontal(|ui| {
             Text::new("Machines").role(TypeRole::Title).show(ui);
             Badge::count(self.manager.machines().len() as u32).show(ui);
-            let button = Button::new("Sort").popup(PopupKind::Menu).variant(Variant::GHOST).show(ui);
+            let button =
+                Button::new("Sort").icon(IconId::new("sort")).popup(PopupKind::Menu).variant(Variant::GHOST).show(ui);
             Menu::new("Sort machines").opened_by(&button.response, Trigger::Click).show(ui, |ui, _| {
                 for &order in Sort::ALL {
                     if MenuItem::new(order.label()).radio_mark(self.sort == order).show(ui).ran {
@@ -449,7 +471,7 @@ impl Desktop {
         }
     }
 
-    fn host_info(&mut self, ui: &mut Ui) {
+    fn host_info(&mut self, ui: &mut Ui, short: bool) {
         section(ui, "This computer");
         let platform = match self.host.os {
             "windows" => "Windows",
@@ -457,6 +479,18 @@ impl Desktop {
             "linux" => "Linux",
             os => os,
         };
+        let ready = matches!(self.host.status, Status::Available { .. } | Status::NativeReady);
+        if short && ready && self.host.fallback.is_none() {
+            ui.horizontal(|ui| {
+                Icon::new(IconId::new("check").into()).tone(Tone::Good).show(ui);
+                let qemu =
+                    self.host.qemu.as_ref().map(|qemu| format!("  ·  {}", qemu.status_line())).unwrap_or_default();
+                // The whole line stays the accessible name when it is cut short.
+                Text::new(format!("Ready  ·  {platform}  ·  {}{qemu}", self.host.arch)).elide(Elide::End).show(ui);
+            });
+            self.remote_button(ui);
+            return;
+        }
         ui.horizontal(|ui| {
             crate::guest_icons::show(ui, platform, platform);
             Text::new(format!("{platform}  ·  {}", self.host.arch)).show(ui);
@@ -536,7 +570,23 @@ impl Desktop {
                 self.message = error;
             }
         }
-        if Button::new("Remote Host…")
+        self.remote_button(ui);
+    }
+
+    /// Whether the body shows the machine editor rather than another page, in the order `body` decides.
+    fn editor_page(&self) -> bool {
+        self.page.is_none()
+            && self.job.is_none()
+            && self.files.is_none()
+            && self.catalog.is_none()
+            && !self.about
+            && self.existing.is_none()
+            && self.preview.is_none()
+            && self.editor.is_some()
+    }
+
+    fn remote_button(&mut self, ui: &mut Ui) {
+        if Button::new("Remote host…")
             .variant(Variant::SECONDARY)
             .enabled(!self.busy() && !self.confirm_remove && !self.dialogs.is_open() && self.dialogs.queued() == 0)
             .show(ui)
@@ -687,6 +737,27 @@ impl Desktop {
         self.about = true;
     }
 
+    fn shortcuts_page(&mut self, ui: &mut Ui) {
+        heading(ui, "Keyboard shortcuts");
+        if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
+            self.shortcuts = false;
+            return;
+        }
+        for (group, rows) in manager::shortcuts() {
+            ui.add_space(10.);
+            section(ui, group);
+            // The keys column is the same width in every group, in control heights, so the groups line up.
+            const COLUMNS: &[craft_behavior::ColumnWidth] =
+                &[craft_behavior::ColumnWidth::Controls(7.), craft_behavior::ColumnWidth::Content];
+            craft_ui::layout_components::Grid::new(COLUMNS).fit(craft_ui::layout::GridFit::Fixed).show(ui, |ui, _| {
+                for (keys, what) in &rows {
+                    Text::new(keys.clone()).show(ui);
+                    Text::new(*what).show(ui);
+                }
+            });
+        }
+    }
+
     fn notices_page(&mut self, ui: &mut Ui) {
         heading(ui, "Third-party software");
         if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
@@ -753,7 +824,7 @@ impl Desktop {
         if bundle.is_some() {
             ui.label(egui::RichText::new(text).monospace());
         } else {
-            Text::new(text.clone()).show(ui);
+            problem(ui, text);
         }
         if back {
             self.about = false;
@@ -779,6 +850,8 @@ impl Desktop {
         ui.spacing_mut().item_spacing.y = 7.;
         if self.page.is_some() || self.job.is_some() {
             self.storage_page(ui);
+        } else if self.files.is_some() {
+            self.media_library_page(ui);
         } else if let Some(catalog) = &mut self.catalog {
             match catalog.show(ui, self.manager.path().with_file_name("Media")) {
                 Some(download::Event::Close) => self.catalog = None,
@@ -799,25 +872,25 @@ impl Desktop {
             }
         } else if self.about && self.support.is_some() {
             self.support_page(ui);
+        } else if self.about && self.shortcuts {
+            self.shortcuts_page(ui);
         } else if self.about && self.notices.is_some() {
             self.notices_page(ui);
         } else if self.about {
             heading(ui, "About BoxCraft");
-            caption(ui, "Rust desktop virtualization   ·   Experimental build");
-            Text::new(format!("Version {}   ·   {}", env!("CARGO_PKG_VERSION"), self.host.backend)).show(ui);
-            caption(
-                ui,
-                &commands::host_keys(
-                    "Click the display or press Ctrl+G to send input. Ctrl+Alt releases it. Press F10 for console shortcuts or F11 for full screen.",
-                ),
-            );
-            caption(ui, &manager::shortcut_help());
-            if let Some(qemu) = &self.host.qemu {
-                caption(ui, &qemu.summary());
-            }
+            Text::new(format!("Version {}   ·   Experimental build", env!("CARGO_PKG_VERSION"))).show(ui);
+            let engines = match &self.host.qemu {
+                Some(qemu) => format!("{}   ·   {}", self.host.backend, qemu.status_line()),
+                None => self.host.backend.to_string(),
+            };
+            caption(ui, &engines);
+            ui.add_space(6.);
             ui.horizontal_wrapped(|ui| {
-                if action(ui, "Back", "arrow_left_fixed", Variant::SECONDARY) {
+                if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
                     self.about = false;
+                }
+                if action(ui, "Keyboard shortcuts", "keyboard", Variant::SECONDARY) {
+                    self.shortcuts = true;
                 }
                 if action(ui, "Third-party software", "info", Variant::SECONDARY) {
                     self.notices = Some((boxcraft_engine::third_party::third_party(), None));
@@ -832,13 +905,12 @@ impl Desktop {
                 self.preview = None;
             }
         } else if let Some(editor) = &mut self.editor {
-            let event = ui
-                .push_id(editor.id, |ui| editor.show(ui, &self.host.status, !BACKGROUND_HOST && self.session.is_some()))
-                .inner;
+            let event = ui.push_id(editor.id, |ui| editor.show(ui)).inner.or(self.editor_action.take());
             match event {
                 Some(Event::Catalog) => self.catalog = Some(Default::default()),
                 Some(Event::ChooseIso) => self.choose_iso(None),
                 Some(Event::ChooseFloppy) => self.choose_floppy(None),
+                Some(Event::Open(page)) => self.open_linked(page),
                 Some(Event::AddDataDisk(gib)) => {
                     if let Some(id) = self.editor.as_ref().and_then(|editor| editor.id) {
                         self.begin(id, drives::Request::AddDataDisk(gib));
@@ -1009,7 +1081,11 @@ impl Desktop {
                         }
                         "Installer finished. Choose Start from disk to check the guest login.".into()
                     } else {
-                        "Installation stopped before completion. The disk has been kept.".into()
+                        // The engine's account of it, which says when completion cannot be reported at all,
+                        // as for Windows on Arm, instead of claiming that setup stopped early.
+                        self.manager
+                            .install_state(active.id)
+                            .unwrap_or_else(|| "Installation stopped before completion. The disk has been kept.".into())
                     }
                 } else if self.manager.is_suspended(active.id) {
                     drives::SUSPENDED.into()
@@ -1072,6 +1148,13 @@ impl Desktop {
         toolbar_frame.inner_margin.top = 5;
         toolbar_frame.inner_margin.bottom = 5;
         Panel::top("toolbar").resizable(false).frame(toolbar_frame).show(ui, |ui| self.toolbar(ui));
+        // A new status line is read out: it appears away from the keyboard focus.
+        if self.message != self.announced {
+            self.announced.clone_from(&self.message);
+            if !self.message.is_empty() {
+                craft_ui::runtime::access::announce(ui.ctx(), self.message.clone(), Politeness::Polite);
+            }
+        }
         if !self.message.is_empty() {
             Panel::bottom("status").resizable(false).show(ui, |ui| {
                 ui.add_space(4.);
@@ -1080,12 +1163,26 @@ impl Desktop {
             });
         }
         Panel::left("sidebar").exact_size(260.).resizable(false).show(ui, |ui| {
+            // In a short window the machine list keeps the height: a host with nothing to fix takes one line.
+            let short = ui.available_height() < SHORT_SIDEBAR;
             Panel::bottom("host").resizable(false).show(ui, |ui| {
-                egui::Frame::NONE.inner_margin(12).show(ui, |ui| self.host_info(ui));
+                egui::Frame::NONE.inner_margin(12).show(ui, |ui| self.host_info(ui, short));
             });
             egui::Frame::NONE.inner_margin(12).show(ui, |ui| self.library(ui));
         });
         egui::CentralPanel::default().show(ui, |ui| {
+            // The settings page's buttons stay in view however short the window is.
+            if self.editor_page()
+                && let Some(editor) = &mut self.editor
+            {
+                let session_open = !BACKGROUND_HOST && self.session.is_some();
+                let status = &self.host.status;
+                Panel::bottom("editor actions").resizable(false).show(ui, |ui| {
+                    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(18, 10)).show(ui, |ui| {
+                        self.editor_action = ui.push_id(editor.id, |ui| editor.actions(ui, status, session_open)).inner;
+                    });
+                });
+            }
             ScrollArea::vertical().show(ui, |ui| {
                 egui::Frame::NONE.inner_margin(18).show(ui, |ui| self.body(ui));
             });
@@ -1094,8 +1191,16 @@ impl Desktop {
     }
 }
 
+/// Below this height the sidebar's host panel shrinks to one line, when the host has nothing to fix.
+const SHORT_SIDEBAR: f32 = 600.;
+
 fn caption(ui: &mut Ui, value: &str) {
     Text::new(value.to_owned()).shade(Shade::Muted).show(ui);
+}
+
+/// Something that went wrong, said on the page: the theme's failure mark beside the words, read out as an alert.
+fn problem(ui: &mut Ui, message: &str) {
+    Notice::new(Tone::Bad, message.to_owned()).announce(Politeness::Assertive).show(ui);
 }
 
 fn section(ui: &mut Ui, value: &'static str) {

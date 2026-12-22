@@ -44,15 +44,17 @@ requests are refused before sharing that account.
 
 ## View a provider in the desktop
 
-Under **This computer**, choose **Remote Host…**. Enter the host name or alias
-from your normal OpenSSH configuration and select **Connect**. The separate
+Under **This computer**, choose **Remote host…**. Enter the host name or alias
+from your normal OpenSSH configuration and select **Connect**. A host with no
+BoxCraft provider that answers `pvesh` is shown as a **Remote node**,
+[described below](#a-host-without-boxcraft-that-answers-pvesh). For a provider, the separate
 view shows the provider’s platform, virtualization availability and its
 machine inventory. Select **Check status** for a machine when the provider supports managed
 state. An opted-in Linux x86-64 provider can offer **Start from disk**,
 **Pause**, **Resume**, or **Shut down**, based on its capabilities and the
 selected machine’s last status. Status expires for controls after 15 seconds.
 Check again after a command or connection error: the desktop never assumes a
-new state or retries automatically. **Back to This Computer** restores the
+new state or retries automatically. **Back to this computer** restores the
 local view without waiting, but does not cancel a command already sent.
 The app does not save the host name or any SSH credentials. Remote force-off,
 reset, and console controls are not part of this view.
@@ -88,6 +90,72 @@ The current CLI has no remote console, file transfer, installation, guest
 input, device forwarding or discovery. The provider uses a bounded, versioned JSON message, one request
 per authenticated SSH subsystem session. It does not accept executable names,
 arbitrary commands, or client-supplied file paths.
+
+## A host without BoxCraft that answers pvesh
+
+A second kind of remote host needs no BoxCraft on the far side: a node that answers `pvesh`,
+the command line of Proxmox VE. BoxCraft runs that command over the same SSH configuration, with
+the same host-key checking, batch mode and no forwarding, and reads its JSON answers. It handles
+no password, API token or TLS connection. The SSH account must be allowed to run `pvesh` on the
+node, which its documentation describes as run by root, so treat the key as a root key.
+
+**This has not been run against a real Proxmox VE node.** It was written from the published
+documentation of version 9.3.1 (the `pvesh` and `qm` manual pages and the API viewer), and checked
+only against a stand-in that answers with JSON written by hand from those field descriptions.
+Expect differences on a real node, and check a VM's state on the node itself before relying on
+what BoxCraft shows.
+
+BoxCraft never guesses the kind of a host from its name. `host`, `list` and the desktop's
+**Connect** ask for the BoxCraft provider first. Only when none answers do they run
+`pvesh get /version`. A VM number can only belong to a node, and a UUID only to a BoxCraft
+library, so `status`, `start` and `power` go straight to that kind.
+
+```sh
+boxcraft-cli remote lab-node host
+boxcraft-cli remote lab-node list
+boxcraft-cli remote lab-node status 100
+boxcraft-cli remote lab-node --allow-power start 100
+boxcraft-cli remote lab-node --allow-power power 100 shutdown
+boxcraft-cli remote lab-node --allow-power power 100 off --confirm
+```
+
+| Request | Command run on the node |
+| --- | --- |
+| `host` | `pvesh get /version` and `pvesh get /nodes`, each with `--output-format json` |
+| `list` | `pvesh get /nodes/NODE/qemu` |
+| `status 100` | `pvesh get /nodes/NODE/qemu/100/status/current` |
+| `start`, `power … shutdown`, `off`, `reset`, `pause`, `resume` | `pvesh create /nodes/NODE/qemu/100/status/` followed by `start`, `shutdown`, `stop`, `reset`, `suspend` or `resume` |
+
+Each request is its own SSH connection with a 45-second deadline, and a request that names a VM
+first asks for the node's name. Every word sent holds only letters, digits, `/` and `-`: a VM
+number must be a plain number from 100 to 999999999, and a node name that holds anything but
+letters, digits and inner hyphens is refused and never sent back. Answers are limited to 1 MiB
+and 1,024 VMs. Unknown members are ignored, and a member that is missing or unreadable is left
+out of the result (`null`), never filled in. A VM is `running`, `paused` or `off`; any other
+reported run state is `null`.
+
+Power is off unless you allow it for that request with `--allow-power`, placed before the
+subcommand, or in the desktop with **Allow power controls for this host**, which is cleared by
+**Refresh** and by leaving the page. `off` and `reset` also need `--confirm` and are not in the
+desktop. The desktop offers **Start**, **Pause**, **Resume** and **Shut down** after a status
+check less than 15 seconds old, and none for a template or a VM with a configuration lock. The
+allowance only stops BoxCraft from sending a command by accident. What the SSH account may do is
+decided on the node. A reply of success means the node accepted the request: check status to see
+the result.
+
+Not offered for this kind of host: containers, consoles and displays, storage, snapshots,
+creating or deleting machines, clusters with several nodes (the host is refused), API tokens and
+HTTPS access, and suspending to disk.
+
+Proxmox is a trademark of Proxmox Server Solutions GmbH. BoxCraft is independent of it and reads
+only its published documentation.
+
+Check BoxCraft's side without a node (the script puts a stand-in named `ssh` first on `PATH`):
+
+```sh
+cargo build --locked -p boxcraft-cli
+python3 scripts/smoke-node.py target/debug/boxcraft-cli
+```
 
 ## Verify independent provider sessions
 

@@ -102,7 +102,7 @@ impl Folders {
         });
         ui.separator();
         if !self.error.is_empty() {
-            Text::new(self.error.clone()).show(ui);
+            problem(ui, &self.error);
         }
         ui.horizontal_wrapped(|ui| {
             if action(ui, "Save folders", "check", Variant::PRIMARY) {
