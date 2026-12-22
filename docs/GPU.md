@@ -4,7 +4,7 @@ What each host can give a guest for graphics, what BoxCraft does about it, and w
 
 | Host | 3D without a dedicated GPU | A whole GPU for the guest | Status in BoxCraft |
 | --- | --- | --- | --- |
-| Linux x86-64, QEMU and KVM | VirtIO graphics with OpenGL (virgl) or Vulkan (Venus), rendered on the host's GPU | VFIO passthrough of a second GPU | Passthrough: experimental, the host is prepared by hand ([steps](HOSTS.md#gpu-passthrough-preparation)). 3D: planned |
+| Linux x86-64, QEMU and KVM | VirtIO graphics with OpenGL (virgl) or Vulkan (Venus), rendered on the host's GPU | VFIO passthrough of a second GPU | Both offered and not yet run on GPU hardware. Passthrough: `gpu-readiness --steps` and the **USB & GPU** panel give this machine's exact host steps to run yourself ([preparation](HOSTS.md#gpu-passthrough-preparation)). 3D: **Settings → Display** or `--display virgl` / `venus`, checked with `3d-readiness` ([3D displays](HOSTS.md#3d-displays)) |
 | Windows, Hyper-V | GPU partitioning (GPU-P) for Windows guests | Discrete Device Assignment, Windows Server only | GPU partitioning: offered, not yet run on hardware ([steps](HOSTS.md#hyper-v-gpu-partitioning)). Device assignment: not offered |
 | Windows, QEMU with WHPX | None: QEMU on Windows has no OpenGL display | None | Not offered |
 | Apple silicon Mac, Apple Virtualization | Paravirtualized Metal, for macOS guests only | None | macOS guests: planned |
