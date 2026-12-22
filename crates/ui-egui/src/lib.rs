@@ -817,6 +817,7 @@ impl Desktop {
                 Some(Event::Catalog) => self.catalog = Some(Default::default()),
                 Some(Event::ChooseIso) => self.choose_iso(None),
                 Some(Event::ChooseFloppy) => self.choose_floppy(None),
+                Some(Event::Open(page)) => self.open_linked(page),
                 Some(Event::AddDataDisk(gib)) => {
                     if let Some(id) = self.editor.as_ref().and_then(|editor| editor.id) {
                         self.begin(id, drives::Request::AddDataDisk(gib));

@@ -360,6 +360,45 @@ impl Desktop {
         }
     }
 
+    /// Open a page of its own from Settings, as its Machine menu item does. Settings stays open under it.
+    pub(super) fn open_linked(&mut self, page: crate::editor::Linked) {
+        self.execute(Self::linked_command(page));
+    }
+
+    fn linked_command(page: crate::editor::Linked) -> Command {
+        use crate::editor::Linked;
+        match page {
+            Linked::Forwarding => Command::Forwarding,
+            Linked::Shares => Command::Shares,
+            Linked::RemoteDisplay => Command::RemoteDisplay,
+            Linked::Snapshots => Command::Snapshots,
+            Linked::Encryption => Command::Encryption,
+        }
+    }
+
+    /// Read again what Settings shows of the pages it links to: when it opens, and when one of them saves or closes.
+    pub(super) fn refresh_settings(&mut self, id: MachineId) {
+        use crate::editor::Linked;
+        if self.editor.as_ref().is_none_or(|editor| editor.id != Some(id)) {
+            return;
+        }
+        // The Machine menu's own rules for a powered-off machine, as if Settings were not in front of it.
+        let offered = self.toolbar_state_for(Some(id), true).machine_items();
+        let open = [Linked::Forwarding, Linked::Shares, Linked::RemoteDisplay, Linked::Snapshots, Linked::Encryption]
+            .into_iter()
+            .filter(|page| {
+                let command = Self::linked_command(*page);
+                offered.iter().any(|item| item.2 == command && item.3)
+            })
+            .collect();
+        let encrypted = (PERSISTENT_HOST && self.manager.get(id).is_ok_and(|machine| machine.disk.is_some()))
+            .then(|| self.manager.disk_encrypted(id).ok())
+            .flatten();
+        if let (Some(editor), Ok(machine)) = (&mut self.editor, self.manager.get(id)) {
+            editor.refresh(machine, encrypted, open);
+        }
+    }
+
     fn execute(&mut self, cmd: Command) {
         let selected = self.selection;
         self.about = false;
@@ -409,6 +448,7 @@ impl Desktop {
                     editor.data_disks = m.data_disks.clone();
                     editor.data_disk_limit = m.data_disk_limit();
                     self.editor = Some(editor);
+                    self.refresh_settings(id);
                 }
             }
             Command::Media => self.choose_iso(selected),

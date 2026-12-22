@@ -551,7 +551,7 @@ impl Instance {
     /// after the request; a guest gives memory back over seconds, and one without the driver never does.
     pub fn set_memory(&self, mib: u32) -> Result<u64, String> {
         if !self.balloon {
-            return Err("This session has no memory balloon. Turn on the memory balloon in Settings → Hardware (edit --balloon true), then start the machine from disk again.".into());
+            return Err("This session has no memory balloon. Turn on the memory balloon in Settings → System (edit --balloon true), then start the machine from disk again.".into());
         }
         let _lock = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(text)?;
@@ -667,7 +667,7 @@ impl Instance {
             return Err("Machine is not running".into());
         }
         let stream = socket(&self.dir, "agent")
-            .map_err(|_| "This session has no guest agent channel. Turn on the guest agent channel in Settings → General (edit --guest-agent true), then start the machine from disk again.")?;
+            .map_err(|_| "This session has no guest agent channel. Turn on the guest agent channel in Settings → Devices (edit --guest-agent true), then start the machine from disk again.")?;
         Ok((lock, BufReader::new(stream)))
     }
     /// Asks the guest agent for the guest's OS, hostname and addresses. An answer also proves the agent runs.
@@ -1080,7 +1080,7 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
     if !cfg!(target_os = "linux") {
         if cfg.sound && !guided {
             return Err(
-                "Sound for a QEMU disk guest needs a Linux host so far. Turn Sound off in Settings → Hardware.".into(),
+                "Sound for a QEMU disk guest needs a Linux host so far. Turn Sound off in Settings → Sound.".into()
             );
         }
         return Ok(());
@@ -1115,7 +1115,7 @@ fn memory_fits(cfg: &Definition, meminfo: Option<&str>) -> Result<(), String> {
         .map(|kib| kib / 1024);
     match available {
         Some(available) if !cfg.overcommit && u64::from(cfg.memory_mib) > available => Err(format!(
-            "This machine is set to {} MiB of memory and this computer has {available} MiB available. Starting it could push the computer into swap or make the kernel stop programs. Lower the memory in Settings → Hardware, close other programs, or allow starting without enough free memory there (edit --overcommit true).",
+            "This machine is set to {} MiB of memory and this computer has {available} MiB available. Starting it could push the computer into swap or make the kernel stop programs. Lower the memory in Settings → System, close other programs, or allow starting without enough free memory there (edit --overcommit true).",
             cfg.memory_mib
         )),
         _ => Ok(()),
@@ -1162,10 +1162,10 @@ fn the_sound_server_of_the_environment_is_named_to_qemu() {
 /// Why a guest with sound cannot start. `drivers` is the output of `qemu-system-x86_64 -audiodev help`.
 fn sound_backend(drivers: &str, server: bool) -> Result<(), String> {
     if !drivers.lines().any(|line| line.trim() == "pa") {
-        return Err("Sound is unavailable: this QEMU has no PulseAudio output. Install QEMU's PulseAudio audio module, or turn Sound off in Settings → Hardware.".into());
+        return Err("Sound is unavailable: this QEMU has no PulseAudio output. Install QEMU's PulseAudio audio module, or turn Sound off in Settings → Sound.".into());
     }
     if !server {
-        return Err("Sound is unavailable: no PulseAudio or PipeWire sound server is running for this user. Start pipewire-pulse or PulseAudio, or turn Sound off in Settings → Hardware.".into());
+        return Err("Sound is unavailable: no PulseAudio or PipeWire sound server is running for this user. Start pipewire-pulse or PulseAudio, or turn Sound off in Settings → Sound.".into());
     }
     Ok(())
 }
