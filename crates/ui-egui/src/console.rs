@@ -778,7 +778,7 @@ impl Running {
                     } else {
                         "Click or Ctrl+G to send input"
                     };
-                    Text::new(hint).show(ui);
+                    Text::new(commands::host_keys(hint)).show(ui);
                     if let Some(frame) = self.frame.as_ref() {
                         ui.separator();
                         let scale = if view.actual() {

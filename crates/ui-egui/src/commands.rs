@@ -125,7 +125,7 @@ impl Command {
         let icon = IconId::new(self.icon(options));
         let variant = if self == PowerOff { Variant::SECONDARY } else { Variant::GHOST };
         let hint = match self.shortcut() {
-            Some((_, shortcut)) => format!("{label}   {shortcut}"),
+            Some((_, shortcut)) => format!("{label}   {}", host_keys(shortcut)),
             None => label.to_owned(),
         };
         if compact {
@@ -191,7 +191,7 @@ pub(super) fn menu(ui: &mut Ui, options: Options) -> Option<Command> {
     for &cmd in MENU {
         let mut item = MenuItem::new(cmd.label(options)).enabled(cmd.enabled(options));
         if let Some((_, chord)) = cmd.shortcut() {
-            item = item.shortcut(chord);
+            item = item.shortcut(host_keys(chord));
         }
         if item.show(ui).ran {
             choice = Some(cmd);
@@ -267,5 +267,40 @@ mod tests {
             *repeat = true;
         }
         assert!(shortcut(&event, paused).is_none());
+    }
+}
+
+/// A console shortcut or hint in the words on this computer's keyboard. The console's own keys are
+/// the Control and Option keys on a Mac, which a PC keyboard calls Ctrl and Alt. Names of keys sent
+/// to the guest, such as Ctrl+Alt+Del, are the guest's and never pass through here.
+pub(super) fn host_keys(pc: &str) -> String {
+    host_keys_on(pc, cfg!(target_os = "macos"))
+}
+
+fn host_keys_on(pc: &str, mac: bool) -> String {
+    if !mac {
+        return pc.to_owned();
+    }
+    // The key egui calls Delete is the forward delete of a Mac keyboard: Fn+Delete on a laptop.
+    pc.replace("Ctrl+Del", "Control+Fn+Delete").replace("Ctrl", "Control").replace("Alt", "Option")
+}
+
+#[test]
+fn console_hints_name_the_keys_of_the_host_keyboard() {
+    assert_eq!(host_keys_on("Click or Ctrl+G to send input", true), "Click or Control+G to send input");
+    assert_eq!(
+        host_keys_on("Guest has input  ·  Ctrl+Alt to release", true),
+        "Guest has input  ·  Control+Option to release"
+    );
+    assert_eq!(host_keys_on("Ctrl+Del", true), "Control+Fn+Delete");
+    assert_eq!(host_keys_on("Ctrl+Shift+S", true), "Control+Shift+S");
+    for hint in ["Ctrl+Alt to release", "Ctrl+Del", "F11"] {
+        assert_eq!(host_keys_on(hint, false), hint);
+    }
+    // Every console shortcut is shown through this, so none names a key a Mac keyboard lacks.
+    for command in [Manager, Capture, Pause, SecureAttention, Screenshot, FullScreen, Reset] {
+        let (_, text) = command.shortcut().unwrap();
+        let shown = host_keys_on(text, true);
+        assert!(!shown.contains("Ctrl") && !shown.contains("Alt"), "{shown}");
     }
 }
