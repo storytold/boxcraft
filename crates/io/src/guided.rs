@@ -196,11 +196,11 @@ www-data chrony dbus halt lock mem polkitd shutdown sssd systemd-coredump system
     {
         return Err("Use 1–63 lowercase letters or digits with optional internal hyphens. Avoid localhost.".into());
     }
-    if !(8..=128).contains(&password.len())
+    if !(1..=128).contains(&password.len())
         || password.trim().is_empty()
         || !password.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
     {
-        return Err("Choose a password with 8–128 printable ASCII characters and at least one non-space.".into());
+        return Err("Choose a password with 1–128 printable ASCII characters and at least one non-space.".into());
     }
     Ok(())
 }
@@ -421,8 +421,12 @@ mod tests {
         for host in ["", "localhost", "guest.name", "a:b", "a\nfoo", "-guest", "guest-", "lab_1", &"a".repeat(64)] {
             assert!(validate("tester", host, password).is_err());
         }
-        for bad in ["", "short", "        ", "line\nfeed", "non-ascii-λ", &"a".repeat(129)] {
+        for bad in ["", "        ", "line\nfeed", "non-ascii-λ", &"a".repeat(129)] {
             assert!(validate("tester", "guest", bad).is_err());
+        }
+        // Length is the user's choice: a lab guest may have a short password.
+        for short in ["a", "testing"] {
+            assert!(validate("tester", "guest", short).is_ok(), "{short}");
         }
         assert!(validate("user_a-7", "lab-5", password).is_ok());
     }

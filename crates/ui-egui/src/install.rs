@@ -239,7 +239,7 @@ impl Review {
             section(ui, "Guest account");
             field(ui, "Username", &mut self.account.user, "Lowercase username", false);
             field(ui, "Hostname", &mut self.account.host, "Computer name", false);
-            field(ui, "Password", &mut self.account.password, "8–128 printable ASCII characters", true);
+            field(ui, "Password", &mut self.account.password, "Up to 128 printable ASCII characters", true);
             field(ui, "Confirm", &mut self.repeat, "Repeat password", true);
             if let (Some(notice), Some(server)) = (recipe.online_notice(), recipe.online) {
                 section(ui, "Network install");
@@ -256,7 +256,7 @@ impl Review {
             section(ui, "Guest account");
             field(ui, "Username", &mut self.account.user, "Lowercase username", false);
             field(ui, "Computer name", &mut self.account.host, "At most 15 characters", false);
-            field(ui, "Password", &mut self.account.password, "8–127 printable ASCII characters", true);
+            field(ui, "Password", &mut self.account.password, "Up to 127 printable ASCII characters", true);
             field(ui, "Confirm", &mut self.repeat, "Repeat password", true);
             section(ui, "Windows");
             field(ui, "Edition", &mut answers.edition, "Such as Windows 11 Pro. Empty lets Setup ask", false);
