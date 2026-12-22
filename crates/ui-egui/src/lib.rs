@@ -733,6 +733,13 @@ impl Desktop {
         self.filter.clear();
         self.select(Some(id));
         self.message = "Machine definition saved".into();
+        // A definition allocates nothing, so it is saved. Creating the disk refuses until the capacity fits.
+        if let Ok(machine) = self.manager.get(id)
+            && machine.disk.is_none()
+            && let Some(reason) = self.manager.disk_space_shortfall(machine.config.disk_gib)
+        {
+            self.message = format!("Machine definition saved without a disk. {reason}");
+        }
         if iso.as_ref() != self.media.get(&id) {
             self.set_media(id, iso);
         }

@@ -287,6 +287,26 @@ fn forwards_and_shares_are_refused_where_no_backend_applies_them() {
     }
 }
 
+#[test]
+fn a_closed_output_pipe_ends_the_cli_without_a_panic_or_message() {
+    let dir = tempfile::tempdir().unwrap();
+    for command in [&["catalog"][..], &["list"], &["credits"]] {
+        // The reader is gone before the CLI starts, so its first write to stdout fails.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let result = Command::new(env!("CARGO_BIN_EXE_boxcraft-cli"))
+            .arg("--library")
+            .arg(dir.path().join("lab.json"))
+            .args(command)
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{command:?}");
+        assert!(result.stderr.is_empty(), "{command:?}: {}", String::from_utf8_lossy(&result.stderr));
+    }
+}
+
 // `disk --engine` names the engine of a new disk. A named engine that cannot run the machine is
 // refused with the reason, and no disk of the other engine is made in its place.
 #[test]
@@ -297,8 +317,10 @@ fn disk_engine_is_refused_by_name_where_it_cannot_run_the_machine() {
         Command::new(env!("CARGO_BIN_EXE_boxcraft-cli")).arg("--library").arg(&path).args(args).output().unwrap()
     };
     let create = |name: &str, architecture: &str| {
+        // A small disk, so a runner short of space still makes the one asked for by name.
         let made: Value =
-            serde_json::from_slice(&cli(&["create", name, "--architecture", architecture]).stdout).unwrap();
+            serde_json::from_slice(&cli(&["create", name, "--architecture", architecture, "--disk-gib", "2"]).stdout)
+                .unwrap();
         made["id"].as_str().unwrap().to_owned()
     };
     let x86 = create("Old PC", "x86");

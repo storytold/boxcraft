@@ -1511,6 +1511,18 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     let arm = cfg.architecture.resolved() == Architecture::Aarch64;
     let windows_arm = windows_arm(cfg);
     let (mut cmd, accel, cpu, smp) = accelerated(cfg);
+    // A 3D display draws offscreen on a host GPU and still reaches the console over the display socket.
+    let gl = crate::gl::launch_args(cfg)?;
+    let mut machine = String::from(match (arm, cfg.legacy_pc(), cfg.secure_boot.is_off()) {
+        (true, ..) => "virt",
+        (false, true, _) => "pc",
+        (false, false, true) => "q35",
+        // A Secure Boot build keeps its variables behind system management mode.
+        (false, false, false) => "q35,smm=on",
+    });
+    if gl.as_ref().is_some_and(|gl| gl.memory.is_some()) {
+        machine.push_str(&format!(",memory-backend={}", crate::gl::MEMORY_ID));
+    }
     // A disk boot gets the closed remote display, ahead of BoxCraft's own display: QEMU's
     // display-update acts on the display created first. Guided setup never has one.
     if plan.setup.is_none() {
@@ -1536,13 +1548,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         "-accel",
         accel,
         "-machine",
-        match (arm, ide, cfg.secure_boot.is_off()) {
-            (true, ..) => "virt",
-            (false, true, _) => "pc",
-            (false, false, true) => "q35",
-            // A Secure Boot build keeps its variables behind system management mode.
-            (false, false, false) => "q35,smm=on",
-        },
+        &machine,
         "-cpu",
         &cpu,
         "-smp",
@@ -1550,14 +1556,15 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         "-m",
         &format!("{}M", cfg.memory_mib),
         "-display",
-        "none",
+        gl.as_ref().map_or("none", |gl| gl.display.as_str()),
         "-device",
-        match (arm, two_monitors(plan)) {
+        match (arm, two_monitors(plan), &gl) {
+            (_, _, Some(gl)) => gl.device.as_str(),
             // Windows Setup brings no VirtIO graphics driver. Guided setup adds it for the starts from disk.
-            (true, _) if plan.setup.is_some() && cfg.guest.starts_with("Windows") => "ramfb",
-            (true, _) => super::emulation::arm_display(cfg),
-            (false, true) => TWO_HEADS,
-            (false, false) => super::live::display_device(cfg),
+            (true, ..) if plan.setup.is_some() && cfg.guest.starts_with("Windows") => "ramfb",
+            (true, ..) => super::emulation::arm_display(cfg),
+            (false, true, _) => TWO_HEADS,
+            (false, false, _) => super::live::display_device(cfg),
         },
         "-qmp",
         "unix:monitor,server=on,wait=off",
@@ -1566,6 +1573,9 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         "-vnc",
         "unix:display",
     ]);
+    if let Some(memory) = gl.as_ref().and_then(|gl| gl.memory.as_deref()) {
+        cmd.args(["-object", memory]);
+    }
     // The clipboard port sits on the agent's controller, so a guest that shares the clipboard keeps the channel.
     if cfg.agent_channel() || !run.clipboard.is_off() {
         cmd.args(AGENT);
@@ -1732,6 +1742,9 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         }
     } else if !plan.devices.is_empty() {
         plan.devices.validate(&crate::devices())?;
+        if plan.devices.gpu.is_some() {
+            crate::devices::locked_memory_fits(Path::new("/"), cfg.memory_mib)?;
+        }
         add_devices(&mut cmd, plan.devices)?;
     }
     Ok(cmd)
@@ -1956,6 +1969,34 @@ fn a_second_monitor_gets_its_own_private_socket_on_a_disk_boot_only() {
     let vga = Definition { display: boxcraft_model::DisplayAdapter::Vga, ..two.clone() };
     assert!(!two_monitors(&boot(&vga, None)));
     assert!(checked_path(dir, SECOND_DISPLAY, true).is_ok());
+}
+
+/// Off Linux a 3D display is refused before QEMU is built, with the reason, never started as 2D.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn a_3d_display_is_refused_off_linux_instead_of_starting_without_it() {
+    for display in [boxcraft_model::DisplayAdapter::Virgl, boxcraft_model::DisplayAdapter::Venus] {
+        let config = Definition { name: "GL".into(), display, ..Default::default() };
+        let (dir, devices) = (Path::new("/nonexistent"), Passthrough::default());
+        let plan = Boot {
+            id: MachineId::nil(),
+            config: &config,
+            dir,
+            image: dir,
+            data: &[],
+            forwards: &[],
+            shares: &[],
+            efi: None,
+            devices: &devices,
+            optical: None,
+            installer: false,
+            setup: None,
+            key: None,
+            floppy: None,
+        };
+        let refused = preview(&plan).unwrap_err();
+        assert!(refused.contains("Linux host") && refused.contains("Choose VirtIO"), "{refused}");
+    }
 }
 
 // QEMU relays clipboard text between its display server and a spice-vdagent in the guest over

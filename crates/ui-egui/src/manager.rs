@@ -1498,6 +1498,7 @@ impl Desktop {
             None => {}
         }
         // The devices USB & GPU lists, under the row that opened them.
+        let mut refresh = false;
         if !live && let Some(devices) = &self.devices {
             caption(
                 ui,
@@ -1522,10 +1523,18 @@ impl Desktop {
                 if let Some(msg) = &d.blocked {
                     caption(ui, msg);
                 }
-                for (n, step) in d.steps.iter().enumerate() {
-                    caption(ui, &format!("{}. {step}", n + 1));
+                for warning in &d.warnings {
+                    caption(ui, &format!("Note: {warning}"));
                 }
-                if !d.steps.is_empty() {
+                // The full preparation replaces the short list for a GPU that has one.
+                if d.guide.is_empty() {
+                    for (n, step) in d.steps.iter().enumerate() {
+                        caption(ui, &format!("{}. {step}", n + 1));
+                    }
+                } else {
+                    refresh |= passthrough_guide(ui, d);
+                }
+                if !d.steps.is_empty() && d.guide.is_empty() {
                     caption(
                         ui,
                         "Run these yourself, then choose USB & GPU again. BoxCraft does not change host drivers.",
@@ -1533,6 +1542,14 @@ impl Desktop {
                 }
             }
         }
+        if refresh {
+            self.devices = Some(boxcraft_engine::devices());
+        }
+        // What a 3D display draws with, or that it cannot start here. Only QEMU on Linux reads the adapter.
+        let renderer = (PERSISTENT_HOST && cfg.display.is_3d())
+            .then(|| boxcraft_engine::renderer(&cfg))
+            .flatten()
+            .map(|renderer| renderer.unwrap_or_else(|_| "None: 3D cannot start here, see Settings → Display".into()));
         let width = ui.available_width();
         let column = if width >= 570. { (width * 0.6).floor() } else { width };
         let network = if m.forwards.is_empty() {
@@ -1598,6 +1615,9 @@ impl Desktop {
                 if super::PERSISTENT_HOST {
                     system.insert(2, ("CPU", &cpu));
                     system.push(("Display", cfg.display.resolved(cfg.architecture).label()));
+                    if let Some(renderer) = &renderer {
+                        system.push(("Renderer", renderer));
+                    }
                     if cfg.monitors == 2 {
                         system.push(("Monitors", "2"));
                     }
@@ -2221,4 +2241,89 @@ fn clone_follows_the_selected_machines_engine_and_shared_folders_do_not() {
     // Where a host has both engines, the control that is off says which engine it needs.
     assert_eq!(apple.unavailable(Command::Clone).is_some(), APPLE_MANAGED_HOST);
     assert_eq!(qemu.unavailable(Command::Clone), None);
+}
+
+/// The host preparation for one GPU: each step with whether it is done and the commands to paste, which
+/// BoxCraft never runs. True when the owner asks to read the host again.
+fn passthrough_guide(ui: &mut Ui, device: &boxcraft_engine::Device) -> bool {
+    use craft_ui::text::SelectableText;
+    Text::new(format!("Host preparation for {}", device.id)).show(ui);
+    for (n, step) in device.guide.iter().enumerate() {
+        ui.add_space(gaps(ui).stack);
+        // Done or not is said in words, never by colour alone.
+        let state = if step.done { "Done" } else { "To do" };
+        Text::new(format!("{}. {}   ·   {state}", n + 1, step.title)).show(ui);
+        caption(ui, &step.detail);
+        if !step.commands.is_empty() {
+            SelectableText::new(format!("Commands for step {}", n + 1), &step.commands.join("\n"))
+                .mono()
+                .multiline()
+                .show(ui);
+        }
+    }
+    let remaining: Vec<_> =
+        device.guide.iter().filter(|step| !step.done).flat_map(|step| step.commands.iter().cloned()).collect();
+    let again = ui
+        .horizontal_wrapped(|ui| {
+            if !remaining.is_empty() && action(ui, "Copy the remaining commands", "copy", Variant::SECONDARY) {
+                ui.ctx().copy_text(remaining.join("\n"));
+            }
+            action(ui, "Check again", "refresh", Variant::GHOST)
+        })
+        .inner;
+    caption(
+        ui,
+        &format!(
+            "BoxCraft runs none of these and changes nothing on this computer. Run them yourself in a terminal, restart where a step says so, then choose Check again. {}",
+            boxcraft_engine::NOT_CHECKED_ON_HARDWARE
+        ),
+    );
+    again
+}
+
+#[cfg(test)]
+mod guide_tests {
+    use boxcraft_engine::{Device, SetupStep};
+    use std::{cell::Cell, rc::Rc};
+
+    fn step(title: &str, done: bool, command: &str) -> SetupStep {
+        SetupStep { title: title.into(), done, detail: "Why.".into(), commands: vec![command.into()] }
+    }
+
+    /// Each stage says Done or To do in words, the copy button appears only while something is left, and
+    /// Check again asks for the host to be read again.
+    #[test]
+    fn the_guide_says_each_state_in_words_and_check_again_asks_for_a_new_reading() {
+        use craft_ui::testing::Fixture;
+        let device = |done: bool| Device {
+            id: "0000:01:00.0".into(),
+            label: "Card".into(),
+            gpu: true,
+            blocked: None,
+            steps: Vec::new(),
+            warnings: Vec::new(),
+            guide: vec![step("Turn on the IOMMU", true, "sudo true"), step("Raise the limit", done, "sudo false")],
+        };
+        for done in [false, true] {
+            let asked = Rc::new(Cell::new(false));
+            let seen = Rc::clone(&asked);
+            let shown = device(done);
+            let mut fixture = Fixture::new(move |ui| {
+                if super::passthrough_guide(ui, &shown) {
+                    seen.set(true);
+                }
+            });
+            fixture.room(egui::vec2(900., 900.)).settle();
+            let tree = fixture.tree();
+            let names: Vec<String> =
+                tree.keys().into_iter().filter_map(|key| Some(tree.name_of(key)?.to_owned())).collect();
+            assert!(names.iter().any(|n| n.contains("Turn on the IOMMU") && n.ends_with("Done")), "{names:?}");
+            let last = if done { "Done" } else { "To do" };
+            assert!(names.iter().any(|n| n.contains("Raise the limit") && n.ends_with(last)), "{names:?}");
+            assert_eq!(fixture.by_label("Copy the remaining commands").is_some(), !done);
+            let again = fixture.by_label("Check again").expect("Check again");
+            fixture.click(&again).settle();
+            assert!(asked.get());
+        }
+    }
 }

@@ -76,7 +76,8 @@ pub const FLOPPY_BYTES: [u64; 11] =
     [163_840, 184_320, 327_680, 368_640, 737_280, 1_228_800, 1_474_560, 1_720_320, 1_763_328, 1_884_160, 2_949_120];
 
 choices!(Firmware, Auto, Auto => "Auto", Bios => "BIOS", Uefi => "UEFI");
-choices!(DisplayAdapter, Auto, Auto => "Automatic", Vga => "Standard VGA", Virtio => "VirtIO");
+// Virgl gives the guest OpenGL through the host's GPU, and Venus adds Vulkan. Both are QEMU guests on Linux only.
+choices!(DisplayAdapter, Auto, Auto => "Automatic", Vga => "Standard VGA", Virtio => "VirtIO", Virgl => "VirtIO 3D (OpenGL)", Venus => "VirtIO 3D (OpenGL and Vulkan)");
 choices!(CpuModel, Host, Host => "Host passthrough", Baseline => "Baseline (Nehalem)");
 choices!(Serial, Off, Off => "Off", Log => "Log file", Socket => "Socket");
 // Capable: a Secure Boot firmware build with no keys enrolled, which checks no signatures.
@@ -101,6 +102,11 @@ choices!(Architecture, Native, Native => "Native", X86 => "x86 (32-bit)", X86_64
 impl DisplayAdapter {
     pub fn is_auto(&self) -> bool {
         *self == Self::Auto
+    }
+
+    /// A VirtIO adapter that draws with the host's GPU.
+    pub fn is_3d(self) -> bool {
+        matches!(self, Self::Virgl | Self::Venus)
     }
 
     /// The adapter a QEMU guest gets. Automatic keeps plain VGA for 32-bit guests, which rarely have a VirtIO driver.
@@ -278,6 +284,10 @@ pub struct Definition {
     // Left out while Automatic, so an untouched library still opens in builds that predate the setting.
     #[serde(default, skip_serializing_if = "DisplayAdapter::is_auto")]
     pub display: DisplayAdapter,
+    /// The host GPU render node, such as /dev/dri/renderD129, that a 3D display draws with. Left out to let
+    /// BoxCraft pick one when the guest starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_node: Option<String>,
     /// Guest monitors on a QEMU disk boot on Linux: 1 or 2. Left out while 1.
     #[serde(default = "one_monitor", skip_serializing_if = "is_one_monitor")]
     pub monitors: u8,
@@ -343,6 +353,12 @@ pub struct Definition {
     pub gpu_partition: bool,
 }
 
+/// A render node path as the kernel names them: /dev/dri/renderD and a number.
+pub fn render_node_path(path: &str) -> bool {
+    path.strip_prefix("/dev/dri/renderD")
+        .is_some_and(|n| !n.is_empty() && n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The least memory a balloon may leave a guest configured with `memory_mib`: a quarter, and never under 256 MiB.
 pub fn balloon_floor_mib(memory_mib: u32) -> u32 {
     (memory_mib / 4).max(256).min(memory_mib)
@@ -376,6 +392,7 @@ impl Default for Definition {
             architecture: Architecture::default(),
             firmware: Firmware::default(),
             display: DisplayAdapter::default(),
+            render_node: None,
             monitors: 1,
             clipboard: Clipboard::default(),
             auto_snapshots: 0,
@@ -443,6 +460,10 @@ pub enum Invalid {
     SecureBoot,
     #[error("{0}")]
     Monitors(&'static str),
+    #[error("{0}")]
+    Display(&'static str),
+    #[error("Choose a render node such as /dev/dri/renderD128, or none to pick one at start")]
+    RenderNode,
     #[error("{0}")]
     Firmware(&'static str),
     #[error("A machine with this name already exists")]
@@ -518,6 +539,16 @@ impl Definition {
                 || self.disk_controller == DiskController::Ide)
         {
             return Err(Invalid::SecureBoot);
+        }
+        if self.display.is_3d() && self.guest.to_lowercase().contains("windows") {
+            return Err(Invalid::Display(
+                "Windows has no 3D driver for VirtIO graphics, so a Windows guest gets no 3D display. Choose VirtIO or Automatic under Display.",
+            ));
+        }
+        if let Some(node) = &self.render_node
+            && !render_node_path(node)
+        {
+            return Err(Invalid::RenderNode);
         }
         match self.monitors {
             1 => {}
@@ -694,6 +725,14 @@ mod tests {
             assert!(saved.contains(text), "{saved}");
             assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
         }
+        for choice in [DisplayAdapter::Virgl, DisplayAdapter::Venus] {
+            config.display = choice;
+            config.render_node = Some("/dev/dri/renderD129".into());
+            let saved = serde_json::to_string(&config).unwrap();
+            assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+            assert_eq!(choice.label().parse::<DisplayAdapter>().ok(), None, "the CLI takes the short name");
+        }
+        assert_eq!("venus".parse(), Ok(DisplayAdapter::Venus));
         let unknown = untouched.replacen('{', "{\"display\":\"cirrus\",", 1);
         assert!(serde_json::from_str::<Definition>(&unknown).is_err());
         assert_eq!("VirtIO".parse(), Ok(DisplayAdapter::Virtio));
@@ -1004,6 +1043,30 @@ mod tests {
         assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
         assert!(serde_json::from_str::<Definition>(&untouched.replacen('{', "{\"clock\":\"guest\",", 1)).is_err());
         assert_eq!("local".parse(), Ok(Clock::Local));
+    }
+
+    #[test]
+    fn a_3d_display_is_refused_for_windows_guests_one_monitor_and_odd_render_nodes() {
+        let config = Definition { name: "GL".into(), display: DisplayAdapter::Virgl, ..Default::default() };
+        assert!(config.validate().is_ok());
+        let refused = |config: Definition| config.validate().unwrap_err().to_string();
+        for guest in ["Windows 11", "Microsoft Windows XP"] {
+            let windows = Definition { guest: guest.into(), ..config.clone() };
+            assert!(refused(windows.clone()).contains("no 3D"), "{guest}");
+            assert!(Definition { display: DisplayAdapter::Virtio, ..windows }.validate().is_ok());
+        }
+        assert!(refused(Definition { monitors: 2, ..config.clone() }).contains("VirtIO display adapter"));
+        for node in ["/dev/dri/renderD128", "/dev/dri/renderD9"] {
+            assert!(Definition { render_node: Some(node.into()), ..config.clone() }.validate().is_ok(), "{node}");
+        }
+        for node in
+            ["/dev/dri/card0", "/dev/dri/renderD", "/dev/dri/renderD12,x", "renderD128", "/dev/dri/renderD128/../card0"]
+        {
+            assert!(
+                refused(Definition { render_node: Some(node.into()), ..config.clone() }).contains("render node"),
+                "{node}"
+            );
+        }
     }
 
     #[test]

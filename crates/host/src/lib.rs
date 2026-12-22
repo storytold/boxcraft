@@ -3,6 +3,7 @@ use serde::Serialize;
 mod console;
 mod devices;
 mod emulation;
+mod gl;
 pub mod gpu_partition;
 #[cfg(target_os = "windows")]
 mod hyperv;
@@ -10,8 +11,12 @@ mod keys;
 mod live;
 pub mod pointer;
 pub use console::{Console, Control, Frame, Notice};
-pub use devices::{Device, Gpu, GpuReadiness, GroupMember, Passthrough, devices, gpu_readiness};
+pub use devices::{
+    Device, Gpu, GpuReadiness, GroupMember, HostSetup, NOT_CHECKED_ON_HARDWARE, Passthrough, SetupStep, devices,
+    gpu_readiness,
+};
 pub use emulation::{NO_QEMU, boot_emulated, emulates, find_qemu, find_qemu_for, hypervisor_qemu, live_compatibility};
+pub use gl::{GlArgs, QemuGl, Readiness3d, RenderNode, readiness_3d, renderer};
 pub use keys::{GuestKey, TYPE_LIMIT, typed_keys, typed_qcodes};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use live::boot_apple_disk;

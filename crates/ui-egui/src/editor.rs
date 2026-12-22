@@ -13,7 +13,7 @@ use craft_ui::display::Text;
 use craft_ui::list::{List, ListRow};
 use craft_ui::pickers::ComboBox;
 use craft_ui::style::TypeRole;
-use craft_ui::text::TextField;
+use craft_ui::text::{SelectableText, TextField};
 use egui::Ui;
 use std::path::PathBuf;
 
@@ -175,6 +175,10 @@ pub struct Editor {
     architecture: Architecture,
     firmware: Firmware,
     display: DisplayAdapter,
+    /// The host render node a 3D display draws with. None lets BoxCraft pick at start.
+    render_node: Option<String>,
+    /// Whether a 3D display can start here, read when the Display page first needs it.
+    readiness_3d: Option<boxcraft_engine::Readiness3d>,
     monitors: u8,
     clipboard: Clipboard,
     auto_snapshots: u8,
@@ -268,6 +272,8 @@ impl Editor {
             architecture: config.architecture,
             firmware: config.firmware,
             display: config.display,
+            render_node: config.render_node,
+            readiness_3d: None,
             monitors: config.monitors,
             auto_snapshots: config.auto_snapshots,
             clipboard: config.clipboard,
@@ -391,6 +397,7 @@ impl Editor {
             architecture: self.architecture,
             firmware: self.firmware,
             display: self.display,
+            render_node: self.render_node.clone(),
             monitors: self.monitors,
             clipboard: self.clipboard,
             auto_snapshots: self.auto_snapshots,
@@ -820,7 +827,7 @@ impl Editor {
             readout(ui, "This machine gets", self.display.resolved(self.architecture).label());
             caption(
                 ui,
-                "Standard VGA is the compatible choice for guests without a VirtIO display driver. Resize guest to window needs VirtIO. Automatic gives 64-bit guests VirtIO and 32-bit guests Standard VGA. The setting applies at the next start.",
+                "Standard VGA is the compatible choice for guests without a VirtIO display driver. Resize guest to window needs VirtIO. Automatic gives 64-bit guests VirtIO and 32-bit guests Standard VGA. VirtIO 3D draws the guest's OpenGL, and Vulkan with the second 3D choice, on a GPU of this computer. The setting applies at the next start.",
             );
             ui.add_space(14.);
             choices(ui, "Monitors", &mut self.monitors, &[1, 2], |count| if count == 2 { "2" } else { "1" });
@@ -836,6 +843,7 @@ impl Editor {
                 "The adapter and the monitors are offered here for QEMU guests on Linux x86-64. Hyper-V and Virtualization.framework guests get their own display and ignore both. For a QEMU guest on this computer, set the adapter with boxcraft-cli edit --display.",
             );
         }
+        self.acceleration(ui);
         ui.add_space(14.);
         super::section(ui, "Remote display");
         let why = if !super::PERSISTENT_HOST {
@@ -847,6 +855,98 @@ impl Editor {
             self.link(ui, event, Linked::RemoteDisplay, "Remote display…", why);
         } else {
             caption(ui, why);
+        }
+    }
+
+    /// Whether a 3D display can start on this computer, the render node it uses and what it would draw with.
+    fn acceleration(&mut self, ui: &mut Ui) {
+        ui.add_space(super::gaps(ui).section);
+        super::section(ui, "3D acceleration");
+        let ready = self.readiness_3d.get_or_insert_with(|| boxcraft_engine::readiness_3d(false)).clone();
+        let state = |why: &Option<String>| if why.is_none() { "Available" } else { "Off" };
+        readout(ui, "OpenGL", state(&ready.opengl));
+        if let Some(why) = &ready.opengl {
+            caption(ui, why);
+        }
+        readout(ui, "Vulkan", state(&ready.vulkan));
+        if let Some(why) = ready.vulkan.as_ref().filter(|why| ready.opengl.as_ref() != Some(*why)) {
+            caption(ui, why);
+        }
+        if let Some(install) = &ready.install {
+            caption(ui, install);
+        }
+        if let Some(command) = &ready.install_command {
+            SelectableText::new("Install command", command).mono().show(ui);
+            if action(ui, "Copy install command", "copy", Variant::GHOST) {
+                ui.ctx().copy_text(command.clone());
+            }
+        }
+        if super::PERSISTENT_HOST && !ready.render_nodes.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                field_label(ui, "Render node");
+                let automatic = self.render_node.is_none();
+                if Button::new("Automatic")
+                    .variant(if automatic { Variant::PRIMARY } else { Variant::SECONDARY })
+                    .selected(automatic)
+                    .show(ui)
+                    .clicked()
+                {
+                    self.render_node = None;
+                }
+                for node in &ready.render_nodes {
+                    let chosen = self.render_node.as_deref() == Some(node.path.as_str());
+                    let mut label = node.path.clone();
+                    if let Some(name) = node.name.as_ref().or(node.driver.as_ref()) {
+                        label.push_str(&format!("  ·  {name}"));
+                    }
+                    let mut button = Button::new(label)
+                        .variant(if chosen { Variant::PRIMARY } else { Variant::SECONDARY })
+                        .selected(chosen);
+                    if !node.accessible {
+                        button = button.enabled(false).tooltip(TooltipSpec::new(node.path.clone()).disabled_text(
+                            "BoxCraft cannot open this node. Join the group that owns it, usually render.",
+                        ));
+                    }
+                    if button.show(ui).clicked() {
+                        self.render_node = Some(node.path.clone());
+                    }
+                }
+            });
+            if self.render_node.is_none() {
+                let default = ready.default_node.as_deref().unwrap_or("none that BoxCraft can open");
+                caption(ui, &format!("Automatic uses the host's boot GPU when it can, now {default}."));
+            }
+        } else if let Some(node) = &self.render_node {
+            readout(ui, "Saved render node", node);
+        }
+        if self.display.is_3d() {
+            let config = Definition {
+                display: self.display,
+                architecture: self.architecture,
+                render_node: self.render_node.clone(),
+                memory_mib: self.memory.trim().parse().unwrap_or(2048),
+                ..Default::default()
+            };
+            match boxcraft_engine::renderer(&config) {
+                Some(Ok(renderer)) => readout(ui, "Renderer", &renderer),
+                Some(Err(why)) => {
+                    readout(ui, "Renderer", "None: this machine will not start with 3D here");
+                    // The host's reason is already said above. A reason of this machine's own, such as its node, is not.
+                    let host = if self.display == DisplayAdapter::Venus { &ready.vulkan } else { &ready.opengl };
+                    if host.is_none() {
+                        caption(ui, &why);
+                    }
+                }
+                None => {}
+            }
+        }
+        caption(
+            ui,
+            "3D gives the guest close access to this computer's GPU: use it only for guests you trust. A Linux guest needs Mesa's virgl driver for OpenGL and its Venus driver for Vulkan, which current desktop distributions include. Windows has no driver for it, so Windows guests are refused. Saving a 3D guest's state to disk is not expected to work.",
+        );
+        caption(ui, ready.note);
+        if ready.supported && action(ui, "Check again", "refresh", Variant::GHOST) {
+            self.readiness_3d = Some(boxcraft_engine::readiness_3d(true));
         }
     }
 
@@ -907,9 +1007,9 @@ impl Editor {
         caption(
             ui,
             if super::PERSISTENT_HOST {
-                "Handing a USB device or a GPU of this computer to the guest is chosen for one start at a time and is never saved: choose USB & GPU on the machine overview before starting from disk."
+                "Handing a USB device or a GPU of this computer to the guest is chosen for one start at a time and is never saved: choose USB & GPU on the machine overview before starting from disk. Under each GPU it lists the host preparation for this computer, step by step, with the commands to run yourself."
             } else {
-                "Handing a USB device or a GPU of this computer to the guest is offered for QEMU disk guests on Linux x86-64."
+                "Handing a USB device or a GPU of this computer to the guest is offered for QEMU disk guests on Linux x86-64. There, USB & GPU on the machine overview and boxcraft-cli gpu-readiness --steps guide the host preparation."
             },
         );
         ui.add_space(super::gaps(ui).section);

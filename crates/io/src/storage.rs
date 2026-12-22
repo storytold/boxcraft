@@ -294,6 +294,17 @@ pub struct RawAppliance {
 
 #[cfg(target_os = "windows")]
 pub use native::IMAGE as HYPERV_IMAGE;
+/// Free bytes on the volume that holds `folder`, or `None` where this host cannot report them.
+pub fn free_bytes(folder: &Path) -> Option<u64> {
+    #[cfg(qcow_store)]
+    return os::free_bytes(folder).ok();
+    #[cfg(not(qcow_store))]
+    {
+        let _ = folder;
+        None
+    }
+}
+
 /// Create the disk of the host's own engine: a raw image for Apple's framework, a VHDX for Hyper-V.
 #[cfg(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64")))]
 pub use native::allocate as allocate_native;

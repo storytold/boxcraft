@@ -789,6 +789,31 @@ fn resize_never_shrinks_and_a_failed_grow_leaves_the_inventory_alone() {
     assert!(manager.resize_disk(blank, 40).unwrap_err().contains("No disk"));
 }
 
+/// A sparse disk that fills up must not run the library's volume out of space, so a capacity above the
+/// free space is refused before anything is written. A definition allocates nothing and is still saved.
+#[test]
+fn a_disk_larger_than_the_free_space_is_refused_and_named_while_its_definition_is_saved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("library.json");
+    let entry = r#"{"version":2,"library":{"machines":[{"id":"65bc9389-4bac-427e-a76d-d568e72a105e","config":{"name":"Lab","guest":"Linux","cpus":1,"memory_mib":2048,"disk_gib":30,"network":"disconnected","architecture":"x86_64","firmware":"bios"},"disk":{"id":"e891432b-7319-4e9e-855c-3e1807b18d74","gib":30,"architecture":"x86_64","firmware":"bios"}}]}}"#;
+    fs::write(&path, entry).unwrap();
+    let mut manager = Manager::open(Some(path.clone())).unwrap();
+    // Hosts that cannot report free space keep the old behaviour, and nothing here can show it.
+    let Some(free) = manager.free_bytes() else { return };
+    let Some(over) = u32::try_from((free >> 30) + 31).ok().filter(|gib| *gib <= 1_048_576) else { return };
+    assert_eq!(manager.disk_space_shortfall(1), None);
+    let grown = manager.resize_disk(manager.machines()[0].id, over).unwrap_err();
+    assert!(grown.contains("GiB free") && grown.contains(&over.to_string()), "{grown}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), entry);
+
+    let planned = manager.create(Definition { name: "Planned".into(), disk_gib: over, ..Default::default() }).unwrap();
+    assert!(manager.disk_space_shortfall(over).is_some());
+    let refused = manager.allocate_disk(planned).unwrap_err();
+    assert!(refused.contains("GiB free"), "{refused}");
+    assert!(manager.get(planned).unwrap().disk.is_none());
+    assert!(!path.with_file_name("library.json.machines").join(planned.to_string()).exists());
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 #[ignore = "requires qemu-img and qemu-io"]

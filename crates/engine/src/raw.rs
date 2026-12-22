@@ -31,6 +31,8 @@ fn setting_of(invalid: &Invalid, edited: &Machine) -> Option<String> {
         Invalid::NetworkDelay => "config.network_delay_ms",
         Invalid::SecureBoot => "config.secure_boot",
         Invalid::Monitors(_) => "config.monitors",
+        Invalid::Display(_) => "config.display",
+        Invalid::RenderNode => "config.render_node",
         Invalid::Firmware(_) => "config.firmware",
         Invalid::RemotePort => "config.remote_display",
         Invalid::DiskProfile => match &edited.disk {

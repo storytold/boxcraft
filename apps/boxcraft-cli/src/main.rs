@@ -10,7 +10,7 @@ use boxcraft_engine::{Control, SnapshotAction};
 use boxcraft_provider::pve::{NodePower, VmId};
 use boxcraft_provider::{self as remote, Power};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -473,9 +473,18 @@ enum Command {
     },
     /// List Linux USB and display devices and reasons for blocked assignments.
     Devices,
-    /// Report what GPU passthrough still needs on this Linux host, or on Windows which GPUs Hyper-V can
-    /// partition for a guest. Reads only, changes nothing.
-    GpuReadiness,
+    /// Report what GPU passthrough still needs on this Linux host, with the host steps for each adapter and
+    /// what is already done, or on Windows which GPUs Hyper-V can partition for a guest. Reads only and changes
+    /// nothing: you run the steps. Not yet checked on physical GPUs.
+    GpuReadiness {
+        /// Print only the steps, as text to read and paste, instead of the JSON report.
+        #[arg(long)]
+        steps: bool,
+    },
+    /// Report whether a 3D display (--display virgl or venus) can start on this host: QEMU's 3D adapter and
+    /// offscreen display, the render nodes and the default one. Asks QEMU for its help text and changes nothing.
+    #[command(name = "3d-readiness")]
+    Readiness3d,
     /// Copy this computer's GPU driver into a running Windows guest that has a Hyper-V GPU partition, through
     /// the Guest Service Interface, into C:\Windows\System32\HostDriverStore\FileRepository. Restart the
     /// guest afterwards. Windows hosts only; nothing runs in the guest and nothing is installed on the host.
@@ -648,9 +657,15 @@ struct Options {
     /// auto, bios or uefi
     #[arg(long)]
     firmware: Option<Firmware>,
-    /// Display adapter for QEMU guests on Linux: auto, vga or virtio. Resize-to-window needs virtio.
+    /// Display adapter for QEMU guests on Linux: auto, vga, virtio, virgl (VirtIO 3D with OpenGL) or venus (VirtIO 3D
+    /// with OpenGL and Vulkan). Resize-to-window needs virtio or 3D. 3D needs a Linux host with a GPU and QEMU's 3D
+    /// modules, has no Windows guest driver and is not yet checked on physical GPUs: see 3d-readiness.
     #[arg(long)]
     display: Option<DisplayAdapter>,
+    /// The host GPU render node a 3D display draws with, such as /dev/dri/renderD129, or auto to let BoxCraft pick
+    /// the boot GPU's when the guest starts.
+    #[arg(long)]
+    render_node: Option<String>,
     /// 1 or 2 guest monitors for a QEMU disk boot on Linux. 2 needs a 64-bit guest on the virtio display adapter.
     #[arg(long)]
     monitors: Option<u8>,
@@ -763,6 +778,11 @@ impl Options {
             disk_gib: self.disk_gib.unwrap_or(current.disk_gib),
             firmware: self.firmware.unwrap_or(current.firmware),
             display: self.display.unwrap_or(current.display),
+            render_node: match self.render_node.as_deref() {
+                None => current.render_node,
+                Some("auto") => None,
+                Some(node) => Some(node.to_owned()),
+            },
             monitors: self.monitors.unwrap_or(current.monitors),
             architecture: self.architecture.unwrap_or(current.architecture),
             network: self.network.unwrap_or(current.network),
@@ -796,6 +816,45 @@ impl Options {
             gpu_partition: self.gpu_partition.unwrap_or(current.gpu_partition),
         }
     }
+}
+
+/// The passthrough report as text: each adapter, its warnings, and the host steps with what is done.
+fn passthrough_steps(report: &boxcraft_engine::GpuReadiness) -> String {
+    use std::fmt::Write as _;
+    if !report.supported {
+        return "GPU passthrough is offered on Linux x86-64 hosts only.\n".into();
+    }
+    let mut text = format!(
+        "{}\nBoxCraft runs none of these commands. Run them yourself, then run gpu-readiness again.\n",
+        report.note
+    );
+    if report.gpus.is_empty() {
+        text.push_str("\nNo display adapters found.\n");
+    }
+    for gpu in &report.gpus {
+        let _ = writeln!(text, "\n{} {}", gpu.address, gpu.name.as_deref().unwrap_or("Display adapter"));
+        let _ = writeln!(
+            text,
+            "  {}",
+            gpu.blocked.as_deref().map_or("Ready to pass to a guest".into(), |why| format!("Blocked: {why}"))
+        );
+        for warning in &gpu.warnings {
+            let _ = writeln!(text, "  Note: {warning}");
+        }
+        if gpu.guide.is_empty() {
+            for step in &gpu.steps {
+                let _ = writeln!(text, "  - {step}");
+            }
+        }
+        for (n, step) in gpu.guide.iter().enumerate() {
+            let _ = writeln!(text, "  {}. {} [{}]", n + 1, step.title, if step.done { "done" } else { "to do" });
+            let _ = writeln!(text, "     {}", step.detail);
+            for command in &step.commands {
+                let _ = writeln!(text, "     $ {command}");
+            }
+        }
+    }
+    text
 }
 
 /// Read exactly `count` passphrase lines from a pipe, never from a terminal or an argument.
@@ -844,7 +903,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Licenses { show: Some(name) } => {
             let notices = boxcraft_engine::third_party::third_party();
             let bundle = notices.bundle.ok_or(boxcraft_engine::third_party::NO_BUNDLE)?;
-            print!("{}", boxcraft_engine::third_party::license_text(&bundle, &name)?);
+            emit(&boxcraft_engine::third_party::license_text(&bundle, &name)?)?;
             return Ok(None);
         }
         Command::Credits => json!(boxcraft_engine::credits::credits()),
@@ -1307,7 +1366,12 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             boxcraft_engine::snapshot_listing(&manager.snapshot_tree(id)?)
         }
         Command::Devices => json!(boxcraft_engine::devices()),
-        Command::GpuReadiness => json!(boxcraft_engine::gpu_readiness()),
+        Command::GpuReadiness { steps: false } => json!(boxcraft_engine::gpu_readiness()),
+        Command::GpuReadiness { steps: true } => {
+            print!("{}", passthrough_steps(&boxcraft_engine::gpu_readiness()));
+            return Ok(None);
+        }
+        Command::Readiness3d => json!(boxcraft_engine::readiness_3d(true)),
         Command::GpuDrivers { id } => {
             let copied = open()?.copy_gpu_drivers(id)?;
             json!({"copied": copied, "next": "Restart the guest. Device Manager then lists the GPU under Display adapters."})
@@ -1364,7 +1428,12 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let plan = iso.as_deref().map(|iso| plan_install_with(iso, &new)).transpose()?;
             let defaults = plan.map_or_else(|| Definition { guest: "Other".into(), ..new }, |plan| plan.config);
             let id = manager.create(options.apply(defaults, Some(name)))?;
-            json!(manager.get(id)?)
+            let machine = manager.get(id)?;
+            // A definition allocates nothing, so it is saved. `disk` refuses until the capacity fits.
+            if let Some(reason) = manager.disk_space_shortfall(machine.config.disk_gib) {
+                eprintln!("boxcraft-cli: warning: {reason} The definition was saved without a disk.");
+            }
+            json!(machine)
         }
         Command::Edit { id, name, replace_variables, options } => {
             let mut manager = open()?;
@@ -1398,7 +1467,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 std::fs::File::open(file)?.take(65_537).read_to_string(&mut text)?;
                 manager.set_raw_config(id, &text)?;
             }
-            println!("{}", manager.raw_config(id)?);
+            emit(&format!("{}\n", manager.raw_config(id)?))?;
             return Ok(None);
         }
         Command::Remove { id, trash_disk: true, confirm: true } => {
@@ -1468,11 +1537,39 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             return Ok(None);
         }
         Command::Rpc => {
-            rpc::serve(open()?)?;
+            rpc::serve(open()?).map_err(StdoutClosed::or_error)?;
             return Ok(None);
         }
     };
     Ok(Some(value))
+}
+
+/// The reader of standard output went away, as in `boxcraft-cli catalog | head`. Nobody is left to
+/// read the rest, so the CLI stops without a message instead of panicking in `println!`.
+#[derive(Debug)]
+struct StdoutClosed;
+
+impl StdoutClosed {
+    fn or_error(error: std::io::Error) -> Box<dyn std::error::Error> {
+        match error.kind() {
+            std::io::ErrorKind::BrokenPipe => Box::new(Self),
+            _ => Box::new(error),
+        }
+    }
+}
+
+impl std::fmt::Display for StdoutClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("standard output is closed")
+    }
+}
+
+impl std::error::Error for StdoutClosed {}
+
+/// Writes `text` to standard output and flushes it, reporting a closed pipe as [`StdoutClosed`].
+fn emit(text: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut output = std::io::stdout().lock();
+    output.write_all(text.as_bytes()).and_then(|()| output.flush()).map_err(StdoutClosed::or_error)
 }
 
 /// A machine on a remote host: a UUID in a BoxCraft library, or a VM number on a pvesh node.
@@ -1601,13 +1698,13 @@ fn main() -> std::process::ExitCode {
 }
 
 fn execute() -> std::process::ExitCode {
-    match run(Cli::parse()) {
-        Ok(value) => {
-            if let Some(value) = value {
-                println!("{value}");
-            }
-            std::process::ExitCode::SUCCESS
-        }
+    let result = run(Cli::parse()).and_then(|value| match value {
+        Some(value) => emit(&format!("{value}\n")),
+        None => Ok(()),
+    });
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) if error.is::<StdoutClosed>() => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("boxcraft-cli: {error}");
             std::process::ExitCode::FAILURE
