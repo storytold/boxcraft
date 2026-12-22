@@ -153,6 +153,8 @@ pub struct Desktop {
     devices: Option<Vec<Device>>,
     selected_devices: Passthrough,
     about: bool,
+    /// Shown in place of About: the keyboard shortcuts.
+    shortcuts: bool,
     /// Help → Check for Updates… and its dialogs.
     updates: updates::Updates,
     /// How the About page lists the contributors.
@@ -243,6 +245,7 @@ impl Desktop {
             devices: None,
             selected_devices: Passthrough::default(),
             about: false,
+            shortcuts: false,
             updates: Default::default(),
             credits: Default::default(),
             support: None,
@@ -315,6 +318,7 @@ impl Desktop {
         self.selected_devices = Passthrough::default();
         self.catalog = None;
         self.about = false;
+        self.shortcuts = false;
         self.notices = None;
         self.confirm_remove = false;
         self.confirm_disk_trash = None;
@@ -687,6 +691,25 @@ impl Desktop {
         self.about = true;
     }
 
+    fn shortcuts_page(&mut self, ui: &mut Ui) {
+        heading(ui, "Keyboard shortcuts");
+        if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
+            self.shortcuts = false;
+            return;
+        }
+        for (group, rows) in manager::shortcuts() {
+            ui.add_space(10.);
+            section(ui, group);
+            egui::Grid::new(group).num_columns(2).min_col_width(170.).spacing([24., 6.]).show(ui, |ui| {
+                for (keys, what) in rows {
+                    Text::new(keys).show(ui);
+                    Text::new(what).show(ui);
+                    ui.end_row();
+                }
+            });
+        }
+    }
+
     fn notices_page(&mut self, ui: &mut Ui) {
         heading(ui, "Third-party software");
         if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
@@ -799,25 +822,25 @@ impl Desktop {
             }
         } else if self.about && self.support.is_some() {
             self.support_page(ui);
+        } else if self.about && self.shortcuts {
+            self.shortcuts_page(ui);
         } else if self.about && self.notices.is_some() {
             self.notices_page(ui);
         } else if self.about {
             heading(ui, "About BoxCraft");
-            caption(ui, "Rust desktop virtualization   ·   Experimental build");
-            Text::new(format!("Version {}   ·   {}", env!("CARGO_PKG_VERSION"), self.host.backend)).show(ui);
-            caption(
-                ui,
-                &commands::host_keys(
-                    "Click the display or press Ctrl+G to send input. Ctrl+Alt releases it. Press F10 for console shortcuts or F11 for full screen.",
-                ),
-            );
-            caption(ui, &manager::shortcut_help());
-            if let Some(qemu) = &self.host.qemu {
-                caption(ui, &qemu.summary());
-            }
+            Text::new(format!("Version {}   ·   Experimental build", env!("CARGO_PKG_VERSION"))).show(ui);
+            let engines = match &self.host.qemu {
+                Some(qemu) => format!("{}   ·   {}", self.host.backend, qemu.status_line()),
+                None => self.host.backend.to_string(),
+            };
+            caption(ui, &engines);
+            ui.add_space(6.);
             ui.horizontal_wrapped(|ui| {
                 if action(ui, "Back", "arrow_left_fixed", Variant::SECONDARY) {
                     self.about = false;
+                }
+                if action(ui, "Keyboard shortcuts", "keyboard", Variant::SECONDARY) {
+                    self.shortcuts = true;
                 }
                 if action(ui, "Third-party software", "info", Variant::SECONDARY) {
                     self.notices = Some((boxcraft_engine::third_party::third_party(), None));

@@ -17,6 +17,7 @@ enum Command {
     Reload,
     Remove,
     About,
+    Shortcuts,
     Updates,
     Start,
     StartDisk,
@@ -93,27 +94,43 @@ impl Command {
     }
 }
 
-/// The About page's line on the manager's shortcuts, in this system's notation.
-pub(super) fn shortcut_help() -> String {
+/// The Keyboard shortcuts page: each group's keys in this system's notation, with what they do.
+pub(super) fn shortcuts() -> Vec<(&'static str, Vec<(String, &'static str)>)> {
     let key = |command: Command| command.shortcut_text().unwrap_or_default();
-    format!(
-        "In the manager, {} creates a machine, {} opens settings, {} downloads an ISO and {} inspects an appliance. \
-         For the selected machine, {} clones it, {} shows its troubleshooting log and {} removes it after a question. \
-         While it runs in the background, {} pauses or resumes it and {} resets it after a question. \
-         {} adds an existing machine or disk and {} exports the selected powered-off machine. \
-         Double-click a machine to start it or open its console.",
-        key(Command::New),
-        key(Command::Settings),
-        key(Command::Download),
-        key(Command::Inspect),
-        key(Command::Clone),
-        key(Command::Log),
-        key(Command::Remove),
-        key(Command::Pause),
-        key(Command::Reset),
-        key(Command::AddExisting),
-        key(Command::Export)
-    )
+    let host = |keys: &str| super::commands::host_keys(keys);
+    vec![
+        (
+            "Manager",
+            vec![
+                (key(Command::New), "New machine"),
+                (key(Command::Settings), "Settings of the selected machine"),
+                (key(Command::Download), "Download an ISO"),
+                (key(Command::Inspect), "Inspect an appliance"),
+                (key(Command::AddExisting), "Add an existing machine or disk"),
+                (key(Command::Export), "Export the selected powered-off machine"),
+            ],
+        ),
+        (
+            "Selected machine",
+            vec![
+                ("Double-click".into(), "Start it, or open its console"),
+                (key(Command::Clone), "Clone"),
+                (key(Command::Log), "Troubleshooting log"),
+                (key(Command::Remove), "Remove, after a question"),
+                (key(Command::Pause), "Pause or resume, while it runs in the background"),
+                (key(Command::Reset), "Reset, after a question"),
+            ],
+        ),
+        (
+            "Console",
+            vec![
+                (host("Click or Ctrl+G"), "Send input to the guest"),
+                (host("Ctrl+Alt"), "Release input"),
+                ("F10".into(), "Console menus"),
+                ("F11".into(), "Full screen"),
+            ],
+        ),
+    ]
 }
 
 #[test]
@@ -158,8 +175,11 @@ fn manager_shortcuts_use_the_command_key_of_each_system() {
     let add = Command::AddExisting.shortcut().unwrap();
     assert!(add.mods.cmd && add.mods.shift && add.key == craft_keymap::Key::A);
     assert_eq!(add.spoken(Platform::Linux), "Ctrl+Shift+A");
-    let expected = if cfg!(target_os = "macos") { "Cmd+N creates" } else { "Ctrl+N creates" };
-    assert!(shortcut_help().contains(expected), "{}", shortcut_help());
+    // The shortcuts page names every key in this system's notation, and no row is left without one.
+    let rows: Vec<_> = shortcuts().into_iter().flat_map(|(_, rows)| rows).collect();
+    let new = if cfg!(target_os = "macos") { "Cmd+N" } else { "Ctrl+N" };
+    assert!(rows.iter().any(|(keys, what)| keys == new && *what == "New machine"), "{rows:?}");
+    assert!(rows.iter().all(|(keys, _)| !keys.is_empty()), "{rows:?}");
 }
 
 pub(super) struct MachineMenuRequest {
@@ -402,6 +422,7 @@ impl Desktop {
     fn execute(&mut self, cmd: Command) {
         let selected = self.selection;
         self.about = false;
+        self.shortcuts = false;
         self.support = None;
         self.preview = None;
         self.confirm_remove = false;
@@ -424,6 +445,10 @@ impl Desktop {
             Command::Home => self.select(None),
             Command::Reload => self.reload(),
             Command::About => self.about = true,
+            Command::Shortcuts => {
+                self.about = true;
+                self.shortcuts = true;
+            }
             Command::Updates => self.updates.check_now(),
             Command::Support => self.show_support(selected),
             Command::Remove => self.confirm_remove = true,
@@ -793,6 +818,7 @@ impl Desktop {
                         }),
                         MenuTitle::new("&Help", |ui| {
                             item(ui, "About BoxCraft", About, available);
+                            item(ui, "Keyboard shortcuts", Shortcuts, available);
                             item(ui, "Check for Updates…", Updates, available);
                             item(ui, "Support bundle…", Support, available);
                         }),
@@ -1592,7 +1618,8 @@ fn native_command(id: &str, blocked: bool, state: ToolbarState) -> Option<Comman
         "boxcraft.inspect" if !blocked => Some(Inspect),
         "boxcraft.add-existing" if !blocked => Some(AddExisting),
         "boxcraft.reload" if !blocked => Some(Reload),
-        "boxcraft.about" | "boxcraft.help" if !blocked => Some(About),
+        "boxcraft.about" if !blocked => Some(About),
+        "boxcraft.help" if !blocked => Some(Shortcuts),
         "boxcraft.updates" if !blocked => Some(Updates),
         "boxcraft.support" if !blocked => Some(Support),
         id => state
