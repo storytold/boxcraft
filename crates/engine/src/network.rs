@@ -39,9 +39,15 @@ mod tests {
         let udp = Forward { protocol: Transport::Udp, ..tcp };
         manager.set_forwards(id, vec![tcp, udp]).unwrap();
         assert!(stale.set_forwards(id, vec![]).is_err());
+        // A QEMU disk has the Internal network on Linux only, and off Linux it is refused when saved.
+        let internal_refused = manager.runs_on_qemu(id) && cfg!(not(target_os = "linux"));
         for network in [Network::Nat, Network::HostOnly, Network::Internal, Network::Disconnected] {
             let mut config = manager.get(id).unwrap().config.clone();
             config.network = network;
+            if network == Network::Internal && internal_refused {
+                assert!(manager.update(id, config).unwrap_err().to_string().starts_with("The Internal network"));
+                continue;
+            }
             manager.update(id, config).unwrap();
             manager.reload().unwrap();
             assert_eq!(manager.get(id).unwrap().forwards, [tcp, udp]);
@@ -72,7 +78,18 @@ mod tests {
         assert!(!fs::read_to_string(&path).unwrap().contains("clipboard"));
         let one_way = Clipboard { to_guest: true, to_host: false };
         let config = Definition { clipboard: one_way, ..manager.get(id).unwrap().config.clone() };
-        manager.update(id, config).unwrap();
+        // A QEMU disk shares the clipboard on Linux and a Mac, and elsewhere it is refused when saved. A
+        // library saved on those hosts still holds it.
+        if manager.runs_on_qemu(id) && cfg!(not(any(target_os = "linux", target_os = "macos"))) {
+            assert!(manager.update(id, config).unwrap_err().to_string().starts_with("Clipboard sharing"));
+            let saved = fs::read_to_string(&path).unwrap();
+            let shared =
+                saved.replacen("\"name\": \"Lab\"", "\"name\": \"Lab\", \"clipboard\": {\"to_guest\": true}", 1);
+            assert_ne!(saved, shared);
+            fs::write(&path, shared).unwrap();
+        } else {
+            manager.update(id, config).unwrap();
+        }
         manager.reload().unwrap();
         assert_eq!(manager.get(id).unwrap().config.clipboard, one_way);
         let saved = fs::read_to_string(&path).unwrap();

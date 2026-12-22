@@ -229,10 +229,10 @@ fn host_files_are_taken_only_inside_the_roots_with_links_followed() {
     let blank = data(&call(&mut server, "get_machine", json!({"id":id})));
     assert_ne!(plan["config"]["guest"], blank["config"]["guest"]);
     let made =
-        data(&call(&mut server, "create_machine", json!({"name":"Planned","cpus":3,"iso":path("in/debian.iso")})));
+        data(&call(&mut server, "create_machine", json!({"name":"Planned","cpus":1,"iso":path("in/debian.iso")})));
     assert_eq!(made["config"]["guest"], plan["config"]["guest"]);
     assert_eq!(made["config"]["memory_mib"], plan["config"]["memory_mib"]);
-    assert_eq!(made["config"]["cpus"], 3);
+    assert_eq!(made["config"]["cpus"], 1);
     assert!(!std::fs::read_to_string(server.tools().library.clone().unwrap()).unwrap().contains("debian.iso"));
     // What is not an installer is refused by the engine, in its own words.
     std::fs::write(dir.path().join("in/notes.txt"), b"text").unwrap();
@@ -476,9 +476,9 @@ fn a_write_session_edits_and_removes_what_it_made_and_the_engine_refuses_the_res
     let edited = data(&call(
         &mut server,
         "edit_machine",
-        json!({"id":id,"cpus":3,"network":"nat","notes":"for tests","favorite":true}),
+        json!({"id":id,"cpus":2,"network":"nat","notes":"for tests","favorite":true}),
     ));
-    assert_eq!(edited["config"]["cpus"], 3);
+    assert_eq!(edited["config"]["cpus"], 2);
     assert_eq!(edited["config"]["network"], "nat");
     assert_eq!(edited["config"]["notes"], "for tests");
     for kept in ["name", "guest", "memory_mib", "disk_gib"] {

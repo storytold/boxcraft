@@ -504,25 +504,45 @@ pub fn tpm_available() -> Result<(), String> {
             "BoxCraft provides a TPM on Linux x86-64 hosts only. Turn the TPM off to start this machine here.".into()
         );
     }
-    boxcraft_model::tools::find(boxcraft_model::tools::Tool::Swtpm).map(drop).ok_or_else(no_swtpm)
+    swtpm()
 }
 
-/// Whether QEMU can give this machine a TPM 2.0 device here: any disk guest on Linux x86-64, and an
-/// Arm64 guest on an Apple silicon Mac, where swtpm comes from Homebrew.
-pub fn tpm_for(config: &boxcraft_model::Definition) -> Result<(), String> {
-    use boxcraft_model::tools::{Tool, find};
+/// Whether QEMU here gives a guest of this architecture a TPM 2.0 device at all, before swtpm is looked
+/// for: any disk guest on Linux x86-64, and an Arm64 guest on an Apple silicon Mac.
+pub fn tpm_offered(architecture: boxcraft_model::Architecture) -> Result<(), String> {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        if config.architecture.resolved() != boxcraft_model::Architecture::Aarch64 {
+        if architecture.resolved() != boxcraft_model::Architecture::Aarch64 {
             return Err(
                 "On a Mac, BoxCraft provides a TPM to Arm64 guests only. Turn the TPM off to start this machine here."
                     .into(),
             );
         }
-        return find(Tool::Swtpm).map(drop).ok_or_else(|| {
-            "The TPM needs swtpm, which was not found with BoxCraft or in Homebrew. Install it with `brew install swtpm`, or turn the TPM off (edit --tpm false).".into()
-        });
+        return Ok(());
     }
-    tpm_available()
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Err(
+            "BoxCraft provides a TPM on Linux x86-64 hosts only. Turn the TPM off to start this machine here.".into()
+        );
+    }
+    Ok(())
+}
+
+/// Whether swtpm, which serves the TPM, is installed where BoxCraft looks for it.
+pub fn swtpm() -> Result<(), String> {
+    use boxcraft_model::tools::{Tool, find};
+    find(Tool::Swtpm).map(drop).ok_or_else(|| {
+        if cfg!(target_os = "macos") {
+            "The TPM needs swtpm, which was not found with BoxCraft or in Homebrew. Install it with `brew install swtpm`, or turn the TPM off (edit --tpm false).".into()
+        } else {
+            no_swtpm()
+        }
+    })
+}
+
+/// Whether QEMU can give this machine a TPM 2.0 device here: [`tpm_offered`] and swtpm installed.
+pub fn tpm_for(config: &boxcraft_model::Definition) -> Result<(), String> {
+    tpm_offered(config.architecture)?;
+    swtpm()
 }
 
 /// Whether this host can start a disk guest with this Secure Boot setting, with the reason when it cannot.
