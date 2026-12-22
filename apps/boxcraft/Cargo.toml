@@ -15,4 +15,13 @@ boxcraft-provider.workspace = true
 boxcraft-ui-egui.workspace = true
 clap.workspace = true
 craft-behavior.workspace = true
+craft-nightly.workspace = true
 craft-ui.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.17.2", default-features = false }
+
+[build-dependencies]
+# Icon + VERSIONINFO for boxcraft.exe; build.rs only uses it when the target is Windows.
+winresource = "0.1"

@@ -19,7 +19,7 @@ mod manager;
 mod media_library;
 mod network;
 mod preferences;
-pub use preferences::open_library;
+pub use preferences::{open_library, open_library_for_profile, path_overlaps_any};
 mod raw;
 mod remote;
 mod remote_display;
@@ -135,9 +135,19 @@ enum Pick {
     Library,
 }
 
+/// Nightly-v1 configuration handed in by `boxcraft` when built on the nightly channel.
+#[derive(Clone, Debug)]
+pub struct NightlyConfig {
+    pub profile_root: PathBuf,
+    pub version: String,
+    pub previous_unclean: bool,
+    pub forbidden_roots: Vec<PathBuf>,
+}
+
 pub struct Desktop {
     #[cfg(target_os = "macos")]
     native_menu: Option<craft_menu::NativeMenu>,
+    nightly: Option<NightlyConfig>,
     manager: Manager,
     host: Host,
     remote: remote::Page,
@@ -240,6 +250,18 @@ impl Desktop {
         preferences: boxcraft_engine::PreferenceStore,
         note: Option<String>,
     ) -> Self {
+        Self::with_profile(ctx, manager, installer, preferences, note, None)
+    }
+
+    /// A desktop configured for either stable or an isolated nightly profile.
+    pub fn with_profile(
+        ctx: &Context,
+        manager: Manager,
+        installer: Option<PathBuf>,
+        preferences: boxcraft_engine::PreferenceStore,
+        note: Option<String>,
+        nightly: Option<NightlyConfig>,
+    ) -> Self {
         let selection = manager.machines().first().map(|m| m.id);
         // shortcut: BoxCraft ships one dark theme, so egui's own panels stay dark on a light
         // system. Only the visuals change: switching the window theme leaves Windows with a
@@ -258,9 +280,22 @@ impl Desktop {
             },
         );
         let (ctx, egui_ctx) = (ctx.clone(), ctx.clone());
+        let updates = match &nightly {
+            Some(cfg) => updates::Updates::nightly(&cfg.profile_root, &cfg.version),
+            None => updates::Updates::default(),
+        };
+        let preferences_panel = match &nightly {
+            Some(cfg) => preferences::Panel::new_with_profile(
+                preferences,
+                Some(cfg.profile_root.join("library.boxcraft.json")),
+                cfg.forbidden_roots.clone(),
+            ),
+            None => preferences::Panel::new(preferences),
+        };
         let mut desktop = Self {
             #[cfg(target_os = "macos")]
-            native_menu: Self::install_native_menu(&ctx),
+            native_menu: Self::install_native_menu(&ctx, nightly.is_some()),
+            nightly,
             starts: manager.last_starts(),
             manager,
             host: Host::probe(),
@@ -290,9 +325,9 @@ impl Desktop {
             devices: None,
             selected_devices: Passthrough::default(),
             about: false,
-            preferences: preferences::Panel::new(preferences),
+            preferences: preferences_panel,
             shortcuts: false,
-            updates: Default::default(),
+            updates,
             credits: Default::default(),
             support: None,
             notices: None,
@@ -963,8 +998,16 @@ impl Desktop {
         } else if self.about && self.notices.is_some() {
             self.notices_page(ui);
         } else if self.about {
-            heading(ui, "About BoxCraft");
-            Text::new(format!("Version {}   ·   Experimental build", env!("CARGO_PKG_VERSION"))).show(ui);
+            match &self.nightly {
+                Some(nightly) => {
+                    heading(ui, "About BoxCraft Nightly");
+                    Text::new(format!("Version {}   ·   Nightly build", nightly.version)).show(ui);
+                }
+                None => {
+                    heading(ui, "About BoxCraft");
+                    Text::new(format!("Version {}   ·   Experimental build", env!("CARGO_PKG_VERSION"))).show(ui);
+                }
+            }
             let engines = match &self.host.qemu {
                 Some(qemu) => format!("{}   ·   {}", self.host.backend, qemu.status_line()),
                 None => self.host.backend.to_string(),

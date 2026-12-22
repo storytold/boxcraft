@@ -218,6 +218,7 @@ enum MenuPick {
 #[derive(Clone, Copy, Default)]
 #[cfg_attr(target_os = "macos", derive(craft_ui::contract::MemoProps))]
 struct ToolbarState {
+    nightly: bool,
     available: bool,
     idle: bool,
     background: bool,
@@ -265,6 +266,7 @@ impl ToolbarState {
     fn machine_items(self) -> Vec<(&'static str, &'static str, Command, bool)> {
         use Command::*;
         let Self {
+            nightly: _,
             available,
             idle,
             background,
@@ -780,6 +782,7 @@ impl Desktop {
         let connect = selected && reach.controls();
         let reconnect = selected && reach.reconnect();
         ToolbarState {
+            nightly: self.nightly.is_some(),
             available,
             idle,
             background,
@@ -955,7 +958,8 @@ impl Desktop {
                             }
                         }),
                         MenuTitle::new("&Help", |ui| {
-                            item(ui, "About BoxCraft", About, available);
+                            let about_label = if state.nightly { "About BoxCraft Nightly" } else { "About BoxCraft" };
+                            item(ui, about_label, About, available);
                             item(ui, "Keyboard shortcuts", Shortcuts, available);
                             item(ui, "Check for Updates…", Updates, available);
                             item(ui, "Support bundle…", Support, available);
@@ -1859,8 +1863,11 @@ impl Desktop {
 }
 #[cfg(target_os = "macos")]
 impl Desktop {
-    pub(super) fn install_native_menu(ctx: &Context) -> Option<craft_menu::NativeMenu> {
-        craft_menu::mac::install(ctx, &native_layout(ToolbarState { available: true, ..Default::default() }, None).bar)
+    pub(super) fn install_native_menu(ctx: &Context, nightly: bool) -> Option<craft_menu::NativeMenu> {
+        craft_menu::mac::install(
+            ctx,
+            &native_layout(ToolbarState { nightly, available: true, ..Default::default() }, None).bar,
+        )
     }
 
     pub(super) fn poll_native_menu(&mut self, ctx: &Context) {
@@ -1899,7 +1906,7 @@ impl Desktop {
             None => crate::viewer::View::default().entries(options),
         };
         let leave = !blocked && crate::commands::Command::Manager.enabled(options);
-        (ToolbarState { available: leave, ..Default::default() }, Some(menus))
+        (ToolbarState { nightly: self.nightly.is_some(), available: leave, ..Default::default() }, Some(menus))
     }
 
     fn run_native(&mut self, pick: NativePick) {
@@ -2047,11 +2054,13 @@ fn native_layout(
     };
     let item = |id, title| Item::new(id, title).enabled(state.available).into();
     let file = |id, title, command| keyed(Item::new(id, title).enabled(state.available), command).into();
+    let app_title = if state.nightly { "BoxCraft Nightly" } else { "BoxCraft" };
+    let about_title = if state.nightly { "About BoxCraft Nightly" } else { "About BoxCraft" };
     let mut menus = vec![
         Menu::new(
-            "BoxCraft",
+            app_title,
             vec![
-                Item::new("boxcraft.about", "About BoxCraft").role(ItemRole::About).into(),
+                Item::new("boxcraft.about", about_title).role(ItemRole::About).into(),
                 // The Mac layout names it Settings… and gives it Command and comma, as the system does.
                 Item::new("boxcraft.preferences", "Preferences…")
                     .role(ItemRole::Settings)
