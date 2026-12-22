@@ -1711,6 +1711,39 @@ fn row_context_lists_only_the_available_machine_actions() {
 }
 
 #[test]
+fn a_disk_guest_is_suspended_from_the_console_or_the_background_and_a_suspended_machine_resumes_first() {
+    let commands = |state: ToolbarState| -> Vec<_> { state.context_items().map(|item| item.1).collect() };
+    let background =
+        ToolbarState { available: true, background: true, connect: true, disk: true, ..Default::default() };
+    let shown = ToolbarState { available: true, console: true, running: true, disk: true, ..Default::default() };
+    for state in [background, shown] {
+        assert!(commands(state).contains(&Command::Suspend));
+        assert!(
+            !commands(ToolbarState { disk: false, ..state }).contains(&Command::Suspend),
+            "a live session has no disk"
+        );
+        assert!(!commands(state).contains(&Command::DiscardState));
+    }
+    // Off with saved memory: a double click resumes, even with an installer disc chosen, and the state can be dropped.
+    let off = ToolbarState {
+        available: true,
+        idle: true,
+        disk: true,
+        media: true,
+        start: true,
+        manage: true,
+        ..Default::default()
+    };
+    let suspended = ToolbarState { suspended: true, ..off };
+    assert_eq!(suspended.primary(), Some(Command::StartDisk));
+    assert!(suspended.context_items().any(|item| item == ("Resume VM", Command::StartDisk)));
+    assert!(commands(suspended).contains(&Command::DiscardState));
+    assert!(!commands(suspended).contains(&Command::Install) && !commands(suspended).contains(&Command::Suspend));
+    assert!(!commands(off).contains(&Command::DiscardState));
+    assert!(off.unavailable(Command::DiscardState).is_some() && off.unavailable(Command::Suspend).is_some());
+}
+
+#[test]
 fn double_click_runs_the_primary_action_and_disabled_commands_say_why() {
     let nothing = ToolbarState { available: true, ..Default::default() };
     assert_eq!(nothing.primary(), None);
