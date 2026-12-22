@@ -320,7 +320,7 @@ mod tests {
             ),
             ("\"cpus\": 1", "\"cpus\": {}", Some("config.cpus"), vec!["a group in braces"]),
             (
-                "\"disconnected\"",
+                "\"nat\"",
                 "\"wifi\"",
                 Some("config.network"),
                 vec![network.as_str(), "“wifi” is not a choice for network", "nat, host-only"],
