@@ -700,11 +700,13 @@ impl Desktop {
         for (group, rows) in manager::shortcuts() {
             ui.add_space(10.);
             section(ui, group);
-            egui::Grid::new(group).num_columns(2).min_col_width(170.).spacing([24., 6.]).show(ui, |ui| {
-                for (keys, what) in rows {
-                    Text::new(keys).show(ui);
-                    Text::new(what).show(ui);
-                    ui.end_row();
+            // The keys column is the same width in every group, in control heights, so the groups line up.
+            const COLUMNS: &[craft_behavior::ColumnWidth] =
+                &[craft_behavior::ColumnWidth::Controls(7.), craft_behavior::ColumnWidth::Content];
+            craft_ui::layout_components::Grid::new(COLUMNS).fit(craft_ui::layout::GridFit::Fixed).show(ui, |ui, _| {
+                for (keys, what) in &rows {
+                    Text::new(keys.clone()).show(ui);
+                    Text::new(*what).show(ui);
                 }
             });
         }
