@@ -45,9 +45,29 @@ The one TCP listener a guest's display can have is the opt-in remote display (RE
 
 The engine samples [QMP block statistics](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html#command-query-blockstats) for the system node only. The guest activity response includes cumulative byte counts, memory allocation, vCPU count, state, NAT adapter presence and whether removable media is inserted. Counters restart at process launch. They exclude optical media and firmware. A session started with `config.balloon` has a virtio balloon: the sample then adds what the balloon leaves the guest and the available memory its driver reports, and the engine's memory target request sends QMP `balloon` on the command channel within a quarter of the configured size, 256 MiB at least, and all of it. Before any managed start the host refuses a guest larger than `MemAvailable` unless `config.overcommit` is set. Neither raw block paths nor host thread IDs enter the activity response.
 
+## Preferences
+
+Preferences are per user and apply to every library. They are not in the inventory. The engine owns the type, the defaults, the checks and the store (`boxcraft_engine::Preferences` and `PreferenceStore`), so the desktop's page and `boxcraft-cli preferences` read, check and save the same values. Layers below the UI never see a widget.
+
+The file is `config.toml`, kept by craft-settings: `~/Library/Application Support/ai.storyteller.BoxCraft/` on macOS, beside the default library, `$XDG_CONFIG_HOME/boxcraft/` or `~/.config/boxcraft/` on Linux and `%APPDATA%\BoxCraft\` on Windows. `BOXCRAFT_CONFIG_DIR` names another folder. Set but empty, it means no folder: nothing is read or written and the defaults apply. The tests and scripts in this repository run that way, so a developer's own preferences never decide what a test machine gets. A file named `portable` beside the executable moves the folder to `config/` there, as in the other Craft apps.
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `updates.check_at_start` | `false` | The desktop asks GitHub for a newer release when it opens. Off, nothing is contacted until **Check for Updates…** is chosen. |
+| `new_machines.network` | `nat` | The network mode of a new machine: `nat` or `disconnected`. An explicit `--network` or a choice in the form wins. |
+| `new_machines.cpus`, `.memory_mib`, `.disk_gib` | 1, 2048, 30 | The hardware of a new machine whose installer is not recognised, or that has none. A recognised installer's suggestion wins. The limits are the model's. |
+| `closing.running_guests` | `ask` | `keep-running` closes the window without the question for a guest that can run without it. A machine's own `keep_running_on_close` still keeps it running under `ask`. |
+| `console.capture_on_click` | `true` | A click on the guest display captures input. Off, only the capture key does. |
+| `confirmations.reset`, `.power_off` | `true` | Ask before a reset or a power cut, in the console and in the manager. Removing a machine, discarding a saved state and closing the window always ask. |
+| `library.path` | empty | The library both clients open when no `--library` is given. Empty is the default file. |
+
+A value is checked in one place, `Preferences::validate`, whoever changes it. A save merges into the file, so comments and keys this version does not know stay. A file that is not TOML is renamed beside itself (`config.broken-<time>.toml`) and the defaults apply. A value of the wrong kind or out of range falls back alone. Each case is reported on stderr by the CLI and in the status line and on the preferences page by the desktop. A command that only reads the preferences creates no folder and no file.
+
+The desktop reads the file at start and saves each change at once. It does not watch the file: a change made by the CLI meanwhile shows at the next start. If the library named in `library.path` cannot be opened, the desktop opens the default library and says why, so the window and its preferences page stay reachable. The CLI fails with the reason instead, so a command never acts on a library it was not asked for.
+
 ## Inventory v2
 
-The default file is `library.boxcraft.json` in the user's local data directory from `ProjectDirs("ai", "storyteller", "BoxCraft")`. Both clients accept `--library PATH`. Use a private, trusted local directory. A missing file opens an empty inventory. An invalid document, unknown version or unknown field fails closed.
+The default file is `library.boxcraft.json` in the user's local data directory from `ProjectDirs("ai", "storyteller", "BoxCraft")`. Both clients accept `--library PATH`, and without it open the library named in the [preferences](#preferences) when there is one. Use a private, trusted local directory. A missing file opens an empty inventory. An invalid document, unknown version or unknown field fails closed.
 
 ```json
 {

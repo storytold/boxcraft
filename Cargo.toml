@@ -21,6 +21,7 @@ boxcraft-ui-egui = { path = "crates/ui-egui" }
 
 craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd", features = ["app"] }
 craft-update = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd", features = ["ui"] }
+craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 craft-xtask = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd", features = ["layers"] }
 craft-dialogs = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }

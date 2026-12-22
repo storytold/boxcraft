@@ -182,6 +182,12 @@ host; the [Status](#status) table says what Windows and macOS can do.
 - **Shared library** in the Craft desktop and CLI. Create, search, group and edit machines, mark
   favorites, keep notes, or view and replace a machine's settings as JSON. Inventory is also
   available over read-only JSON-RPC, and a lab can be automated over [MCP](docs/MCP.md).
+- **Preferences of your own.** **BoxCraft → Settings…** on a Mac, or **File → Preferences…**
+  elsewhere, holds what applies to every machine: the network and hardware a new machine starts
+  with, whether closing the window asks about a guest that could keep running, whether a click on
+  the guest display captures input, whether a reset or a power cut asks first, which library
+  opens, and whether BoxCraft checks for updates when it starts. That check is off unless you turn
+  it on. `boxcraft-cli preferences` prints and changes the same values.
 - **Help when something breaks.** Each disk guest keeps a small troubleshooting log, and **Help →
   Support bundle** or `support-bundle` writes a redacted ZIP that you can preview first. Nothing is
   sent anywhere.
@@ -268,7 +274,8 @@ printf '%s\n' '{"jsonrpc":"2.0","method":"machine.list","id":1}' | "$cli" rpc
 ```
 
 Replace `UUID` with the ID returned by `create`. Use `--library PATH` in either client to work
-with a separate inventory. Commands emit JSON on stdout, and `"$cli" --help` lists them all. On
+with a separate inventory. `"$cli" preferences` prints your preferences, and
+`"$cli" preferences set new_machines.network disconnected` changes one. Commands emit JSON on stdout, and `"$cli" --help` lists them all. On
 Linux the live command starts the guest with no window and waits for it to stop. While it waits,
 open the same library in the desktop and choose **Reconnect**, or use `capture`, `send-key` and
 `power` with the same UUID. Ctrl+C stops the guest. On Windows and macOS a live ISO that QEMU runs

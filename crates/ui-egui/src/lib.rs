@@ -16,6 +16,8 @@ mod guests;
 mod install;
 mod manager;
 mod network;
+mod preferences;
+pub use preferences::open_library;
 mod raw;
 mod remote;
 mod remote_display;
@@ -32,7 +34,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use boxcraft_engine::{Definition, Host, Machine, MachineId, Manager, Sort, Status, inspect, plan_install};
+use boxcraft_engine::{Definition, Host, Machine, MachineId, Manager, Sort, Status, inspect, plan_install_with};
 use craft_behavior::IconId;
 use craft_dialogs::{Answer, Dialogs, FileDialog, Wake};
 use craft_theme::variant::Tone;
@@ -114,6 +116,8 @@ enum Pick {
     /// The log text shown when Save was chosen, so the file matches what the user read.
     Log(String),
     SupportBundle,
+    /// The library file chosen on the preferences page, for the next start.
+    Library,
 }
 
 pub struct Desktop {
@@ -153,6 +157,8 @@ pub struct Desktop {
     devices: Option<Vec<Device>>,
     selected_devices: Passthrough,
     about: bool,
+    /// The application preferences and their page.
+    preferences: preferences::Panel,
     /// Help → Check for Updates… and its dialogs.
     updates: updates::Updates,
     /// How the About page lists the contributors.
@@ -196,7 +202,19 @@ fn the_autostart_line_names_what_started_and_every_failure() {
 }
 
 impl Desktop {
+    /// A desktop on the default preferences, saved nowhere: what a test or an embedding starts with.
     pub fn new(ctx: &Context, manager: Manager, installer: Option<PathBuf>) -> Self {
+        Self::with_preferences(ctx, manager, installer, boxcraft_engine::PreferenceStore::in_memory(), None)
+    }
+
+    /// A desktop that follows and saves the user's own preferences. `note` is shown with whatever their load found.
+    pub fn with_preferences(
+        ctx: &Context,
+        manager: Manager,
+        installer: Option<PathBuf>,
+        preferences: boxcraft_engine::PreferenceStore,
+        note: Option<String>,
+    ) -> Self {
         let selection = manager.machines().first().map(|m| m.id);
         // shortcut: BoxCraft ships one dark theme, so egui's own panels stay dark on a light
         // system. Only the visuals change: switching the window theme leaves Windows with a
@@ -243,6 +261,7 @@ impl Desktop {
             devices: None,
             selected_devices: Passthrough::default(),
             about: false,
+            preferences: preferences::Panel::new(preferences),
             updates: Default::default(),
             credits: Default::default(),
             support: None,
@@ -277,8 +296,9 @@ impl Desktop {
                 desktop.manager.machines().iter().filter_map(|m| Some((m.id, desktop.manager.optical(m.id).ok()??)));
             desktop.media = saved.collect();
         }
+        desktop.start_with_preferences(note);
         if let Some(iso) = installer {
-            desktop.editor = Some(Editor::new(None, Definition::default()));
+            desktop.editor = Some(Editor::new(None, desktop.new_machine()));
             desktop.attach(None, iso);
         }
         desktop
@@ -315,6 +335,7 @@ impl Desktop {
         self.selected_devices = Passthrough::default();
         self.catalog = None;
         self.about = false;
+        self.preferences.open = false;
         self.notices = None;
         self.confirm_remove = false;
         self.confirm_disk_trash = None;
@@ -618,7 +639,7 @@ impl Desktop {
             // Settings for an existing machine: swap the disc and keep its hardware.
             editor.iso = Some(path);
         } else if let Some(editor) = &mut self.editor {
-            match plan_install(&path) {
+            match plan_install_with(&path, &self.preferences.get().new_machine()) {
                 Ok(plan) => editor.suggest(path, plan),
                 Err(err) => self.message = err.to_string(),
             }
@@ -785,7 +806,7 @@ impl Desktop {
                 Some(download::Event::Use { path, pinned }) => {
                     self.catalog = None;
                     if self.editor.is_none() {
-                        self.editor = Some(Editor::new(None, Definition::default()));
+                        self.editor = Some(Editor::new(None, self.new_machine()));
                     }
                     self.attach(None, path);
                     self.message = if pinned {
@@ -797,6 +818,8 @@ impl Desktop {
                 }
                 None => {}
             }
+        } else if self.preferences.open {
+            self.preferences_page(ui);
         } else if self.about && self.support.is_some() {
             self.support_page(ui);
         } else if self.about && self.notices.is_some() {
@@ -807,11 +830,13 @@ impl Desktop {
             Text::new(format!("Version {}   ·   {}", env!("CARGO_PKG_VERSION"), self.host.backend)).show(ui);
             caption(
                 ui,
-                &commands::host_keys(
-                    "Click the display or press Ctrl+G to send input. Ctrl+Alt releases it. Press F10 for console shortcuts or F11 for full screen.",
-                ),
+                &commands::host_keys(if self.preferences.get().console.capture_on_click {
+                    "Click the display or press Ctrl+G to send input. Ctrl+Alt releases it. Press F10 for console shortcuts or F11 for full screen."
+                } else {
+                    "Press Ctrl+G to send input. Ctrl+Alt releases it. Press F10 for console shortcuts or F11 for full screen."
+                }),
             );
-            caption(ui, &manager::shortcut_help());
+            caption(ui, &manager::shortcut_help(self.preferences.get().confirmations.reset));
             if let Some(qemu) = &self.host.qemu {
                 caption(ui, &qemu.summary());
             }
@@ -924,6 +949,7 @@ impl ShellApp for Desktop {
                                     };
                                 }
                             }
+                            Pick::Library => self.choose_library(&path),
                             Pick::SharedFolder => {
                                 if let Some(drives::Page::Shares(folders)) = &mut self.page {
                                     folders.add(&path);
@@ -966,12 +992,13 @@ impl ShellApp for Desktop {
         self.poll_storage(ctx);
         self.poll_appliance_import(ctx);
         self.poll_existing_import(ctx);
+        self.apply_console_rules();
         self.poll_parked(ctx);
         if let Some(active) = &mut self.session {
             // The saved choice answers the close question before it is asked.
             if ctx.input(|i| i.viewport().close_requested())
                 && active.session.persistent()
-                && self.manager.get(active.id).is_ok_and(|m| m.config.keep_running_on_close)
+                && self.manager.get(active.id).is_ok_and(|m| self.preferences.get().keeps_running_on_close(&m.config))
             {
                 active.keep_running();
             }
@@ -1044,6 +1071,7 @@ impl Desktop {
             && !self.confirm_remove
             && self.preview.is_none()
             && !self.about
+            && !self.preferences.open
             && let Some(r) = &mut self.session
             && !r.visible
             && r.session.console().is_some()

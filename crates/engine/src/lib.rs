@@ -13,6 +13,11 @@ mod network;
 mod organize;
 pub(crate) use organize::now;
 mod persistent;
+mod preferences;
+pub use preferences::{
+    Closing, Confirmations, ConsoleInput, LibraryChoice, NewMachines, OnClose, PREFERENCES_DIR_ENV, PreferenceStore,
+    Preferences, Updates as UpdatePreferences, default_library, library_choice,
+};
 mod raw;
 pub use raw::Refusal;
 mod remote_display;
@@ -27,7 +32,7 @@ pub use boxcraft_io::storage::{
 };
 pub use boxcraft_model::{DataDisk, Disk, Forward, Share, Transport};
 pub use persistent::AUTOSTART_DELAY;
-pub use setup::{SetupPlan, plan_install};
+pub use setup::{SetupPlan, plan_install, plan_install_with};
 use std::path::{Path, PathBuf};
 pub use storage::{DiskRemoval, keep_native_disks};
 pub use support::SupportBundle;

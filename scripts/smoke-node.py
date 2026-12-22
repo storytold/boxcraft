@@ -18,6 +18,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+# No preferences file of the person running this decides what a new machine gets.
+os.environ["BOXCRAFT_CONFIG_DIR"] = ""
+
 STUB = r'''#!/usr/bin/env python3
 import json, os, re, sys
 root = os.environ["BOXCRAFT_FAKE_NODE"]

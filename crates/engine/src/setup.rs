@@ -58,6 +58,12 @@ fn architecture(hint: &str) -> Option<&'static str> {
 }
 
 pub fn plan_install(path: &Path) -> Result<SetupPlan, Error> {
+    plan_install_with(path, &Definition::default())
+}
+
+/// As [`plan_install`], starting from the caller's own new machine instead of the model's: its
+/// hardware stands in for media that is not recognised, and its other settings are kept as they are.
+pub fn plan_install_with(path: &Path, new_machine: &Definition) -> Result<SetupPlan, Error> {
     let volume = boxcraft_io::volume_id(path)?;
     let boot = crate::guided::boot_modes(path);
     let filename = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -73,7 +79,7 @@ pub fn plan_install(path: &Path) -> Result<SetupPlan, Error> {
     } else {
         volume.as_deref().and_then(architecture).or_else(|| architecture(&filename))
     };
-    let defaults = Definition::default();
+    let defaults = new_machine.clone();
     let (guest, cpus, memory_mib, disk_gib) =
         preset.unwrap_or(("Other", defaults.cpus, defaults.memory_mib, defaults.disk_gib));
     // On Linux, guided setup installs 64-bit Windows 11: on UEFI with Secure Boot firmware and a TPM when

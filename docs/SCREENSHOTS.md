@@ -65,7 +65,7 @@ BOXCRAFT_SHOTS=/tmp/shots BOXCRAFT_SHOTS_LIBRARY=/tmp/scratch/library.json BOXCR
   cargo test -p boxcraft-ui-egui walk_the_desktop -- --ignored
 ```
 
-Always name a scratch library. The steps file has one step per line:
+Always name a scratch library. The walk reads and saves no preferences, so yours do not change what it draws. To check the preferences page, add `BOXCRAFT_SHOTS_PREFERENCES=/tmp/scratch/preferences`, a scratch folder that then holds the walk's `config.toml`. The steps file has one step per line:
 
 | Step | Effect |
 | --- | --- |
@@ -78,7 +78,7 @@ Always name a scratch library. The steps file has one step per line:
 | `until MS LABEL` | Wait until that widget can be clicked, such as the end of a verification or a guest powering off. Past MS milliseconds the step is listed in log.txt. |
 | `iso PATH` | Attach an ISO to the selected machine, as **Choose ISO…** would. |
 | `pick PATH` | Answer every file dialog asked from here on with PATH, as choosing that file would. Put it before the click that opens the dialog, such as `click Add existing` or `click Choose file…` on the Export page. |
-| `menu ID` | macOS only, where the main menu is the system menu bar and cannot be clicked: run a menu item by its ID, such as `menu boxcraft.support`, `menu boxcraft.help` or `menu boxcraft.raw-config`. An item that is disabled is listed in log.txt. |
+| `menu ID` | macOS only, where the main menu is the system menu bar and cannot be clicked: run a menu item by its ID, such as `menu boxcraft.support`, `menu boxcraft.help`, `menu boxcraft.preferences` or `menu boxcraft.raw-config`. An item that is disabled is listed in log.txt. |
 | `host disabled`, `host denied`, `host no-whpx`, `host ready` | Show the Hyper-V setup steps for a feature that is off or an account without permission, the Windows Hypervisor Platform steps shown while Hyper-V runs the guests, or probe the host again. |
 
 `click Start VM` starts a real guest on a host that can run one, and the console is drawn with its frames. A guest that lives in the window, such as an Apple disk guest, is powered off when the test ends. A QEMU disk guest keeps running in the background after it: end the steps with its power-off, or stop it with `boxcraft-cli power ID off --confirm`. File dialogs and the window frame are not drawn. On macOS the test cannot install the system menu bar, so an empty row is drawn where Linux and Windows show File, Machine and Help. The real app has no such row.

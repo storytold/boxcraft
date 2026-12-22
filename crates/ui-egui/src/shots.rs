@@ -12,7 +12,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 /// The desktop needs the fixture's context, which exists only once the fixture does.
-pub(crate) struct Late(pub(crate) Option<Desktop>, pub(crate) PathBuf);
+/// The library, and the preferences folder when the desktop is to read and save preferences at all.
+pub(crate) struct Late(pub(crate) Option<Desktop>, pub(crate) PathBuf, pub(crate) Option<PathBuf>);
 impl ShellApp for Late {
     fn frame_input(&mut self) -> FrameInput {
         self.0.as_mut().map_or_else(|| FrameInput::new(Default::default()), ShellApp::frame_input)
@@ -22,7 +23,16 @@ impl ShellApp for Late {
     }
     fn logic(&mut self, ctx: &Context) {
         self.0
-            .get_or_insert_with(|| Desktop::new(ctx, Manager::open(Some(self.1.clone())).expect("library"), None))
+            .get_or_insert_with(|| {
+                let manager = Manager::open(Some(self.1.clone())).expect("library");
+                match &self.2 {
+                    Some(folder) => {
+                        let preferences = boxcraft_engine::PreferenceStore::open_at(folder);
+                        Desktop::with_preferences(ctx, manager, None, preferences, None)
+                    }
+                    None => Desktop::new(ctx, manager, None),
+                }
+            })
             .logic(ctx);
     }
     fn ui(&mut self, ui: &mut Ui) {
@@ -56,7 +66,9 @@ fn walk_the_desktop_offscreen() {
     let library = PathBuf::from(std::env::var_os("BOXCRAFT_SHOTS_LIBRARY").expect("BOXCRAFT_SHOTS_LIBRARY"));
     let script = std::fs::read_to_string(std::env::var_os("BOXCRAFT_SHOTS_SCRIPT").expect("script")).expect("script");
     std::fs::create_dir_all(&out).expect("output folder");
-    let app = Rc::new(RefCell::new(Late(None, library)));
+    // A walk can name a scratch preferences folder. Without one nothing is read or saved.
+    let preferences = std::env::var_os("BOXCRAFT_SHOTS_PREFERENCES").map(PathBuf::from);
+    let app = Rc::new(RefCell::new(Late(None, library, preferences)));
     let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
     fixture.window(egui::vec2(1000., 700.));
     fixture.record_paint();
@@ -267,7 +279,7 @@ fn a_disabled_start_says_why_and_machine_keys_run_only_the_commands_that_are_on(
     let library = folder.join("library.json");
     let mut manager = Manager::open(Some(library.clone())).expect("library");
     manager.create(boxcraft_engine::Definition { name: "Keys".into(), ..Default::default() }).expect("machine");
-    let app = Rc::new(RefCell::new(Late(None, library)));
+    let app = Rc::new(RefCell::new(Late(None, library, None)));
     let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
     fixture.window(egui::vec2(1000., 700.));
     fixture.settle();
