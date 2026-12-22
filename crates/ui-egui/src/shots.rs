@@ -80,6 +80,25 @@ fn walk_the_desktop_offscreen() {
                 }
                 None => log += &format!("NOT FOUND {rest}\n"),
             },
+            "double" => match fixture.by_label(rest) {
+                Some(target) => {
+                    let pos = target.center();
+                    // Apart from any click before it, so the two count as one double click.
+                    fixture.advance(1.);
+                    fixture.frame(vec![egui::Event::PointerMoved(pos)]);
+                    for pressed in [true, false, true, false] {
+                        let button = egui::PointerButton::Primary;
+                        fixture.frame(vec![egui::Event::PointerButton {
+                            pos,
+                            button,
+                            pressed,
+                            modifiers: Default::default(),
+                        }]);
+                    }
+                    fixture.settle();
+                }
+                None => log += &format!("NOT FOUND {rest}\n"),
+            },
             "at" => {
                 let mut xy = rest.split(' ').map(|n| n.parse::<f32>().expect("number"));
                 fixture.click_at(egui::pos2(xy.next().expect("x"), xy.next().expect("y")));
@@ -148,4 +167,45 @@ fn walk_the_desktop_offscreen() {
         }
     }
     std::fs::write(out.join("log.txt"), log).expect("log");
+}
+
+/// A control that is off says why when pointed at. The Machine menu's keys reach the manager without a
+/// click, and a command that is off ignores its key.
+#[test]
+fn a_disabled_start_says_why_and_machine_keys_run_only_the_commands_that_are_on() {
+    use craft_keymap::{Chord, Key, Mods};
+    let folder = std::env::temp_dir().join(format!("boxcraft-keys-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("scratch folder");
+    let library = folder.join("library.json");
+    let mut manager = Manager::open(Some(library.clone())).expect("library");
+    manager.create(boxcraft_engine::Definition { name: "Keys".into(), ..Default::default() }).expect("machine");
+    let app = Rc::new(RefCell::new(Late(None, library)));
+    let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
+    fixture.window(egui::vec2(1000., 700.));
+    fixture.settle();
+    let asked = |app: &Rc<RefCell<Late>>| {
+        let app = app.borrow();
+        let desktop = app.0.as_ref().expect("desktop");
+        (desktop.confirm_power.is_some(), desktop.confirm_remove)
+    };
+    // Start is off without an ISO, and pointing at it says what is missing.
+    let start = fixture.by_label("Start from ISO").expect("start button");
+    fixture.frame(vec![egui::Event::PointerMoved(start.center())]);
+    fixture.advance(1.5);
+    fixture.idle(3);
+    let tree = fixture.tree();
+    let tips: Vec<_> =
+        tree.keys().into_iter().filter_map(|key| tree.name_of(key)).filter(|name| name.contains("ISO first")).collect();
+    assert_eq!(tips.len(), 1, "{tips:?}");
+    // The selected machine is powered off, so the reset key has nothing to reset.
+    fixture.chord(Chord::new(Mods::CMD, Key::T));
+    fixture.settle();
+    assert_eq!(asked(&app), (false, false));
+    // The remove key asks before anything is removed.
+    fixture.chord(Chord::new(Mods::CMD, Key::R));
+    fixture.settle();
+    assert_eq!(asked(&app), (false, true));
+    assert_eq!(app.borrow().0.as_ref().expect("desktop").manager.machines().len(), 1);
+    drop(fixture);
+    let _ = std::fs::remove_dir_all(folder);
 }

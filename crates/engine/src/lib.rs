@@ -5,11 +5,14 @@ pub use export::{ApplianceExport, DiskExport};
 pub use guest_tools::{GuestTools, PACKAGES as GUEST_PACKAGES, SCOPE as GUEST_TOOLS_SCOPE, guest_tools};
 mod autosnap;
 pub mod credits;
+mod describe;
+pub use describe::{Place, Setting, describe};
 mod network;
 mod organize;
 pub(crate) use organize::now;
 mod persistent;
 mod raw;
+pub use raw::Refusal;
 mod remote_display;
 pub use boxcraft_model::RemoteDisplay;
 mod setup;
@@ -35,6 +38,7 @@ pub use boxcraft_host::{
     nested_virtualization, open_hypervisor_setup, secure_boot_available, tpm_available, typed_keys,
 };
 pub use boxcraft_host::{CAPTURE_LIMIT, TrafficCapture};
+pub use boxcraft_host::{PointerButton, PointerStep};
 pub use boxcraft_io::catalog;
 pub use boxcraft_io::guided;
 pub use boxcraft_io::osinfo;

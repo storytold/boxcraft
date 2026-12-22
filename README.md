@@ -74,8 +74,13 @@ forward: a familiar machine manager, a short path from ISO to desktop and the fr
 lab between hosts.
 
 - **Familiar.** A library on the left, hardware settings grouped by kind, and the guest console
-  with its controls in the same window. BoxCraft is an independent clean-room project that works
-  from public behavior and published formats; the rules are in [AGENTS.md](AGENTS.md).
+  with its controls in the same window. Double-click a machine to start it or open its console,
+  and right-click it for everything else. The manager's keys are the ones VirtualBox users know,
+  with Ctrl, or Command on a Mac: N new machine, S settings, I inspect an appliance to import,
+  O clone, L troubleshooting log, R remove, and for a guest in the background P pause or resume
+  and T reset. A control that is off says why when you point at it. BoxCraft is an independent
+  clean-room project that works from public behavior and published formats; the rules are in
+  [AGENTS.md](AGENTS.md).
 - **Native virtualization.** BoxCraft drives the hypervisor your computer already has and reports
   the backend's actual state instead of guessing from the operating system. A package can carry an
   unmodified QEMU as a separate program, with its source published beside the release
@@ -238,6 +243,8 @@ cli=target/debug/boxcraft-cli
 "$cli" list
 "$cli" edit UUID --memory-mib 8192
 "$cli" guest-tools UUID
+# Every saved setting in plain words, with where to change it
+"$cli" config UUID --explain
 # Advanced: print the stored definition, then save an edited copy
 "$cli" config UUID > machine.json
 "$cli" config UUID --set machine.json
@@ -263,8 +270,8 @@ capabilities, machines, power and setup status, activity, snapshots and the ISO 
 resources expose the library and catalog. Add `--allow-capture` to share guest screens or
 `--allow-write` to allow machine creation, disk allocation, boot, power and snapshot operations.
 Each grant covers the selected library unless you limit the server to one VM with
-`--machine UUID`. To navigate a guest menu, combine `--machine UUID` with `--allow-input` for
-named keys. Only grant these permissions to a client you trust. See the
+`--machine UUID`. To operate a guest, combine `--machine UUID` with `--allow-input` for keys,
+typed text, clicks, drags and the wheel. Only grant these permissions to a client you trust. See the
 [client configuration and tool list](docs/MCP.md).
 
 **Use another computer as a provider.** Build the standalone server with

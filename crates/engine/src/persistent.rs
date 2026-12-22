@@ -322,10 +322,16 @@ mod qemu {
         pub(crate) fn not_suspended(&self, id: MachineId) -> Result<(), String> {
             if self.is_suspended(id) { Err(SUSPENDED_FIRST.into()) } else { Ok(()) }
         }
+        /// A running QEMU session whose console a client can open. A guest of the host's own engine
+        /// that runs detached has a control channel and no console to open.
+        pub fn can_reconnect(&self, id: MachineId) -> bool {
+            self.instance(id).is_ok_and(|run| run.running())
+        }
         pub fn reconnect(&self, id: MachineId) -> Result<LiveSession, String> {
             self.instance(id)?.attach()
         }
-        pub fn send_key(&self, id: MachineId, key: crate::GuestKey, confirm: bool) -> Result<(), String> {
+        /// Press one key, alone or with modifiers held. Ctrl+Alt+Delete needs `confirm`.
+        pub fn send_key(&self, id: MachineId, key: &crate::GuestKey, confirm: bool) -> Result<(), String> {
             if key.needs_confirmation() && !confirm {
                 return Err("Ctrl+Alt+Del can restart a guest. Get approval and confirm before sending.".into());
             }
@@ -334,6 +340,52 @@ mod qemu {
                 return boxcraft_host::vz::send_key(&dir, key);
             }
             self.instance(id)?.send_key(key)
+        }
+        /// Type text into a running background guest as key presses on a US keyboard. Nothing is typed
+        /// when the text holds a character that keyboard lacks. Returns how many characters went out.
+        pub fn type_text(&self, id: MachineId, text: &str) -> Result<usize, String> {
+            #[cfg(target_os = "macos")]
+            if let Some(dir) = self.apple_guest(id) {
+                // The same refusals and wording as for a QEMU guest, before the first key.
+                let count = boxcraft_host::typed_qcodes(text)?.len();
+                if boxcraft_host::vz::paused(&dir)? {
+                    return Err("Guest input requires a running VM".into());
+                }
+                for (key, down) in boxcraft_host::typed_keys(text)? {
+                    boxcraft_host::vz::control(&dir, Control::Key(key, down))?;
+                }
+                return Ok(count);
+            }
+            self.instance(id)?.type_text(text)
+        }
+        /// Press a pointer button one to three times at a pixel of the guest display, as a full-size
+        /// screenshot shows it.
+        pub fn click(
+            &self,
+            id: MachineId,
+            x: u16,
+            y: u16,
+            button: crate::PointerButton,
+            count: u8,
+        ) -> Result<(), String> {
+            self.pointer(id, &boxcraft_host::pointer::click(x, y, button, count)?)
+        }
+        /// Press the primary button at one pixel, move to another and release there.
+        pub fn drag(&self, id: MachineId, from: (u16, u16), to: (u16, u16)) -> Result<(), String> {
+            self.pointer(id, &boxcraft_host::pointer::drag(from, to)?)
+        }
+        /// Turn the wheel over a pixel: `notches` down when positive, up when negative.
+        pub fn scroll(&self, id: MachineId, x: u16, y: u16, notches: i32) -> Result<(), String> {
+            self.pointer(id, &boxcraft_host::pointer::scroll(x, y, notches)?)
+        }
+        fn pointer(&self, id: MachineId, steps: &[crate::PointerStep]) -> Result<(), String> {
+            #[cfg(target_os = "macos")]
+            if let Some(dir) = self.apple_guest(id) {
+                return boxcraft_host::vz::pointer(&dir, steps);
+            }
+            // QEMU takes a position as a share of the display, so the display's size is read first.
+            let frame = self.capture(id)?;
+            self.instance(id)?.pointer(steps, frame.width, frame.height)
         }
         pub fn control(&self, id: MachineId, action: Control) -> Result<(), String> {
             #[cfg(target_os = "macos")]
@@ -762,6 +814,9 @@ mod unsupported {
             }
             Ok(if running { "running" } else { "off" }.into())
         }
+        pub fn can_reconnect(&self, _: MachineId) -> bool {
+            false
+        }
         pub fn install_finished(&self, _: MachineId) -> bool {
             false
         }
@@ -784,7 +839,7 @@ mod unsupported {
             all(target_os = "macos", target_arch = "aarch64"),
             all(target_os = "windows", target_arch = "x86_64")
         )))]
-        pub fn send_key(&self, _: MachineId, _: crate::GuestKey, _: bool) -> Result<(), String> {
+        pub fn send_key(&self, _: MachineId, _: &crate::GuestKey, _: bool) -> Result<(), String> {
             unavailable()
         }
         #[cfg(not(any(
@@ -792,6 +847,18 @@ mod unsupported {
             all(target_os = "windows", target_arch = "x86_64")
         )))]
         pub fn control(&self, _: MachineId, _: super::Control) -> Result<(), String> {
+            unavailable()
+        }
+        pub fn type_text(&self, _: MachineId, _: &str) -> Result<usize, String> {
+            unavailable()
+        }
+        pub fn click(&self, _: MachineId, _: u16, _: u16, _: crate::PointerButton, _: u8) -> Result<(), String> {
+            unavailable()
+        }
+        pub fn drag(&self, _: MachineId, _: (u16, u16), _: (u16, u16)) -> Result<(), String> {
+            unavailable()
+        }
+        pub fn scroll(&self, _: MachineId, _: u16, _: u16, _: i32) -> Result<(), String> {
             unavailable()
         }
         pub fn network_delay(&self, _: MachineId, _: u16) -> Result<(), String> {
