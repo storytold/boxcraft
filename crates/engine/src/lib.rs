@@ -4,7 +4,9 @@ mod export;
 mod guest_tools;
 pub use existing::{Existing, ExistingKind, import_check, import_notes, inspect_existing};
 pub use export::{ApplianceExport, ExportOptions, Exported, TPM_LOSS, export_notes, uefi_variables_note};
-pub use guest_tools::{GuestTools, PACKAGES as GUEST_PACKAGES, SCOPE as GUEST_TOOLS_SCOPE, guest_tools};
+pub use guest_tools::{
+    GuestTools, NetworkDriver, PACKAGES as GUEST_PACKAGES, SCOPE as GUEST_TOOLS_SCOPE, guest_tools, network_driver,
+};
 mod autosnap;
 pub mod credits;
 mod describe;
@@ -52,7 +54,7 @@ pub use boxcraft_model::{
 };
 pub use storage::SECURE_BOOT_CHANGE;
 
-const SECURE_BOOT_OWN_STEP: &str = "Changing Secure Boot on a machine with a disk replaces its UEFI variables file. Use the Secure Boot setting in Settings → Hardware, or edit --secure-boot with --replace-variables.";
+const SECURE_BOOT_OWN_STEP: &str = "Changing Secure Boot on a machine with a disk replaces its UEFI variables file. Use the Secure Boot setting in Settings → Security, or edit --secure-boot with --replace-variables.";
 
 #[derive(Debug, Error)]
 pub enum Error {

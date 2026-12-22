@@ -45,7 +45,7 @@ With `--ubuntu` the script installs Ubuntu Server 24.04.5 with [Guided setup](GU
 | paused.png | The installer stays visible under a dim overlay. Resume remains reachable. |
 | manager.png | The active row, hardware, live preview and Show console agree. |
 | machine-menu.png | The whole context menu of a powered-off disk machine fits. |
-| settings-general.png, settings-hardware.png, settings-display.png, settings-storage.png, settings-network.png | The tab named is selected or its sections are in view, and no row is cut at the right edge. |
+| settings-general.png, settings-system.png, settings-display.png, settings-storage.png, settings-network.png | The category named is selected in the list on the left, its sections are in view, and no row is cut at the right edge. |
 | snapshots.png, port-forwarding.png, shared-folders.png, disk-encryption.png, remote-display.png | The page shows its populated state: one snapshot, two rules, one folder. Encryption and remote display show their warnings and stay off. |
 | traffic-capture.png, traffic-captures.png | The header shows **Capturing traffic** with a size, and the page lists the file. |
 | guest-info.png | **Guest agent Detected** with the reported OS, hostname and addresses. |

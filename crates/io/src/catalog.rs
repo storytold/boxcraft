@@ -35,6 +35,29 @@ pub struct Image {
     pub iso_sha256: &'static str,
 }
 
+/// The VirtIO driver disc for Windows guests, as the Fedora Project's virtio-win packaging publishes
+/// it under "stable". It is fetched and checked like an installer and is never listed as one.
+/// BoxCraft neither bundles nor redistributes it. See docs/CATALOG.md for how the pin was made.
+pub static DRIVER_DISCS: &[Image] = &[Image {
+    id: VIRTIO_WIN,
+    name: "VirtIO drivers for Windows 0.1.302",
+    // One disc carries the x86, x86-64 and Arm64 drivers. This is the architecture that needs it here.
+    arch: Architecture::Aarch64,
+    url: "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso",
+    download_size: 877373440,
+    sha256: "303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d",
+    filename: "virtio-win-0.1.302.iso",
+    iso_size: 877373440,
+    iso_sha256: "303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d",
+}];
+/// The catalog ID of the driver disc.
+pub const VIRTIO_WIN: &str = "virtio-win";
+
+/// The pinned driver disc.
+pub fn virtio_win() -> &'static Image {
+    &DRIVER_DISCS[0]
+}
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type Progress<'a> = dyn FnMut(&'static str, u64, u64) -> bool + 'a;
 
@@ -84,7 +107,12 @@ pub fn download_directory(fallback: &Path) -> PathBuf {
 }
 
 fn image_for(id: &str) -> Result<&'static Image> {
-    IMAGES.iter().find(|i| i.id == id).ok_or_else(|| "Unknown catalog ID".into())
+    IMAGES.iter().chain(DRIVER_DISCS).find(|i| i.id == id).ok_or_else(|| "Unknown catalog ID".into())
+}
+
+/// Whether the file at `path` is the pinned image `id`, byte for byte. Nothing is fetched or changed.
+pub fn verify_pinned(id: &str, path: &Path, progress: &mut Progress<'_>) -> Result<bool> {
+    verify_file(image_for(id)?, path, progress)
 }
 
 /// Check a previously downloaded catalog ISO without contacting the network or changing any files.
@@ -215,8 +243,10 @@ mod tests {
     fn no_clobber_or_unlisted_sources() {
         let dir = tempfile::tempdir().unwrap();
         let mut ids = std::collections::HashSet::new();
-        for i in IMAGES {
+        // A driver disc is fetched under the same rules as an installer.
+        for i in IMAGES.iter().chain(DRIVER_DISCS) {
             assert!(ids.insert(i.id) && i.url.starts_with("https://"));
+            assert_eq!(i.iso_sha256.len(), 64);
             assert_eq!(i.sha256.len(), 64);
             assert_eq!(Path::new(i.filename).components().count(), 1);
             let path = dir.path().join(i.filename);

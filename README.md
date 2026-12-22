@@ -116,8 +116,10 @@ host; the [Status](#status) table says what Windows and macOS can do.
     first and then downloads packages during setup. Enter a username, hostname and password. When
     setup powers off, choose **Start from disk** and sign in. Guided setup needs a Linux x86-64
     host, except that `boxcraft-cli install` on an Apple silicon Mac installs Windows 11 on Arm
-    from Microsoft's Arm64 image, with a TPM and with Setup's Secure Boot check skipped, and so
-    far without a network in Windows. It also installs Windows 11 from Microsoft's English (United States) x64 image, which
+    from Microsoft's Arm64 image, with a TPM and with Setup's Secure Boot check skipped. Windows
+    on Arm has no network driver for the machine's adapter, so that install first tells you and
+    then downloads the Fedora Project's VirtIO driver disc, checks it and adds its network driver
+    during setup; `--no-virtio-drivers` declines. It also installs Windows 11 from Microsoft's English (United States) x64 image, which
     BoxCraft cannot verify: the review shows the file's SHA-256 for you to compare with Microsoft's
     value and asks you to confirm it. On a UEFI machine with Secure Boot firmware and a TPM,
     Windows Setup runs its own checks. On a BIOS machine the install skips Setup's TPM and
