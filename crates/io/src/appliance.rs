@@ -45,6 +45,9 @@ pub struct Appliance {
     pub systems: Vec<String>,
     pub disks: usize,
     pub networks: usize,
+    /// The capacity the descriptor states for its disk, when it lists exactly one and says so in
+    /// units this reader knows. The disk file itself is not opened.
+    pub disk_bytes: Option<u64>,
     /// What the descriptor says about its machine, when it holds exactly one.
     pub machine: Option<Declared>,
 }
@@ -110,6 +113,21 @@ fn declared(system: &craft_xml::El) -> Declared {
         .filter(|mib| (4..=16_777_216).contains(mib));
     let tpm_left_out = own("boxcraft:Tpm").as_deref() == Some(TPM_LEFT_OUT);
     Declared { architecture, firmware, guest, cpus, memory_mib, tpm_left_out }
+}
+
+/// The capacity an `ovf:Disk` states, in bytes. `Ok(None)` when it states none, and `Err` for a
+/// number or unit that cannot be read or does not fit.
+pub(crate) fn disk_capacity(disk: &craft_xml::El) -> Result<Option<u64>, ()> {
+    let multiplier = match disk.attr("ovf:capacityAllocationUnits").unwrap_or("byte") {
+        "byte" => 1,
+        units => {
+            let power = units.strip_prefix("byte * 2^").ok_or(())?.parse::<u32>().map_err(drop)?;
+            1_u64.checked_shl(power).ok_or(())?
+        }
+    };
+    disk.attr("ovf:capacity")
+        .map(|n| n.parse::<u64>().ok().and_then(|n| n.checked_mul(multiplier)).ok_or(()))
+        .transpose()
 }
 
 /// Read only the prefix needed for an OVF-first OVA. A preview makes no
@@ -179,5 +197,11 @@ fn descriptor(bytes: &[u8]) -> Result<Appliance, Error> {
     let disks = root.children("ovf:DiskSection").map(|section| section.children("ovf:Disk").count()).sum();
     let networks = root.children("ovf:NetworkSection").map(|section| section.children("ovf:Network").count()).sum();
     let machine = root.find_all("ovf:VirtualSystem").next().filter(|_| systems.len() == 1).map(declared);
-    Ok(Appliance { systems, disks, networks, machine })
+    let mut listed = root.children("ovf:DiskSection").flat_map(|section| section.children("ovf:Disk"));
+    let disk_bytes = listed
+        .next()
+        .filter(|_| listed.next().is_none())
+        .and_then(|disk| disk_capacity(disk).ok().flatten())
+        .filter(|bytes| *bytes > 0);
+    Ok(Appliance { systems, disks, networks, disk_bytes, machine })
 }

@@ -42,7 +42,7 @@ style-mutation = 2
 ["crates/ui-egui/src/lib.rs"]
 "literal-size/add-space" = 8
 "literal-size/corner-radius" = 1
-"literal-size/margin" = 3
+"literal-size/margin" = 2
 "literal-size/vec2" = 3
 style-mutation = 1
 

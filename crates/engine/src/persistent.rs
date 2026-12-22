@@ -462,7 +462,9 @@ mod qemu {
                 (Delete, _) => "snapshot-delete",
             };
             let run = self.instance(id)?;
-            let result = run.snapshot_job(command, name);
+            let names = existing.into_iter().map(|(name, _)| name).collect();
+            let result =
+                crate::snaptree::recorded(&self.disk_dir(id)?, names, name, action, || run.snapshot_job(command, name));
             if let (Restore, Err(error)) = (action, &result) {
                 // A failed load can leave old memory on a rolled-back disk. Never let that guest write.
                 let stopped = if run.quit().is_ok() { "was powered off" } else { "must be powered off" };
@@ -639,7 +641,7 @@ mod qemu {
             online: bool,
             progress: &mut dyn FnMut(&str) -> bool,
         ) -> Result<LiveSession, String> {
-            if !cfg!(target_os = "linux") {
+            if !cfg!(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))) {
                 return Err(LINUX_ONLY.into());
             }
             let machine = self.get(id).map_err(|e| e.to_string())?;
@@ -647,13 +649,24 @@ mod qemu {
                 return Err("Guided installation requires a new disk. Existing disks cannot be selected.".into());
             }
             let recipe = guided::recipe_for(iso).ok_or_else(guided::media_error)?;
+            // An x86-64 image on a Mac, or an Arm64 one on a PC, is refused with the image to use.
+            if let Some(refusal) = recipe.host_refusal() {
+                return Err(refusal);
+            }
             // `online` is the user's consent, never a request. An offline recipe stays offline.
             if let Some(notice) = recipe.online_notice().filter(|_| !online) {
                 return Err(format!("{notice} Confirm the network install to continue, or choose manual install."));
             }
             let cfg = &machine.config;
-            if cfg.architecture.resolved() != Architecture::X86_64
-                || crate::compatibility(cfg)? != Firmware::Bios
+            // The Arm board starts with UEFI. A machine labelled Windows gets the devices Windows has
+            // drivers for, which are not the ones the answer file names.
+            let (firmware, windows_board) = match recipe.arch {
+                Architecture::Aarch64 => (Firmware::Uefi, cfg.guest.starts_with("Windows")),
+                _ => (Firmware::Bios, false),
+            };
+            if cfg.architecture.resolved() != recipe.arch
+                || crate::compatibility(cfg)? != firmware
+                || windows_board
                 || cfg.cpus < recipe.cpus
                 || cfg.memory_mib < recipe.memory_mib
                 || cfg.disk_gib < recipe.disk_gib
@@ -661,11 +674,14 @@ mod qemu {
                 return Err(recipe.requirements());
             }
             managed::preflight(cfg, true)?;
+            // Only QEMU starts setup this way. Ask before anything is staged, so a refusal leaves nothing behind.
+            crate::storage::new_disk(cfg, crate::EngineChoice::Qemu)
+                .map_err(|why| format!("Guided setup needs a QEMU disk. {why}"))?;
             let prepared = guided::prepare(recipe, iso, account, progress)?;
             if !progress("Creating a new private disk…") {
                 return Err("Cancelled before disk allocation".into());
             }
-            self.allocate_disk(id)?;
+            self.allocate_disk_on(id, crate::EngineChoice::Qemu)?;
             if !progress(&format!("Starting {} setup…", recipe.os)) {
                 return Err("Setup cancelled. The new empty disk was kept.".into());
             }
@@ -712,20 +728,26 @@ mod qemu {
         pub fn windows_wants_drivers(&self, id: MachineId) -> bool {
             matches!(self.windows_target(id), Ok(guided::windows::Target::Arm { .. }))
         }
-        /// The pinned VirtIO driver disc in the library's Media folder, downloaded there first when it
-        /// is missing. Its size and SHA-256 are checked either way, and a file that does not match is
-        /// left alone and reported. Call this only when the user asked for the disc or was told.
+        /// Where guided Windows setup takes the VirtIO drivers from: the ones this package carries,
+        /// or else the pinned driver disc in the library's Media folder, downloaded there first when
+        /// it is missing. The disc's size and SHA-256 are checked either way, and a file that does not
+        /// match is left alone and reported. Call this only when the user asked for the drivers or was told.
         pub fn driver_disc(
             &self,
             progress: &mut dyn FnMut(&'static str, u64, u64) -> bool,
-        ) -> Result<std::path::PathBuf, String> {
+        ) -> Result<crate::DriverDisc, String> {
+            if let Some(dir) = boxcraft_model::tools::bundled_drivers() {
+                return Ok(crate::DriverDisc::Bundled(dir));
+            }
             let media = self.path().with_file_name("Media");
             crate::catalog::download(crate::catalog::VIRTIO_WIN, &media, progress)
+                .map(crate::DriverDisc::Pinned)
                 .map_err(|e| format!("The VirtIO driver disc could not be prepared in {}: {e}", media.display()))
         }
         /// Boots the installer disc with an answer disc and lets Setup restart the guest. With
         /// `drivers`, the pinned VirtIO driver disc at that path is attached too and the answer file
-        /// adds its network driver; the file is checked against the pin again here. On BIOS the
+        /// adds its drivers; the file is checked against the pin again here. Its graphics driver is
+        /// then in Windows, so an Automatic display becomes VirtIO graphics for every start from disk. On BIOS the
         /// answer file skips Setup's TPM and Secure Boot checks. On x86-64 UEFI the machine must have
         /// Secure Boot firmware and a TPM, both stay attached, and Setup checks them itself. An Arm64
         /// machine on a Mac has no Secure Boot firmware, so that check is skipped, and its TPM, when
@@ -735,7 +757,7 @@ mod qemu {
             id: MachineId,
             iso: &Path,
             answers: &guided::windows::Answers,
-            drivers: Option<&Path>,
+            drivers: Option<&crate::DriverDisc>,
         ) -> Result<LiveSession, String> {
             use guided::windows::Target;
             let target = self.windows_target(id)?;
@@ -743,19 +765,34 @@ mod qemu {
             if machine.disk.is_some() {
                 return Err("Guided installation requires a new disk. Existing disks cannot be selected.".into());
             }
-            // Checked before anything is created: only the pinned disc is ever attached.
-            if let Some(disc) = drivers {
-                if !matches!(target, Target::Arm { .. }) {
-                    return Err("The VirtIO driver disc is for an Arm64 machine, whose network adapter is VirtIO. This machine's adapter needs no added driver.".into());
-                }
-                match crate::catalog::verify_pinned(crate::catalog::VIRTIO_WIN, disc, &mut |_, _, _| true) {
-                    Ok(true) => {}
-                    Ok(false) => return Err(format!("The VirtIO driver disc {} is missing.", disc.display())),
-                    Err(e) => {
-                        return Err(format!("{} is not the pinned VirtIO driver disc: {e}", disc.display()));
-                    }
-                }
+            // Checked before anything is created: only the pinned disc, or a disc of the bundled
+            // drivers made from files that match the manifest built into BoxCraft, is ever attached.
+            if drivers.is_some() && !matches!(target, Target::Arm { .. }) {
+                return Err("The VirtIO driver disc is for an Arm64 machine, whose network adapter is VirtIO. This machine's adapter needs no added driver.".into());
             }
+            // The disc made from the bundle lives until QEMU has opened it, which keeps it open for
+            // the whole installation through every restart.
+            let mut _bundle_disc = None;
+            let drivers = match drivers {
+                None => None,
+                Some(crate::DriverDisc::Pinned(disc)) => {
+                    match crate::catalog::verify_pinned(crate::catalog::VIRTIO_WIN, disc, &mut |_, _, _| true) {
+                        Ok(true) => {}
+                        Ok(false) => return Err(format!("The VirtIO driver disc {} is missing.", disc.display())),
+                        Err(e) => {
+                            return Err(format!("{} is not the pinned VirtIO driver disc: {e}", disc.display()));
+                        }
+                    }
+                    Some(disc.clone())
+                }
+                Some(crate::DriverDisc::Bundled(dir)) => {
+                    let disc = boxcraft_io::drivers::disc(dir)?;
+                    let path = disc.path.clone();
+                    _bundle_disc = Some(disc);
+                    Some(path)
+                }
+            };
+            let drivers = drivers.as_deref();
             let cfg = &machine.config;
             managed::preflight(cfg, true)?;
             let tpm = match target {
@@ -766,12 +803,18 @@ mod qemu {
             if tpm {
                 boxcraft_host::tpm_for(cfg)?;
             }
-            // The desktop on a Mac still creates Apple's own disks, which QEMU does not start.
-            if !crate::storage::new_disk(cfg)?.1 {
-                return Err("Guided Windows setup needs a QEMU disk, which this program does not create here yet. Use boxcraft-cli install.".into());
-            }
+            // Only QEMU starts Setup this way. Ask before the answer disc is written, so a refusal leaves nothing behind.
+            crate::storage::new_disk(cfg, crate::EngineChoice::Qemu)
+                .map_err(|why| format!("Guided Windows setup needs a QEMU disk. {why}"))?;
             let prepared = guided::windows::prepare(iso, answers, target, drivers.is_some())?;
-            self.allocate_disk(id)?;
+            self.allocate_disk_on(id, crate::EngineChoice::Qemu)?;
+            // Setup itself keeps the plain framebuffer, which Windows drives with no added driver.
+            // A display chosen by name is the user's and is kept.
+            let current = self.get(id).map_err(|e| e.to_string())?.config.clone();
+            if drivers.is_some() && current.display == boxcraft_model::DisplayAdapter::Auto {
+                let config = crate::Definition { display: boxcraft_model::DisplayAdapter::Virtio, ..current };
+                self.update(id, config).map_err(|e| e.to_string())?;
+            }
             let setup = Setup {
                 kernel: None,
                 initrd: None,
@@ -1020,7 +1063,7 @@ mod unsupported {
             _: MachineId,
             _: &Path,
             _: &crate::guided::windows::Answers,
-            _: Option<&Path>,
+            _: Option<&crate::DriverDisc>,
         ) -> Result<LiveSession, String> {
             unavailable()
         }
@@ -1030,7 +1073,7 @@ mod unsupported {
         pub fn driver_disc(
             &self,
             _: &mut dyn FnMut(&'static str, u64, u64) -> bool,
-        ) -> Result<std::path::PathBuf, String> {
+        ) -> Result<crate::DriverDisc, String> {
             unavailable()
         }
         pub fn windows_target(&self, _: MachineId) -> Result<crate::guided::windows::Target, String> {

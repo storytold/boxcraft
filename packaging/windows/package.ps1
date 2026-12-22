@@ -115,13 +115,54 @@ if ($env:BOXCRAFT_QEMU_BUNDLE) {
   $QemuArgs = @('-d', "QemuDir=$(Join-Path $Stage 'qemu')")
 }
 
+# The Windows 10 and 11 VirtIO drivers from the pinned Fedora Project disc, exactly the files
+# packaging/virtio-win/MANIFEST lists, in a virtio-win folder beside the programs. The disc is
+# BOXCRAFT_VIRTIO_WIN_ISO or a download. BOXCRAFT_NO_VIRTIO_WIN=1 leaves the drivers out.
+# Keep the pin in sync with packaging/virtio-win/extract.sh and crates/io/src/catalog.rs.
+$VirtioArgs = @()
+if ($env:BOXCRAFT_NO_VIRTIO_WIN -ne '1') {
+  $PinName = 'virtio-win-0.1.302.iso'
+  $PinUrl = 'https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso'
+  $PinSha256 = '303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d'
+  $Iso = $env:BOXCRAFT_VIRTIO_WIN_ISO
+  if (-not $Iso) {
+    $Cache = Join-Path $TargetDir 'virtio-win'
+    New-Item -ItemType Directory -Force $Cache | Out-Null
+    $Iso = Join-Path $Cache $PinName
+    if (-not (Test-Path $Iso)) {
+      Invoke-WebRequest -Uri $PinUrl -OutFile "$Iso.part"
+      Move-Item "$Iso.part" $Iso
+    }
+  }
+  if ((Get-FileHash -Algorithm SHA256 $Iso).Hash.ToLowerInvariant() -ne $PinSha256) { throw "$Iso is not the pinned $PinName" }
+  # The disc keeps most files as hard links to another Windows version's copy, so all of it is
+  # unpacked and only the listed files are copied out. tar.exe is bsdtar, which reads ISO images.
+  $Disc = Join-Path ([System.IO.Path]::GetTempPath()) "boxcraft-virtio-$PID"
+  New-Item -ItemType Directory -Force $Disc | Out-Null
+  try {
+    Invoke-Native 'tar' { tar -xf $Iso -C $Disc }
+    $VirtioDir = Join-Path $Stage 'virtio-win'
+    foreach ($Line in Get-Content (Join-Path $Root 'packaging\virtio-win\MANIFEST')) {
+      $Sum, $Rel = $Line -split '  ', 2
+      $From = Join-Path $Disc $Rel
+      $To = Join-Path $VirtioDir $Rel
+      New-Item -ItemType Directory -Force (Split-Path $To) | Out-Null
+      Copy-Item $From $To
+      if ((Get-FileHash -Algorithm SHA256 $To).Hash.ToLowerInvariant() -ne $Sum) { throw "$Rel does not match packaging\virtio-win\MANIFEST" }
+    }
+  } finally {
+    Remove-Item -Recurse -Force $Disc
+  }
+  $VirtioArgs = @('-d', "VirtioWinDir=$VirtioDir")
+}
+
 # ---- MSI ---------------------------------------------------------------------------------------
 $Msi = Join-Path $Dist "boxcraft-$Version-windows-$Arch.msi"
 Invoke-Native 'wix build' {
   wix build (Join-Path $PSScriptRoot 'boxcraft.wxs') -arch $Arch `
     (Join-Path $PSScriptRoot 'installer-ui.wxs') `
     -d "Version=$MsiVersion" -d "BinDir=$Stage" -d "IconPath=$(Join-Path $Root 'assets\app-icon\boxcraft.ico')" `
-    -d "OsinfoArchive=$($Osinfo[0].FullName)" @QemuArgs `
+    -d "OsinfoArchive=$($Osinfo[0].FullName)" @QemuArgs @VirtioArgs `
     -o $Msi
 }
 # Inspect the built MSI, not just the XML, before signing/publishing it. In a child process, so

@@ -66,7 +66,13 @@ pub fn find_qemu() -> Result<PathBuf, String> {
 pub fn find_qemu_for(config: &Definition) -> Result<PathBuf, String> {
     let tool =
         if config.architecture.resolved() == Architecture::Aarch64 { Tool::QemuAarch64 } else { Tool::QemuX86_64 };
-    tools::find(tool).map(|found| found.path).ok_or_else(|| NO_QEMU.into())
+    // An Arm64 guest on an Apple silicon Mac is not emulated, so the reason does not speak of emulation.
+    let missing = if tool == Tool::QemuAarch64 {
+        "QEMU's Arm64 system emulator (qemu-system-aarch64) was not found. Install it with `brew install qemu`."
+    } else {
+        NO_QEMU
+    };
+    tools::find(tool).map(|found| found.path).ok_or_else(|| missing.into())
 }
 
 /// A live ISO under QEMU in BoxCraft's own console, for the desktop: emulated x86, or Arm64 on the hypervisor.
@@ -158,14 +164,16 @@ pub(crate) fn arm_display(config: &Definition) -> &'static str {
     use boxcraft_model::DisplayAdapter;
     match config.display {
         DisplayAdapter::Vga => "ramfb",
-        // Windows on Arm has no VirtIO graphics driver: its boot stops at the firmware logo with one.
+        // Windows on Arm brings no VirtIO graphics driver: its boot stops at the firmware logo with
+        // one until the driver disc's is added, as guided setup does and then picks VirtIO by name.
         DisplayAdapter::Auto if config.guest.starts_with("Windows") => "ramfb",
         _ => "virtio-gpu-pci",
     }
 }
 
 /// An Arm64 live ISO on Apple's hypervisor, with the UEFI build that ships with that QEMU. The display
-/// setting picks a plain framebuffer (ramfb) that early kernels can keep, or VirtIO graphics.
+/// setting picks a plain framebuffer (ramfb) that early kernels can keep, or VirtIO graphics. A VirtIO
+/// serial controller with no ports is there for the guest's console choice alone.
 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 fn arm(config: &Definition, qemu: &Path, iso: &str, display: &str) -> Result<Command, String> {
     let share = qemu.parent().and_then(Path::parent).ok_or("Unexpected QEMU location")?.join("share/qemu");
@@ -194,6 +202,11 @@ fn arm(config: &Definition, qemu: &Path, iso: &str, display: &str) -> Result<Com
         display,
         "-device",
         adapter,
+        // The board's firmware tables name its serial port as the console, and a live session has none: a
+        // Linux guest then keeps its boot text off the screen until its desktop starts. Fedora's kernel adds
+        // the screen as a console when it finds this controller, which a disk machine has for the guest agent.
+        "-device",
+        "virtio-serial-pci",
         "-device",
         "qemu-xhci,id=usb",
         "-device",
@@ -327,6 +340,9 @@ mod tests {
         let plain = Definition { display: boxcraft_model::DisplayAdapter::Vga, ..config };
         let cmd = arm(&plain, &qemu, "/m/a.iso", "none").unwrap();
         assert!(cmd.get_args().any(|arg| arg == "ramfb"));
+        // Either display comes with the controller a disk machine has, so a guest draws its boot text in both.
+        assert!(value("-device").contains(&"virtio-serial-pci"));
+        assert!(cmd.get_args().any(|arg| arg == "virtio-serial-pci"));
     }
 
     #[test]

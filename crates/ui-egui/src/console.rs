@@ -850,8 +850,9 @@ impl Running {
                         Text::new(description).shade(Shade::Muted).elide(Elide::End).show(ui);
                     }
                 });
+                // What just happened or went wrong, in the normal text colour: it is the answer to a command.
                 if !self.info.is_empty() {
-                    Text::new(self.info.clone()).shade(Shade::Muted).elide(Elide::End).show(ui);
+                    Text::new(self.info.clone()).elide(Elide::End).show(ui);
                 }
             });
         });

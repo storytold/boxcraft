@@ -1,5 +1,6 @@
 //! Console menus, toolbar and host key combinations use the same availability rules.
 use super::*;
+use craft_ui::contract::TooltipSpec;
 use craft_ui::{buttons::IconButton, menu::MenuItem};
 use egui::{Event, Key};
 
@@ -72,9 +73,25 @@ impl Command {
             Monitor => "Show monitor 2",
             Shutdown => "Shut down",
             Suspend => "Suspend",
-            Reset => "Reset",
-            PowerOff => "Power off",
+            // These two ask before they act, as the same items of the Machine menu do.
+            Reset => "Reset…",
+            PowerOff => "Power off…",
         }
+    }
+
+    /// Why this command is off, where one sentence says it for certain. Shown on the disabled control.
+    fn unavailable(self, options: Options) -> Option<&'static str> {
+        if self.enabled(options) {
+            return None;
+        }
+        Some(match self {
+            _ if options.blocked => "Answer the question above first.",
+            Suspend if !options.suspend => "Only a guest that runs from a disk in the background can be suspended.",
+            Monitor => "This guest has one monitor.",
+            Screenshot => "The guest has not drawn anything yet.",
+            SecureAttention | Shutdown | Reset | Capture if options.paused => "Resume the guest first.",
+            _ => "The guest is still starting.",
+        })
     }
 
     fn icon(self, options: Options) -> &'static str {
@@ -136,6 +153,10 @@ impl Command {
         let hint = match self.shortcut() {
             Some((_, shortcut)) => format!("{label}   {}", host_keys(shortcut)),
             None => label.to_owned(),
+        };
+        let hint = match self.unavailable(options) {
+            Some(reason) => TooltipSpec::new(hint).disabled_text(reason),
+            None => TooltipSpec::new(hint),
         };
         if compact {
             IconButton::new(icon)
@@ -201,6 +222,9 @@ pub(super) fn menu(ui: &mut Ui, options: Options) -> Option<Command> {
         let mut item = MenuItem::new(cmd.label(options)).enabled(cmd.enabled(options));
         if let Some((_, chord)) = cmd.shortcut() {
             item = item.shortcut(host_keys(chord));
+        }
+        if let Some(reason) = cmd.unavailable(options) {
+            item = item.tooltip(TooltipSpec::new(cmd.label(options)).disabled_text(reason));
         }
         if item.show(ui).ran {
             choice = Some(cmd);
@@ -274,6 +298,18 @@ mod tests {
         // Only a disk guest can be suspended to disk, and a paused one is saved as it stands.
         assert!(Suspend.enabled(Options { suspend: true, ..paused }));
         assert!(!Suspend.enabled(Options { active: true, ..Default::default() }));
+        // Every command that is off says why, and one that is on gives no reason.
+        let live = Options { active: true, frame: true, ..Default::default() };
+        for options in [paused, live, Options::default(), Options { blocked: true, ..live }] {
+            for &cmd in MENU.iter().chain(TOOLBAR) {
+                assert_eq!(cmd.unavailable(options).is_some(), !cmd.enabled(options), "{cmd:?}");
+            }
+        }
+        assert_ne!(Shutdown.unavailable(paused), Suspend.unavailable(live));
+        // A command that asks a question first ends in an ellipsis, in the console as in the Machine menu.
+        for &cmd in MENU {
+            assert_eq!(cmd.label(live).ends_with('…'), matches!(cmd, Reset | PowerOff), "{cmd:?}");
+        }
         let mut event = key(Key::P, Modifiers::CTRL);
         if let Event::Key { repeat, .. } = &mut event {
             *repeat = true;

@@ -43,13 +43,52 @@ pub fn open_hypervisor_setup(reason: &str) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 pub fn command(action: &str) -> Result<Command, String> {
-    let path = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("boxcraft-vz");
-    if !path.is_file() {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let Some(path) = helper_for(&exe) else {
         return Err("Apple VM helper missing beside BoxCraft. Reinstall BoxCraft, or rebuild it with the Xcode command line tools installed.".into());
-    }
+    };
     let mut command = Command::new(path);
     command.arg(action);
     Ok(command)
+}
+
+/// The helper beside `exe`. A Cargo test binary is not beside the executables: it sits in `deps`, or
+/// with a newer Cargo under `build/<package>/<hash>/out`, so from one of those folders the helper is
+/// also taken from the profile folder that holds it, where the build puts it.
+#[cfg(target_os = "macos")]
+fn helper_for(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let beside = exe.with_file_name("boxcraft-vz");
+    if beside.is_file() {
+        return Some(beside);
+    }
+    exe.ancestors()
+        .skip(1)
+        .filter(|folder| folder.file_name().is_some_and(|name| name == "deps" || name == "build"))
+        .filter_map(|folder| Some(folder.parent()?.join("boxcraft-vz")))
+        .find(|helper| helper.is_file())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_helper_is_found_beside_an_executable_and_from_a_test_binary_in_either_cargo_layout() {
+    let target = tempfile::tempdir().unwrap();
+    let profile = target.path().join("debug");
+    let installed = target.path().join("BoxCraft.app/Contents/MacOS");
+    let nested = profile.join("build/boxcraft-host/0123abcd/out");
+    for folder in [&installed, &nested, &profile.join("deps")] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    // Nothing built yet: no place may be reported.
+    assert_eq!(helper_for(&nested.join("it-0123abcd")), None);
+    std::fs::write(profile.join("boxcraft-vz"), b"").unwrap();
+    let helper = Some(profile.join("boxcraft-vz"));
+    assert_eq!(helper_for(&profile.join("boxcraft-cli")), helper);
+    assert_eq!(helper_for(&profile.join("deps/it-0123abcd")), helper);
+    assert_eq!(helper_for(&nested.join("it-0123abcd")), helper);
+    // An installed copy takes only the helper beside it, and that one wins over any other.
+    assert_eq!(helper_for(&installed.join("boxcraft")), None);
+    std::fs::write(nested.join("boxcraft-vz"), b"").unwrap();
+    assert_eq!(helper_for(&nested.join("it-0123abcd")), Some(nested.join("boxcraft-vz")));
 }
 
 fn run(action: &str) -> Result<(), String> {

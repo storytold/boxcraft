@@ -1,10 +1,10 @@
-use super::{CATALOG, Frame, INFO, INVENTORY, LibraryTools, Manager, Server, Tools, image};
+use super::{CATALOG, Frame, INFO, INVENTORY, Input, LibraryTools, Manager, Server, Tools, image};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 fn library(dir: &TempDir, allow_write: bool, allow_capture: bool) -> LibraryTools {
     LibraryTools {
-        allow_input: false,
+        input: Input::Off,
         machine: None,
         library: Some(dir.path().join("inventory.json")),
         allow_write,
@@ -93,7 +93,9 @@ fn one_library_is_shared_with_the_engine_and_read_resources_refresh() {
     assert_eq!(Manager::open(reader.tools().library.clone()).unwrap().machines().len(), 1);
     assert_eq!(call(&mut writer, "create_machine", config)["result"]["isError"], true);
     assert_eq!(data(&call(&mut reader, "get_machine", json!({"id":id}))), vm);
-    assert_eq!(data(&call(&mut reader, "list_snapshots", json!({"id":id})))["snapshots"], json!([]));
+    let listed = data(&call(&mut reader, "list_snapshots", json!({"id":id})));
+    assert_eq!((&listed["snapshots"], &listed["tree"], &listed["id"]), (&json!([]), &json!([]), &json!(id)));
+    assert_eq!(listed["current"], json!({"parent":null, "parent_known":true}));
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     assert_eq!(data(&call(&mut reader, "machine_status", json!({"id":id})))["state"], "off");
     for (uri, name) in [(INVENTORY, "list_machines"), (CATALOG, "installer_catalog")] {
@@ -207,7 +209,7 @@ fn input_requires_a_single_machine_and_a_separate_grant() {
         for capture in [true, false] {
             for input in [true, false] {
                 let mut adapter = library(&dir, write, capture);
-                adapter.allow_input = input;
+                adapter.input = if input { Input::Machine } else { Input::Off };
                 assert!(adapter.execute("send_key", &denied).unwrap_err().to_string().contains("disabled"));
                 adapter.machine = Some(id);
                 let mut server = Server::new(INFO, adapter);
@@ -268,4 +270,42 @@ fn input_requires_a_single_machine_and_a_separate_grant() {
             }
         }
     }
+}
+
+#[test]
+fn library_input_reaches_a_machine_the_session_created_and_keeps_the_single_machine_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut adapter = library(&dir, true, false);
+    adapter.input = Input::Library;
+    let mut server = Server::new(INFO, adapter);
+    let list = server.handle(request("tools/list", json!({}))).unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    for name in ["create_machine", "send_key", "type_text", "click", "drag", "scroll"] {
+        assert!(tools.iter().any(|t| t["name"] == name), "{name}");
+    }
+    assert!(server.tools().instructions().contains("every VM"));
+    let created = data(&call(&mut server, "create_machine", json!({"name":"Made here"})))["id"].clone();
+    let other = data(&call(&mut server, "create_machine", json!({"name":"Other"})))["id"].clone();
+    // The grant lets the call through to the engine, which refuses a machine that is not running.
+    for id in [&created, &other] {
+        let refused = call(&mut server, "send_key", json!({"id":id,"key":"enter"}));
+        assert_eq!(refused["result"]["isError"], true);
+        let reason = refused.to_string();
+        assert!(!reason.contains("disabled") && !reason.contains("scope"), "{reason}");
+    }
+    // The key grammar is checked as in a single-machine session.
+    assert!(call(&mut server, "send_key", json!({"id":created,"key":"0x1c"})).to_string().contains("shift+"));
+    // A session restricted to one machine stays restricted to it under the wider grant.
+    let mut scoped = library(&dir, false, false);
+    scoped.input = Input::Library;
+    scoped.machine = Some(created.as_str().unwrap().parse().unwrap());
+    let refused = scoped.execute("send_key", &json!({"id":other,"key":"enter"})).unwrap_err().to_string();
+    assert!(refused.contains("scope"), "{refused}");
+    assert!(!scoped.instructions().contains("every VM"));
+    // The single-machine grant never widens to a library.
+    let mut narrow = library(&dir, true, false);
+    narrow.input = Input::Machine;
+    assert!(
+        narrow.execute("send_key", &json!({"id":other,"key":"enter"})).unwrap_err().to_string().contains("disabled")
+    );
 }
