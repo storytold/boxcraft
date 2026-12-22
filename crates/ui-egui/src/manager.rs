@@ -1540,7 +1540,6 @@ impl Desktop {
     }
 }
 
-#[cfg(target_os = "macos")]
 /// What removing a definition left on this computer, for the status line.
 pub(super) fn kept_note(kept: Option<boxcraft_engine::KeptDisk>) -> String {
     match kept {
@@ -1553,6 +1552,7 @@ pub(super) fn kept_note(kept: Option<boxcraft_engine::KeptDisk>) -> String {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn native_command(id: &str, blocked: bool, state: ToolbarState) -> Option<Command> {
     use Command::*;
     match id {
