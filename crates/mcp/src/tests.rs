@@ -216,6 +216,14 @@ fn input_requires_a_single_machine_and_a_separate_grant() {
                 } else {
                     assert!(server.tools().execute("send_key", &denied).unwrap_err().to_string().contains("disabled"));
                 }
+                // Typing and clicking are offered and refused together with the named keys.
+                for (name, args) in
+                    [("type_text", json!({"id":id,"text":"ls"})), ("click", json!({"id":id,"x":1,"y":1}))]
+                {
+                    assert_eq!(tools.iter().any(|t| t["name"] == name), input, "{name}");
+                    let refused = server.tools().execute(name, &args).unwrap_err().to_string();
+                    assert_eq!(refused.contains("disabled"), !input, "{name}: {refused}");
+                }
             }
         }
     }
