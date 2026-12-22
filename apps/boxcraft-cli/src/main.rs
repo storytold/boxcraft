@@ -522,12 +522,22 @@ enum Command {
         #[arg(long, conflicts_with_all = ["qemu", "set"])]
         explain: bool,
     },
-    /// Forget a definition by UUID, optionally moving its own managed disk to BoxCraft Trash.
+    /// Forget a definition by UUID, optionally moving its own managed disk to BoxCraft Trash. Without
+    /// --trash-disk the machine's folder and disk stay on this computer: the result says where and how large.
     Remove {
         id: MachineId,
         #[arg(long, requires = "confirm")]
         trash_disk: bool,
         #[arg(long, requires = "trash_disk")]
+        confirm: bool,
+    },
+    /// List the machine folders of this library that no definition points to, as `remove` leaves them, with
+    /// the space each takes on this computer. Reads only. --trash UUID --confirm moves one folder, whole,
+    /// to BoxCraft Trash (QEMU disks): nothing is deleted and no space is freed.
+    KeptDisks {
+        #[arg(long)]
+        trash: Option<MachineId>,
+        #[arg(long, requires = "trash")]
         confirm: bool,
     },
     /// Use an SSH-configured host instead of this computer: a BoxCraft provider, or a node that
@@ -1322,11 +1332,22 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Remove { id, trash_disk: true, confirm: true } => {
             json!({"removed": id, "disk": open()?.remove_with_disk(id)?})
         }
-        Command::Remove { id, trash_disk: false, .. } => {
-            open()?.remove(id)?;
-            json!({"removed": id})
-        }
+        Command::Remove { id, trash_disk: false, .. } => match open()?.remove(id)? {
+            Some(kept) => json!({
+                "removed": id,
+                "kept": kept,
+                "note": "The definition is gone and the machine's folder was kept with its disk. `kept-disks` lists such folders and `kept-disks --trash UUID --confirm` moves one to BoxCraft Trash.",
+            }),
+            None => json!({"removed": id, "kept": null}),
+        },
         Command::Remove { .. } => return Err("--trash-disk requires --confirm".into()),
+        Command::KeptDisks { trash: Some(id), confirm: true } => {
+            json!({"trashed": id, "path": open()?.trash_kept_disk(id)?})
+        }
+        Command::KeptDisks { trash: Some(_), .. } => {
+            return Err("This moves the folder and its disk to BoxCraft Trash. Add --confirm to continue.".into());
+        }
+        Command::KeptDisks { trash: None, .. } => json!({"kept_disks": open()?.kept_disks()?}),
         Command::Remote { destination, request, ssh_config, allow_power } => {
             if cli.library.is_some() {
                 return Err("For remote access, the library is selected on the server.".into());

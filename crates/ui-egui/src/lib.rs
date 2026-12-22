@@ -288,11 +288,11 @@ impl Desktop {
     fn remove_stopped(&mut self) {
         let Some(id) = self.remove_when_off.take() else { return };
         match self.manager.remove(id) {
-            Ok(()) => {
+            Ok(kept) => {
                 self.media.remove(&id);
                 self.views.remove(&id);
                 self.select(self.manager.machines().first().map(|m| m.id));
-                self.message = "Machine powered off and its definition removed. Files were kept.".into();
+                self.message = format!("Machine powered off and its definition removed. {}", manager::kept_note(kept));
             }
             Err(error) => self.message = format!("Machine powered off, but it was not removed. {error}"),
         }

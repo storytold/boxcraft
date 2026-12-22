@@ -31,7 +31,7 @@ pub use boxcraft_model::{DataDisk, Disk, Forward, Share, Transport};
 pub use persistent::AUTOSTART_DELAY;
 pub use setup::{SetupPlan, plan_install};
 use std::path::{Path, PathBuf};
-pub use storage::{DiskRemoval, keep_native_disks};
+pub use storage::{DiskRemoval, KeptDisk, keep_native_disks};
 pub use support::SupportBundle;
 use thiserror::Error;
 
@@ -133,13 +133,17 @@ impl Manager {
         self.commit(next)
     }
 
-    pub fn remove(&mut self, id: MachineId) -> Result<(), Error> {
+    /// Forget a definition. Its files are never touched: the result is the machine folder that
+    /// stays beside the library, with its size, for the client to tell the user. None when the
+    /// machine had no folder.
+    pub fn remove(&mut self, id: MachineId) -> Result<Option<KeptDisk>, Error> {
         let _lease = self.edit_guard(id)?;
         // An interrupted CLI can leave the files of a stopped live session behind.
         self.end_live(id);
         let mut next = self.library.clone();
         next.machines.retain(|m| m.id != id);
-        self.commit(next)
+        self.commit(next)?;
+        Ok(self.kept(id))
     }
 
     fn commit(&mut self, mut next: Library) -> Result<(), Error> {
