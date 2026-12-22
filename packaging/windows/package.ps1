@@ -129,12 +129,24 @@ if ($env:BOXCRAFT_NO_VIRTIO_WIN -ne '1') {
     $Cache = Join-Path $TargetDir 'virtio-win'
     New-Item -ItemType Directory -Force $Cache | Out-Null
     $Iso = Join-Path $Cache $PinName
-    if (-not (Test-Path $Iso)) {
-      Invoke-WebRequest -Uri $PinUrl -OutFile "$Iso.part"
-      Move-Item "$Iso.part" $Iso
+    # A cached copy that is not the pinned disc is removed and fetched again. A download is tried
+    # three times, since a cut-off or error-page response is not the disc either.
+    if ((Test-Path $Iso) -and (Get-FileHash -Algorithm SHA256 $Iso).Hash.ToLowerInvariant() -ne $PinSha256) {
+      Remove-Item -Force $Iso
     }
+    for ($Try = 1; -not (Test-Path $Iso) -and $Try -le 3; $Try++) {
+      Remove-Item -Force -ErrorAction SilentlyContinue "$Iso.part"
+      Invoke-WebRequest -Uri $PinUrl -OutFile "$Iso.part"
+      $Got = Get-Item "$Iso.part"
+      $GotSha = (Get-FileHash -Algorithm SHA256 $Got).Hash.ToLowerInvariant()
+      if ($GotSha -eq $PinSha256) { Move-Item "$Iso.part" $Iso }
+      else { Write-Warning "Download $Try of $PinName gave $($Got.Length) bytes with SHA-256 $GotSha, not the pinned disc" }
+    }
+    Remove-Item -Force -ErrorAction SilentlyContinue "$Iso.part"
+    if (-not (Test-Path $Iso)) { throw "Three downloads of $PinUrl were not the pinned $PinName" }
   }
-  if ((Get-FileHash -Algorithm SHA256 $Iso).Hash.ToLowerInvariant() -ne $PinSha256) { throw "$Iso is not the pinned $PinName" }
+  $IsoSha = (Get-FileHash -Algorithm SHA256 $Iso).Hash.ToLowerInvariant()
+  if ($IsoSha -ne $PinSha256) { throw "$Iso ($((Get-Item $Iso).Length) bytes, SHA-256 $IsoSha) is not the pinned $PinName" }
   # The disc keeps most files as hard links to another Windows version's copy, so all of it is
   # unpacked and only the listed files are copied out. tar.exe is bsdtar, which reads ISO images.
   $Disc = Join-Path ([System.IO.Path]::GetTempPath()) "boxcraft-virtio-$PID"
