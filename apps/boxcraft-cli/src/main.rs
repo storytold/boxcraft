@@ -221,7 +221,7 @@ enum Command {
         #[arg(long, requires = "remove")]
         confirm: bool,
     },
-    /// Show the ISO kept in a machine's optical drive on this computer, save one or clear it (Linux x86-64).
+    /// Show the ISO kept in a machine's optical drive on this computer, save one or clear it (Linux x86-64, or a QEMU disk on an Apple silicon Mac).
     /// A start from disk inserts it and still boots the disk. The path is not stored in the library.
     Optical {
         id: MachineId,
@@ -391,7 +391,7 @@ enum Command {
         #[arg(long, conflicts_with = "folder")]
         clear: bool,
     },
-    /// Show the floppy image kept in a machine's drive A: on this computer, save one or clear it (Linux x86-64 disk guests).
+    /// Show the floppy image kept in a machine's drive A: on this computer, save one or clear it (x86 QEMU disk guests on Linux x86-64 or an Apple silicon Mac).
     /// A start from disk boots the floppy first. A guest running with a floppy drive gets the new disk, or an empty
     /// drive, at once: use this to swap disks during an installation. Write-protected unless --writable.
     Floppy {

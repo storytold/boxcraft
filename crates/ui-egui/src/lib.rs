@@ -321,12 +321,11 @@ impl Desktop {
             });
             desktop.autostart = Some((results, Vec::new(), Vec::new()));
         }
-        if PERSISTENT_HOST {
-            // Discs saved on this computer. A missing file is reported when the machine starts.
-            let saved =
-                desktop.manager.machines().iter().filter_map(|m| Some((m.id, desktop.manager.optical(m.id).ok()??)));
-            desktop.media = saved.collect();
-        }
+        // Discs saved on this computer, for the machines whose start inserts them. A missing file is reported when
+        // the machine starts.
+        let manager = &desktop.manager;
+        let kept = manager.machines().iter().filter(|m| PERSISTENT_HOST || manager.kept_disc(m.id).is_ok());
+        desktop.media = kept.filter_map(|m| Some((m.id, manager.optical(m.id).ok()??))).collect();
         desktop.start_with_preferences(note);
         if let Some(iso) = installer {
             desktop.editor = Some(Editor::new(None, desktop.new_machine()));
@@ -716,9 +715,10 @@ impl Desktop {
         }
     }
 
-    /// Select or clear a machine's disc. The Linux host also saves it beside the library.
+    /// Select or clear a machine's disc. Where QEMU runs the disk on Linux or a Mac it is also saved beside the library.
     fn set_media(&mut self, id: MachineId, iso: Option<PathBuf>) {
-        if PERSISTENT_HOST && let Err(error) = self.manager.set_optical(id, iso.as_deref()) {
+        let kept = PERSISTENT_HOST || iso.is_none() || self.manager.kept_disc(id).is_ok();
+        if kept && let Err(error) = self.manager.set_optical(id, iso.as_deref()) {
             self.message = error;
             return;
         }
@@ -780,7 +780,7 @@ impl Desktop {
             self.manager.create(config)?
         };
         let iso = editor.iso.clone();
-        let floppy = (editor.fixed_disk && PERSISTENT_HOST).then(|| editor.floppy.clone());
+        let floppy = (editor.fixed_disk && editor.no_floppy.is_none()).then(|| editor.floppy.clone());
         self.filter.clear();
         self.select(Some(id));
         self.message = "Machine definition saved".into();

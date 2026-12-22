@@ -259,7 +259,7 @@ Data disks are not available for UEFI boot order changes, hot-plug, existing or 
 
 ## Keep a disc in the optical drive
 
-On Linux x86-64, the ISO you choose for a machine is remembered on this computer until you remove it. In the desktop, **Choose ISO…** on the machine overview or in **Settings → Storage** saves it, and **Clear ISO** or **Remove disc** forgets it. From the CLI:
+On Linux x86-64, and on an Apple silicon Mac for a disk QEMU runs, the ISO you choose for a machine is remembered on this computer until you remove it. A disk run by Apple's Virtualization framework or by Hyper-V keeps the disc only until BoxCraft closes, and `optical --iso` refuses it with the engine that runs the disk. In the desktop, **Choose ISO…** on the machine overview or in **Settings → Storage** saves it, and **Clear ISO** or **Remove disc** forgets it. From the CLI:
 
 ```sh
 "$cli" optical "$id" --iso /path/to/tools.iso
@@ -273,7 +273,7 @@ The path is kept in `lab.json.media.json` beside the inventory, not inside it, s
 
 ## Use floppy images
 
-On Linux x86-64, a machine with a system disk can have one floppy drive, A:, for installers and boot disks that come on floppies. It is absent until you save an image, so a machine without one starts exactly as before. In the desktop, **Settings → Storage → Floppy drive → Choose floppy image…** saves it and **Remove floppy** forgets it. From the CLI:
+On Linux x86-64, and on an Apple silicon Mac for a disk QEMU runs, an x86 or x86-64 machine with a system disk can have one floppy drive, A:, for installers and boot disks that come on floppies. The Arm board has no floppy controller, and Apple's framework and Hyper-V have no floppy drive, so saving an image is refused there with the reason. It is absent until you save an image, so a machine without one starts exactly as before. In the desktop, **Settings → Storage → Floppy drive → Choose floppy image…** saves it and **Remove floppy** forgets it. From the CLI:
 
 ```sh
 "$cli" floppy "$id" --image /path/to/disk1.img
