@@ -1,6 +1,18 @@
 //! Host folders a disk guest may mount. Nothing is mounted for the guest.
 use super::{Error, MachineId, Manager, Share};
 
+/// Whether this host serves shared folders: QEMU on Linux x86-64 and Apple's framework do, Hyper-V has
+/// no backend for them. A client refuses to save new folders elsewhere with this reason.
+pub fn shares_host() -> Result<(), &'static str> {
+    if cfg!(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))) {
+        Ok(())
+    } else {
+        Err(
+            "Shared folders require a Linux x86-64 or Apple silicon host. Folders saved elsewhere are kept and stay inactive here.",
+        )
+    }
+}
+
 impl Manager {
     /// Replace the whole list while the machine is idle. Links are resolved now, so the saved
     /// path names the folder the user reviewed and launch can refuse one that changed.

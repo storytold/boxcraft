@@ -2,6 +2,21 @@
 use craft_mcp_server::{Effect, object, string, tool};
 use serde_json::{Value, json};
 
+/// The settings `edit_machine` changes. `create_machine` takes the same ones.
+pub(super) const EDITABLE: &[&str] = &[
+    "name",
+    "guest",
+    "cpus",
+    "memory_mib",
+    "disk_gib",
+    "firmware",
+    "architecture",
+    "network",
+    "notes",
+    "group",
+    "favorite",
+];
+
 pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: bool) -> Vec<Value> {
     let empty = || object(json!({}), &[]);
     let id = || string("Machine UUID from list_machines");
@@ -62,6 +77,27 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             "Plan from an installer",
             "Read a local ISO inside a read root and suggest a guest label, hardware, firmware and architecture for it, with guidance. Nothing is created, mounted or started. The suggestions are hints from the media's label and name.",
             object(json!({"iso":read_path("Installer ISO")}), &["iso"]),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "machine_log",
+            "Troubleshooting log",
+            "Read a disk guest's troubleshooting log: start requests, start failures with the hypervisor's startup messages, stop requests and exits, each with a UTC time. Read it first when start_machine fails or a guest stops unexpectedly.",
+            machine(),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "explain_settings",
+            "Explain settings",
+            "List every setting of a machine with its label, current value, a short explanation, where a person changes it and whether only a Linux host reads it.",
+            machine(),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "guest_tools",
+            "Guest tools advice",
+            "Name the guest packages BoxCraft features rely on and the install commands for this machine's guest label. Nothing is installed.",
+            machine(),
             Effect::ReadOnly,
         ),
     ];
@@ -148,18 +184,64 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
         ));
     }
     if allow_write {
-        let create = object(
+        let settings = || {
             json!({
                 "name":string("Unique VM name"),
                 "guest":string("Guest OS label"),
                 "cpus":{"type":"integer","minimum":1,"description":"Virtual CPUs, at most the number of CPUs the host has"},
                 "memory_mib":{"type":"integer","minimum":4,"description":"Memory in MiB, at most what the host has"},
-                "disk_gib":{"type":"integer","minimum":1},
+                "disk_gib":{"type":"integer","minimum":1,"description":"Size of the disk allocate_disk will make. Use resize_disk for a disk that exists"},
                 "firmware":{"type":"string","enum":["auto","bios","uefi"]},
                 "architecture":{"type":"string","enum":["native","x86","x86_64","aarch64"]},
-                "iso":read_path("Installer ISO whose suggested hardware and guest label the definition starts from, as plan_installer reports them. Other arguments override the suggestions. The path is not saved"),
+                "network":{"type":"string","enum":boxcraft_engine::Network::ALL,"description":"Defaults to nat for a new machine. host-only reaches forwarded ports only, internal joins the library's other internal guests, bridged is saved and cannot start"},
+                "notes":string("Free-text description of up to 2000 characters. Empty clears it"),
+                "group":string("Group heading the machine is listed under. Empty for none"),
+                "favorite":{"type":"boolean","description":"Favorites are listed first in their group"},
+            })
+        };
+        let mut edit = settings();
+        edit["id"] = id();
+        let edit = object(edit, &["id"]);
+        let mut create = settings();
+        create["iso"] = read_path(
+            "Installer ISO whose suggested hardware and guest label the definition starts from, as plan_installer reports them. Other arguments override the suggestions. The path is not saved",
+        );
+        let create = object(create, &["name"]);
+        let clone = object(json!({"id":id(), "name":string("Unique name for the copy")}), &["id", "name"]);
+        let resize = object(
+            json!({"id":id(), "gib":{"type":"integer","minimum":1,"description":"New capacity in GiB, larger than the current one"}}),
+            &["id", "gib"],
+        );
+        let forwards = object(
+            json!({
+                "id":id(),
+                "rules":{"type":"array","maxItems":boxcraft_engine::Forward::MAX_RULES,"items":string("protocol:host_port:guest_port, such as tcp:2222:22. The host port is 1024 or higher"),"description":"The whole new list. Empty clears it"},
             }),
-            &["name"],
+            &["id", "rules"],
+        );
+        let shares = object(
+            json!({
+                "id":id(),
+                "folders":{
+                    "type":"array",
+                    "maxItems":boxcraft_engine::Share::MAX,
+                    "description":"The whole new list. Empty clears it",
+                    "items":object(json!({
+                        "tag":string("Short name the guest mounts the folder by"),
+                        "path":string("Existing host folder inside an automation read root, or inside the write root when writable"),
+                        "writable":{"type":"boolean","description":"Let the guest write to the folder. Defaults to false"},
+                    }), &["tag", "path"]),
+                },
+            }),
+            &["id", "folders"],
+        );
+        let remove = object(
+            json!({
+                "id":id(),
+                "trash_disk":{"type":"boolean","description":"Also move the machine's managed disk to BoxCraft Trash. Without it the disk files stay in the library folder"},
+                "confirm":{"type":"boolean", "description":"Set true only after user approval"},
+            }),
+            &["id", "confirm"],
         );
         let start = object(
             json!({
@@ -199,8 +281,50 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             tool(
                 "create_machine",
                 "Create machine",
-                "Save a definition with NAT networking. With iso, start from the hardware and guest label suggested for that installer. No disk is allocated and no guest starts.",
+                "Save a definition, with NAT networking unless network says otherwise. With iso, start from the hardware and guest label suggested for that installer. No disk is allocated and no guest starts.",
                 create,
+                Effect::Files,
+            ),
+            tool(
+                "edit_machine",
+                "Edit machine",
+                "Change only the supplied settings of a definition and keep the rest. Hardware settings need the machine powered off. Notes, group and favorite can change while it runs.",
+                edit,
+                Effect::Files,
+            ),
+            tool(
+                "clone_machine",
+                "Clone machine",
+                "Make an independent, powered-off copy of a disk guest under a new name, without its snapshot history.",
+                clone,
+                Effect::Files,
+            ),
+            tool(
+                "resize_disk",
+                "Grow disk",
+                "Grow a powered-off managed disk to a larger capacity in GiB. It never shrinks, and snapshots must be deleted first. The guest still has to grow its own partition and file system.",
+                resize,
+                Effect::Files,
+            ),
+            tool(
+                "set_forwards",
+                "Set port forwards",
+                "Replace a powered-off machine's NAT port rules, which open a port on this computer that leads to a guest port. A host that cannot apply rules refuses new ones.",
+                forwards,
+                Effect::Files,
+            ),
+            tool(
+                "set_shares",
+                "Set shared folders",
+                "Replace the host folders a powered-off disk guest may mount. Each folder must lie inside an automation root. The result gives the mount command to run in the guest. A host that cannot serve folders refuses new ones.",
+                shares,
+                Effect::Files,
+            ),
+            tool(
+                "remove_machine",
+                "Remove machine",
+                "Forget a powered-off machine's definition. This cannot be undone and requires confirm. With trash_disk its managed disk moves to BoxCraft Trash, otherwise its disk files stay in the library folder, unlisted.",
+                remove,
                 Effect::Files,
             ),
             tool(

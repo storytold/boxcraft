@@ -149,6 +149,20 @@ def main():
                     assert "outside the" in str(error)
                 else:
                     raise RuntimeError(f"{name} took a path outside the roots")
+            # A machine made, changed, explained and removed again, with confirm.
+            spare = tool("create_machine", name="Spare", network="disconnected")
+            assert tool("edit_machine", id=spare["id"], cpus=2, notes="smoke")["config"]["cpus"] == 2
+            assert any(row["setting"] == "config.notes" and row["value"] == "smoke"
+                       for row in tool("explain_settings", id=spare["id"])["settings"])
+            assert tool("guest_tools", id=spare["id"])["packages"]
+            assert tool("set_forwards", id=spare["id"], rules=["tcp:2222:22"])["forwards"]
+            try:
+                tool("remove_machine", id=spare["id"], confirm=False)
+            except RuntimeError as error:
+                assert "confirm" in str(error)
+            else:
+                raise RuntimeError("A machine was removed without confirm")
+            assert tool("remove_machine", id=spare["id"], confirm=True)["removed"] == spare["id"]
             vm = tool("create_machine", name="Test", firmware="bios", memory_mib=256, disk_gib=1)
             machine = str(UUID(vm["id"]))
             tool("allocate_disk", id=machine)
@@ -156,6 +170,13 @@ def main():
             active = True
             tool("start_machine", id=machine)
             wait_for("running", lambda: tool("machine_status", id=machine)["state"] == "running")
+            assert any("Start requested" in line for line in tool("machine_log", id=machine)["lines"])
+            try:
+                tool("resize_disk", id=machine, gib=2)
+            except RuntimeError:
+                pass
+            else:
+                raise RuntimeError("A running guest's disk was resized")
         with session(cli, "--allow-capture") as (tool, screens):
             assert screens == default | {"screenshot"}
             wait_for("restored guest banner", lambda: banner(tool("screenshot", id=machine)))
@@ -177,7 +198,7 @@ def main():
             else:
                 raise RuntimeError("Guest input was accepted during pause")
         with session(cli, "--machine", machine, "--allow-input", "--allow-capture", "--allow-write") as (tool, all_tools):
-            assert all_tools == (both - {"create_machine"}) | INPUT
+            assert all_tools == (both - {"create_machine", "clone_machine"}) | INPUT
             tool("power", id=machine, action="resume")
             wait_for("resumed", lambda: tool("machine_status", id=machine)["state"] == "running")
             assert tool("send_key", id=machine, key="f2")["sent"] == "f2"

@@ -130,7 +130,9 @@ fn write_mode_refuses_paths_credentials_devices_and_unconfirmed_destructive_acti
     let id = "3e0302aa-3f33-43ef-be53-e981347bc942";
     for (name, args) in [
         ("create_machine", json!({"name":"unsafe","password":"unused"})),
-        ("create_machine", json!({"name":"unsafe","network":"nat"})),
+        ("create_machine", json!({"name":"unsafe","network":"wifi"})),
+        ("edit_machine", json!({"id":id,"tpm":true})),
+        ("remove_machine", json!({"id":id})),
         ("allocate_disk", json!({"id":id,"path":"/tmp/test"})),
         ("start_machine", json!({"id":id,"usb":["1:2"]})),
         ("screenshot", json!({"id":id,"file":"output.png"})),
@@ -321,12 +323,23 @@ fn single_machine_scope_filters_inventory_resources_and_every_access_path() {
     assert!(!advertised.to_string().contains("create_machine"));
     assert_eq!(data(&call(&mut server, "get_machine", json!({"id":selected})))["config"]["name"], "Visible");
     assert!(server.tools().execute("create_machine", &json!({"name":"Another"})).is_err());
+    assert!(!advertised.to_string().contains("clone_machine"));
+    let copy = server.tools().execute("clone_machine", &json!({"id":selected,"name":"Copy"})).unwrap_err();
+    assert!(copy.to_string().contains("single-machine"));
     for name in [
         "get_machine",
         "machine_status",
         "machine_activity",
         "list_snapshots",
         "screenshot",
+        "machine_log",
+        "explain_settings",
+        "guest_tools",
+        "edit_machine",
+        "remove_machine",
+        "resize_disk",
+        "set_forwards",
+        "set_shares",
         "allocate_disk",
         "start_machine",
         "start_live",
@@ -446,4 +459,115 @@ fn library_input_reaches_a_machine_the_session_created_and_keeps_the_single_mach
     assert!(
         narrow.execute("send_key", &json!({"id":other,"key":"enter"})).unwrap_err().to_string().contains("disabled")
     );
+}
+
+#[test]
+fn a_write_session_edits_and_removes_what_it_made_and_the_engine_refuses_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::new(INFO, rooted(&dir));
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let count = |server: &mut Server<LibraryTools>| {
+        data(&call(server, "list_machines", json!({})))["machines"].as_array().unwrap().len()
+    };
+    let made = data(&call(&mut server, "create_machine", json!({"name":"Lab","network":"disconnected"})));
+    let id = made["id"].clone();
+    assert_eq!(made["config"]["network"], "disconnected");
+    // Only the supplied settings change.
+    let edited = data(&call(
+        &mut server,
+        "edit_machine",
+        json!({"id":id,"cpus":2,"network":"nat","notes":"for tests","favorite":true}),
+    ));
+    assert_eq!(edited["config"]["cpus"], 2);
+    assert_eq!(edited["config"]["network"], "nat");
+    assert_eq!(edited["config"]["notes"], "for tests");
+    for kept in ["name", "guest", "memory_mib", "disk_gib"] {
+        assert_eq!(edited["config"][kept], made["config"][kept], "{kept}");
+    }
+    assert_eq!(data(&call(&mut server, "get_machine", json!({"id":id}))), edited);
+    // A setting outside the tool's list is refused even when the schema check is bypassed, and so is a value the model rejects.
+    let refused = server.tools().execute("edit_machine", &json!({"id":id,"tpm":true})).unwrap_err().to_string();
+    assert!(refused.contains("tpm"), "{refused}");
+    assert_eq!(call(&mut server, "edit_machine", json!({"id":id,"cpus":0}))["result"]["isError"], true);
+    assert_eq!(call(&mut server, "edit_machine", json!({"id":id,"cpus":"many"}))["error"]["code"], -32602);
+    assert!(server.tools().execute("edit_machine", &json!({"id":id,"network":"wifi"})).is_err());
+    assert_eq!(data(&call(&mut server, "get_machine", json!({"id":id}))), edited);
+    // The read tools report the same machine.
+    let explained = data(&call(&mut server, "explain_settings", json!({"id":id})));
+    let settings = explained["settings"].as_array().unwrap();
+    assert!(settings.iter().any(|s| s["value"].as_str().is_some_and(|value| value.contains('3'))));
+    assert!(settings.iter().all(|s| s["label"].is_string() && s["about"].is_string()));
+    assert_eq!(data(&call(&mut server, "guest_tools", json!({"id":id})))["guest"], edited["config"]["guest"]);
+    // What needs a disk gets the engine's refusal, never an empty success.
+    for (name, args) in [
+        ("machine_log", json!({"id":id})),
+        ("resize_disk", json!({"id":id,"gib":64})),
+        ("clone_machine", json!({"id":id,"name":"Copy"})),
+    ] {
+        assert_eq!(call(&mut server, name, args)["result"]["isError"], true, "{name}");
+    }
+    assert_eq!(count(&mut server), 1);
+    // Port rules and folders are saved only where a host applies them, and cleared anywhere.
+    let rules = call(&mut server, "set_forwards", json!({"id":id,"rules":["tcp:2222:22"]}));
+    let machine: boxcraft_engine::MachineId = id.as_str().unwrap().parse().unwrap();
+    let applied = Manager::open(server.tools().library.clone()).unwrap().forwarding(machine).is_ok();
+    assert_eq!(rules["result"]["isError"] == true, !applied, "{rules}");
+    assert_eq!(call(&mut server, "set_forwards", json!({"id":id,"rules":["tcp:22"]}))["result"]["isError"], true);
+    assert_eq!(data(&call(&mut server, "set_forwards", json!({"id":id,"rules":[]})))["forwards"], json!([]));
+    // A folder entry takes its three members only: a misspelt permission is not read as read-only.
+    let misspelt = json!({"tag":"docs","path":path("in"),"read_only":false});
+    let refused = call(&mut server, "set_shares", json!({"id":id,"folders":[misspelt]}));
+    assert!(refused.to_string().contains("read_only"), "{refused}");
+    for (folder, kind) in [
+        (json!({"tag":"docs","path":path("outside")}), "read"),
+        (json!({"tag":"docs","path":path("in"),"writable":true}), "write"),
+        (json!({"tag":"docs","path":path("out")}), "read"),
+    ] {
+        let refused = call(&mut server, "set_shares", json!({"id":id,"folders":[folder]}));
+        assert!(refused.to_string().contains(&format!("outside the {kind} roots")), "{refused}");
+    }
+    for folder in [json!({"tag":"docs","path":path("in")}), json!({"tag":"docs","path":path("out"),"writable":true})] {
+        let shared = call(&mut server, "set_shares", json!({"id":id,"folders":[folder]}));
+        assert_eq!(shared["result"]["isError"] == true, boxcraft_engine::shares_host().is_err(), "{shared}");
+        if boxcraft_engine::shares_host().is_ok() {
+            let share = &data(&shared)["shares"][0];
+            assert_eq!(share["read_only"], folder["writable"] != true);
+            assert!(share["guest_mount"].as_str().unwrap().contains("docs"));
+        }
+    }
+    assert_eq!(data(&call(&mut server, "set_shares", json!({"id":id,"folders":[]})))["shares"], json!([]));
+    // Removal needs confirm, and then the machine is gone.
+    let unconfirmed = call(&mut server, "remove_machine", json!({"id":id,"confirm":false}));
+    assert!(unconfirmed.to_string().contains("confirm"));
+    assert_eq!(count(&mut server), 1);
+    assert_eq!(data(&call(&mut server, "remove_machine", json!({"id":id,"confirm":true})))["removed"], id);
+    assert_eq!(count(&mut server), 0);
+    assert_eq!(call(&mut server, "edit_machine", json!({"id":id,"cpus":2}))["result"]["isError"], true);
+}
+
+#[test]
+fn a_read_only_session_reads_the_log_and_settings_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let id =
+        data(&call(&mut Server::new(INFO, library(&dir, true, false)), "create_machine", json!({"name":"Lab"})))["id"]
+            .clone();
+    let before = std::fs::read(dir.path().join("inventory.json")).unwrap();
+    let mut server = Server::new(INFO, library(&dir, false, false));
+    let list = server.handle(request("tools/list", json!({}))).unwrap().to_string();
+    for name in ["machine_log", "explain_settings", "guest_tools"] {
+        assert!(list.contains(name), "{name}");
+    }
+    assert!(data(&call(&mut server, "explain_settings", json!({"id":id})))["settings"].is_array());
+    for (name, args) in [
+        ("edit_machine", json!({"id":id,"cpus":2})),
+        ("clone_machine", json!({"id":id,"name":"Copy"})),
+        ("resize_disk", json!({"id":id,"gib":64})),
+        ("set_forwards", json!({"id":id,"rules":[]})),
+        ("set_shares", json!({"id":id,"folders":[]})),
+        ("remove_machine", json!({"id":id,"confirm":true})),
+    ] {
+        assert!(!list.contains(name), "{name}");
+        assert!(server.tools().execute(name, &args).unwrap_err().to_string().contains("read-only"), "{name}");
+    }
+    assert_eq!(std::fs::read(dir.path().join("inventory.json")).unwrap(), before);
 }

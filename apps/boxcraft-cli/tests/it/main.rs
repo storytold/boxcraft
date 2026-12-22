@@ -211,7 +211,7 @@ fn mcp_cli_grants_and_single_machine_inventory_are_enforced_over_stdio() {
         (tools, inventory, replies[3]["result"].clone())
     };
     let (tools, inventory, reply) = request(&[]);
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 11);
     for name in ["power", "screenshot", "send_key", "create_machine"] {
         assert!(!tools.iter().any(|item| item == name));
     }
