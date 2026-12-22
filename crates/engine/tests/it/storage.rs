@@ -1007,6 +1007,11 @@ fn an_arm64_uefi_machine_with_a_tpm_round_trips_without_its_tpm_and_variables_an
     let fresh = target.lease(copy).unwrap().efi.unwrap().1;
     assert_eq!(fs::read(&fresh).unwrap().len(), marked.len());
     assert_ne!(fs::read(&fresh).unwrap(), marked);
+    // Again, it would take a name the library has. Refused before any copy, naming the clash and a free name.
+    let again = target.import_appliance(&ova, None, None, None, None).unwrap_err();
+    let free = target.free_name(&config.name);
+    assert!(free != config.name && again.contains(&config.name) && again.contains(&free), "{again}");
+    assert_eq!(target.machines().len(), 1);
 
     // A disk file says nothing, so the label that picks the Arm board's devices is given with it.
     assert!(target.import_standalone_disk(&vmdk, None, Architecture::Aarch64, Firmware::Bios, None).is_err());

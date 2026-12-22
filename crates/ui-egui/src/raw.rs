@@ -130,8 +130,11 @@ fn shell(argv: &[String]) -> String {
 impl Raw {
     pub fn new(manager: &Manager, id: MachineId) -> Result<Self, String> {
         let disk = manager.get(id).map_err(|e| e.to_string())?.disk.is_some();
+        // A disk of Apple's framework or of Hyper-V starts without QEMU, so it has no command to preview. For
+        // any other disk the engine gives the command, or why there is none, such as a host that never runs QEMU.
         // The preview inspects the disk once here, never on the frame loop.
-        let qemu = (PERSISTENT_HOST && disk).then(|| manager.qemu_preview(id).map(|argv| shell(&argv)));
+        let native = manager.disk_engine(id).is_some_and(|engine| engine != boxcraft_engine::DiskEngine::Qemu);
+        let qemu = (disk && !native).then(|| manager.qemu_preview(id).map(|argv| shell(&argv)));
         let saved = manager.raw_config(id)?;
         Ok(Self {
             text: saved.clone(),
@@ -245,9 +248,11 @@ impl Raw {
             }
             caption(
                 ui,
-                // Only Linux takes them by itself before a start. Windows keeps the page and a Mac the number.
+                // Linux and a Mac take them by itself before a start from a QEMU disk. Windows keeps the page.
                 if DISK_COPY_HOST {
                     "Automatic snapshots are set on the Snapshots page, from the Machine menu."
+                } else if APPLE_MANAGED_HOST {
+                    "For a disk QEMU runs with BIOS firmware, automatic snapshots are set on the Snapshots page, from the Machine menu. The saved number is kept."
                 } else {
                     "This computer cannot take snapshots. The saved number is kept for one that can."
                 },

@@ -41,7 +41,7 @@ impl Manager {
 
     /// A feature QEMU gives the disk guests it runs on Linux x86-64 and on an Apple silicon Mac, and the host's own
     /// engines do not. `subject` starts the reason, as "Data disks are".
-    fn qemu_disk_feature(&self, id: MachineId, subject: &str) -> Result<(), String> {
+    pub(crate) fn qemu_disk_feature(&self, id: MachineId, subject: &str) -> Result<(), String> {
         const HOST: bool = cfg!(any(
             all(target_os = "linux", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")

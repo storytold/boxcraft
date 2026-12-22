@@ -43,6 +43,8 @@ pub use snaptree::{CurrentState, SnapshotNode, SnapshotRow, SnapshotTree, snapsh
 mod startable;
 mod storage;
 mod support;
+mod wait;
+pub use wait::{DisplayWait, DisplayWaited, MAX_DISPLAY_QUIET, MAX_DISPLAY_WAIT, default_display_threshold};
 pub mod third_party;
 pub use boxcraft_io::storage::{
     DiskLease, Engine as DiskEngine, SnapshotAction, is_automatic as is_automatic_snapshot,
@@ -72,7 +74,7 @@ impl DriverDisc {
 }
 pub use setup::{SetupPlan, plan_install, plan_install_with};
 use std::path::{Path, PathBuf};
-pub use storage::{DiskRemoval, EngineChoice, EngineOffer, KeptDisk, disk_engines, keep_hyperv_disks};
+pub use storage::{DiskRemoval, EngineChoice, EngineOffer, KeptDisk, disk_engines, keep_hyperv_disks, name_taken};
 pub use support::SupportBundle;
 use thiserror::Error;
 
@@ -153,6 +155,16 @@ impl Manager {
 
     pub fn machines(&self) -> &[Machine] {
         &self.library.machines
+    }
+
+    /// `wanted` when no machine has that name, else a free name made from it, such as "Lab 2".
+    pub fn free_name(&self, wanted: &str) -> String {
+        self.library.free_name(wanted)
+    }
+
+    /// Whether a machine already has this name, as the library compares names.
+    pub fn has_name(&self, name: &str) -> bool {
+        self.library.has_name(name)
     }
 
     pub fn get(&self, id: MachineId) -> Result<&Machine, Error> {

@@ -229,6 +229,15 @@ fn mcp_cli_grants_and_single_machine_inventory_are_enforced_over_stdio() {
     assert_eq!(reply["isError"], true);
     assert!(!reply.to_string().contains("Hidden"));
     assert!(refused(&["--allow-input", "--allow-library-input", "--machine", &id]));
+    // The guest agent is granted like input: for one machine, or by its own flag for the library.
+    assert!(refused(&["--allow-guest-agent"]));
+    assert!(refused(&["--allow-guest-agent", "--allow-library-guest-agent", "--machine", &id]));
+    let (tools, _, _) = request(&["--allow-library-guest-agent"]);
+    assert!(tools.iter().any(|item| item == "guest_exec"));
+    assert!(!tools.iter().any(|item| item == "send_key" || item == "screenshot" || item == "power"));
+    let (tools, _, _) = request(&["--allow-capture", "--allow-write", "--allow-library-input"]);
+    assert!(tools.iter().any(|item| item == "wait_for_display"));
+    assert!(!tools.iter().any(|item| item == "guest_exec" || item == "guest_info"));
     // Input for the whole library needs no machine and leaves every machine in view.
     let (tools, inventory, _) = request(&["--allow-library-input"]);
     assert!(tools.iter().any(|item| item == "send_key"));

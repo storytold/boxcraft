@@ -713,11 +713,59 @@ impl Library {
         }
         Ok(())
     }
+
+    /// Whether a machine already has this name. Names differ by more than case, as `validate` asks.
+    pub fn has_name(&self, name: &str) -> bool {
+        let name = name.trim().to_lowercase();
+        self.machines.iter().any(|machine| machine.config.name.to_lowercase() == name)
+    }
+
+    /// `wanted` when no machine has it, else the first of "wanted 2", "wanted 3" and on that is free,
+    /// shortened to stay a valid name.
+    pub fn free_name(&self, wanted: &str) -> String {
+        let wanted = wanted.trim();
+        if wanted.is_empty() || !self.has_name(wanted) {
+            return wanted.to_owned();
+        }
+        // A library holds at most 1024 machines, so one of these is free.
+        (2..=self.machines.len() + 2)
+            .map(|n| {
+                let suffix = format!(" {n}");
+                let base: String = wanted.chars().take(80 - suffix.chars().count()).collect();
+                format!("{}{suffix}", base.trim_end())
+            })
+            .find(|name| !self.has_name(name))
+            .unwrap_or_else(|| wanted.to_owned())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_free_name_is_one_no_machine_has_and_a_valid_library_accepts() {
+        let named = |name: &str| Machine {
+            id: MachineId::new_v4(),
+            config: Definition { name: name.into(), ..Default::default() },
+            disk: None,
+            forwards: vec![],
+            shares: vec![],
+            data_disks: vec![],
+            created: None,
+        };
+        let long = "x".repeat(80);
+        let mut library = Library { machines: vec![named("RT"), named(&long)] };
+        assert_eq!(library.free_name("Lab"), "Lab", "a free name is kept");
+        for wanted in ["RT", "rt", " RT ", long.as_str()] {
+            for _ in 0..3 {
+                let free = library.free_name(wanted);
+                assert!(!library.has_name(&free) && free.starts_with(wanted.trim().chars().next().unwrap()), "{free}");
+                library.machines.push(named(&free));
+                library.validate().unwrap();
+            }
+        }
+    }
 
     #[test]
     fn the_architecture_names_people_see_select_the_same_architecture_as_the_stored_ones() {

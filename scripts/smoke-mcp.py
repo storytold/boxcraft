@@ -110,6 +110,7 @@ def banner(frame):
 
 
 INPUT = {"send_key", "type_text", "click", "drag", "scroll"}
+AGENT = {"guest_info", "guest_exec", "send_file", "fetch_file"}
 
 
 def main():
@@ -178,8 +179,18 @@ def main():
             else:
                 raise RuntimeError("A running guest's disk was resized")
         with session(cli, "--allow-capture") as (tool, screens):
-            assert screens == default | {"screenshot"}
+            assert screens == default | {"screenshot", "wait_for_display", "serial_log"}
             wait_for("restored guest banner", lambda: banner(tool("screenshot", id=machine)))
+            # The fixture draws once and then waits for a key: its display settles and does not change again.
+            still = tool("wait_for_display", id=machine, until="settle", timeout_seconds=20, quiet_ms=1000)
+            assert still["reached"] and still["width"] > 0
+            assert not tool("wait_for_display", id=machine, until="change", timeout_seconds=2)["reached"]
+            try:
+                tool("serial_log", id=machine)
+            except RuntimeError as error:
+                assert "serial" in str(error).lower()
+            else:
+                raise RuntimeError("A machine without a serial log returned one")
         with session(cli, "--allow-capture", "--allow-write") as (tool, both):
             assert both == writes | screens
             tool("power", id=machine, action="pause")
@@ -188,7 +199,17 @@ def main():
             assert sample["state"] == "paused" and sample["read_bytes"] > 0
             assert sample["memory_bytes"] == 256 * 1024 * 1024 and not sample["optical_media"]
             assert banner(tool("screenshot", id=machine))
-            assert INPUT.isdisjoint(both)
+            assert INPUT.isdisjoint(both) and AGENT.isdisjoint(both)
+        with session(cli, "--allow-library-guest-agent") as (tool, agent):
+            # The fixture runs no agent: the grant reaches the engine, which says so, and nothing else is offered.
+            assert agent == default | AGENT
+            for name, args in (("guest_info", {}), ("guest_exec", dict(command=["true"], as_agent_user=True))):
+                try:
+                    tool(name, id=machine, **args)
+                except RuntimeError as error:
+                    assert "disabled" not in str(error)
+                else:
+                    raise RuntimeError("A guest without an agent answered")
         with session(cli, "--machine", machine, "--allow-input") as (tool, keys):
             assert keys == default | INPUT
             try:

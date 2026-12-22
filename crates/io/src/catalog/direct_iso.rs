@@ -65,7 +65,11 @@ pub fn download_iso(url: &str, dir: &Path, progress: &mut Progress<'_>) -> Resul
         .timeout_per_read(Some(Duration::from_secs(45)))
         .timeout_global(Some(Duration::from_secs(4 * 3600)))
         .build();
-    let response = ureq::Agent::new_with_config(config).get(url).header("Accept-Encoding", "identity").call()?;
+    let response = ureq::Agent::new_with_config(config)
+        .get(url)
+        .header("Accept-Encoding", "identity")
+        .call()
+        .map_err(|err| super::refusal::explain(url, err))?;
     if response.status() != 200 {
         return Err("The server did not return a complete image".into());
     }

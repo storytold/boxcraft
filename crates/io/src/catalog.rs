@@ -16,6 +16,7 @@ pub use images::IMAGES;
 mod direct_iso;
 pub use direct_iso::{download_iso, iso_filename};
 mod rate;
+mod refusal;
 pub use rate::TransferRate;
 mod restore;
 pub use restore::{download_restore, restore_filename, restore_size};
@@ -166,7 +167,8 @@ pub fn download(id: &str, dir: &Path, progress: &mut Progress<'_>) -> Result<Pat
         .timeout_recv_response(Some(Duration::from_secs(30)))
         .timeout_global(Some(Duration::from_secs(4 * 3600)))
         .build();
-    let response = ureq::Agent::new_with_config(config).get(image.url).call()?;
+    let response =
+        ureq::Agent::new_with_config(config).get(image.url).call().map_err(|err| refusal::explain(image.url, err))?;
     if response.status() != 200 {
         return Err("The server did not return a complete image".into());
     }
