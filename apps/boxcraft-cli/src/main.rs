@@ -963,73 +963,45 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 }
                 .into());
             }
-            let recipe = boxcraft_engine::guided::recipe_for(&iso);
-            let account = boxcraft_engine::guided::Account { user: &user, hostname: &hostname, password: line };
-            if recipe.is_none() && windows::media(&iso).is_some() {
-                if !unverified_media {
-                    return Err(format!(
-                        "{} SHA-256 of this file: {}. Then pass --unverified-media.",
-                        windows::UNVERIFIED,
-                        windows::sha256(&iso)?
-                    )
-                    .into());
-                }
-                let answers = windows::Answers {
-                    account,
-                    edition: edition.as_deref(),
-                    product_key: key,
-                    accept_license,
-                    unverified_media,
-                };
-                let target = manager.windows_target(id)?;
-                let wanted = manager.windows_wants_drivers(id);
-                if no_virtio_drivers && !wanted {
-                    return Err("--no-virtio-drivers applies to an Arm64 machine only. This machine's network adapter needs no added driver.".into());
-                }
-                let drivers = wanted && !no_virtio_drivers;
-                let bundled = boxcraft_engine::bundled_drivers().is_some();
-                eprintln!("{}", windows::notice(target, drivers.then_some(bundled)));
-                if wanted && !drivers {
-                    eprintln!(
-                        "The VirtIO driver disc is left out, as asked. Windows will have no network until its VirtIO network driver is added: see `boxcraft-cli guest-tools {id}`."
-                    );
-                }
-                // The notice above has said what is fetched and from where, before anything is.
-                let disc = if drivers {
-                    eprintln!("Pass --no-virtio-drivers to install without the disc.");
-                    let mut last = "";
-                    Some(manager.driver_disc(&mut |phase, _, _| {
-                        if phase != last {
-                            eprintln!("VirtIO driver disc: {phase}");
-                            last = phase;
-                        }
-                        true
-                    })?)
-                } else {
-                    None
-                };
-                let _session = manager.install_windows(id, &iso, &answers, disc.as_ref())?;
-                let drivers = disc.as_ref().map(boxcraft_engine::DriverDisc::describe);
-                return Ok(Some(
-                    json!({"id":id,"state":manager.machine_state(id)?,"install":manager.install_state(id),"recipe":"Windows 11, unverified media","virtio_drivers":drivers}),
-                ));
+            use boxcraft_engine::install::{Refusal, Report, Request};
+            let request = Request {
+                iso: &iso,
+                account: boxcraft_engine::guided::Account { user: &user, hostname: &hostname, password: line },
+                online,
+                edition: edition.as_deref(),
+                product_key: key,
+                accept_license,
+                unverified_media,
+                no_virtio_drivers,
+            };
+            let started = manager
+                .guided_install(id, &request, &mut |report| {
+                    match report {
+                        Report::Notice(notice) => eprintln!("{notice}"),
+                        Report::DriversLeftOut => eprintln!(
+                            "The VirtIO driver disc is left out, as asked. Windows will have no network until its VirtIO network driver is added: see `boxcraft-cli guest-tools {id}`."
+                        ),
+                        Report::PreparingDrivers => eprintln!("Pass --no-virtio-drivers to install without the disc."),
+                        Report::DriverPhase(phase) => eprintln!("VirtIO driver disc: {phase}"),
+                        Report::Phase(phase) => eprintln!("{phase}"),
+                    }
+                    true
+                })
+                .map_err(|refusal| match refusal {
+                    Refusal::UnverifiedMedia { sha256 } => {
+                        format!("{} SHA-256 of this file: {sha256}. Then pass --unverified-media.", windows::UNVERIFIED)
+                    }
+                    Refusal::Online { notice } => format!("{notice} Pass --online to agree."),
+                    Refusal::WindowsOnly => "--edition, --product-key-stdin, --accept-license, --unverified-media and --no-virtio-drivers apply to Windows media only".into(),
+                    Refusal::DriversNotNeeded => "--no-virtio-drivers applies to an Arm64 machine only. This machine's network adapter needs no added driver.".into(),
+                    Refusal::Other(reason) => reason,
+                })?;
+            let _session = started.session;
+            let mut done = json!({"id":id,"state":manager.machine_state(id)?,"install":manager.install_state(id),"recipe":started.recipe});
+            if started.windows {
+                done["virtio_drivers"] = json!(started.virtio_drivers);
             }
-            if edition.is_some() || product_key_stdin || accept_license || unverified_media || no_virtio_drivers {
-                return Err("--edition, --product-key-stdin, --accept-license, --unverified-media and --no-virtio-drivers apply to Windows media only".into());
-            }
-            if let Some(notice) = recipe.and_then(|recipe| recipe.online_notice()).filter(|_| !online) {
-                return Err(format!("{notice} Pass --online to agree.").into());
-            }
-            let mut last = String::new();
-            let _session = manager.install(id, &iso, &account, online, &mut |phase| {
-                if phase != last {
-                    eprintln!("{phase}");
-                    last = phase.to_owned()
-                }
-                true
-            })?;
-            let recipe = recipe.map(|recipe| recipe.name());
-            json!({"id":id,"state":manager.machine_state(id)?,"install":manager.install_state(id),"recipe":recipe})
+            done
         }
         Command::Log { id } => {
             let log = open()?.launch_log(id)?;

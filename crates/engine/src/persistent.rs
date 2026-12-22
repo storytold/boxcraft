@@ -732,7 +732,8 @@ mod qemu {
         }
         /// Boots the installer disc with an answer disc and lets Setup restart the guest. With
         /// `drivers`, the pinned VirtIO driver disc at that path is attached too and the answer file
-        /// adds its network driver; the file is checked against the pin again here. On BIOS the
+        /// adds its drivers; the file is checked against the pin again here. Its graphics driver is
+        /// then in Windows, so an Automatic display becomes VirtIO graphics for every start from disk. On BIOS the
         /// answer file skips Setup's TPM and Secure Boot checks. On x86-64 UEFI the machine must have
         /// Secure Boot firmware and a TPM, both stay attached, and Setup checks them itself. An Arm64
         /// machine on a Mac has no Secure Boot firmware, so that check is skipped, and its TPM, when
@@ -793,6 +794,13 @@ mod qemu {
                 .map_err(|why| format!("Guided Windows setup needs a QEMU disk. {why}"))?;
             let prepared = guided::windows::prepare(iso, answers, target, drivers.is_some())?;
             self.allocate_disk_on(id, crate::EngineChoice::Qemu)?;
+            // Setup itself keeps the plain framebuffer, which Windows drives with no added driver.
+            // A display chosen by name is the user's and is kept.
+            let current = self.get(id).map_err(|e| e.to_string())?.config.clone();
+            if drivers.is_some() && current.display == boxcraft_model::DisplayAdapter::Auto {
+                let config = crate::Definition { display: boxcraft_model::DisplayAdapter::Virtio, ..current };
+                self.update(id, config).map_err(|e| e.to_string())?;
+            }
             let setup = Setup {
                 kernel: None,
                 initrd: None,
@@ -1041,7 +1049,7 @@ mod unsupported {
             _: MachineId,
             _: &Path,
             _: &crate::guided::windows::Answers,
-            _: Option<&Path>,
+            _: Option<&crate::DriverDisc>,
         ) -> Result<LiveSession, String> {
             unavailable()
         }
@@ -1051,7 +1059,7 @@ mod unsupported {
         pub fn driver_disc(
             &self,
             _: &mut dyn FnMut(&'static str, u64, u64) -> bool,
-        ) -> Result<std::path::PathBuf, String> {
+        ) -> Result<crate::DriverDisc, String> {
             unavailable()
         }
         pub fn windows_target(&self, _: MachineId) -> Result<crate::guided::windows::Target, String> {

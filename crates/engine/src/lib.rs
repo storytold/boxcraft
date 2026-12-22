@@ -2,6 +2,7 @@
 mod existing;
 mod export;
 mod guest_tools;
+pub mod install;
 pub use existing::{Existing, ExistingKind, import_check, import_notes, inspect_existing};
 pub use export::{ApplianceExport, ExportOptions, Exported, TPM_LOSS, export_notes, uefi_variables_note};
 pub use guest_tools::{

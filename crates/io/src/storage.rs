@@ -1017,7 +1017,7 @@ mod platform {
             let meta = fs::symlink_metadata(entry.path())?;
             let kind_ok = match entry.file_name().to_str() {
                 Some(
-                    IMAGE | SPEC | PENDING_CLONE | "runtime.json" | "launch.json" | "install.log" | "startup.lock"
+                    IMAGE | SPEC | PENDING_CLONE | "runtime.json" | "launch.json" | "install.log" | "install-port.log" | "startup.lock"
                     | "console.lock" | "command.lock" | "agent.lock" | "boxcraft.log" | "boxcraft.log.1" | "qemu.err"
                     | "serial.log" | "serial.log.1" | tree::FILE
                     // Whose disk this was, from an earlier stay in Trash.

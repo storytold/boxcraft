@@ -219,6 +219,42 @@ fn an_online_recipe_needs_explicit_consent_before_anything_is_read_or_created() 
     }
 }
 
+#[test]
+fn guided_setup_asks_for_each_consent_before_anything_is_reported_or_created() {
+    use boxcraft_engine::install::{Refusal, Request};
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+    let id = manager.create(sample("Lab")).unwrap();
+    let account = boxcraft_engine::guided::Account { user: "tester", hostname: "lab", password: "memory-only test!" };
+    let request = |iso| Request {
+        iso,
+        account: boxcraft_engine::guided::Account { ..account },
+        online: false,
+        edition: None,
+        product_key: None,
+        accept_license: false,
+        unverified_media: false,
+        no_virtio_drivers: false,
+    };
+    let iso = dir.path().join("candidate.iso");
+    for recipe in boxcraft_engine::guided::RECIPES.iter().filter(|recipe| recipe.online.is_some()) {
+        let image = boxcraft_engine::catalog::IMAGES.iter().find(|image| image.id == recipe.image).unwrap();
+        fs::File::create(&iso).unwrap().set_len(image.iso_size).unwrap();
+        let refused = manager.guided_install(id, &request(&iso), &mut |_| panic!("must not start")).err().unwrap();
+        assert_eq!(refused, Refusal::Online { notice: recipe.online_notice().unwrap() });
+        // Answers only Windows media takes are refused for a recipe, whatever else was agreed.
+        for windows in [
+            Request { online: true, accept_license: true, ..request(&iso) },
+            Request { online: true, product_key: Some("not a key"), ..request(&iso) },
+            Request { online: true, no_virtio_drivers: true, ..request(&iso) },
+        ] {
+            let refused = manager.guided_install(id, &windows, &mut |_| panic!("must not start")).err().unwrap();
+            assert_eq!(refused, Refusal::WindowsOnly);
+        }
+    }
+    assert!(manager.get(id).unwrap().disk.is_none());
+}
+
 /// Opt-in tool for hosts without a screen: types the text of the file BOXCRAFT_TYPE_FILE into the running guest
 /// BOXCRAFT_TYPE_ID of the library BOXCRAFT_TYPE_LIBRARY, through the console and the key mapping the desktop's paste uses.
 #[cfg(qemu_host)]

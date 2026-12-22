@@ -164,7 +164,8 @@ pub(crate) fn arm_display(config: &Definition) -> &'static str {
     use boxcraft_model::DisplayAdapter;
     match config.display {
         DisplayAdapter::Vga => "ramfb",
-        // Windows on Arm has no VirtIO graphics driver: its boot stops at the firmware logo with one.
+        // Windows on Arm brings no VirtIO graphics driver: its boot stops at the firmware logo with
+        // one until the driver disc's is added, as guided setup does and then picks VirtIO by name.
         DisplayAdapter::Auto if config.guest.starts_with("Windows") => "ramfb",
         _ => "virtio-gpu-pci",
     }

@@ -62,6 +62,12 @@ pub struct Boot<'a> {
     pub setup: Option<Setup<'a>>,
 }
 
+/// The guided install's serial port log, where the guest writes its completion line.
+const INSTALL_LOG: &str = "install.log";
+/// The VirtIO serial port guided Windows on Arm setup writes its completion line to, and its log.
+pub const INSTALL_PORT: &str = "boxcraft.install";
+const INSTALL_PORT_LOG: &str = "install-port.log";
+
 /// The guest's OS as its agent names it. Windows 11 keeps "Windows 10" in the registry name the agent
 /// reports as `pretty-name`, and gives its own number as `version-id`, so that number wins.
 fn os_name(os: &Value, clean: impl Fn(&Value) -> String) -> String {
@@ -288,14 +294,18 @@ impl Instance {
         Ok(run)
     }
     pub fn installed(&self) -> bool {
-        let marker = self.dir.join("install.log");
-        if regular(&marker).is_err() {
-            return false;
-        }
-        let Ok(log) = File::open(marker) else { return false };
-        let mut data = Vec::new();
-        log.take(65536).read_to_end(&mut data).is_ok()
-            && data.split(|b| *b == b'\n').any(|line| line.trim_ascii() == b"BOXCRAFT_INSTALLED")
+        // The serial port's log, or for Windows on Arm, which has no driver for the board's serial
+        // port, the VirtIO serial port guided setup gives it.
+        [INSTALL_LOG, INSTALL_PORT_LOG].iter().any(|name| {
+            let marker = self.dir.join(name);
+            if regular(&marker).is_err() {
+                return false;
+            }
+            let Ok(log) = File::open(marker) else { return false };
+            let mut data = Vec::new();
+            log.take(65536).read_to_end(&mut data).is_ok()
+                && data.split(|b| *b == b'\n').any(|line| line.trim_ascii() == b"BOXCRAFT_INSTALLED")
+        })
     }
     /// A UEFI Windows disc waits about five seconds for a key and then gives up, and the firmware
     /// goes on to the empty disk. The firmware names each boot attempt on the serial port, so wait
@@ -1433,6 +1443,8 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         "none",
         "-device",
         match (arm, two_monitors(plan)) {
+            // Windows Setup brings no VirtIO graphics driver. Guided setup adds it for the starts from disk.
+            (true, _) if plan.setup.is_some() && cfg.guest.starts_with("Windows") => "ramfb",
             (true, _) => super::emulation::arm_display(cfg),
             (false, true) => TWO_HEADS,
             (false, false) => super::live::display_device(cfg),
@@ -1594,6 +1606,12 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
                 return Err("A driver disc is attached only for Windows on an Arm64 machine.".into());
             }
             optical(&mut cmd, drivers, 4, Some((4, true)))?;
+            // Windows reports the end of setup here once the disc's VirtIO serial driver is in it.
+            if !cmd.get_args().any(|arg| arg == "virtio-serial-pci") {
+                cmd.args(["-device", "virtio-serial-pci"]);
+            }
+            cmd.args(["-chardev", &format!("file,id=installport,path={INSTALL_PORT_LOG}")]);
+            cmd.args(["-device", &format!("virtserialport,chardev=installport,name={INSTALL_PORT}")]);
         }
         cmd.args(["-serial", "file:install.log"]);
         if let (Some(kernel), Some(initrd)) = (setup.kernel, setup.initrd) {
@@ -1663,7 +1681,8 @@ fn launch(plan: Boot<'_>, known: &[&Path], saved: Option<&suspend::Saved>) -> Re
         cmd.args(suspend::INCOMING);
     }
     if run.guided {
-        checked_path(plan.dir, "install.log", false).map_err(text)?;
+        checked_path(plan.dir, INSTALL_LOG, false).map_err(text)?;
+        checked_path(plan.dir, INSTALL_PORT_LOG, false).map_err(text)?;
     }
     let _guard = register(&run)?;
     let serial_pipe = if run.guided { None } else { serial::prepare(plan.dir, cfg.serial)? };
@@ -2839,8 +2858,14 @@ fn an_arm_disk_guest_gets_the_virt_board_with_virtio_drives_and_boot_indexes_and
         assert!(has(&args, part), "{part}");
     }
     assert!(has(&args, "none") && !has(&args, "netdev"), "{args:?}");
-    assert!(!has(&args, "optical4"), "{args:?}");
+    assert!(!has(&args, "optical4") && !has(&args, "virtserialport,chardev=installport,name=boxcraft.install"));
     assert_eq!(unavailable_here(&answered, &guided), Ok(()));
+    // Setup has no VirtIO graphics driver, so it keeps the framebuffer when guided setup has already
+    // picked VirtIO graphics for the starts from disk that follow.
+    let picked = Boot { config: &chosen, setup: Some(setup()), ..plan(true) };
+    let args: Vec<_> =
+        command(&picked, &guided).unwrap().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert!(has(&args, "ramfb") && !has(&args, "virtio-gpu-pci"), "{args:?}");
     // The driver disc is a third USB drive after the others, and setup still has no network adapter.
     let drivers = file("drivers.iso");
     let with_drivers = || Setup { drivers: Some(&drivers), ..setup() };
@@ -2851,6 +2876,8 @@ fn an_arm_disk_guest_gets_the_virt_board_with_virtio_drives_and_boot_indexes_and
         "usb-storage,drive=optical3,bus=pointer.0,removable=on,bootindex=3",
         "usb-storage,drive=optical4,bus=pointer.0,removable=on,bootindex=4",
         "drivers.iso",
+        "virtserialport,chardev=installport,name=boxcraft.install",
+        "file,id=installport,path=install-port.log",
     ] {
         assert!(has(&args, part), "{part}");
     }
@@ -2874,6 +2901,23 @@ fn an_arm_disk_guest_gets_the_virt_board_with_virtio_drives_and_boot_indexes_and
     assert!(
         unavailable_here(&plan(true), &balloon).unwrap_err().starts_with("The memory balloon for a QEMU disk guest")
     );
+}
+
+#[test]
+fn a_completion_line_on_the_install_port_counts_as_a_finished_install() {
+    let root = tempfile::tempdir().unwrap();
+    let id = MachineId::new_v4();
+    let run = Instance {
+        dir: root.path().into(),
+        ..serde_json::from_value(json!({"id":id,"token":id,"guided":true,"optical":true})).unwrap()
+    };
+    assert!(!run.installed());
+    // Windows on Arm writes nothing on the board's serial port, only on its VirtIO serial port.
+    fs::write(root.path().join(INSTALL_LOG), "UEFI firmware lines\n").unwrap();
+    fs::write(root.path().join(INSTALL_PORT_LOG), "noise\r\nBOXCRAFT_INSTALLED \r\n").unwrap();
+    assert!(run.installed());
+    fs::write(root.path().join(INSTALL_PORT_LOG), "BOXCRAFT_INSTALLED_NOT").unwrap();
+    assert!(!run.installed());
 }
 
 #[test]
