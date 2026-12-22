@@ -50,6 +50,7 @@ d-i apt-setup/services-select multiselect
 d-i apt-setup/disable-cdrom-entries boolean true
 tasksel tasksel/first multiselect
 d-i pkgsel/run_tasksel boolean false
+d-i pkgsel/include string dbus
 d-i pkgsel/upgrade select none
 popularity-contest popularity-contest/participate boolean false
 d-i grub-installer/only_debian boolean true
@@ -87,6 +88,7 @@ fn preseed_installs_offline_onto_the_whole_disk_and_reports_completion() {
         "d-i netcfg/enable boolean false",
         "d-i apt-setup/use_mirror boolean false",
         "tasksel tasksel/first multiselect",
+        "d-i pkgsel/include string dbus",
         "d-i partman-auto/disk string /dev/sda",
         "d-i debian-installer/exit/poweroff boolean true",
     ] {
