@@ -261,6 +261,8 @@ pub struct Editor {
     /// QEMU runs this machine's disk on this computer, or would run the disk it gets, read when Settings
     /// opens. Off Linux it decides the TPM.
     pub runs_on_qemu: bool,
+    /// Why a start from this machine's disk has no serial port here, read when Settings opens. None where it has one.
+    pub no_serial_port: Option<String>,
     /// Folder and host bytes of the attached disk, read when Settings opens.
     pub disk_usage: Option<(PathBuf, u64)>,
     /// Data disks as the library holds them. Adding and removing one is its own operation, not part of Save.
@@ -363,6 +365,10 @@ impl Editor {
             fixed_disk: false,
             qemu_disk: false,
             runs_on_qemu: false,
+            // A new machine's disk is made by the host's own engine off Linux, which has no serial port.
+            no_serial_port: (!super::PERSISTENT_HOST).then(|| {
+                "A serial port is offered for QEMU disk guests on Linux x86-64 and on an Apple silicon Mac.".into()
+            }),
             disk_usage: None,
             data_disks: Vec::new(),
             data_disk_limit: 0,
@@ -901,15 +907,16 @@ impl Editor {
             }
             Category::Network => self.network_page(ui, event),
             Category::Ports => {
-                // Only a QEMU disk boot has the port.
-                if super::PERSISTENT_HOST {
+                // Only a QEMU disk boot has the port, on Linux and on a Mac.
+                if let Some(why) = &self.no_serial_port {
+                    readout(ui, "Serial port", self.serial.label());
+                    caption(ui, &format!("{why} {ELSEWHERE}"));
+                } else {
                     choices(ui, "Serial port", &mut self.serial, Serial::ALL, Serial::label);
                     caption(
                         ui,
                         "Off by default. Log file keeps what the guest writes to its first serial port in the VM's folder, up to 2 MiB, shown from the troubleshooting log page. Socket gives one local program at a time a private Unix socket in the VM's folder; boxcraft-cli serial-socket prints its path. Nothing listens on the network. Serial output can contain anything the guest prints, including passwords. Applies at the next start from disk, never during guided setup.",
                     );
-                } else {
-                    elsewhere(ui, "Serial port", self.serial.label(), "The serial port is");
                 }
             }
             Category::Devices => self.devices_page(ui),

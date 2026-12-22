@@ -1514,7 +1514,8 @@ pub fn unsupported(cfg: &Definition) -> Vec<(&'static str, String)> {
         (!cfg.clipboard.is_off() && !cfg!(target_os = "macos"), "clipboard", "Clipboard sharing"),
         (cfg.balloon, "balloon", "The memory balloon"),
         (cfg.remote_display.is_some(), "remote_display", "The remote display"),
-        (cfg.serial != Default::default(), "serial", "A serial port"),
+        // A Mac has the FIFO and the Unix socket the port writes to. QEMU for Windows has not been checked.
+        (cfg.serial != Default::default() && !cfg!(target_os = "macos"), "serial", "A serial port"),
         (cfg.network == Network::Internal, "network", "The Internal network"),
         (cfg.network_delay_ms > 0, "network_delay_ms", "A network delay"),
     ];
@@ -3179,17 +3180,23 @@ fn an_arm_disk_guest_gets_the_virt_board_with_virtio_drives_and_boot_indexes_and
     assert_eq!(unavailable_here(&plan(true), &run), Ok(()));
     // Off Linux, a start from disk refuses each saved setting with the reason `create` and `edit` give for it.
     // Linux has them all and never asks.
-    for (config, what) in [
-        (Definition { balloon: true, ..config.clone() }, "The memory balloon for a QEMU disk guest"),
-        (Definition { sound: true, ..config.clone() }, "Sound for a QEMU disk guest"),
-        (Definition { serial: boxcraft_model::Serial::Log, ..config.clone() }, "A serial port for a QEMU disk guest"),
+    // A Mac has the serial port too.
+    for (config, what, refused) in [
+        (
+            Definition { balloon: true, ..config.clone() },
+            "The memory balloon for a QEMU disk guest",
+            cfg!(not(target_os = "linux")),
+        ),
+        (Definition { sound: true, ..config.clone() }, "Sound for a QEMU disk guest", cfg!(not(target_os = "linux"))),
+        (
+            Definition { serial: boxcraft_model::Serial::Log, ..config.clone() },
+            "A serial port for a QEMU disk guest",
+            cfg!(not(any(target_os = "linux", target_os = "macos"))),
+        ),
     ] {
         let saved = unsupported(&config).into_iter().next().map(|(_, why)| why);
-        assert_eq!(
-            saved.as_ref().is_some_and(|why| why.starts_with(what)),
-            cfg!(not(target_os = "linux")),
-            "{saved:?}"
-        );
+        assert_eq!(saved.as_ref().is_some_and(|why| why.starts_with(what)), refused, "{saved:?}");
+        assert_eq!(saved.is_some(), refused, "{saved:?}");
         assert_eq!(unavailable_here(&Boot { config: &config, ..plan(false) }, &run).err(), saved);
     }
     // A Mac's QEMU relays clipboard text over the console's display connection, as on Linux, and

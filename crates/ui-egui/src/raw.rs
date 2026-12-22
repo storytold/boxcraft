@@ -46,9 +46,13 @@ fn own_page(place: Place, disk: bool) -> Option<&'static str> {
     }
 }
 
-/// Whether this computer reads the setting. A Linux-only one is kept as saved everywhere else.
-fn used_here(setting: &Setting) -> bool {
-    PERSISTENT_HOST || !setting.linux_only
+/// Whether this computer reads the setting. A Linux-only one is kept as saved everywhere else. The serial port is
+/// read wherever QEMU gives this machine's guest one.
+fn used_here(setting: &Setting, serial: bool) -> bool {
+    match setting.place {
+        Place::Ports => serial,
+        _ => PERSISTENT_HOST || !setting.linux_only,
+    }
 }
 
 /// The settings whose value differs, as (label, saved value, edited value).
@@ -164,6 +168,7 @@ impl Raw {
         let shown = self.draft.as_ref().unwrap_or(&saved);
         let changed = changes(&saved, shown);
         let edited = self.text != self.saved;
+        let serial = manager.serial_port(machine.id).is_ok();
         let mut result = Response::None;
         heading(ui, &format!("Configuration   ·   {}", machine.config.name));
         caption(
@@ -190,12 +195,12 @@ impl Raw {
         let list = (ui.available_height() - 44.).max(120.);
         ScrollArea::vertical().max_height(list).auto_shrink([false, false]).show(ui, |ui| {
             let rows = |ui: &mut Ui, place: Place, here: bool| {
-                for setting in shown.iter().filter(|s| s.place == place && used_here(s) == here) {
+                for setting in shown.iter().filter(|s| s.place == place && used_here(s, serial) == here) {
                     let was = changed.iter().find(|(label, ..)| *label == setting.label).map(|(_, was, _)| *was);
                     row(ui, setting, was, self.refusal.as_ref());
                 }
             };
-            let any = |place: Place, here: bool| shown.iter().any(|s| s.place == place && used_here(s) == here);
+            let any = |place: Place, here: bool| shown.iter().any(|s| s.place == place && used_here(s, serial) == here);
             for (place, title, button) in GROUPS {
                 if !any(place, true) {
                     continue;
