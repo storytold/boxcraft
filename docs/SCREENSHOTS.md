@@ -58,6 +58,7 @@ Always name a scratch library. The steps file has one step per line:
 | --- | --- |
 | `shot NAME` | Save NAME.png at 1000 × 700, and NAME.txt with the accessible role and name of every widget. |
 | `click LABEL` | Click the widget with that accessible name, such as `click New` or `click Alpine, Linux   ·   Powered off`. A name that is not on screen is listed in log.txt. |
+| `double LABEL` | Double-click that widget. On a machine row this starts the machine or opens its console, so it starts a real guest where `click Start VM` would. |
 | `at X Y`, `type TEXT`, `key NAME` | Click a point, type into the focused field, press a key such as `Escape`. |
 | `size W H`, `wait MS` | Resize the window, or let a running guest draw. |
 | `iso PATH` | Attach an ISO to the selected machine, as **Choose ISO…** would. |

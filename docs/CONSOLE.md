@@ -43,7 +43,7 @@ The test for a good console is whether someone can get into a guest, operate it 
 
 ### Host shortcuts
 
-Hold **Ctrl+Alt** to release guest input first. The guest has priority while captured, including for Alt, F10 and F11. Close an open menu before using a host shortcut.
+Hold **Ctrl+Alt** to release guest input first. The guest has priority while captured, including for Alt, F10 and F11. Close an open menu before using a host shortcut. These keys apply while the console shows. In the manager, Ctrl+P also pauses a background guest, but reset is Ctrl+T there and Ctrl+R asks to remove the selected machine.
 
 | Keys | Action |
 | --- | --- |

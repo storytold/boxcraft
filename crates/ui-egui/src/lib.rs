@@ -363,6 +363,12 @@ impl Desktop {
                 if let Some(action) = self.machine_context_menu(ui, machine, &groups, &row.response) {
                     menu_action = Some(action);
                 }
+                // A double click starts the machine or opens its console, as its primary button does.
+                if row.response.double_clicked()
+                    && let Some(action) = self.machine_double_click(machine.id)
+                {
+                    menu_action = Some(action);
+                }
             };
             // The listing keeps each group together: ungrouped machines first, then one heading per group.
             for members in visible.chunk_by(|a, b| a.config.group == b.config.group) {

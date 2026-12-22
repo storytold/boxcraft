@@ -2,7 +2,7 @@ use super::*;
 use crate::drives::{Request, snapshots_supported};
 use boxcraft_engine::{boot_desktop, live_compatibility, utc_label};
 use craft_behavior::Proposal;
-use craft_ui::contract::ShowContainer as _;
+use craft_ui::contract::{ShowContainer as _, TooltipSpec};
 use craft_ui::menu::{Menu, MenuBar, MenuItem, MenuTitle};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,6 +64,12 @@ impl Command {
             Self::Settings => Key::S,
             Self::Download => Key::D,
             Self::Inspect => Key::I,
+            // The letters a VirtualBox user's hands know. The console keeps its own keys while it shows.
+            Self::Pause => Key::P,
+            Self::Reset => Key::T,
+            Self::Clone => Key::O,
+            Self::Log => Key::L,
+            Self::Remove => Key::R,
             _ => return None,
         };
         Some(Chord::new(Mods::CMD, key))
@@ -80,11 +86,19 @@ impl Command {
 pub(super) fn shortcut_help() -> String {
     let key = |command: Command| command.shortcut_text().unwrap_or_default();
     format!(
-        "In the manager, {} creates a machine, {} opens settings, {} downloads an ISO and {} inspects an appliance.",
+        "In the manager, {} creates a machine, {} opens settings, {} downloads an ISO and {} inspects an appliance. \
+         For the selected machine, {} clones it, {} shows its troubleshooting log and {} removes it after a question. \
+         While it runs in the background, {} pauses or resumes it and {} resets it after a question. \
+         Double-click a machine to start it or open its console.",
         key(Command::New),
         key(Command::Settings),
         key(Command::Download),
-        key(Command::Inspect)
+        key(Command::Inspect),
+        key(Command::Clone),
+        key(Command::Log),
+        key(Command::Remove),
+        key(Command::Pause),
+        key(Command::Reset)
     )
 }
 
@@ -106,7 +120,25 @@ fn manager_shortcuts_use_the_command_key_of_each_system() {
         .map(|command| command.shortcut().unwrap().key)
         .collect();
     assert_eq!(keys, [craft_keymap::Key::N, craft_keymap::Key::S, craft_keymap::Key::D, craft_keymap::Key::I]);
-    assert_eq!(Command::Remove.shortcut(), None);
+    // The machine keys a VirtualBox user expects: pause, reset, clone, log and remove.
+    for (command, key) in [
+        (Command::Pause, craft_keymap::Key::P),
+        (Command::Reset, craft_keymap::Key::T),
+        (Command::Clone, craft_keymap::Key::O),
+        (Command::Log, craft_keymap::Key::L),
+        (Command::Remove, craft_keymap::Key::R),
+    ] {
+        assert_eq!(command.shortcut(), Some(craft_keymap::Chord::new(craft_keymap::Mods::CMD, key)), "{command:?}");
+    }
+    // One key runs one command, and cutting power has no key.
+    let all = ToolbarState::default().machine_items();
+    let mut keys: Vec<_> = all.iter().filter_map(|item| item.2.shortcut()).map(|chord| chord.key).collect();
+    keys.extend([Command::Download, Command::Inspect].map(|command| command.shortcut().unwrap().key));
+    let count = keys.len();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), count, "{keys:?}");
+    assert_eq!(Command::PowerOff.shortcut(), None);
     let expected = if cfg!(target_os = "macos") { "Cmd+N creates" } else { "Ctrl+N creates" };
     assert!(shortcut_help().contains(expected), "{}", shortcut_help());
 }
@@ -213,6 +245,42 @@ impl ToolbarState {
         .into_iter()
         .filter(|item| PERSISTENT_HOST || !matches!(item.2, RemoteDisplay | Captures))
         .collect()
+    }
+
+    /// Why a machine command is off, where one sentence says it for certain. Shown on the disabled control.
+    fn unavailable(self, command: Command) -> Option<&'static str> {
+        use Command::*;
+        let Self { available, idle, background, disk, media, connect, running, .. } = self;
+        let live = background || running || connect;
+        Some(match command {
+            _ if !available => "Close the open page or wait for the current task first.",
+            Home | Download | Inspect | Reload | About | Updates | Support | Detach => return None,
+            Pause | Shutdown | Reset | Connect if running => "This guest runs in this window. Use its console.",
+            Pause | Shutdown | Reset | PowerOff | Connect if !live => "Select a machine that runs in the background.",
+            Console if !self.console => "No guest runs in this window.",
+            Reveal | Log | Captures | RemoteDisplay if !disk => "Select a machine that has a disk.",
+            Remove if !idle && !live => "Select a machine first.",
+            // These work on a running machine too, or depend on more than this state knows.
+            New | Pause | Shutdown | Reset | PowerOff | Connect | Console => return None,
+            Reveal | Log | Captures | RemoteDisplay | Remove | Snapshots => return None,
+            _ if live => "Power off the machine first.",
+            _ if !idle => "Select a powered-off machine first.",
+            Start if !media && !disk => "Choose an ISO first.",
+            Eject if !media => "No ISO is chosen.",
+            StartDisk | Clone if !disk => "Create the machine's disk first.",
+            _ => return None,
+        })
+    }
+
+    /// What a double click on the row runs: the console of a guest that has one, else the start action.
+    fn primary(self) -> Option<Command> {
+        if self.console {
+            Some(Command::Console)
+        } else if self.connect {
+            Some(Command::Connect)
+        } else {
+            self.boot_action(MANAGED_DISK_HOST).and_then(|(_, command, enabled)| enabled.then_some(command))
+        }
     }
 
     fn context_items(self) -> impl Iterator<Item = (&'static str, Command)> {
@@ -497,6 +565,12 @@ impl Desktop {
         picked.map(|pick| MachineMenuRequest { id, pick })
     }
 
+    /// A double click on a row starts that machine or opens its console, as its primary button does.
+    pub(super) fn machine_double_click(&self, id: MachineId) -> Option<MachineMenuRequest> {
+        let command = self.context_state(id).primary()?;
+        Some(MachineMenuRequest { id, pick: MenuPick::Command(command) })
+    }
+
     pub(super) fn run_machine_context(&mut self, request: MachineMenuRequest) {
         // The menu is bound to the row, not whichever machine happened to be selected.
         // Recheck the target and what it can do before touching selection or opening a dialog.
@@ -549,6 +623,9 @@ impl Desktop {
                 if let Some(chord) = cmd.shortcut_text() {
                     item = item.shortcut(chord);
                 }
+                if let Some(reason) = state.unavailable(cmd).filter(|_| !enabled) {
+                    item = item.tooltip(TooltipSpec::new(label).disabled_text(reason));
+                }
                 if item.show(ui).ran {
                     pick.set(Some(cmd))
                 }
@@ -597,6 +674,11 @@ impl Desktop {
                 ("Choose ISO", "folder_open", Media, idle),
             ] {
                 let mut button = Button::new(name).icon(IconId::new(icon)).variant(Variant::GHOST).enabled(enabled);
+                // A control that is off says why when pointed at.
+                let why = state.unavailable(cmd).filter(|_| !enabled);
+                if let Some(reason) = why {
+                    button = button.tooltip(TooltipSpec::new(name).disabled_text(reason));
+                }
                 let compact = if matches!(cmd, Download) {
                     // Measure the full label with the live theme, not the total toolbar width.
                     // Under pressure, show the icon with the same accessible name and tooltip.
@@ -612,7 +694,7 @@ impl Desktop {
                 let clicked = if compact {
                     craft_ui::buttons::IconButton::new(IconId::new(icon))
                         .label(name)
-                        .tooltip(name)
+                        .tooltip(TooltipSpec::new(name).disabled_text(why.unwrap_or(name)))
                         .variant(Variant::GHOST)
                         .enabled(enabled)
                         .show(ui)
@@ -629,14 +711,26 @@ impl Desktop {
                     pick.set(Some(cmd))
                 }
             }
-            if Button::new(primary_label)
+            let mut primary = Button::new(primary_label)
                 .icon(IconId::new("play_filled"))
                 .variant(Variant::PRIMARY)
-                .enabled(primary_enabled)
-                .show(ui)
-                .clicked()
-            {
+                .enabled(primary_enabled);
+            if let Some(reason) = state.unavailable(primary_action).filter(|_| !primary_enabled) {
+                primary = primary.tooltip(TooltipSpec::new(primary_label).disabled_text(reason));
+            }
+            if primary.show(ui).clicked() {
                 pick.set(Some(primary_action));
+            }
+            // The Machine menu's keys, for the commands with no toolbar button. On a Mac the system menu runs them.
+            if show_window_menu && !craft_ui::menu::bar::is_open(ui.ctx()) {
+                for (_, _, cmd, enabled) in state.machine_items() {
+                    if enabled
+                        && let Some(chord) = cmd.shortcut()
+                        && ui.input_mut(|i| i.consume_shortcut(&chord.to_egui_shortcut()))
+                    {
+                        pick.set(Some(cmd));
+                    }
+                }
             }
         });
         if let Some(cmd) = pick.get() {
@@ -1403,12 +1497,17 @@ fn native_menu_keeps_system_items_and_disables_unavailable_actions() {
         ("boxcraft.download", Command::Download),
         ("boxcraft.inspect", Command::Inspect),
         ("boxcraft.settings", Command::Settings),
+        ("boxcraft.pause", Command::Pause),
+        ("boxcraft.reset", Command::Reset),
+        ("boxcraft.clone", Command::Clone),
+        ("boxcraft.log", Command::Log),
+        ("boxcraft.remove", Command::Remove),
     ] {
         let item = items.iter().find(|item| item.command.id == id).expect(id);
         assert_eq!(item.shortcut, command.shortcut(), "{id}");
         assert!(item.shortcut.is_some_and(|chord| chord.mods == craft_keymap::Mods::CMD), "{id}");
     }
-    assert!(items.iter().any(|item| item.command.id == "boxcraft.remove" && item.shortcut.is_none()));
+    assert!(items.iter().any(|item| item.command.id == "boxcraft.power-off" && item.shortcut.is_none()));
     assert!(items.iter().any(|item| item.command.id == "boxcraft.console" && !item.enabled));
 
     assert!(idle.bar.menus.iter().any(|menu| menu.title == "Machine"));
@@ -1487,4 +1586,43 @@ fn row_context_lists_only_the_available_machine_actions() {
     let stored = commands(ToolbarState { available: true, disk: true, connect: true, ..Default::default() });
     assert!(stored.contains(&Command::Reveal), "a running guest can still show where its disk lives");
     assert_eq!(stored.contains(&Command::Captures), PERSISTENT_HOST, "only QEMU on Linux records traffic");
+}
+
+#[test]
+fn double_click_runs_the_primary_action_and_disabled_commands_say_why() {
+    let nothing = ToolbarState { available: true, ..Default::default() };
+    assert_eq!(nothing.primary(), None);
+    let live = ToolbarState { available: true, idle: true, media: true, start: true, ..Default::default() };
+    assert_eq!(live.primary(), Some(Command::Start));
+    assert_eq!(ToolbarState { start: false, ..live }.primary(), None, "a start that is off stays off");
+    let background = ToolbarState { available: true, background: true, connect: true, ..Default::default() };
+    assert_eq!(background.primary(), Some(Command::Connect));
+    let shown = ToolbarState { available: true, console: true, running: true, ..Default::default() };
+    assert_eq!(shown.primary(), Some(Command::Console));
+    // Whatever a double click runs is also in the row's menu, which rechecks it before running.
+    for state in [live, background, shown] {
+        assert!(state.context_items().any(|(_, command)| Some(command) == state.primary()));
+    }
+
+    // A reason is only ever given for a command that is off, and differs by what is missing.
+    for state in [nothing, live, background, shown, ToolbarState::default(), ToolbarState { disk: true, ..live }] {
+        for (_, label, command, enabled) in state.machine_items() {
+            assert!(!enabled || state.unavailable(command).is_none(), "{label} is on, yet gives a reason");
+        }
+    }
+    let idle = ToolbarState { media: false, ..live };
+    let reasons = [
+        nothing.unavailable(Command::Settings),
+        background.unavailable(Command::Settings),
+        idle.unavailable(Command::Start),
+        idle.unavailable(Command::Clone),
+        nothing.unavailable(Command::Pause),
+        shown.unavailable(Command::Pause),
+        ToolbarState::default().unavailable(Command::Settings),
+    ];
+    assert!(reasons.iter().all(Option::is_some), "{reasons:?}");
+    let mut distinct = reasons.to_vec();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), reasons.len(), "each missing thing has its own sentence: {reasons:?}");
 }
