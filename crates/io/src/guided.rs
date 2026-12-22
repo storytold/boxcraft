@@ -14,13 +14,29 @@ use std::{
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
+mod alma;
+mod alpine;
+mod arch;
+mod debian;
+mod fedora;
+mod freebsd;
+mod freebsd151;
+mod leap;
+mod leap160;
+mod rocky;
+mod ubuntu;
+mod ubuntu_2604;
+mod ubuntu_2610;
+mod ubuntu_desktop;
+mod ubuntu_desktop_2604;
+mod ubuntu_desktop_2610;
+
 macro_rules! recipes {
     ($($file:ident),*) => {
-        $(mod $file;)*
         pub static RECIPES: &[&Recipe] = &[$(&$file::RECIPE),*];
     };
 }
-// Register a recipe by adding its file name here. See docs/GUIDED-SETUP.md.
+// Register a recipe by adding its `mod` line above and its name here. See docs/GUIDED-SETUP.md.
 recipes!(
     ubuntu,
     ubuntu_2604,
