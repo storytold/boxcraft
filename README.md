@@ -141,9 +141,9 @@ host; the [Status](#status) table says what Windows and macOS can do.
   client view and control a running disk guest. It is weakly protected, so read
   [its limits](docs/CONSOLE.md#remote-display) first.
 - **Managed disks** keep changes between boots. On Linux x86-64, BoxCraft uses sparse QCOW2,
-  supports BIOS snapshots, with memory when the guest is running, and full clones, can grow a disk,
-  add data disks and encrypt the system disk with LUKS, and can take an opt-in automatic snapshot
-  before each start. On Windows a
+  supports BIOS snapshots shown as a tree, with memory when the guest is running, and full clones,
+  can grow a disk, add data disks and encrypt the system disk with LUKS, and can take an opt-in
+  automatic snapshot before each start. On Windows a
   machine has one VHDX, and snapshots and clones are full copies of a powered-off disk. On Apple
   silicon a machine has a private sparse disk, without snapshots or clones. See
   [storage and networking](docs/STORAGE.md).
@@ -311,7 +311,7 @@ BoxCraft is an experiment. Milestone M1, a first installed guest on Linux x86-64
 - a Windows 11 installation that passes Setup's own TPM and Secure Boot checks, on any host
   (guided setup on Linux skips them, and on a Mac it skips the Secure Boot check);
 - releases, installers, signed updates and guest tools of BoxCraft's own;
-- suspend to disk, linked clones and snapshot trees;
+- suspend to disk and linked clones;
 - bridged networking, multiple network adapters and a network editor;
 - more than two displays, 3D acceleration and seamless windows.
 

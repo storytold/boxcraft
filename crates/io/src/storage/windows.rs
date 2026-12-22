@@ -1,4 +1,5 @@
 //! Hyper-V storage uses one owned dynamically expanding VHDX and its identity file.
+use super::tree::{self, Change};
 use super::{Disk, DiskLease, Error, Library, Machine, MachineId, Path, PathBuf, SnapshotAction};
 use boxcraft_model::{Architecture, Firmware};
 use serde::{Deserialize, Serialize};
@@ -325,15 +326,36 @@ pub(super) fn snapshot(lease: &DiskLease, name: &str, action: SnapshotAction) ->
         }
         SnapshotAction::Create => {
             copy_verified(&lease.image, &stage)?;
-            publish(&stage, &file)
+            let change = Change { create: Some(name), ..Default::default() };
+            recorded(lease, &change, || publish(&stage, &file))
         }
         _ if !lease.snapshots.iter().any(|n| n == name) => Err(disk_error("Snapshot not found")),
         SnapshotAction::Restore => {
             copy_verified(&file, &stage)?;
-            publish(&stage, &lease.image)
+            let change = Change { restore: Some(name), ..Default::default() };
+            recorded(lease, &change, || publish(&stage, &lease.image))
         }
-        SnapshotAction::Delete => Ok(fs::remove_file(file)?),
+        SnapshotAction::Delete => {
+            let gone = [name.to_owned()];
+            recorded(lease, &Change { delete: &gone, ..Default::default() }, || Ok(fs::remove_file(file)?))
+        }
     }
+}
+
+/// Make one rename or removal that changes the snapshots, with the snapshot tree's record written
+/// around it as `tree` explains. A failed step has left the files as they were.
+fn recorded(lease: &DiskLease, change: &Change, step: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
+    let plan = tree::before(&lease.dir, &lease.snapshots, change);
+    if let Err(error) = step() {
+        tree::failed(&lease.dir, &lease.snapshots, change);
+        return Err(error);
+    }
+    // Read the folder again: it is the authority on which snapshots exist. If it cannot be read now,
+    // the record keeps what `before` wrote and the next read reconciles it.
+    if let Ok(names) = saved(&lease.dir) {
+        tree::after(&lease.dir, &names, change, &plan);
+    }
+    Ok(())
 }
 
 pub(super) fn rename_snapshot(lease: &DiskLease, from: &str, to: &str) -> Result<(), Error> {
@@ -344,7 +366,9 @@ pub(super) fn rename_snapshot(lease: &DiskLease, from: &str, to: &str) -> Result
     if !lease.snapshots.iter().any(|n| n == from) {
         return Err(disk_error("Snapshot not found"));
     }
-    Ok(fs::rename(snapshot_file(&lease.dir, from), snapshot_file(&lease.dir, to))?)
+    recorded(lease, &Change { rename: Some((from, to)), ..Default::default() }, || {
+        Ok(fs::rename(snapshot_file(&lease.dir, from), snapshot_file(&lease.dir, to))?)
+    })
 }
 
 #[cfg(test)]

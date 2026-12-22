@@ -269,7 +269,7 @@ impl ToolbarState {
             // Works on a running guest too. Other hosts have no remote display, so they do not list it.
             ("boxcraft.remote-display", "Remote display…", RemoteDisplay, available && disk && PERSISTENT_HOST),
             ("boxcraft.raw-config", "Configuration…", RawConfig, idle),
-            ("boxcraft.snapshots", "Snapshots…", Snapshots, (manage || connect) && snapshots),
+            ("boxcraft.snapshots", "Snapshots…", Snapshots, snapshots),
             ("boxcraft.clone", "Clone…", Clone, manage && disk && DISK_COPY_HOST),
             // Any powered-off machine with a disk. The engine says which disks and firmware it exports.
             ("boxcraft.export", "Export…", Export, idle && disk),
@@ -605,7 +605,10 @@ impl Desktop {
             paused: connect && selection.is_some_and(|id| self.paused(id)),
             running: selected && guest.is_some_and(|r| r.session.console().is_some()),
             suspended: idle && selection.is_some_and(|id| self.suspended.contains(&id)),
-            snapshots: DISK_COPY_HOST && machine.is_some_and(snapshots_supported),
+            // On a Mac only QEMU keeps a BIOS disk, also for an emulated x86 machine, and its QCOW2 image
+            // takes snapshots there while powered off.
+            snapshots: machine.is_some_and(snapshots_supported)
+                && if DISK_COPY_HOST { manage || connect } else { APPLE_MANAGED_HOST && idle && !held },
         }
     }
 

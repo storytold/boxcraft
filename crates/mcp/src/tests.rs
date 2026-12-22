@@ -93,7 +93,9 @@ fn one_library_is_shared_with_the_engine_and_read_resources_refresh() {
     assert_eq!(Manager::open(reader.tools().library.clone()).unwrap().machines().len(), 1);
     assert_eq!(call(&mut writer, "create_machine", config)["result"]["isError"], true);
     assert_eq!(data(&call(&mut reader, "get_machine", json!({"id":id}))), vm);
-    assert_eq!(data(&call(&mut reader, "list_snapshots", json!({"id":id})))["snapshots"], json!([]));
+    let listed = data(&call(&mut reader, "list_snapshots", json!({"id":id})));
+    assert_eq!((&listed["snapshots"], &listed["tree"], &listed["id"]), (&json!([]), &json!([]), &json!(id)));
+    assert_eq!(listed["current"], json!({"parent":null, "parent_known":true}));
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     assert_eq!(data(&call(&mut reader, "machine_status", json!({"id":id})))["state"], "off");
     for (uri, name) in [(INVENTORY, "list_machines"), (CATALOG, "installer_catalog")] {

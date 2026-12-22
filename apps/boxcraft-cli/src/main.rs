@@ -1196,10 +1196,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             } else if name.is_some() {
                 return Err("List does not take a snapshot name".into());
             }
-            let snapshots = manager.snapshots(id)?;
-            let automatic: Vec<_> =
-                snapshots.iter().filter(|name| boxcraft_engine::is_automatic_snapshot(name)).collect();
-            json!({"snapshots":snapshots,"automatic":automatic})
+            boxcraft_engine::snapshot_listing(&manager.snapshot_tree(id)?)
         }
         Command::Devices => json!(boxcraft_engine::devices()),
         Command::GpuReadiness => json!(boxcraft_engine::gpu_readiness()),

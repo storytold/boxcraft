@@ -137,8 +137,15 @@ impl LibraryTools {
             "list_snapshots" => {
                 let manager = open()?;
                 let id = id()?;
-                let snapshots = if manager.get(id)?.disk.is_some() { manager.snapshots(id)? } else { Vec::new() };
-                json!({"id":id, "snapshots":snapshots})
+                let tree = if manager.get(id)?.disk.is_some() {
+                    manager.snapshot_tree(id)?
+                } else {
+                    let current = boxcraft_engine::CurrentState { parent: None, parent_known: true };
+                    boxcraft_engine::SnapshotTree { current, ..Default::default() }
+                };
+                let mut listing = boxcraft_engine::snapshot_listing(&tree);
+                listing["id"] = json!(id);
+                listing
             }
             "screenshot" if self.allow_capture => return Ok(Output::Frame(open()?.capture(id()?)?)),
             "screenshot" => return Err("Guest capture is disabled".into()),

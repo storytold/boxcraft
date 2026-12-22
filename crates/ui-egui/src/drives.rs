@@ -1,7 +1,10 @@
 //! Manager-side disk operations. Keep file transfers, image tools and VM startup off the frame loop.
 use super::*;
 use crate::install::{Account, Review};
-use boxcraft_engine::{Firmware, LiveSession, Machine, SnapshotAction};
+use boxcraft_engine::{Firmware, LiveSession, Machine, SnapshotAction, SnapshotRow, SnapshotTree};
+use craft_behavior::{DisplayOrder, ItemSource, Selection};
+use craft_ui::contract::ShowCollection as _;
+use craft_ui::list::{List, ListRow};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -82,7 +85,7 @@ enum Outcome {
     Encryption(&'static str),
     Cloned(MachineId),
     Console(LiveSession),
-    Snapshots(Vec<String>),
+    Snapshots(SnapshotTree),
     /// What was written and where.
     Exported(String),
 }
@@ -238,14 +241,14 @@ fn run(
             manager.remove_data_disk(id, disk).map(|()| Outcome::DataDisks("Data disk removed and its file deleted."))
         }
         Request::Export(target) => target.run(&manager, id).map(Outcome::Exported),
-        Request::List => manager.snapshots(id).map(Outcome::Snapshots),
+        Request::List => manager.snapshot_tree(id).map(Outcome::Snapshots),
         Request::Snapshot(operation, name) => {
             manager.snapshot(id, &name, operation)?;
-            manager.snapshots(id).map(Outcome::Snapshots)
+            manager.snapshot_tree(id).map(Outcome::Snapshots)
         }
         Request::Rename(from, to) => {
             manager.rename_snapshot(id, &from, &to)?;
-            manager.snapshots(id).map(Outcome::Snapshots)
+            manager.snapshot_tree(id).map(Outcome::Snapshots)
         }
     }
 }
@@ -514,8 +517,8 @@ impl Desktop {
                     self.session = Some(running);
                     String::new()
                 }
-                Ok(Outcome::Snapshots(names)) => {
-                    self.page = Some(Page::Snapshots(Snapshots { names, ..Default::default() }));
+                Ok(Outcome::Snapshots(tree)) => {
+                    self.page = Some(Page::Snapshots(Snapshots { tree, ..Default::default() }));
                     String::new()
                 }
                 Ok(Outcome::Suspended) => {
@@ -619,7 +622,9 @@ pub(super) enum Response {
 
 #[derive(Default)]
 pub(super) struct Snapshots {
-    names: Vec<String>,
+    tree: SnapshotTree,
+    /// The selected row: a snapshot's name, or `CURRENT_ROW`.
+    selection: Selection<String>,
     proposal: String,
     confirm: Option<(SnapshotAction, String)>,
     rename: Option<(String, String)>,
@@ -633,6 +638,8 @@ impl Snapshots {
             ui,
             if HYPERV_MANAGED_HOST {
                 "A snapshot is a full copy of the powered-off disk, kept in the machine's folder. Each one takes as much space as the disk file, and large disks take a few minutes to copy."
+            } else if APPLE_MANAGED_HOST {
+                "A snapshot records the disk of a powered-off guest. Power the guest off to take, restore or list snapshots."
             } else {
                 "A snapshot of a powered-off guest records its disk. One taken while the guest runs in the background also records memory and devices, and restoring it there resumes from that moment."
             },
@@ -708,7 +715,10 @@ impl Snapshots {
                 result = Response::Run(Request::Snapshot(SnapshotAction::Create, self.proposal.trim().to_owned()));
             }
         });
-        caption(ui, "Start with a letter. Use up to 64 letters, numbers, spaces, dots, dashes or underscores.");
+        caption(
+            ui,
+            "The snapshot records the current state and becomes its parent. Start with a letter. Use up to 64 letters, numbers, spaces, dots, dashes or underscores.",
+        );
         // Windows snapshots are full disk copies, so the policy is Linux-only.
         if PERSISTENT_HOST {
             ui.add_space(12.);
@@ -730,34 +740,170 @@ impl Snapshots {
             );
         }
         ui.add_space(12.);
-        section(ui, "Disk snapshots");
-        if self.names.is_empty() {
-            caption(ui, "No snapshots yet.");
-        }
-        for name in &self.names {
-            ui.separator();
-            ui.push_id(name, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width((ui.available_width() - 334.).max(150.));
-                        Text::new(name.clone()).show(ui);
-                        if boxcraft_engine::is_automatic_snapshot(name) {
-                            caption(ui, "Automatic. Rename it to keep it from being replaced.");
-                        }
-                    });
-                    if action(ui, "Restore", "refresh", Variant::SECONDARY) {
-                        self.confirm = Some((SnapshotAction::Restore, name.clone()));
-                    }
-                    if Button::new("Rename").variant(Variant::GHOST).show(ui).clicked() {
-                        self.rename = Some((name.clone(), name.clone()));
-                    }
-                    if action(ui, "Delete", "trash", Variant::GHOST) {
-                        self.confirm = Some((SnapshotAction::Delete, name.clone()));
-                    }
-                });
+        section(ui, "Snapshot tree");
+        if let Some(note) = &self.tree.note {
+            ui.horizontal_top(|ui| {
+                Icon::new(IconId::new("warning").into()).show(ui);
+                ui.vertical(|ui| Text::new(note.clone()).show(ui));
             });
         }
+        if self.tree.nodes.is_empty() {
+            caption(ui, "No snapshots yet.");
+            return result;
+        }
+        caption(
+            ui,
+            "Each snapshot sits below the one it was taken from, and “Current state” below the snapshot it is based on. Restoring a snapshot replaces the current state: the current state is discarded unless you snapshot it first.",
+        );
+        ui.add_space(6.);
+        let rows = self.tree.rows();
+        let tree = &self.tree;
+        List::<String>::new("Snapshot tree")
+            .tree(true)
+            .natural_height(true)
+            .selection(Bind::bound(&mut self.selection))
+            .show_items(ui, &TreeRows(&rows), &mut |key, _| match tree.node(key) {
+                Some(node) => {
+                    let mut row = ListRow::new(node.name.clone())
+                        .depth(node.depth)
+                        .icon(IconId::new("camera").into())
+                        .detail(if node.parent_known {
+                            taken(node.taken)
+                        } else {
+                            format!("{}   ·   Parent unknown", taken(node.taken))
+                        })
+                        .accessible_name(snapshot_name(node));
+                    if node.automatic {
+                        row = row.trailing("Automatic");
+                    }
+                    if node.memory {
+                        row = row.trailing("Includes memory");
+                    }
+                    row
+                }
+                None => ListRow::new("Current state")
+                    .depth(
+                        rows.iter()
+                            .find_map(|row| match row {
+                                SnapshotRow::Current { depth } => Some(*depth),
+                                SnapshotRow::Snapshot(_) => None,
+                            })
+                            .unwrap_or(0),
+                    )
+                    .strong(true)
+                    .icon(IconId::new("drive").into())
+                    .detail(current_detail(tree))
+                    .trailing("You are here")
+                    .accessible_name(format!("Current state, {}", current_detail(tree))),
+            });
+        ui.add_space(6.);
+        let chosen = self.selection.items.first().filter(|name| tree.node(name).is_some()).cloned();
+        ui.horizontal_wrapped(|ui| {
+            let ready = chosen.is_some();
+            if Button::new("Restore").icon(IconId::new("refresh")).enabled(ready).show(ui).clicked()
+                && let Some(name) = &chosen
+            {
+                self.confirm = Some((SnapshotAction::Restore, name.clone()));
+            }
+            if Button::new("Rename").variant(Variant::GHOST).enabled(ready).show(ui).clicked()
+                && let Some(name) = &chosen
+            {
+                self.rename = Some((name.clone(), name.clone()));
+            }
+            if Button::new("Delete")
+                .icon(IconId::new("trash"))
+                .variant(Variant::GHOST)
+                .enabled(ready)
+                .show(ui)
+                .clicked()
+                && let Some(name) = &chosen
+            {
+                self.confirm = Some((SnapshotAction::Delete, name.clone()));
+            }
+        });
+        caption(
+            ui,
+            &match &chosen {
+                Some(name) if tree.node(name).is_some_and(|node| node.automatic) => {
+                    format!("Selected: {name}. It is automatic: rename it to keep it from being replaced.")
+                }
+                Some(name) => format!("Selected: {name}."),
+                None if self.selection.items.is_empty() => {
+                    "Select a snapshot to restore, rename or delete it. The arrow keys move through the tree."
+                        .to_owned()
+                }
+                None => "The current state is what the disk holds now. Create a snapshot above to keep it.".to_owned(),
+            },
+        );
         result
+    }
+}
+
+/// The key of the current state's row. No snapshot has an empty name.
+const CURRENT_ROW: &str = "";
+
+/// The rows of the tree in display order, for the list widget.
+struct TreeRows<'a>(&'a [SnapshotRow<'a>]);
+
+impl DisplayOrder<String> for TreeRows<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn key(&self, at: usize) -> String {
+        match self.0[at] {
+            SnapshotRow::Snapshot(node) => node.name.clone(),
+            SnapshotRow::Current { .. } => CURRENT_ROW.to_owned(),
+        }
+    }
+
+    fn index_of(&self, key: &String) -> Option<usize> {
+        (0..self.0.len()).find(|&at| self.key(at) == *key)
+    }
+
+    fn depth(&self, at: usize) -> usize {
+        match self.0[at] {
+            SnapshotRow::Snapshot(node) => node.depth,
+            SnapshotRow::Current { depth } => depth,
+        }
+    }
+
+    fn text(&self, at: usize) -> Option<std::borrow::Cow<'_, str>> {
+        Some(match self.0[at] {
+            SnapshotRow::Snapshot(node) => node.name.as_str().into(),
+            SnapshotRow::Current { .. } => "Current state".into(),
+        })
+    }
+}
+
+impl ItemSource<String> for TreeRows<'_> {}
+
+fn taken(secs: Option<u64>) -> String {
+    secs.map_or_else(|| "Time unknown".to_owned(), |secs| format!("Taken {}", boxcraft_engine::utc_label(secs)))
+}
+
+/// What a screen reader says for a snapshot's row. It starts with the name the row shows.
+fn snapshot_name(node: &boxcraft_engine::SnapshotNode) -> String {
+    let mut name = format!("{}, snapshot, {}", node.name, taken(node.taken).to_lowercase().replace("utc", "UTC"));
+    name.push_str(&match (&node.parent, node.parent_known) {
+        (Some(parent), _) => format!(", child of {parent}"),
+        (None, true) => ", no parent".to_owned(),
+        (None, false) => ", parent unknown".to_owned(),
+    });
+    if node.memory {
+        name.push_str(", includes memory");
+    }
+    if node.automatic {
+        name.push_str(", automatic");
+    }
+    name
+}
+
+fn current_detail(tree: &SnapshotTree) -> String {
+    match (&tree.current.parent, tree.current.parent_known) {
+        (Some(parent), _) => format!("Based on {parent}"),
+        (None, true) => "Not based on a snapshot".to_owned(),
+        (None, false) => "Parent unknown".to_owned(),
     }
 }
 

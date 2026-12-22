@@ -462,7 +462,9 @@ mod qemu {
                 (Delete, _) => "snapshot-delete",
             };
             let run = self.instance(id)?;
-            let result = run.snapshot_job(command, name);
+            let names = existing.into_iter().map(|(name, _)| name).collect();
+            let result =
+                crate::snaptree::recorded(&self.disk_dir(id)?, names, name, action, || run.snapshot_job(command, name));
             if let (Restore, Err(error)) = (action, &result) {
                 // A failed load can leave old memory on a rolled-back disk. Never let that guest write.
                 let stopped = if run.quit().is_ok() { "was powered off" } else { "must be powered off" };

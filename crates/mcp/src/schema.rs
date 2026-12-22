@@ -45,7 +45,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
         tool(
             "list_snapshots",
             "List snapshots",
-            "List the disk snapshots of a BIOS guest, running or off.",
+            "List the disk snapshots of a BIOS guest, running or off, as a tree with the snapshot the current state is based on.",
             machine(),
             Effect::ReadOnly,
         ),

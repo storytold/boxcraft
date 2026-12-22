@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 const ENCRYPTION_HOST: &str = "Disk encryption requires a Linux x86-64 host";
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-const SNAPSHOT_OFFLINE: &str =
+pub(crate) const SNAPSHOT_OFFLINE: &str =
     "Power off this guest to list or change its snapshots. Only a Linux host snapshots a running guest.";
 
 /// The firmware of a new disk and whether QEMU runs it. QEMU comes first wherever it can run the
@@ -690,7 +690,11 @@ mod tests {
         }
         let (folder, moved) = (lease.dir.clone(), lease.data[1].clone());
         drop(lease);
-        assert_eq!(folder.read_dir().unwrap().count(), 5, "disk, spec, three data disks and no staging file");
+        assert_eq!(
+            folder.read_dir().unwrap().count(),
+            6,
+            "disk, spec, the snapshot record, three data disks and no staging file"
+        );
         let argv = manager.qemu_preview(id).unwrap().join(" ");
         assert!(argv.contains("bus=ide.1,unit=0,drive=data0") && argv.contains("bus=ide.5,unit=0,drive=data2"));
         // What does not cover data disks refuses them instead of leaving them behind.
