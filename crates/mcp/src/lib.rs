@@ -484,6 +484,84 @@ impl LibraryTools {
                     .parse::<boxcraft_engine::EngineChoice>()?;
                 json!({"id":id, "disk":open()?.allocate_disk_on(id, engine)?})
             }
+            "install_machine" => {
+                let id = id()?;
+                let iso = file("iso", Access::Read)?;
+                install(&mut open()?, id, &iso, args)?
+            }
+            "sync_time" => {
+                let id = id()?;
+                open()?.sync_time(id)?;
+                json!({"id":id, "time_sync":"set"})
+            }
+            "set_optical" => {
+                let id = id()?;
+                let iso = match (&args["iso"], args["clear"] == true) {
+                    (Value::Null, true) => None,
+                    (Value::Null, false) => return Err("Give iso, or set clear to true to empty the drive".into()),
+                    (_, false) => Some(file("iso", Access::Read)?),
+                    (_, true) => return Err("Give iso or clear, not both".into()),
+                };
+                let manager = open()?;
+                manager.set_optical(id, iso.as_deref())?;
+                json!({"id":id, "optical":manager.optical(id)?})
+            }
+            "set_floppy" => {
+                let id = id()?;
+                let writable = args["writable"] == true;
+                // An image the guest may write to is a host write: it must lie in a write root.
+                let image = match (&args["image"], args["clear"] == true) {
+                    (Value::Null, true) if writable => return Err("writable applies to an image".into()),
+                    (Value::Null, true) => None,
+                    (Value::Null, false) => return Err("Give image, or set clear to true to empty the drive".into()),
+                    (_, false) => Some(file("image", if writable { Access::Write } else { Access::Read })?),
+                    (_, true) => return Err("Give image or clear, not both".into()),
+                };
+                let manager = open()?;
+                let changed = manager.set_floppy(id, image.as_deref().map(|image| (image, writable)))?;
+                json!({"id":id, "floppy":manager.floppy(id)?, "changed_in_running_guest":changed})
+            }
+            "add_data_disk" => {
+                let id = id()?;
+                let gib = args["gib"].as_u64().and_then(|gib| u32::try_from(gib).ok()).ok_or("Missing gib")?;
+                let mut manager = open()?;
+                let disk = manager.add_data_disk(id, gib)?;
+                json!({"id":id, "added":disk, "data_disks":manager.get(id)?.data_disks})
+            }
+            "remove_data_disk" => {
+                let id = id()?;
+                let disk = args["disk"]
+                    .as_str()
+                    .and_then(|disk| disk.parse::<MachineId>().ok())
+                    .ok_or("Missing disk: the data disk's ID from get_machine")?;
+                if args["confirm"] != true {
+                    return Err(
+                        "This deletes the data disk and its contents. Obtain approval and set confirm to true.".into(),
+                    );
+                }
+                let mut manager = open()?;
+                manager.remove_data_disk(id, disk)?;
+                json!({"id":id, "removed":disk, "data_disks":manager.get(id)?.data_disks})
+            }
+            "export_disk" => {
+                let id = id()?;
+                let destination = file("file", Access::Write)?;
+                let options = boxcraft_engine::ExportOptions { without_tpm: args["without_tpm"] == true };
+                let export = open()?.export_disk(id, &destination, options)?;
+                json!({"image":export.path, "format":export.format, "carried":export.carried, "not_carried":export.not_carried})
+            }
+            "support_bundle" => {
+                let machine = match &args["id"] {
+                    Value::Null => self.machine,
+                    _ => Some(id()?),
+                };
+                let destination = file("file", Access::Write)?;
+                let bundle = open()?.support_bundle(machine)?;
+                bundle.save(&destination, false)?;
+                let files: Vec<_> =
+                    bundle.files().iter().map(|(name, text)| json!({"name":name, "bytes":text.len()})).collect();
+                json!({"file":destination, "files":files})
+            }
             "start_machine" => {
                 let id = id()?;
                 let installer = match &args["installer"] {
@@ -549,8 +627,14 @@ impl LibraryTools {
                     Some("off") => Control::PowerOff,
                     _ => return Err("Unknown power action".into()),
                 };
-                open()?.control(id, control)?;
-                json!({"id":id, "requested":args["action"]})
+                let manager = open()?;
+                manager.control(id, control)?;
+                let mut done = json!({"id":id, "requested":args["action"]});
+                // A paused guest's clock stood still. Say whether it was corrected, as `power resume` does.
+                if control == Control::Resume {
+                    done["time_sync"] = json!(manager.sync_time(id).map_or_else(|reason| reason, |()| "set".into()));
+                }
+                done
             }
             "snapshot" => {
                 let id = id()?;
@@ -571,6 +655,72 @@ impl LibraryTools {
         };
         Ok(Output::Json(data))
     }
+}
+
+/// Guided setup through the engine's [`Manager::guided_install`], as `boxcraft-cli install` runs it. The
+/// password and the product key go to the engine only: no result or error repeats them.
+fn install(
+    manager: &mut Manager,
+    id: MachineId,
+    iso: &Path,
+    args: &Value,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    use boxcraft_engine::guided::{Account, windows};
+    use boxcraft_engine::install::{Refusal, Report, Request};
+    let text = |name: &str| args[name].as_str().ok_or_else(|| format!("Missing {name}"));
+    // Each consent is an explicit answer, never a default.
+    let consent = |name: &str| args[name].as_bool().ok_or_else(|| format!("Set {name} to true or false"));
+    // One line each, as the CLI reads them from its pipe.
+    let secret = |name: &str, max: usize| -> Result<Option<&str>, String> {
+        match &args[name] {
+            Value::Null => Ok(None),
+            Value::String(value) if value.len() <= max && !value.contains(['\n', '\r']) => Ok(Some(value)),
+            _ => Err(format!("{name} is one line of at most {max} characters")),
+        }
+    };
+    let password = secret("password", 128)?.ok_or("Missing password")?;
+    let product_key = secret("product_key", 32)?;
+    let request = Request {
+        iso,
+        account: Account { user: text("user")?, hostname: text("hostname")?, password },
+        online: consent("online")?,
+        edition: args["edition"].as_str(),
+        product_key,
+        accept_license: consent("accept_license")?,
+        unverified_media: consent("unverified_media")?,
+        no_virtio_drivers: consent("no_virtio_drivers")?,
+    };
+    let mut notes = Vec::new();
+    let started = manager
+        .guided_install(id, &request, &mut |report| {
+            match report {
+                Report::Notice(notice) => notes.push(notice.to_owned()),
+                Report::DriversLeftOut => notes.push("The VirtIO driver disc is left out, as asked. Windows will have no network until its VirtIO network driver is added: see guest_tools.".into()),
+                Report::PreparingDrivers | Report::DriverPhase(_) | Report::Phase(_) => {}
+            }
+            true
+        })
+        .map_err(|refusal| match refusal {
+            Refusal::UnverifiedMedia { sha256 } => format!(
+                "{} SHA-256 of this file: {sha256}. Show it to the user, and set unverified_media to true only after they confirm it.",
+                windows::UNVERIFIED
+            ),
+            Refusal::Online { notice } => {
+                format!("{notice} Set online to true only after the user agrees.")
+            }
+            Refusal::WindowsOnly => {
+                "edition, product_key, accept_license, unverified_media and no_virtio_drivers apply to Windows media only: leave them out or false".into()
+            }
+            Refusal::DriversNotNeeded => "no_virtio_drivers applies to an Arm64 machine only. This machine's network adapter needs no added driver.".into(),
+            Refusal::Other(reason) => reason,
+        })?;
+    // The guest runs on without this process, as after `start_machine`.
+    drop(started.session);
+    let mut done = json!({"id":id, "state":manager.machine_state(id)?, "install":manager.install_state(id), "recipe":started.recipe, "notes":notes});
+    if started.windows {
+        done["virtio_drivers"] = json!(started.virtio_drivers);
+    }
+    Ok(done)
 }
 
 fn installers() -> Value {

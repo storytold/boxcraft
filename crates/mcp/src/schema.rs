@@ -1,4 +1,6 @@
-//! Closed schemas. Host paths are confined to the automation roots. Passthrough devices and credentials stay outside MCP.
+//! Closed schemas. Host paths are confined to the automation roots. Passthrough devices and disk passphrases
+//! stay outside MCP. The only credentials taken are guided setup's new guest account password and Windows
+//! product key, which no result repeats.
 use craft_mcp_server::{Effect, object, string, tool};
 use serde_json::{Value, json};
 
@@ -334,6 +336,77 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             }),
             &["id"],
         );
+        let consent = |what: &str| json!({"type":"boolean","description":what});
+        let install = object(
+            json!({
+                "id":id(),
+                "iso":read_path("Catalog image with a guided recipe, or stock English (United States) Windows 11 media"),
+                "user":string("Account name to create in the guest"),
+                "hostname":string("Guest hostname"),
+                "password":{"type":"string","maxLength":128,"description":"Password of the new account, one line. It is never shown in a result"},
+                "online":consent("Recipes that download packages from their distribution's servers during setup: set true only after the user agrees. Otherwise false"),
+                "edition":string("Windows media: the edition as Setup names it, such as Windows 11 Pro. Without it Setup asks in the console"),
+                "product_key":{"type":"string","maxLength":32,"description":"Windows media: product key. Without it Windows is installed without a key and is not activated. It is never shown in a result"},
+                "accept_license":consent("Windows media: true only when the user accepts the Microsoft Software License Terms. Otherwise Setup shows them in the console"),
+                "unverified_media":consent("Windows media: true only after the user compared the SHA-256 the first refusal reports with the value Microsoft publishes and trusts the file"),
+                "no_virtio_drivers":consent("Windows on an Arm64 machine: true leaves the VirtIO driver disc out, so Windows has no network until its driver is added. Otherwise false"),
+            }),
+            &[
+                "id",
+                "iso",
+                "user",
+                "hostname",
+                "password",
+                "online",
+                "accept_license",
+                "unverified_media",
+                "no_virtio_drivers",
+            ],
+        );
+        let optical = object(
+            json!({
+                "id":id(),
+                "iso":read_path("ISO to keep in the machine's optical drive"),
+                "clear":{"type":"boolean","description":"Set true instead of iso to empty the drive"},
+            }),
+            &["id"],
+        );
+        let floppy = object(
+            json!({
+                "id":id(),
+                "image":string("Raw floppy image of a standard size: a host path inside an automation read root, or inside the write root when writable"),
+                "writable":{"type":"boolean","description":"Let the guest write to the image. Defaults to false"},
+                "clear":{"type":"boolean","description":"Set true instead of image to empty the drive"},
+            }),
+            &["id"],
+        );
+        let add_disk = object(
+            json!({"id":id(), "gib":{"type":"integer","minimum":1,"description":"Capacity in GiB"}}),
+            &["id", "gib"],
+        );
+        let remove_disk = object(
+            json!({
+                "id":id(),
+                "disk":string("Data disk ID from get_machine's data_disks"),
+                "confirm":{"type":"boolean", "description":"Set true only after user approval: the disk and its contents are deleted"},
+            }),
+            &["id", "disk", "confirm"],
+        );
+        let export = object(
+            json!({
+                "id":id(),
+                "file":string("New image file inside the automation write root. Its extension picks the format: .vdi, .vhd or .vmdk"),
+                "without_tpm":{"type":"boolean","description":"Export a machine that has a TPM, leaving its TPM state behind. Defaults to false"},
+            }),
+            &["id", "file"],
+        );
+        let bundle = object(
+            json!({
+                "id":string("Machine UUID to include alone. Without it, the whole library, or the session's one machine"),
+                "file":string("New ZIP file inside the automation write root"),
+            }),
+            &["file"],
+        );
         let confirm =
             json!({"type":"boolean", "description":"Set true only after user approval of possible data loss"});
         let power = object(
@@ -415,6 +488,62 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
                 "Start machine",
                 "Boot the existing managed disk with its configured networking and no host devices. With installer, boot that ISO once with the disk attached, to install an operating system by hand through screenshot and the input tools. The guest keeps running in the background.",
                 start,
+                Effect::Files,
+            ),
+            tool(
+                "install_machine",
+                "Guided installation",
+                "Install an operating system unattended onto a new disk of a machine that has none: a catalog image with a guided recipe (see installer_catalog), or stock English (United States) Windows 11 media, as boxcraft-cli install does. Each consent is an explicit argument: ask the user before setting one true. Unverified Windows media is refused first with its SHA-256 to show the user. The call checks and copies the installer first, which can take minutes. Then setup runs in the background: follow it with machine_status, whose install field says when it is finished. The result's notes say what the answer file skips and what is fetched.",
+                install,
+                Effect::Files,
+            ),
+            tool(
+                "sync_time",
+                "Set guest clock",
+                "Set a running disk guest's clock from this computer's through qemu-guest-agent, for example after the host slept. A guest without the agent is refused. power resume does this by itself.",
+                machine(),
+                Effect::Files,
+            ),
+            tool(
+                "set_optical",
+                "Set optical disc",
+                "Keep an ISO in a machine's optical drive on this computer, or empty it with clear. A start from disk inserts the disc and still boots the disk. The path is not saved in the library. Hosts that cannot keep a disc refuse.",
+                optical,
+                Effect::Files,
+            ),
+            tool(
+                "set_floppy",
+                "Set floppy image",
+                "Keep a raw floppy image in drive A: on this computer, or empty it with clear. A running guest with a floppy drive gets the change at once. Hosts without floppy drives refuse.",
+                floppy,
+                Effect::Files,
+            ),
+            tool(
+                "add_data_disk",
+                "Add data disk",
+                "Add a new empty data disk to a powered-off machine that has its system disk. The guest has to partition and format it.",
+                add_disk,
+                Effect::Files,
+            ),
+            tool(
+                "remove_data_disk",
+                "Delete data disk",
+                "Detach a data disk from a powered-off machine and delete it with its contents. This cannot be undone and requires confirm.",
+                remove_disk,
+                Effect::Files,
+            ),
+            tool(
+                "export_disk",
+                "Export disk",
+                "Write a copy of a powered-off machine's disk as a new VDI, VHD or VMDK image inside the automation write root. The result lists the settings the image carries and those it leaves out.",
+                export,
+                Effect::Files,
+            ),
+            tool(
+                "support_bundle",
+                "Write support bundle",
+                "Write a redacted troubleshooting ZIP of the library or one machine to a new file inside the automation write root. Nothing is sent anywhere.",
+                bundle,
                 Effect::Files,
             ),
             tool(

@@ -335,6 +335,14 @@ fn single_machine_scope_filters_inventory_resources_and_every_access_path() {
         "start_live",
         "power",
         "snapshot",
+        "install_machine",
+        "sync_time",
+        "set_optical",
+        "set_floppy",
+        "add_data_disk",
+        "remove_data_disk",
+        "export_disk",
+        "support_bundle",
     ] {
         let error = server.tools().execute(name, &json!({"id":other,"action":"pause"})).unwrap_err();
         assert!(error.to_string().contains("scope"), "{name} returned {error}");
@@ -553,6 +561,11 @@ fn a_read_only_session_reads_the_log_and_settings_and_changes_nothing() {
         ("set_forwards", json!({"id":id,"rules":[]})),
         ("set_shares", json!({"id":id,"folders":[]})),
         ("remove_machine", json!({"id":id,"confirm":true})),
+        ("sync_time", json!({"id":id})),
+        ("set_optical", json!({"id":id,"clear":true})),
+        ("set_floppy", json!({"id":id,"clear":true})),
+        ("add_data_disk", json!({"id":id,"gib":1})),
+        ("support_bundle", json!({"file":"bundle.zip"})),
     ] {
         assert!(!list.contains(name), "{name}");
         assert!(server.tools().execute(name, &args).unwrap_err().to_string().contains("read-only"), "{name}");
@@ -661,4 +674,123 @@ fn waiting_and_the_serial_log_come_with_the_capture_grant_only() {
             }
         }
     }
+}
+
+#[test]
+fn every_tool_a_full_session_lists_is_one_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = rooted(&dir);
+    (tools.allow_capture, tools.input, tools.guest_agent) = (true, Scope::Library, Scope::Library);
+    let listed = tools.list();
+    assert!(listed.len() > 40, "{}", listed.len());
+    for tool in &listed {
+        let name = tool["name"].as_str().unwrap();
+        // Empty arguments fail on a missing argument or in the engine, never as a tool nobody dispatches.
+        let answer = tools.execute(name, &json!({})).map_or_else(|error| error.to_string(), |reply| reply.to_string());
+        assert!(!answer.contains("Unknown tool"), "{name}");
+    }
+    assert!(tools.execute("format_host_disk", &json!({})).unwrap_err().to_string().contains("Unknown tool"));
+}
+
+#[test]
+fn guided_setup_needs_each_consent_stays_in_the_read_root_and_never_repeats_the_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::new(INFO, rooted(&dir));
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let id = data(&call(&mut server, "create_machine", json!({"name":"Guided"})))["id"].clone();
+    let password = "correct horse battery staple 41";
+    let answers = |iso: String| {
+        json!({"id":id, "iso":iso, "user":"tester", "hostname":"lab", "password":password,
+            "online":false, "accept_license":false, "unverified_media":false, "no_virtio_drivers":false})
+    };
+    std::fs::write(dir.path().join("in/other.iso"), b"synthetic").unwrap();
+    std::fs::write(dir.path().join("outside/other.iso"), b"synthetic").unwrap();
+    // Every consent must be answered, true or false: leaving one out is an argument error.
+    for consent in ["online", "accept_license", "unverified_media", "no_virtio_drivers"] {
+        let mut args = answers(path("in/other.iso"));
+        args.as_object_mut().unwrap().remove(consent);
+        assert_eq!(call(&mut server, "install_machine", args)["error"]["code"], -32602, "{consent}");
+    }
+    let mut replies = Vec::new();
+    // Media outside the read root is refused before it is read.
+    let outside = call(&mut server, "install_machine", answers(path("outside/other.iso")));
+    assert!(outside.to_string().contains("outside the read roots"), "{outside}");
+    replies.push(outside);
+    // Answers for Windows media are refused for other media, in the tool's own argument names.
+    for windows in [
+        json!({"accept_license":true}),
+        json!({"no_virtio_drivers":true}),
+        json!({"product_key":"ABCDE-FGHIJ-KLMNO-PQRST-UVWXY"}),
+    ] {
+        let mut args = answers(path("in/other.iso"));
+        for (key, value) in windows.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        let refused = call(&mut server, "install_machine", args);
+        assert!(refused.to_string().contains("apply to Windows media only"), "{refused}");
+        assert!(!refused.to_string().contains("--"), "{refused}");
+        replies.push(refused);
+    }
+    // A recipe that downloads during setup waits for online, whatever the host.
+    let recipe = boxcraft_engine::guided::RECIPES.iter().find(|recipe| recipe.online.is_some()).unwrap();
+    let image = boxcraft_engine::catalog::IMAGES.iter().find(|image| image.id == recipe.image).unwrap();
+    std::fs::File::create(dir.path().join("in/candidate.iso")).unwrap().set_len(image.iso_size).unwrap();
+    let online = call(&mut server, "install_machine", answers(path("in/candidate.iso")));
+    assert!(online.to_string().contains("Set online to true"), "{online}");
+    replies.push(online);
+    // A password is one line, and a refused one is not repeated either.
+    let mut multiline = answers(path("in/other.iso"));
+    multiline["password"] = json!(format!("{password}\nroot"));
+    let refused = call(&mut server, "install_machine", multiline);
+    assert!(refused.to_string().contains("one line"), "{refused}");
+    replies.push(refused);
+    // Media with no recipe gets the engine's refusal.
+    let unknown = call(&mut server, "install_machine", answers(path("in/other.iso")));
+    assert_eq!(unknown["result"]["isError"], true);
+    replies.push(unknown);
+    for reply in &replies {
+        assert!(!reply.to_string().contains(password) && !reply.to_string().contains("ABCDE-FGHIJ"), "{reply}");
+    }
+    assert!(data(&call(&mut server, "get_machine", json!({"id":id})))["disk"].is_null());
+}
+
+#[test]
+fn media_disks_and_bundles_stay_inside_the_roots_and_deletion_needs_confirm() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::new(INFO, rooted(&dir));
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let id = data(&call(&mut server, "create_machine", json!({"name":"Media"})))["id"].clone();
+    for file in ["in/disc.iso", "in/floppy.img", "out/floppy.img", "outside/disc.iso"] {
+        std::fs::write(dir.path().join(file), b"synthetic").unwrap();
+    }
+    for (name, args, reason) in [
+        ("set_optical", json!({"id":id,"iso":path("outside/disc.iso")}), "outside the read roots"),
+        ("set_optical", json!({"id":id}), "clear"),
+        ("set_optical", json!({"id":id,"iso":path("in/disc.iso"),"clear":true}), "not both"),
+        ("set_floppy", json!({"id":id,"image":path("in/floppy.img"),"writable":true}), "outside the write roots"),
+        ("set_floppy", json!({"id":id,"image":path("outside/disc.iso")}), "outside the read roots"),
+        ("set_floppy", json!({"id":id,"clear":true,"writable":true}), "image"),
+        ("remove_data_disk", json!({"id":id,"disk":id,"confirm":false}), "confirm"),
+        ("export_disk", json!({"id":id,"file":path("in/copy.vmdk")}), "outside the write roots"),
+        ("support_bundle", json!({"file":path("outside/bundle.zip")}), "outside the write roots"),
+        ("support_bundle", json!({"file":path("in/bundle.zip")}), "outside the write roots"),
+    ] {
+        let refused = call(&mut server, name, args.clone());
+        assert_eq!(refused["result"]["isError"], true, "{name} {args}");
+        assert!(refused.to_string().contains(reason), "{name} {args}: {refused}");
+    }
+    // Inside the roots the engine decides, as for the CLI: a disc or floppy where the host keeps one.
+    let kept = call(&mut server, "set_optical", json!({"id":id,"iso":path("in/disc.iso")}));
+    assert_eq!(kept["result"]["isError"] == true, !cfg!(all(target_os = "linux", target_arch = "x86_64")), "{kept}");
+    // A data disk needs a system disk, and nothing is deleted without one to delete.
+    assert!(call(&mut server, "add_data_disk", json!({"id":id,"gib":1})).to_string().contains("system disk"));
+    let missing = call(&mut server, "remove_data_disk", json!({"id":id,"disk":id,"confirm":true}));
+    assert!(missing.to_string().contains("no data disk"), "{missing}");
+    // A bundle is written once, inside the write root, and never replaces a file.
+    let bundle = data(&call(&mut server, "support_bundle", json!({"file":path("out/bundle.zip")})));
+    assert!(!bundle["files"].as_array().unwrap().is_empty());
+    assert!(dir.path().join("out/bundle.zip").is_file());
+    assert_eq!(call(&mut server, "support_bundle", json!({"file":path("out/bundle.zip")}))["result"]["isError"], true);
+    assert_eq!(dir.path().join("outside").read_dir().unwrap().count(), 1);
+    assert!(!dir.path().join("in/bundle.zip").exists() && !dir.path().join("in/copy.vmdk").exists());
 }

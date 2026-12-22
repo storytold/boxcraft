@@ -291,8 +291,9 @@ only places a tool may read an installer ISO from or download one to. For a dedi
 host capabilities, machines, power and setup status, activity, snapshots, the troubleshooting log, explained settings, guest tools advice and the ISO
 catalog, and plan a machine from a local ISO. Two JSON resources expose the library and catalog. Add
 `--allow-capture` to share guest screens or `--allow-write` to allow creating, editing, cloning and
-removing machines, disk allocation and growth, port rules, shared folders, catalog downloads,
-booting a disk, an installer or a live ISO, power and snapshot operations.
+removing machines, disk allocation and growth, data disks, optical and floppy media, port rules,
+shared folders, catalog downloads, booting a disk, an installer or a live ISO, guided setup, guest
+clock sync, disk export, support bundles, power and snapshot operations.
 Each grant covers the selected library unless you limit the server to one VM with
 `--machine UUID`. To operate a guest, combine `--machine UUID` with `--allow-input` for keys,
 typed text, clicks, drags and the wheel, or pass `--allow-library-input` to operate every machine
