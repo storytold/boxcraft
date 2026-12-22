@@ -299,11 +299,15 @@ an Arm64 ISO on macOS. See [architecture and protocol details](docs/ARCHITECTURE
 whole install, snapshot and support bundle session from the CLI.
 
 **Connect an MCP client.** Build the CLI above, then configure a local stdio server with the
-absolute path to `boxcraft-cli` and the argument `mcp`. For a dedicated lab use
-`--library /absolute/path/to/lab.json mcp`. The seven default tools let a client inspect host
-capabilities, machines, power and setup status, activity, snapshots and the ISO catalog. Two JSON
-resources expose the library and catalog. Add `--allow-capture` to share guest screens or
-`--allow-write` to allow machine creation, disk allocation, boot, power and snapshot operations.
+absolute path to `boxcraft-cli` and the arguments `mcp --automation-read-root DIR
+--automation-write-root DIR`. The server does not start without those two folders: they are the
+only places a tool may read an installer ISO from or download one to. For a dedicated lab put
+`--library /absolute/path/to/lab.json` before `mcp`. The eight default tools let a client inspect
+host capabilities, machines, power and setup status, activity, snapshots and the ISO catalog, and
+plan a machine from a local ISO. Two JSON resources expose the library and catalog. Add
+`--allow-capture` to share guest screens or `--allow-write` to allow machine creation, disk
+allocation, catalog downloads, booting a disk, an installer or a live ISO, power and snapshot
+operations.
 Each grant covers the selected library unless you limit the server to one VM with
 `--machine UUID`. To operate a guest, combine `--machine UUID` with `--allow-input` for keys,
 typed text, clicks, drags and the wheel, or pass `--allow-library-input` to operate every machine
@@ -325,7 +329,7 @@ BoxCraft is an experiment. Milestone M1, a first installed guest on Linux x86-64
 | --- | --- | --- | --- |
 | **Linux x86-64** | KVM through QEMU, drawn in BoxCraft's console | Everything under [What works today](#what-works-today). We installed Ubuntu Server unattended and 32-bit Alpine manually, then signed in again after a cold boot. We also booted Debian 13.8 with BIOS and UEFI and reached the FreeDOS 1.4 shell. | USB and spare VFIO GPU assignment and 3D displays need physical hardware tests. Secure Boot, suspend to disk and UEFI snapshots are pending. |
 | **Windows x64** | QEMU with the Windows Hypervisor Platform for live ISOs when both are present, otherwise and for every disk Hyper-V. The desktop draws the guest in BoxCraft's own console. The CLI runs a QEMU guest with no window and shows a Hyper-V guest in VMConnect. | Experimental. Live ISO boot, managed VHDX disks with BIOS or UEFI, snapshots and clones of a powered-off disk, and NAT through the Default Switch. | Guided setup, port forwarding, appliance and disk import and export, device passthrough and background running. The guest runs only while its console is open. No Secure Boot or TPM. |
-| **macOS, Apple silicon** | Apple's Virtualization framework, drawn in BoxCraft's own console in the desktop. With QEMU installed, live ISOs of x86 machines run under software emulation and Arm64 live ISOs on Apple's hypervisor, in the same console. The CLI starts a disk guest in the background with no window. With QEMU installed a new disk belongs to QEMU, from the desktop and the CLI, and the desktop's review page or `disk --engine` picks Apple's engine instead. | Arm64 EFI guests from an ISO or a persistent disk, with optional NAT. x86 live ISOs and disks under slow software emulation. A QEMU disk has clone, resize, export, Trash, suspend, shared folders over 9p, clipboard text in the directions you allow, port forwarding, a guest that keeps running in the background, snapshots when it is a BIOS disk, and imports of other products' machines and disks. An Apple disk has shared folders and a shared clipboard. Windows 11 on Arm through guided setup on a QEMU disk. [macOS guests](docs/HOSTS.md#macos-guests-on-a-mac-with-apple-silicon) from Apple's restore image, with Apple's paravirtualized GPU and Metal, installed from the CLI or the desktop. | Other guided setup, snapshots of an Arm64 disk. Everything in the QEMU list for an Apple disk. A disk never changes its engine. |
+| **macOS, Apple silicon** | Apple's Virtualization framework, drawn in BoxCraft's own console in the desktop. With QEMU installed, live ISOs of x86 machines run under software emulation and Arm64 live ISOs on Apple's hypervisor, in the same console. The CLI starts a disk guest in the background with no window. With QEMU installed a new disk belongs to QEMU, from the desktop and the CLI, and the desktop's review page or `disk --engine` picks Apple's engine instead. | Arm64 EFI guests from an ISO or a persistent disk, with optional NAT. x86 live ISOs and disks under slow software emulation. A QEMU disk has clone, resize, export, Trash, suspend, a serial port to a log or a socket, shared folders over 9p, clipboard text in the directions you allow, port forwarding, a guest that keeps running in the background, snapshots when it is a BIOS disk, and imports of other products' machines and disks. An Apple disk has shared folders and a shared clipboard. Windows 11 on Arm through guided setup on a QEMU disk. [macOS guests](docs/HOSTS.md#macos-guests-on-a-mac-with-apple-silicon) from Apple's restore image, with Apple's paravirtualized GPU and Metal, installed from the CLI or the desktop. | Other guided setup, snapshots of an Arm64 disk. Everything in the QEMU list for an Apple disk. A disk never changes its engine. |
 | **Linux Arm64** | KVM | Host probe only. | Booting a guest. |
 
 **What's missing everywhere:**

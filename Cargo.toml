@@ -36,6 +36,7 @@ craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "a982bf7989
 craft-png = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 craft-xml = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 craft-jsonrpc = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
+craft-mcp = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 
 clap = { version = "4", features = ["derive"] }

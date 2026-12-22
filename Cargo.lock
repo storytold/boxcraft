@@ -682,6 +682,7 @@ name = "boxcraft-mcp"
 version = "0.1.0"
 dependencies = [
  "boxcraft-engine",
+ "craft-mcp",
  "craft-mcp-server",
  "craft-png",
  "serde_json",
@@ -1338,6 +1339,15 @@ dependencies = [
  "craft-xml",
  "egui",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "craft-mcp"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=a982bf798916cd96264b76322b7cc937878b04bd#a982bf798916cd96264b76322b7cc937878b04bd"
+dependencies = [
+ "craft-jsonrpc",
  "serde_json",
 ]
 

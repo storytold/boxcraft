@@ -243,12 +243,16 @@ struct ToolbarState {
     /// The machine's disk belongs to the host's own engine. Started in the background, its guest has
     /// no console this window can open.
     no_console: bool,
+    /// A macOS guest with no disk yet. Apple's restore image installs it, never an ISO.
+    macos: bool,
 }
 
 impl ToolbarState {
     fn boot_action(self, persistent_host: bool) -> Option<(&'static str, Command, bool)> {
         if self.suspended {
             Some(("Resume", Command::StartDisk, self.start))
+        } else if self.macos {
+            Some((MACOS_INSTALL, Command::Install, self.manage))
         } else if self.disk && self.media && persistent_host {
             Some(("Boot installer…", Command::Install, self.start))
         } else if self.disk {
@@ -280,10 +284,11 @@ impl ToolbarState {
             suspended,
             forwarding,
             no_console,
+            macos,
         } = self;
         [
             ("boxcraft.new", "New…", New, available),
-            ("boxcraft.start-live", "Start from ISO", Start, start && media && !disk),
+            ("boxcraft.start-live", "Start from ISO", Start, start && media && !disk && !macos),
             (
                 "boxcraft.start-disk",
                 if suspended { "Resume VM" } else { "Start VM" },
@@ -306,6 +311,8 @@ impl ToolbarState {
                 "boxcraft.install",
                 if disk {
                     "Boot installer…"
+                } else if macos {
+                    MACOS_INSTALL
                 } else if media {
                     "Install OS…"
                 } else {
@@ -325,7 +332,7 @@ impl ToolbarState {
             ("boxcraft.power-off", "Power off…", PowerOff, connect || running),
             ("boxcraft.discard-state", "Discard saved state…", DiscardState, idle && suspended),
             ("boxcraft.settings", "Settings…", Settings, idle),
-            ("boxcraft.media", "Choose ISO…", Media, idle),
+            ("boxcraft.media", "Choose ISO…", Media, idle && !macos),
             ("boxcraft.eject", "Clear ISO", Eject, idle && media),
             ("boxcraft.forwarding", "Port forwarding…", Forwarding, idle && forwarding),
             ("boxcraft.shares", "Shared folders…", Shares, idle && SHARES_HOST),
@@ -382,6 +389,7 @@ impl ToolbarState {
             StartBackground if !disk && media => {
                 "A live ISO session runs only in this window's console. Only a machine with a disk starts in the background."
             }
+            Start | Media if self.macos => MACOS_NO_ISO,
             Start if !media && !disk => "Choose an ISO first.",
             Eject if !media => "No ISO is chosen.",
             StartDisk | StartBackground | Clone | Export if !disk => "Create the machine's disk first.",
@@ -426,6 +434,11 @@ impl ToolbarState {
 }
 
 /// Shown for a guest that runs outside this window and has no console to open, as a detached Apple guest.
+/// The start action of a macOS guest with no disk: it opens the review of Apple's restore image.
+const MACOS_INSTALL: &str = "Install macOS…";
+const MACOS_INSTALL_NOTE: &str =
+    "Install macOS… creates this machine's disk and installs macOS on it from Apple's restore image.";
+const MACOS_NO_ISO: &str = "A macOS guest installs from Apple's restore image, not an ISO. Use Install macOS….";
 const NO_CONSOLE: &str = "This guest runs in the background without a console this window can open. Its power buttons work from here and the preview shows its screen. To use it in this window, shut it down and start it here.";
 /// Why no machine starts in the background on a host where a guest ends with its console.
 const NO_BACKGROUND_HOST: &str = if HYPERV_MANAGED_HOST {
@@ -552,6 +565,7 @@ impl Desktop {
                     editor.fixed_disk = m.disk.is_some();
                     editor.qemu_disk = self.manager.disk_engine(id) == Some(boxcraft_engine::DiskEngine::Qemu);
                     editor.runs_on_qemu = self.manager.runs_on_qemu(id);
+                    editor.no_serial_port = self.manager.serial_port(id).err();
                     editor.disk_usage = self.manager.disk_usage(id).ok();
                     editor.iso = self.media.get(&id).cloned();
                     editor.floppy =
@@ -783,6 +797,8 @@ impl Desktop {
             suspended: idle && selection.is_some_and(|id| self.suspended.contains(&id)),
             // Not QEMU's: Apple's framework here. Only a QEMU session has a console to open later.
             no_console: engine.is_some_and(|engine| engine != boxcraft_engine::DiskEngine::Qemu),
+            macos: APPLE_MANAGED_HOST
+                && machine.is_some_and(|m| boxcraft_engine::is_macos(&m.config) && m.disk.is_none()),
             snapshots: machine.is_some_and(|m| snapshots_supported(m, engine)),
             clone: clone_supported(engine),
             forwarding: selection.is_some_and(|id| self.manager.forwarding(id).is_ok()),
@@ -961,7 +977,7 @@ impl Desktop {
                 ("Download ISO", "arrow_line_down", Download, available),
                 ("Inspect appliance", "file_text", Inspect, available),
                 ("Settings", "settings", Settings, idle),
-                ("Choose ISO", "folder_open", Media, idle),
+                ("Choose ISO", "folder_open", Media, idle && !state.macos),
             ] {
                 let mut button = Button::new(name).icon(IconId::new(icon)).variant(Variant::GHOST).enabled(enabled);
                 // A control that is off says why when pointed at.
@@ -1097,6 +1113,8 @@ impl Desktop {
         let data_disks: Vec<_> = m.data_disks.iter().map(|d| format!("{} GiB", d.gib)).collect();
         let cfg = m.config.clone();
         let attached = m.disk.is_some();
+        // Apple's framework installs it from a restore image. No ISO and no live session apply.
+        let macos = APPLE_MANAGED_HOST && !attached && boxcraft_engine::is_macos(&cfg);
         let engine = self.manager.disk_engine(id);
         let snapshots = snapshots_supported(m, engine);
         let forwarding = self.manager.forwarding(id).is_ok();
@@ -1429,7 +1447,8 @@ impl Desktop {
                         if offer(ui, "Recover disk", "drive", Variant::SECONDARY, state.manage, off) {
                             choice = Some(Choice::Recover);
                         }
-                    } else if !attached {
+                    } else if !attached && !macos {
+                        // A macOS guest's install is its start action.
                         let title = if has_iso { "Install OS…" } else { "Create disk…" };
                         if offer(ui, title, "drive", Variant::SECONDARY, state.manage, off) {
                             choice = Some(Choice::Run(Command::Install));
@@ -1629,7 +1648,9 @@ impl Desktop {
                     cpus = format!("{cpus} ({sockets} sockets × {} cores)", cfg.cpus / sockets);
                 }
                 let mut system = vec![("Memory", memory.as_str()), ("Processors", &cpus), ("Firmware", fw)];
-                if boxcraft_engine::emulates(&cfg) {
+                if macos {
+                    system.push(("Engine", boxcraft_engine::DiskEngine::Apple.label()));
+                } else if boxcraft_engine::emulates(&cfg) {
                     system.push(("Engine", "Software emulation (slow)"));
                 } else if cfg!(target_os = "macos")
                     && (engine == Some(boxcraft_engine::DiskEngine::Qemu)
@@ -1702,13 +1723,18 @@ impl Desktop {
                     } else {
                         ("Virtual disk", "Not attached in live preview".to_owned())
                     };
-                    group(ui, "Storage", "drive", &[("Optical drive", &file), (disk.0, &disk.1)]);
-                    group(
-                        ui,
-                        "Network",
-                        "network",
-                        &[("Planned mode", &network), ("Live session", "Offline   ·   Rules inactive")],
-                    );
+                    if macos {
+                        group(ui, "Storage", "drive", &[(disk.0, &disk.1)]);
+                        group(ui, "Network", "network", &[("Planned mode", &network)]);
+                    } else {
+                        group(ui, "Storage", "drive", &[("Optical drive", &file), (disk.0, &disk.1)]);
+                        group(
+                            ui,
+                            "Network",
+                            "network",
+                            &[("Planned mode", &network), ("Live session", "Offline   ·   Rules inactive")],
+                        );
+                    }
                 }
                 if let Some(remote) = &remote {
                     group(ui, "Remote display", "monitor", &[("VNC", remote)]);
@@ -1775,6 +1801,9 @@ impl Desktop {
                         if let Some(state) = self.manager.install_state(id) {
                             caption(ui, &state);
                         }
+                    } else if macos {
+                        section(ui, "Installation");
+                        caption(ui, MACOS_INSTALL_NOTE);
                     } else {
                         section(ui, "Live session");
                         caption(ui, "Read-only ISO. No writable guest disk or network. Changes are lost at power off.");
@@ -1805,7 +1834,12 @@ impl Desktop {
         if let Err(reason) = firmware {
             caption(ui, &reason);
         }
-        if !has_iso && !attached {
+        if macos {
+            // Said under the preview where the page is wide enough for one.
+            if width < 570. {
+                caption(ui, MACOS_INSTALL_NOTE);
+            }
+        } else if !has_iso && !attached {
             caption(ui, "Choose an ISO to install a guest or start a live session.");
         }
         if width < 570. {
@@ -2258,6 +2292,36 @@ fn machine_start_routes_iso_and_disk_to_the_reviewed_installer() {
     let installer = ToolbarState { media: true, ..installed };
     assert!(matches!(installer.boot_action(true), Some(("Boot installer…", Command::Install, true))));
     assert!(matches!(installer.boot_action(false), Some(("Start VM", Command::StartDisk, false))));
+}
+
+#[test]
+fn a_macos_guest_without_a_disk_starts_its_install_and_offers_no_iso() {
+    // With or without a chosen file, the start action is the install review, and nothing boots or picks an ISO.
+    for media in [false, true] {
+        let state = ToolbarState {
+            available: true,
+            idle: true,
+            start: true,
+            manage: true,
+            media,
+            macos: true,
+            ..Default::default()
+        };
+        let (label, command, enabled) = state.boot_action(true).expect("a start action");
+        assert!(command == Command::Install && enabled && label.contains("macOS"), "{label}");
+        assert_eq!(state.primary(), Some(Command::Install));
+        let menu: Vec<_> = state.context_items().collect();
+        assert!(menu.contains(&(label, Command::Install)), "{menu:?}");
+        assert!(!menu.iter().any(|item| matches!(item.1, Command::Media | Command::Start)), "{menu:?}");
+        // The system menu lists the same items, off, and says why.
+        for command in [Command::Media, Command::Start] {
+            let item = state.machine_items().into_iter().find(|item| item.2 == command).expect("listed");
+            assert!(!item.3 && state.unavailable(command).is_some(), "{command:?}");
+        }
+        // The same machine as an ISO guest still picks and boots ISOs.
+        let iso = ToolbarState { macos: false, ..state };
+        assert!(iso.context_items().any(|item| item.1 == Command::Media));
+    }
 }
 
 #[cfg(test)]

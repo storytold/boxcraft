@@ -47,10 +47,11 @@ fn own_page(place: Place, disk: bool, forwarding: bool) -> Option<&'static str> 
 }
 
 /// Whether this computer reads the setting. A Linux-only one is kept as saved everywhere else. Port forwarding
-/// is read wherever QEMU runs this machine's disk.
-fn used_here(setting: &Setting, forwarding: bool) -> bool {
+/// is read wherever QEMU runs this machine's disk, and the serial port wherever QEMU gives its guest one.
+fn used_here(setting: &Setting, forwarding: bool, serial: bool) -> bool {
     match setting.place {
         Place::Forwarding => forwarding,
+        Place::Ports => serial,
         _ => PERSISTENT_HOST || !setting.linux_only,
     }
 }
@@ -169,6 +170,7 @@ impl Raw {
         let changed = changes(&saved, shown);
         let edited = self.text != self.saved;
         let forwarding = manager.forwarding(machine.id).is_ok();
+        let serial = manager.serial_port(machine.id).is_ok();
         let mut result = Response::None;
         heading(ui, &format!("Configuration   ·   {}", machine.config.name));
         caption(
@@ -195,12 +197,12 @@ impl Raw {
         let list = (ui.available_height() - 44.).max(120.);
         ScrollArea::vertical().max_height(list).auto_shrink([false, false]).show(ui, |ui| {
             let rows = |ui: &mut Ui, place: Place, here: bool| {
-                for setting in shown.iter().filter(|s| s.place == place && used_here(s, forwarding) == here) {
+                for setting in shown.iter().filter(|s| s.place == place && used_here(s, forwarding, serial) == here) {
                     let was = changed.iter().find(|(label, ..)| *label == setting.label).map(|(_, was, _)| *was);
                     row(ui, setting, was, self.refusal.as_ref());
                 }
             };
-            let any = |place: Place, here: bool| shown.iter().any(|s| s.place == place && used_here(s, forwarding) == here);
+            let any = |place: Place, here: bool| shown.iter().any(|s| s.place == place && used_here(s, forwarding, serial) == here);
             for (place, title, button) in GROUPS {
                 if !any(place, true) {
                     continue;

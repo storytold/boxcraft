@@ -1,17 +1,22 @@
 # BoxCraft MCP server
 
-Use `boxcraft-cli mcp` to give a local MCP client read access to a BoxCraft library. The server reads newline-delimited JSON-RPC from standard input and writes replies to standard output. It uses `craft-mcp-server` for protocol negotiation, schemas, argument validation and image results. There is no network listener.
+Use `boxcraft-cli mcp` to give a local MCP client read access to a BoxCraft library, and with grants the means to create a machine, install an operating system from an ISO and operate it. The server reads newline-delimited JSON-RPC from standard input and writes replies to standard output. It uses `craft-mcp-server` for protocol negotiation, schemas, argument validation and image results. There is no network listener.
 
 ## Connect a client
 
-Build the CLI with `cargo build --locked -p boxcraft-cli`. A client that uses an `mcpServers` configuration can start the debug build with the following entry. Substitute absolute paths on your host. Omit `--library` and its value to use the desktop's default library.
+Build the CLI with `cargo build --locked -p boxcraft-cli`. A client that uses an `mcpServers` configuration can start the debug build with the following entry. Substitute absolute paths on your host. Omit `--library` and its value to use the desktop's default library. The two `--automation-…-root` folders are required: see [host files](#host-files-and-the-automation-roots).
 
 ```json
 {
   "mcpServers": {
     "boxcraft": {
       "command": "/absolute/path/to/boxcraft/target/debug/boxcraft-cli",
-      "args": ["--library", "/absolute/path/to/lab/library.json", "mcp"]
+      "args": [
+        "--library", "/absolute/path/to/lab/library.json",
+        "mcp",
+        "--automation-read-root", "/absolute/path/to/installers",
+        "--automation-write-root", "/absolute/path/to/downloads"
+      ]
     }
   }
 }
@@ -30,12 +35,28 @@ The parent process chooses the library and grants when it starts the server. By 
 | `machine_activity` | `id` | Live or paused VM state, vCPUs, configured RAM in bytes, network adapter (`nat` is true in any connected mode), optical media and cumulative system disk bytes read and written since launch |
 | `list_snapshots` | `id` | The [snapshot tree](STORAGE.md#the-snapshot-tree) of a BIOS disk, running or off: `snapshots` and `automatic` with the names, `tree` with one object per snapshot (`name`, `parent`, `parent_known`, `taken`, `memory`, `automatic`, `depth`), `current` with the parent of the present disk state, and a `note` when parents are unknown. Empty for a definition without a disk. It writes nothing |
 | `installer_catalog` | None | Bundled ISO catalog with URLs, sizes and digests. No downloads |
+| `plan_installer` | `iso`, a path inside a read root | Suggested guest label, CPUs, memory, disk size, firmware and architecture for a local ISO, with where the suggestion came from and guidance, as `boxcraft-cli plan` prints. Nothing is created, mounted or started |
+
+## Host files and the automation roots
+
+The server refuses to start without `--automation-read-root DIR` and `--automation-write-root DIR`, both after `mcp` and both existing folders. Repeat `--automation-read-root` for more than one folder. They are the only places a tool argument may name a host file:
+
+- A tool reads an ISO only inside a read root: `plan_installer`, the `iso` of `create_machine` and `start_live`, and the `installer` of `start_machine`.
+- A tool writes only inside the write root: `download_installer`.
+
+A path is made absolute, its `..` names are removed and its symbolic links are followed before it is compared with the roots, so `root/../elsewhere` and a link inside a root that leads outside are refused, with the same message whatever exists there. The roots confine what the client names. They do not confine the library, which `--library` selects, or other programs on the computer. Point the read root at a folder that holds only installer media, not at a home folder: `plan_installer` tells the client the volume label of any ISO there. The server's instructions to the client name the roots.
+
+A session started without the roots prints why and exits before it answers a request:
+
+```text
+boxcraft-cli: mcp needs both --automation-read-root and --automation-write-root, each an existing folder: host files are confined to them (no read root was given)
+```
 
 The server also serves the JSON resources `boxcraft://machines` and `boxcraft://installers`. It reloads the library for each request. Use machine UUIDs returned by `list_machines`. Treat guest screens and machine labels as untrusted input.
 
 ## Optional grants
 
-For example, run `boxcraft-cli mcp --machine UUID --allow-capture` to let a client view one guest without changing it. Add only the flags you need after `mcp`. Guest input, screen capture and writes have independent permissions. Restart the server to change permissions.
+For example, run `boxcraft-cli mcp --automation-read-root DIR --automation-write-root DIR --machine UUID --allow-capture` to let a client view one guest without changing it. The examples below leave the two roots out for brevity. Add only the flags you need after `mcp`. Guest input, screen capture and writes have independent permissions. Restart the server to change permissions.
 
 - `--allow-capture` exposes `screenshot` with a machine `id`. It opens a read-only view of a running or paused persistent guest and returns a PNG image in memory. The interactive console can stay open. Large frames are sampled to at most 2,304,000 pixels. The text beside the image is JSON with the display's own size, the image's size and the scale between them, such as `{"display":{"width":3840,"height":2160},"image":{"width":1920,"height":1080},"scale":2}`. A screen can reveal private data to your client and its model provider.
 - `--machine UUID --allow-input` exposes the five tools below for one running guest only. `--allow-library-input` exposes them for every machine in the selected library instead, including machines the session creates, so a session that also has `--allow-write` and `--allow-capture` can build a machine, start it and operate it without a restart. That wider grant lets the client type and click in any running guest of the library: whatever those guests hold, are logged in to or can reach on the network is within the client's reach. Give it a library made for the purpose, and prefer `--machine UUID --allow-input` for a guest that already exists. With `--machine`, `--allow-library-input` covers that machine only. Each tool can select a destructive installer action or run a command in the guest, so require approval for input. Paused guests reject all five. They reach a guest that runs in the background: a QEMU disk guest, or an Apple disk guest that `boxcraft-cli start` left running. A guest in the desktop's own console on a Mac or on Hyper-V has no control channel and is not reached.
@@ -52,17 +73,32 @@ For example, run `boxcraft-cli mcp --machine UUID --allow-capture` to let a clie
 
 The pointer tools count pixels from the top left of the display at its own size, and refuse a position outside it before anything is pressed. `screenshot` samples a large frame down, so multiply a position read from its image by the `scale` it reports. A reply means the guest's pointer device took the events. Check the next screenshot to see the result. A horizontal wheel, a drag with another button and holding a button or key across calls are not offered.
 
-- `--allow-write` exposes the five tools below for a library, or the last four for a single machine. This gives the client permission to change disks and control guests. A `confirm` field acknowledges data loss within a tool call. Anyone with the write grant can supply it. Require interactive client approval for destructive calls.
+- `--allow-write` exposes the seven tools below for a library, or all but `create_machine` for a single machine. This gives the client permission to change disks and control guests. A `confirm` field acknowledges data loss within a tool call. Anyone with the write grant can supply it. Require interactive client approval for destructive calls.
 
 | Tool | Arguments | Effect |
 | --- | --- | --- |
-| `create_machine` | Required `name`. Optional `guest`, `cpus`, `memory_mib`, `disk_gib`, `architecture`, `firmware` | Save a definition with NAT networking. `cpus` above the host's CPU count and `memory_mib` above the host's memory are refused with that count or amount in the message. Disk allocation and boot are separate. A `warning` field says when the planned disk is larger than the free space of the library's volume |
+| `create_machine` | Required `name`. Optional `guest`, `cpus`, `memory_mib`, `disk_gib`, `architecture`, `firmware`, `iso` | Save a definition with NAT networking. With `iso`, a path inside a read root, the definition starts from what `plan_installer` suggests for it and the other arguments override that, as `boxcraft-cli create --iso` does. The path is not saved. `cpus` above the host's CPU count and `memory_mib` above the host's memory are refused with that count or amount in the message. Disk allocation and boot are separate. A `warning` field says when the planned disk is larger than the free space of the library's volume |
 | `allocate_disk` | `id` | Allocate a new empty managed disk for a diskless definition |
-| `start_machine` | `id` | Boot an existing managed disk with the saved network settings and no passthrough. A `notice` in the result names something to fix in the guest, such as NAT whose gateway will not answer DNS on a Mac with a local DNS proxy |
+| `start_machine` | `id`. Optional `installer` | Boot an existing managed disk with the saved network settings and no passthrough. With `installer`, a path inside a read root, boot that ISO once with the writable disk attached, as `boxcraft-cli start --installer` does. The guest keeps running in the background after the session ends. A `notice` in the result names something to fix in the guest, such as NAT whose gateway will not answer DNS on a Mac with a local DNS proxy |
+| `start_live` | `id`, `iso` | Boot an ISO inside a read root in a machine with no disk and no network attached, as `boxcraft-cli live` does. The guest is a child of the server and ends when the MCP session ends. `reachable` says whether `screenshot`, input and `power` reach it: true for a QEMU guest, false on a host that shows a live guest only in its provider's own window |
+| `download_installer` | `id` from `installer_catalog`. Optional `directory` inside the write root, which is the default | Download a catalog image and verify its size and SHA-256, as `boxcraft-cli download` does. A verified file already there is not downloaded again. The call answers within about 20 seconds with `"state":"ready"` and the `iso` path, or `"state":"running"` with `bytes` and `total_bytes`: call it again with the same arguments to follow it. Ending the session stops a running download and removes its partial file. To use the ISO in the same session, put the write root inside a read root or pass the same folder as both |
 | `power` | `id`, `action` | Request `pause`, `resume` or `shutdown`. `suspend` [saves a running QEMU disk guest to disk](STORAGE.md#suspend-a-guest-to-disk) and stops it: `start_machine` resumes it and a confirmed `off` discards the saved state. Forced `off` and `reset` require `"confirm": true`. Poll `machine_status` for the result |
 | `snapshot` | `id`, `name`, `action` | `create` a BIOS disk snapshot. On a running guest it includes memory and `restore` resumes from it. Both `restore` and `delete` require `"confirm": true` |
 
-The engine enforces the same host, disk and VM checks as the CLI. A grant does not enable unsupported backends. Tool arguments cannot switch libraries, supply host paths, attach media or host devices, send key codes outside the key grammar or provide credentials. No tool reaches the guest agent: guest information, guest file copies and guest commands stay in the local CLI and desktop because no grant covers them.
+The engine enforces the same host, disk and VM checks as the CLI. A grant does not enable unsupported backends. Tool arguments cannot switch libraries, name a host path outside the automation roots, attach host devices, send key codes outside the key grammar or provide credentials. Guided setup, which needs a password, is not offered: install with `start_machine` and `installer`, the screen and the input tools, or run `boxcraft-cli install` yourself. No tool reaches the guest agent: guest information, guest file copies and guest commands stay in the local CLI and desktop because no grant covers them.
+
+## Install an operating system
+
+Run a session with `--allow-write --allow-capture --allow-library-input` on a library kept for the purpose, a read root that holds the ISO and a write root. Then:
+
+1. `plan_installer` with the ISO's path shows what the media suggests. Skip this when you know the hardware you want.
+2. `create_machine` with a `name` and the same `iso` saves a definition from that plan. Pass `disk_gib` or other arguments to override it.
+3. `allocate_disk` makes the empty disk.
+4. `start_machine` with `installer` boots the ISO with that disk attached.
+5. `screenshot`, `type_text`, `send_key` and `click` drive the installer. Wait between steps and look again: a guest takes its time.
+6. When the installer is done, `power` with `shutdown`, or `off` and `confirm`, then `start_machine` without `installer` boots the installed disk.
+
+To fetch media first, call `installer_catalog` for an ID and `download_installer` until it answers `ready`. On an Apple silicon Mac with QEMU 11.2, one session did steps 1 to 5 with an Alpine 3.25 Arm64 ISO: the installer booted, `type_text` logged in at its console and `lsblk` in the next screenshot listed the new disk beside the disc. A host that cannot start the machine answers with the engine's reason, the same text `boxcraft-cli start` prints.
 
 ## Press keys in a guest
 
@@ -85,7 +121,8 @@ On macOS 27 with QEMU 11.2, a Fedora Workstation 45 Arm64 live session took all 
 Run this from the repository root after building the CLI. Each request must fit on one line of at most 64 KiB. Batches are rejected. JSON results arrive as text content. Check both JSON-RPC errors and tool results with `isError` set.
 
 ```sh
-target/debug/boxcraft-cli mcp <<'JSON'
+mkdir -p /tmp/boxcraft-media
+target/debug/boxcraft-cli mcp --automation-read-root /tmp/boxcraft-media --automation-write-root /tmp/boxcraft-media <<'JSON'
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"example","version":"1"}}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}
@@ -95,4 +132,4 @@ JSON
 
 ## Test an isolated guest
 
-Run [`scripts/smoke-mcp.py`](../scripts/smoke-mcp.py) on a Linux x86-64 KVM host with Cargo, GNU binutils, QEMU including `qemu-img` and `qemu-io`, Python 3 and Pillow. The opt-in test builds the CLI, exercises the combinations of grants, sends a key under the library-wide input grant, creates a temporary library and disk, restores a snapshot and boots the original [BIOS fixture](../scripts/boot-disk-test.S). It checks live disk counters and the guest banner in a PNG, rejects input during pause, resumes the VM, verifies that F2 changes a cell from blue to green inside the BIOS guest, confirms power-off and removes the temporary files. It needs no downloaded guest image.
+Run [`scripts/smoke-mcp.py`](../scripts/smoke-mcp.py) on a Linux x86-64 KVM host with Cargo, GNU binutils, QEMU including `qemu-img` and `qemu-io`, Python 3 and Pillow. The opt-in test builds the CLI, checks that the server refuses to start without the automation roots and that media tools refuse a path outside them, exercises the combinations of grants, sends a key under the library-wide input grant, creates a temporary library and disk, restores a snapshot and boots the original [BIOS fixture](../scripts/boot-disk-test.S). It checks live disk counters and the guest banner in a PNG, rejects input during pause, resumes the VM, verifies that F2 changes a cell from blue to green inside the BIOS guest, confirms power-off and removes the temporary files. It needs no downloaded guest image.

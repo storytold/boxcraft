@@ -24,7 +24,11 @@ REPO = Path(__file__).resolve().parents[1]
 
 @contextmanager
 def session(cli, *flags):
-    process = subprocess.Popen([*cli, "mcp", *flags], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    # The server takes host files only inside these two folders, and does not start without them.
+    media = Path(cli[-1]).parent / "media"
+    media.mkdir(exist_ok=True)
+    roots = ["--automation-read-root", media, "--automation-write-root", media]
+    process = subprocess.Popen([*cli, "mcp", *roots, *flags], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     request_id = 0
 
     def rpc(method, **params):
@@ -119,13 +123,32 @@ def main():
     cli = [binary, "--library", work / "library.json"]
     active = False
     try:
+        refused = subprocess.run([*cli, "mcp", "--allow-write"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        assert refused.returncode != 0 and not refused.stdout and "--automation-read-root" in refused.stderr
         with session(cli) as (tool, default):
             assert ({"create_machine", "screenshot", "power"} | INPUT).isdisjoint(default)
             assert tool("list_machines") == {"machines": []}
             assert tool("host_capabilities")["status"]["state"] == "available"
             assert tool("installer_catalog")["installers"]
+            # A file outside the read root is refused by name, whether or not it exists.
+            for outside in ("/etc/hostname", work / "absent.iso", work / "media" / ".." / "library.json"):
+                try:
+                    tool("plan_installer", iso=str(outside))
+                except RuntimeError as error:
+                    assert "outside the read roots" in str(error)
+                else:
+                    raise RuntimeError("A path outside the read root was planned")
         with session(cli, "--allow-write") as (tool, writes):
             assert "screenshot" not in writes
+            assert {"start_live", "download_installer"} <= writes
+            for name, args in (("start_live", dict(id=str(UUID(int=0)), iso="/etc/hostname")),
+                               ("download_installer", dict(id="debian", directory=str(work)))):
+                try:
+                    tool(name, **args)
+                except RuntimeError as error:
+                    assert "outside the" in str(error)
+                else:
+                    raise RuntimeError(f"{name} took a path outside the roots")
             vm = tool("create_machine", name="Test", firmware="bios", memory_mib=256, disk_gib=1)
             machine = str(UUID(vm["id"]))
             tool("allocate_disk", id=machine)
@@ -177,7 +200,7 @@ def main():
             tool("power", id=machine, action="off", confirm=True)
             wait_for("off", lambda: tool("machine_status", id=machine)["state"] == "off")
             active = False
-        print("MCP grants, snapshots, restored disk boot, guest PNG, pause, resume, F2 input and power-off passed.")
+        print("MCP roots, grants, snapshots, restored disk boot, guest PNG, pause, resume, F2 input and power-off passed.")
     finally:
         if active:
             subprocess.run([*cli, "power", machine, "off", "--confirm"], timeout=20)

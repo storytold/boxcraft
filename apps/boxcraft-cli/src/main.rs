@@ -52,8 +52,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Serve the local BoxCraft MCP tools over stdio. Read-only by default.
+    /// Serve the local BoxCraft MCP tools over stdio. Read-only by default. Needs --automation-read-root
+    /// and --automation-write-root: tools take host files only inside them.
     Mcp {
+        /// Existing folder tools may read installer media from. Repeat for more. Required.
+        #[arg(long, value_name = "DIR")]
+        automation_read_root: Vec<PathBuf>,
+        /// Existing folder tools may write downloads to. Required.
+        #[arg(long, value_name = "DIR")]
+        automation_write_root: Option<PathBuf>,
         /// Restrict inventory and operations to one existing machine UUID.
         #[arg(long)]
         machine: Option<MachineId>,
@@ -321,10 +328,10 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Print the last 64 KiB a disk guest wrote to its serial port (Linux x86-64, serial set to log).
+    /// Print the last 64 KiB a disk guest wrote to its serial port (Linux x86-64 or a QEMU disk on an Apple silicon Mac, serial set to log).
     /// The guest chooses this text. It can contain secrets.
     SerialLog { id: MachineId },
-    /// Print the private Unix socket of a disk guest's serial port (Linux x86-64, serial set to socket).
+    /// Print the private Unix socket of a disk guest's serial port (Linux x86-64 or a QEMU disk on an Apple silicon Mac, serial set to socket).
     /// Connect a local tool to it while the guest runs. One client at a time.
     SerialSocket { id: MachineId },
     /// Read CPU count, memory, disk I/O counters and device presence for the current boot.
@@ -721,7 +728,7 @@ struct Options {
     /// Linux disk guests, from the next start. It adds a varying delay and slows transfers; it is not a bandwidth limit.
     #[arg(long)]
     network_delay_ms: Option<u16>,
-    /// Guest serial port for a QEMU disk boot on Linux: off, log (a capped file) or socket (a private Unix socket).
+    /// Guest serial port for a QEMU disk boot on Linux or an Apple silicon Mac: off, log (a capped file) or socket (a private Unix socket).
     #[arg(long)]
     serial: Option<Serial>,
     /// true or false. Let the desktop console send host clipboard text to a guest running spice-vdagent.
@@ -927,13 +934,29 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
     let open = || Manager::open(library.clone());
     let value = match cli.command {
         Command::Preferences { action } => preferences(action)?,
-        Command::Mcp { machine, allow_write, allow_capture, allow_input, allow_library_input } => {
+        Command::Mcp {
+            automation_read_root,
+            automation_write_root,
+            machine,
+            allow_write,
+            allow_capture,
+            allow_input,
+            allow_library_input,
+        } => {
             let input = match (allow_input, allow_library_input) {
                 (_, true) => boxcraft_mcp::Input::Library,
                 (true, false) => boxcraft_mcp::Input::Machine,
                 (false, false) => boxcraft_mcp::Input::Off,
             };
-            boxcraft_mcp::serve(library, machine, allow_write, allow_capture, input)?;
+            boxcraft_mcp::serve(boxcraft_mcp::Session {
+                library,
+                machine,
+                allow_write,
+                allow_capture,
+                input,
+                read_roots: automation_read_root,
+                write_roots: automation_write_root.into_iter().collect(),
+            })?;
             return Ok(None);
         }
         Command::Host => json!(Host::probe()),

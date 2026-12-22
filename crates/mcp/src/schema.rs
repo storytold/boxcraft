@@ -1,4 +1,4 @@
-//! Closed schemas. Paths, media, passthrough devices and credentials stay outside MCP.
+//! Closed schemas. Host paths are confined to the automation roots. Passthrough devices and credentials stay outside MCP.
 use craft_mcp_server::{Effect, object, string, tool};
 use serde_json::{Value, json};
 
@@ -6,6 +6,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
     let empty = || object(json!({}), &[]);
     let id = || string("Machine UUID from list_machines");
     let machine = || object(json!({"id":id()}), &["id"]);
+    let read_path = |what: &str| string(&format!("{what}: a host path inside an automation read root"));
     let mut tools = vec![
         tool(
             "host_capabilities",
@@ -54,6 +55,13 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             "Installer catalog",
             "Read the bundled ISO catalog without downloading anything.",
             empty(),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "plan_installer",
+            "Plan from an installer",
+            "Read a local ISO inside a read root and suggest a guest label, hardware, firmware and architecture for it, with guidance. Nothing is created, mounted or started. The suggestions are hints from the media's label and name.",
+            object(json!({"iso":read_path("Installer ISO")}), &["iso"]),
             Effect::ReadOnly,
         ),
     ];
@@ -149,8 +157,24 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
                 "disk_gib":{"type":"integer","minimum":1},
                 "firmware":{"type":"string","enum":["auto","bios","uefi"]},
                 "architecture":{"type":"string","enum":["native","x86","x86_64","aarch64"]},
+                "iso":read_path("Installer ISO whose suggested hardware and guest label the definition starts from, as plan_installer reports them. Other arguments override the suggestions. The path is not saved"),
             }),
             &["name"],
+        );
+        let start = object(
+            json!({
+                "id":id(),
+                "installer":read_path("Installer ISO to boot once with the writable disk attached"),
+            }),
+            &["id"],
+        );
+        let live = object(json!({"id":id(), "iso":read_path("ISO to boot")}), &["id", "iso"]);
+        let download = object(
+            json!({
+                "id":string("Catalog ID from installer_catalog"),
+                "directory":string("Folder inside an automation write root. Defaults to the first write root"),
+            }),
+            &["id"],
         );
         let confirm =
             json!({"type":"boolean", "description":"Set true only after user approval of possible data loss"});
@@ -175,7 +199,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             tool(
                 "create_machine",
                 "Create machine",
-                "Save a definition with NAT networking. No disk is allocated and no guest starts.",
+                "Save a definition with NAT networking. With iso, start from the hardware and guest label suggested for that installer. No disk is allocated and no guest starts.",
                 create,
                 Effect::Files,
             ),
@@ -189,8 +213,22 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             tool(
                 "start_machine",
                 "Start machine",
-                "Boot the existing managed disk with its configured networking and no host devices.",
-                machine(),
+                "Boot the existing managed disk with its configured networking and no host devices. With installer, boot that ISO once with the disk attached, to install an operating system by hand through screenshot and the input tools. The guest keeps running in the background.",
+                start,
+                Effect::Files,
+            ),
+            tool(
+                "start_live",
+                "Start a live session",
+                "Boot an ISO in a machine definition with no disk and no network attached, to try a live system. Nothing the guest does is kept. The guest ends when this MCP session ends, or with power off and confirm. The result says whether the screenshot, input and power tools reach it on this host.",
+                live,
+                Effect::Files,
+            ),
+            tool(
+                "download_installer",
+                "Download a catalog installer",
+                "Download a catalog image into a write root and verify its size and SHA-256, or verify the file already there without contacting the network. Answers within about 20 seconds: state ready with the ISO's path, or state running with the bytes so far. Call it again with the same arguments to follow a running download. Images are several hundred megabytes to several gigabytes. The download stops if this session ends.",
+                download,
                 Effect::Files,
             ),
             tool(

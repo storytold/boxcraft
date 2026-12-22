@@ -26,6 +26,25 @@ impl Manager {
     pub(crate) fn native_disk(&self, id: MachineId) -> bool {
         self.disk_engine(id).is_some_and(|engine| engine != crate::DiskEngine::Qemu)
     }
+
+    /// Whether a start from this machine's disk gives the guest its serial port here, and if not, why. Only QEMU
+    /// has one, for the disks it runs on Linux x86-64 and on an Apple silicon Mac.
+    pub fn serial_port(&self, id: MachineId) -> Result<(), String> {
+        const HOST: bool = cfg!(any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        ));
+        if HOST && self.runs_on_qemu(id) {
+            return Ok(());
+        }
+        Err(match self.disk_engine(id) {
+            Some(crate::DiskEngine::Apple) => "Apple's Virtualization framework runs this machine's disk, and BoxCraft gives a guest there no serial port. A machine whose disk QEMU runs, such as one made with boxcraft-cli, has one.",
+            Some(crate::DiskEngine::HyperV) => "Hyper-V runs this machine's disk, and BoxCraft gives a guest there no serial port.",
+            _ if HOST => "This machine has no disk yet, and a disk made here belongs to Apple's Virtualization framework, which BoxCraft gives no serial port. Create its disk with boxcraft-cli to have one.",
+            _ => "A serial port for a QEMU disk guest needs a Linux x86-64 host or an Apple silicon Mac.",
+        }
+        .into())
+    }
 }
 
 /// Live ISO sessions that QEMU runs headless, for the CLI and for Reconnect in the desktop.
@@ -174,6 +193,7 @@ mod qemu {
             if machine.disk.is_none() {
                 return Err("No disk attached".into());
             }
+            self.serial_port(id)?;
             let text = managed::serial::read(&self.disk_dir(id)?)?;
             if text.is_empty() && machine.config.serial != crate::Serial::Log {
                 return Err(
@@ -188,6 +208,7 @@ mod qemu {
             if machine.disk.is_none() || machine.config.serial != crate::Serial::Socket {
                 return Err("Set this machine's serial port to Socket and start it from disk.".into());
             }
+            self.serial_port(id)?;
             Ok(managed::serial::socket(&self.disk_dir(id)?))
         }
         /// The machine folder of a disk guest and its session, which may have ended.
@@ -900,7 +921,7 @@ mod unsupported {
             unavailable()
         }
         pub fn serial_log(&self, _: MachineId) -> Result<String, String> {
-            Err("A guest serial port requires a Linux x86-64 host.".into())
+            Err("A guest serial port requires a Linux x86-64 host or an Apple silicon Mac.".into())
         }
         pub fn captures_dir(&self, _: MachineId) -> Result<std::path::PathBuf, String> {
             Err(NO_CAPTURE.into())
@@ -915,7 +936,7 @@ mod unsupported {
             Err(NO_CAPTURE.into())
         }
         pub fn serial_socket(&self, _: MachineId) -> Result<std::path::PathBuf, String> {
-            Err("A guest serial port requires a Linux x86-64 host.".into())
+            Err("A guest serial port requires a Linux x86-64 host or an Apple silicon Mac.".into())
         }
         #[cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))]
         pub fn is_running(&self, _: MachineId) -> bool {

@@ -1,15 +1,23 @@
-use super::{CATALOG, Frame, INFO, INVENTORY, Input, LibraryTools, Manager, Server, Tools, image};
+use super::{
+    Access, CATALOG, Frame, INFO, INVENTORY, Input, LibraryTools, Manager, Roots, Server, Session, Tools, image,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 fn library(dir: &TempDir, allow_write: bool, allow_capture: bool) -> LibraryTools {
-    LibraryTools {
-        input: Input::Off,
-        machine: None,
-        library: Some(dir.path().join("inventory.json")),
-        allow_write,
-        allow_capture,
+    let inventory = Some(dir.path().join("inventory.json"));
+    LibraryTools::new(inventory, None, allow_write, allow_capture, Input::Off, Roots::default())
+}
+
+/// A write session whose read root is `in` and whose write root is `out`, beside a folder outside both.
+fn rooted(dir: &TempDir) -> LibraryTools {
+    for folder in ["in", "out", "outside"] {
+        std::fs::create_dir(dir.path().join(folder)).unwrap();
     }
+    let mut tools = library(dir, true, false);
+    tools.library = Some(dir.path().join("library").join("inventory.json"));
+    tools.roots = Roots::required(&[dir.path().join("in")], &[dir.path().join("out")]).unwrap();
+    tools
 }
 
 fn request(method: &str, params: Value) -> Value {
@@ -124,7 +132,6 @@ fn write_mode_refuses_paths_credentials_devices_and_unconfirmed_destructive_acti
         ("create_machine", json!({"name":"unsafe","password":"unused"})),
         ("create_machine", json!({"name":"unsafe","network":"nat"})),
         ("allocate_disk", json!({"id":id,"path":"/tmp/test"})),
-        ("start_machine", json!({"id":id,"installer":"some.iso"})),
         ("start_machine", json!({"id":id,"usb":["1:2"]})),
         ("screenshot", json!({"id":id,"file":"output.png"})),
         ("power", json!({"id":id,"action":"reset","confirm":"true"})),
@@ -140,7 +147,129 @@ fn write_mode_refuses_paths_credentials_devices_and_unconfirmed_destructive_acti
         assert_eq!(result["result"]["isError"], true);
         assert!(result["result"]["content"][0]["text"].as_str().unwrap().contains("confirm"));
     }
+    // Without roots, as for the REST API, a tool that names a host file is refused before the engine.
+    for (name, args) in [
+        ("start_machine", json!({"id":id,"installer":"/tmp/some.iso"})),
+        ("start_live", json!({"id":id,"iso":"/tmp/some.iso"})),
+        ("create_machine", json!({"name":"unsafe","iso":"/tmp/some.iso"})),
+        ("plan_installer", json!({"iso":"/tmp/some.iso"})),
+        ("download_installer", json!({"id":"debian"})),
+        ("download_installer", json!({"id":"debian","directory":"/tmp"})),
+    ] {
+        let result = call(&mut server, name, args);
+        assert_eq!(result["result"]["isError"], true, "{name}");
+        assert!(result["result"]["content"][0]["text"].as_str().unwrap().contains("root"), "{name}: {result}");
+    }
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn the_server_does_not_start_without_a_read_root_and_a_write_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = vec![dir.path().to_path_buf()];
+    let missing = vec![dir.path().join("absent")];
+    // Refused before a line of input is read.
+    for (read, write) in [
+        (vec![], vec![]),
+        (folder.clone(), vec![]),
+        (vec![], folder.clone()),
+        (folder.clone(), missing.clone()),
+        (missing, folder),
+    ] {
+        let refused = super::serve(Session { read_roots: read, write_roots: write, ..Default::default() }).unwrap_err();
+        assert!(refused.contains("--automation-read-root") && refused.contains("--automation-write-root"), "{refused}");
+    }
+}
+
+#[test]
+fn host_files_are_taken_only_inside_the_roots_with_links_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::new(INFO, rooted(&dir));
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    for iso in ["in/debian.iso", "outside/debian.iso"] {
+        std::fs::write(dir.path().join(iso), b"synthetic").unwrap();
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path().join("outside/debian.iso"), dir.path().join("in/link.iso")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside"), dir.path().join("in/folder")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside"), dir.path().join("out/folder")).unwrap();
+    }
+    let id = data(&call(&mut server, "create_machine", json!({"name":"Blank"})))["id"].clone();
+    let mut escapes = vec![path("outside/debian.iso"), path("in/../outside/debian.iso"), path("out/debian.iso")];
+    if cfg!(unix) {
+        escapes.extend([path("in/link.iso"), path("in/folder/debian.iso")]);
+    }
+    for escape in &escapes {
+        for (name, args) in [
+            ("plan_installer", json!({"iso":escape})),
+            ("create_machine", json!({"name":"Escaped","iso":escape})),
+            ("start_machine", json!({"id":id,"installer":escape})),
+            ("start_live", json!({"id":id,"iso":escape})),
+        ] {
+            let refused = call(&mut server, name, args);
+            assert_eq!(refused["result"]["isError"], true, "{name} {escape}");
+            assert!(refused.to_string().contains("outside the read roots"), "{name} {escape}: {refused}");
+        }
+    }
+    let mut folders = vec![path("outside"), path("in"), path("out/../outside")];
+    if cfg!(unix) {
+        folders.push(path("out/folder"));
+    }
+    for folder in &folders {
+        let refused = call(&mut server, "download_installer", json!({"id":"debian","directory":folder}));
+        assert!(refused.to_string().contains("outside the write roots"), "{folder}: {refused}");
+    }
+    assert_eq!(Manager::open(server.tools().library.clone()).unwrap().machines().len(), 1);
+    assert_eq!(dir.path().join("outside").read_dir().unwrap().count(), 1);
+    // Inside the read root the engine reads the file: the plan is the one `create --iso` starts from.
+    let plan = data(&call(&mut server, "plan_installer", json!({"iso":path("in/debian.iso")})));
+    let blank = data(&call(&mut server, "get_machine", json!({"id":id})));
+    assert_ne!(plan["config"]["guest"], blank["config"]["guest"]);
+    let made =
+        data(&call(&mut server, "create_machine", json!({"name":"Planned","cpus":1,"iso":path("in/debian.iso")})));
+    assert_eq!(made["config"]["guest"], plan["config"]["guest"]);
+    assert_eq!(made["config"]["memory_mib"], plan["config"]["memory_mib"]);
+    assert_eq!(made["config"]["cpus"], 1);
+    assert!(!std::fs::read_to_string(server.tools().library.clone().unwrap()).unwrap().contains("debian.iso"));
+    // What is not an installer is refused by the engine, in its own words.
+    std::fs::write(dir.path().join("in/notes.txt"), b"text").unwrap();
+    let refused = call(&mut server, "plan_installer", json!({"iso":path("in/notes.txt")}));
+    assert!(refused.to_string().contains(".iso"), "{refused}");
+    // A catalog ID the engine does not know downloads nothing, into a folder the root allows.
+    for args in [json!({"id":"not-in-the-catalog"}), json!({"id":"not-in-the-catalog","directory":path("out/new")})] {
+        let unknown = call(&mut server, "download_installer", args);
+        assert_eq!(unknown["result"]["isError"], true);
+        assert!(!unknown.to_string().contains("root"), "{unknown}");
+    }
+    assert!(dir.path().join("out").read_dir().unwrap().all(|entry| !entry.unwrap().path().is_file()));
+    // The checked path is the one with its links followed.
+    let resolved = server.tools().roots.check(&dir.path().join("in/debian.iso"), Access::Read).unwrap();
+    assert_eq!(resolved, dir.path().join("in/debian.iso").canonicalize().unwrap());
+}
+
+#[test]
+fn media_tools_need_the_write_grant_except_the_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = rooted(&dir);
+    tools.allow_write = false;
+    std::fs::write(dir.path().join("in/debian.iso"), b"synthetic").unwrap();
+    let iso = dir.path().join("in/debian.iso");
+    let mut server = Server::new(INFO, tools);
+    let list = server.handle(request("tools/list", json!({}))).unwrap();
+    let names: Vec<_> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].clone()).collect();
+    assert!(names.contains(&json!("plan_installer")));
+    assert!(data(&call(&mut server, "plan_installer", json!({"iso":iso})))["config"].is_object());
+    let id = boxcraft_engine::MachineId::new_v4();
+    for (name, args) in [
+        ("start_live", json!({"id":id,"iso":iso})),
+        ("download_installer", json!({"id":"debian"})),
+        ("start_machine", json!({"id":id,"installer":iso})),
+    ] {
+        assert!(!names.contains(&json!(name)), "{name}");
+        assert!(server.tools().execute(name, &args).unwrap_err().to_string().contains("read-only"), "{name}");
+    }
+    assert!(server.tools().instructions().contains("read roots"));
 }
 
 #[test]
@@ -200,6 +329,7 @@ fn single_machine_scope_filters_inventory_resources_and_every_access_path() {
         "screenshot",
         "allocate_disk",
         "start_machine",
+        "start_live",
         "power",
         "snapshot",
     ] {
