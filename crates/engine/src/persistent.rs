@@ -112,6 +112,10 @@ mod qemu {
     #[cfg(not(target_os = "linux"))]
     const NO_CAPTURE: &str = "Capturing guest traffic requires a Linux x86-64 host.";
     const LINUX_ONLY: &str = "BoxCraft offers this on Linux x86-64 hosts only. On Windows and macOS, use the console of a running guest in the desktop.";
+    const SUSPENDED: &str = "suspended";
+    const SUSPENDED_FIRST: &str =
+        "This machine is suspended. Start it to resume it, or discard its saved state, before changing it.";
+    const NATIVE_SUSPEND: &str = "Suspend to disk is available for QEMU disk guests only so far. A guest of Apple's Virtualization framework or of Hyper-V can be paused or shut down.";
 
     impl Manager {
         pub(crate) fn instance(&self, id: MachineId) -> Result<Instance, String> {
@@ -263,12 +267,71 @@ mod qemu {
             if !self.disk_dir(id)?.join("runtime.json").try_exists().map_err(|e| e.to_string())? {
                 return Ok("off".into());
             }
-            self.instance(id)?.state()
+            let state = self.instance(id)?.state()?;
+            // A saved state exists only while its QEMU is gone, however that QEMU ended.
+            let stopped = matches!(state.as_str(), "off" | "interrupted");
+            Ok(if stopped && self.is_suspended(id) { SUSPENDED.into() } else { state })
+        }
+        /// A QEMU disk guest whose memory and devices wait in its folder. The next start resumes it.
+        pub fn is_suspended(&self, id: MachineId) -> bool {
+            !self.native_disk(id)
+                && self.get(id).is_ok_and(|machine| machine.disk.is_some())
+                && self.disk_dir(id).is_ok_and(|dir| managed::suspend::saved(&dir))
+        }
+        /// Save a running QEMU disk guest's memory and devices to its folder and stop it. The next start
+        /// from disk resumes it there. A failure before the state is complete leaves the guest running.
+        pub fn suspend(&self, id: MachineId) -> Result<(), String> {
+            if self.live_instance(id).is_some() {
+                return Err("A live session has no disk to resume from, so it cannot be suspended to disk.".into());
+            }
+            if self.native_disk(id) {
+                return Err(NATIVE_SUSPEND.into());
+            }
+            let machine = self.get(id).map_err(|e| e.to_string())?;
+            let run = self.instance(id)?;
+            if !run.running() {
+                return Err("This machine is not running, so there is nothing to suspend.".into());
+            }
+            // The state holds the guest's memory and a little more for its devices.
+            let needed = (u64::from(machine.config.memory_mib) << 20).saturating_add(1 << 30);
+            storage::free_space(&self.disk_dir(id)?, needed).map_err(|e| e.to_string())?;
+            run.suspend()?;
+            // QEMU has closed the disk. Remember what it left, so a resume refuses a disk changed since.
+            // Without this the state still resumes, guarded by the checks of each disk operation.
+            if let Ok(lease) = self.lease(id) {
+                let files = managed::suspend::written(&lease.image, &lease.data, lease.efi.as_ref());
+                if let Err(error) = managed::suspend::seal(&lease.dir, &files) {
+                    managed::log::record(&lease.dir, &[], &format!("The suspended disk was not recorded. {error}"));
+                }
+            }
+            Ok(())
+        }
+        /// Delete a suspended guest's saved state. Its disk stays as it was when the guest was suspended,
+        /// so the next start boots as after a power cut and unsaved guest work is lost.
+        pub fn discard_suspend(&self, id: MachineId) -> Result<(), String> {
+            if !self.is_suspended(id) || self.is_running(id) {
+                return Err(managed::suspend::NOT_SUSPENDED.into());
+            }
+            // The lease keeps a start from resuming the state while it is deleted.
+            let lease = self.lease(id)?;
+            managed::suspend::discard(&lease.dir)?;
+            managed::log::record(&lease.dir, &[], "Saved state discarded.");
+            Ok(())
+        }
+        /// Refuse to change a suspended guest's disk or hardware under its saved memory.
+        pub(crate) fn not_suspended(&self, id: MachineId) -> Result<(), String> {
+            if self.is_suspended(id) { Err(SUSPENDED_FIRST.into()) } else { Ok(()) }
+        }
+        /// A running QEMU session whose console a client can open. A guest of the host's own engine
+        /// that runs detached has a control channel and no console to open.
+        pub fn can_reconnect(&self, id: MachineId) -> bool {
+            self.instance(id).is_ok_and(|run| run.running())
         }
         pub fn reconnect(&self, id: MachineId) -> Result<LiveSession, String> {
             self.instance(id)?.attach()
         }
-        pub fn send_key(&self, id: MachineId, key: crate::GuestKey, confirm: bool) -> Result<(), String> {
+        /// Press one key, alone or with modifiers held. Ctrl+Alt+Delete needs `confirm`.
+        pub fn send_key(&self, id: MachineId, key: &crate::GuestKey, confirm: bool) -> Result<(), String> {
             if key.needs_confirmation() && !confirm {
                 return Err("Ctrl+Alt+Del can restart a guest. Get approval and confirm before sending.".into());
             }
@@ -295,25 +358,43 @@ mod qemu {
             }
             self.instance(id)?.type_text(text)
         }
-        /// Click the primary pointer button at a pixel of the guest display, as a screenshot shows it.
-        pub fn click(&self, id: MachineId, x: u16, y: u16) -> Result<(), String> {
+        /// Press a pointer button one to three times at a pixel of the guest display, as a full-size
+        /// screenshot shows it.
+        pub fn click(
+            &self,
+            id: MachineId,
+            x: u16,
+            y: u16,
+            button: crate::PointerButton,
+            count: u8,
+        ) -> Result<(), String> {
+            self.pointer(id, &boxcraft_host::pointer::click(x, y, button, count)?)
+        }
+        /// Press the primary button at one pixel, move to another and release there.
+        pub fn drag(&self, id: MachineId, from: (u16, u16), to: (u16, u16)) -> Result<(), String> {
+            self.pointer(id, &boxcraft_host::pointer::drag(from, to)?)
+        }
+        /// Turn the wheel over a pixel: `notches` down when positive, up when negative.
+        pub fn scroll(&self, id: MachineId, x: u16, y: u16, notches: i32) -> Result<(), String> {
+            self.pointer(id, &boxcraft_host::pointer::scroll(x, y, notches)?)
+        }
+        fn pointer(&self, id: MachineId, steps: &[crate::PointerStep]) -> Result<(), String> {
             #[cfg(target_os = "macos")]
             if let Some(dir) = self.apple_guest(id) {
-                if boxcraft_host::vz::paused(&dir)? {
-                    return Err("Guest input requires a running VM".into());
-                }
-                boxcraft_host::vz::control(&dir, Control::Pointer(x, y, 1))?;
-                return boxcraft_host::vz::control(&dir, Control::Pointer(x, y, 0));
+                return boxcraft_host::vz::pointer(&dir, steps);
             }
             // QEMU takes a position as a share of the display, so the display's size is read first.
             let frame = self.capture(id)?;
-            let size = |pixels: usize| u32::try_from(pixels).unwrap_or(u32::MAX);
-            self.instance(id)?.click(u32::from(x), u32::from(y), size(frame.width), size(frame.height))
+            self.instance(id)?.pointer(steps, frame.width, frame.height)
         }
         pub fn control(&self, id: MachineId, action: Control) -> Result<(), String> {
             #[cfg(target_os = "macos")]
             if let Some(dir) = self.apple_guest(id) {
                 return boxcraft_host::vz::control(&dir, action);
+            }
+            // Cutting the power of a suspended guest is dropping its saved memory.
+            if action == Control::PowerOff && self.is_suspended(id) && !self.is_running(id) {
+                return self.discard_suspend(id);
             }
             self.instance(id)?.control(action)
         }
@@ -332,7 +413,14 @@ mod qemu {
         /// Put the saved change into the drive of a guest that is running with one. False when nothing runs with a drive.
         pub(crate) fn swap_floppy(&self, id: MachineId, floppy: Option<(&Path, bool)>) -> Result<bool, String> {
             match self.instance(id) {
-                Ok(run) if run.floppy && run.running() => run.change_floppy(floppy).map(|()| true),
+                Ok(run) if run.floppy && run.running() => {
+                    run.change_floppy(floppy)?;
+                    // A later start would put the saved floppy in the drive, not the one this session began with.
+                    if let Ok(dir) = self.disk_dir(id) {
+                        managed::suspend::block(&dir, "its floppy disk was changed while it ran");
+                    }
+                    Ok(true)
+                }
                 _ => Ok(false),
             }
         }
@@ -459,7 +547,12 @@ mod qemu {
             if self.is_running(id) {
                 return Err("This machine is running. Reconnect to it instead.".into());
             }
-            if setup.is_none() {
+            let resume = self.is_suspended(id);
+            if resume && (optical.is_some() || !devices.is_empty() || setup.is_some() || passphrase.is_some()) {
+                return Err("This machine is suspended. Start it from its disk with nothing added to resume it, or discard its saved state first.".into());
+            }
+            // A snapshot taken now would change the disk under the saved memory.
+            if setup.is_none() && !resume {
                 self.auto_snapshot(id);
             }
             let lease = self.lease(id)?;
@@ -494,7 +587,8 @@ mod qemu {
                     disc.display()
                 ));
             }
-            let result = managed::start(Boot {
+            let begin = if resume { managed::resume } else { managed::start };
+            let result = begin(Boot {
                 id,
                 config,
                 dir: &lease.dir,
@@ -522,6 +616,10 @@ mod qemu {
             }
             if result.is_ok() {
                 self.note_start(id);
+            }
+            if resume && result.is_ok() {
+                // The guest's clock stood still while it was suspended. Only a guest with the agent can be told.
+                let _ = self.sync_time(id);
             }
             result
         }
@@ -716,8 +814,23 @@ mod unsupported {
             }
             Ok(if running { "running" } else { "off" }.into())
         }
+        pub fn can_reconnect(&self, _: MachineId) -> bool {
+            false
+        }
         pub fn install_finished(&self, _: MachineId) -> bool {
             false
+        }
+        pub fn is_suspended(&self, _: MachineId) -> bool {
+            false
+        }
+        pub fn suspend(&self, _: MachineId) -> Result<(), String> {
+            Err("Suspend to disk needs a QEMU disk guest, which this host does not run.".into())
+        }
+        pub fn discard_suspend(&self, _: MachineId) -> Result<(), String> {
+            Err("This machine has no saved state.".into())
+        }
+        pub(crate) fn not_suspended(&self, _: MachineId) -> Result<(), String> {
+            Ok(())
         }
         pub fn install_state(&self, _: MachineId) -> Option<String> {
             None
@@ -726,7 +839,7 @@ mod unsupported {
             all(target_os = "macos", target_arch = "aarch64"),
             all(target_os = "windows", target_arch = "x86_64")
         )))]
-        pub fn send_key(&self, _: MachineId, _: crate::GuestKey, _: bool) -> Result<(), String> {
+        pub fn send_key(&self, _: MachineId, _: &crate::GuestKey, _: bool) -> Result<(), String> {
             unavailable()
         }
         #[cfg(not(any(
@@ -739,7 +852,13 @@ mod unsupported {
         pub fn type_text(&self, _: MachineId, _: &str) -> Result<usize, String> {
             unavailable()
         }
-        pub fn click(&self, _: MachineId, _: u16, _: u16) -> Result<(), String> {
+        pub fn click(&self, _: MachineId, _: u16, _: u16, _: crate::PointerButton, _: u8) -> Result<(), String> {
+            unavailable()
+        }
+        pub fn drag(&self, _: MachineId, _: (u16, u16), _: (u16, u16)) -> Result<(), String> {
+            unavailable()
+        }
+        pub fn scroll(&self, _: MachineId, _: u16, _: u16, _: i32) -> Result<(), String> {
             unavailable()
         }
         pub fn network_delay(&self, _: MachineId, _: u16) -> Result<(), String> {

@@ -1,82 +1,204 @@
-//! Closed vocabulary shared by the CLI and MCP. No raw QMP or text input.
+//! Closed vocabulary shared by the CLI and MCP: named keys, single US-keyboard characters and held
+//! modifiers. No raw QMP and no key codes from the caller.
 use std::str::FromStr;
 
-#[derive(Clone, Copy, Debug)]
+/// One key press, alone or with modifiers held, as [`FromStr`] accepted it.
+#[derive(Clone, Debug)]
 pub struct GuestKey {
-    name: &'static str,
-    codes: &'static [&'static str],
+    name: String,
+    codes: Vec<&'static str>,
 }
 
-const KEYS: &[(&str, &[&str])] = &[
-    ("enter", &["ret"]),
-    ("esc", &["esc"]),
-    ("tab", &["tab"]),
-    ("backspace", &["backspace"]),
-    ("space", &["spc"]),
-    ("up", &["up"]),
-    ("down", &["down"]),
-    ("left", &["left"]),
-    ("right", &["right"]),
-    ("home", &["home"]),
-    ("end", &["end"]),
-    ("page-up", &["pgup"]),
-    ("page-down", &["pgdn"]),
-    ("insert", &["insert"]),
-    ("delete", &["delete"]),
-    ("f1", &["f1"]),
-    ("f2", &["f2"]),
-    ("f3", &["f3"]),
-    ("f4", &["f4"]),
-    ("f5", &["f5"]),
-    ("f6", &["f6"]),
-    ("f7", &["f7"]),
-    ("f8", &["f8"]),
-    ("f9", &["f9"]),
-    ("f10", &["f10"]),
-    ("f11", &["f11"]),
-    ("f12", &["f12"]),
-    ("alt-tab", &["alt", "tab"]),
-    ("ctrl-esc", &["ctrl", "esc"]),
-    ("ctrl-alt-del", &["ctrl", "alt", "delete"]),
+/// Each named key and the QEMU key it presses.
+const KEYS: &[(&str, &str)] = &[
+    ("enter", "ret"),
+    ("esc", "esc"),
+    ("tab", "tab"),
+    ("backspace", "backspace"),
+    ("space", "spc"),
+    ("up", "up"),
+    ("down", "down"),
+    ("left", "left"),
+    ("right", "right"),
+    ("home", "home"),
+    ("end", "end"),
+    ("page-up", "pgup"),
+    ("page-down", "pgdn"),
+    ("insert", "insert"),
+    ("delete", "delete"),
+    ("f1", "f1"),
+    ("f2", "f2"),
+    ("f3", "f3"),
+    ("f4", "f4"),
+    ("f5", "f5"),
+    ("f6", "f6"),
+    ("f7", "f7"),
+    ("f8", "f8"),
+    ("f9", "f9"),
+    ("f10", "f10"),
+    ("f11", "f11"),
+    ("f12", "f12"),
+    ("super", "meta_l"),
 ];
+
+/// Each modifier that can be held with a key, and the QEMU key that holds it.
+const MODIFIERS: &[(&str, &str)] = &[("ctrl", "ctrl"), ("alt", "alt"), ("shift", "shift"), ("super", "meta_l")];
+
+/// Names from before combinations could be spelled out. They stay valid.
+const ALIASES: &[(&str, &str)] =
+    &[("alt-tab", "alt+tab"), ("ctrl-esc", "ctrl+esc"), ("ctrl-alt-del", "ctrl+alt+delete")];
+
+/// The QEMU key that carries `c` on a US keyboard without Shift.
+fn qcode_of(c: char) -> Option<&'static str> {
+    const LETTERS: [&str; 26] = [
+        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v",
+        "w", "x", "y", "z",
+    ];
+    const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    Some(match c {
+        'a'..='z' => LETTERS[c as usize - 'a' as usize],
+        '0'..='9' => DIGITS[c as usize - '0' as usize],
+        ' ' => "spc",
+        '\n' => "ret",
+        '\t' => "tab",
+        '-' => "minus",
+        '=' => "equal",
+        '[' => "bracket_left",
+        ']' => "bracket_right",
+        '\\' => "backslash",
+        ';' => "semicolon",
+        '\'' => "apostrophe",
+        ',' => "comma",
+        '.' => "dot",
+        '/' => "slash",
+        '`' => "grave_accent",
+        _ => return None,
+    })
+}
 
 impl FromStr for GuestKey {
     type Err = String;
+    /// `key` or `modifier+...+key`. Modifiers are ctrl, alt, shift and super, each at most once. The key
+    /// is a name from [`GuestKey::names`] or one character a US keyboard types without Shift.
     fn from_str(name: &str) -> Result<Self, String> {
-        KEYS.iter()
-            .find(|(label, _)| name == *label)
-            .map(|&(name, codes)| Self { name, codes })
-            .ok_or_else(|| format!("Choose a guest key from {}", Self::names().collect::<Vec<_>>().join(", ")))
+        let grammar = || {
+            format!(
+                "Write a guest key as one key, or as ctrl, alt, shift and super joined to one key with +, \
+                 such as shift+f10 or ctrl+c. The key is a lowercase letter, a digit, one of - = [ ] \\ ; ' , . / ` \
+                 or one of {}",
+                Self::names().collect::<Vec<_>>().join(", ")
+            )
+        };
+        let spelled = ALIASES.iter().find(|(alias, _)| *alias == name).map_or(name, |(_, full)| full);
+        let mut parts: Vec<&str> = spelled.split('+').collect();
+        let last = parts.pop().unwrap_or_default();
+        let mut codes = Vec::new();
+        for held in parts {
+            let &(_, code) = MODIFIERS.iter().find(|(label, _)| *label == held).ok_or_else(grammar)?;
+            if codes.contains(&code) {
+                return Err(format!("{held} is held twice in {name}"));
+            }
+            codes.push(code);
+        }
+        let mut letters = last.chars();
+        let key = match (KEYS.iter().find(|(label, _)| *label == last), letters.next(), letters.next()) {
+            (Some(&(_, code)), ..) => code,
+            (None, Some(c), None) if c.is_ascii_graphic() => match qcode_of(c) {
+                Some(code) => code,
+                // A capital or a shifted symbol is typed by the key that carries it, with shift held.
+                None => {
+                    return Err(format!(
+                        "{c} needs Shift on a US keyboard. Hold shift with the key that carries it, as in shift+a or shift+/"
+                    ));
+                }
+            },
+            _ => return Err(grammar()),
+        };
+        if codes.contains(&key) {
+            return Err(format!("{last} is both held and pressed in {name}"));
+        }
+        codes.push(key);
+        Ok(Self { name: name.into(), codes })
     }
 }
 
 impl GuestKey {
+    /// The named keys. Single characters and modifier combinations are accepted beside them.
     pub fn names() -> impl Iterator<Item = &'static str> {
         KEYS.iter().map(|(name, _)| *name)
     }
-    pub fn name(self) -> &'static str {
-        self.name
+    /// The modifiers a key can be held with.
+    pub fn modifiers() -> impl Iterator<Item = &'static str> {
+        MODIFIERS.iter().map(|(name, _)| *name)
     }
-    pub fn codes(self) -> &'static [&'static str] {
-        self.codes
+    pub fn name(&self) -> &str {
+        &self.name
     }
-    pub fn needs_confirmation(self) -> bool {
-        self.name == "ctrl-alt-del"
+    /// QEMU key names, held modifiers first and the pressed key last.
+    pub fn codes(&self) -> &[&'static str] {
+        &self.codes
+    }
+    /// Ctrl+Alt+Delete can restart a guest, whatever else is held with it.
+    pub fn needs_confirmation(&self) -> bool {
+        ["ctrl", "alt", "delete"].iter().all(|code| self.codes.contains(code))
     }
 }
 
 #[test]
-fn named_guest_keys_are_unique_and_raw_input_is_unsupported() {
-    let mut names = std::collections::HashSet::new();
+fn guest_keys_follow_a_closed_grammar_and_raw_input_is_refused() {
+    let codes = |name: &str| name.parse::<GuestKey>().unwrap().codes().to_vec();
     for name in GuestKey::names() {
-        let key: GuestKey = name.parse().unwrap();
-        assert!(names.insert(key.name()));
-        assert!(!key.codes().is_empty());
-        assert_eq!(key.needs_confirmation(), name == "ctrl-alt-del");
+        assert_eq!(codes(name).len(), 1, "{name}");
     }
-    for invalid in ["", "a", "enter\n", "f13", "123", "up,down"] {
-        assert!(invalid.parse::<GuestKey>().is_err());
+    // The combinations installers and desktops need.
+    assert_eq!(codes("shift+f10"), ["shift", "f10"]);
+    assert_eq!(codes("ctrl+c"), ["ctrl", "c"]);
+    assert_eq!(codes("alt+f4"), ["alt", "f4"]);
+    assert_eq!(codes("ctrl+alt+f3"), ["ctrl", "alt", "f3"]);
+    assert_eq!(codes("ctrl+shift+left"), ["ctrl", "shift", "left"]);
+    assert_eq!(codes("super"), ["meta_l"]);
+    assert_eq!(codes("super+l"), ["meta_l", "l"]);
+    assert_eq!(codes("ctrl+-"), ["ctrl", "minus"]);
+    assert_eq!(codes("/"), ["slash"]);
+    // The earlier names press what they always did and are reported under the name given.
+    assert_eq!(codes("alt-tab"), ["alt", "tab"]);
+    assert_eq!(codes("ctrl-esc"), ["ctrl", "esc"]);
+    assert_eq!(codes("ctrl-alt-del"), ["ctrl", "alt", "delete"]);
+    assert_eq!("ctrl-alt-del".parse::<GuestKey>().unwrap().name(), "ctrl-alt-del");
+    // Every spelling of the restart combination asks first. Nothing else does.
+    for name in ["ctrl-alt-del", "ctrl+alt+delete", "alt+ctrl+delete", "ctrl+alt+shift+delete"] {
+        assert!(name.parse::<GuestKey>().unwrap().needs_confirmation(), "{name}");
     }
+    for name in ["delete", "ctrl+delete", "ctrl+alt+f1", "ctrl+alt+backspace"] {
+        assert!(!name.parse::<GuestKey>().unwrap().needs_confirmation(), "{name}");
+    }
+    for invalid in [
+        "",
+        "+",
+        "enter\n",
+        "f13",
+        "123",
+        "up,down",
+        "ctrl",
+        "ctrl+",
+        "+c",
+        "ctrl+ctrl+c",
+        "super+super",
+        "meta+c",
+        "Ctrl+c",
+        "ctrl+enter+c",
+        "ctrl + c",
+        "ret",
+        "meta_l",
+        "0x1c",
+        "type secret",
+        "\u{e9}",
+        " ",
+    ] {
+        assert!(invalid.parse::<GuestKey>().is_err(), "{invalid:?}");
+    }
+    assert!("A".parse::<GuestKey>().unwrap_err().contains("shift+"));
+    assert!("ctrl+?".parse::<GuestKey>().unwrap_err().contains("shift+"));
 }
 
 /// Most characters [`typed_keys`] turns into key presses.
@@ -265,7 +387,7 @@ pub(crate) fn mac_key(sym: u32) -> Option<u16> {
     })
 }
 
-/// The macOS virtual key code for one QEMU key name of a [`GuestKey`].
+/// The macOS virtual key code for one QEMU key name of a [`GuestKey`]. Every key the grammar accepts has one.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn mac_code(qcode: &str) -> Option<u16> {
     mac_key(match qcode {
@@ -286,17 +408,35 @@ pub(crate) fn mac_code(qcode: &str) -> Option<u16> {
         "delete" => 0xffff,
         "ctrl" => 0xffe3,
         "alt" => 0xffe9,
-        _ => 0xffbd + qcode.strip_prefix('f')?.parse::<u32>().ok().filter(|n| (1..=12).contains(n))?,
+        "shift" => 0xffe1,
+        // The Command key is the guest's Super key.
+        "meta_l" => 0xffeb,
+        _ => match qcode.strip_prefix('f').and_then(|number| number.parse::<u32>().ok()) {
+            Some(number) if (1..=12).contains(&number) => 0xffbd + number,
+            Some(_) => return None,
+            // The key that carries a character has that character's code.
+            None => ('!'..='~').find(|c| qcode_of(*c) == Some(qcode))? as u32,
+        },
     })
 }
 
 #[test]
 fn every_named_guest_key_has_mac_key_codes() {
-    for (name, codes) in KEYS {
-        assert!(codes.iter().all(|code| mac_code(code).is_some()), "{name}");
+    // Whatever the grammar can press: each named key, each modifier and each character key.
+    let characters = ('!'..='~').filter_map(qcode_of);
+    let mut seen = std::collections::HashSet::new();
+    for code in KEYS.iter().chain(MODIFIERS).map(|(_, code)| *code).chain(characters) {
+        let mac = mac_code(code).unwrap_or_else(|| panic!("{code} has no Mac key code"));
+        // Two guest keys never share a Mac key, apart from a modifier that is also a named key.
+        assert!(seen.insert(mac) || code == "meta_l", "{code}");
     }
     assert_eq!(mac_code("f12"), Some(111));
     assert_eq!(mac_code("f13"), None);
+    assert_eq!(mac_code("f"), Some(3));
+    assert_eq!(mac_code("shift"), Some(56));
+    assert_eq!(mac_code("meta_l"), Some(55));
+    assert_eq!(mac_code("minus"), Some(27));
+    assert_eq!(mac_code("sysrq"), None);
 }
 
 #[test]
@@ -323,34 +463,8 @@ fn console_keysyms_map_to_windows_virtual_keys() {
 /// A line break is Enter. Refuses text that is empty, longer than [`TYPE_LIMIT`] or holds anything
 /// a US keyboard cannot type, before any key goes out.
 pub fn typed_qcodes(text: &str) -> Result<Vec<(&'static str, bool)>, String> {
-    const LETTERS: [&str; 26] = [
-        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v",
-        "w", "x", "y", "z",
-    ];
-    const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
     // The shifted character, then the character of the key that carries it.
     const SHIFTED: &str = "!1@2#3$4%5^6&7*8(9)0_-+={[}]|\\:;\"'<,>.?/~`";
-    let plain = |c: char| {
-        Some(match c {
-            'a'..='z' => LETTERS[c as usize - 'a' as usize],
-            '0'..='9' => DIGITS[c as usize - '0' as usize],
-            ' ' => "spc",
-            '\n' => "ret",
-            '\t' => "tab",
-            '-' => "minus",
-            '=' => "equal",
-            '[' => "bracket_left",
-            ']' => "bracket_right",
-            '\\' => "backslash",
-            ';' => "semicolon",
-            '\'' => "apostrophe",
-            ',' => "comma",
-            '.' => "dot",
-            '/' => "slash",
-            '`' => "grave_accent",
-            _ => return None,
-        })
-    };
     let text = text.replace("\r\n", "\n");
     if text.is_empty() {
         return Err("There is no text to type".into());
@@ -364,8 +478,8 @@ pub fn typed_qcodes(text: &str) -> Result<Vec<(&'static str, bool)>, String> {
             let upper = c.is_ascii_uppercase().then(|| c.to_ascii_lowercase());
             let symbol = shifted.chunks(2).find(|pair| pair[0] == c).map(|pair| pair[1]);
             let (key, shift) = match upper.or(symbol) {
-                Some(base) => (plain(base), true),
-                None => (plain(c), false),
+                Some(base) => (qcode_of(base), true),
+                None => (qcode_of(c), false),
             };
             key.map(|key| (key, shift)).ok_or_else(|| {
                 format!("The text has a character a US keyboard cannot type ({}) and was not typed", c.escape_default())

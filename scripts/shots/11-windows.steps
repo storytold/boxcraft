@@ -1,0 +1,8 @@
+click Windows 11, Windows 11   ·   Powered off
+iso @WORK@/Media/windows11.iso
+wait 2000
+click Machine
+click Install OS…
+until 900000 Install Windows
+move 990 690
+shot windows-setup

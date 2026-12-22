@@ -275,10 +275,13 @@ impl Api {
                 return Err(error(400, "Expected a JSON object"));
             };
             let action = fields.get("action").and_then(Value::as_str).unwrap_or_default();
-            if !["pause", "resume", "shutdown", "reset", "off"].contains(&action)
+            if !["pause", "resume", "shutdown", "suspend", "reset", "off"].contains(&action)
                 || fields.keys().any(|key| key != "action" && key != "confirm")
             {
-                return Err(error(400, "Expected action (pause, resume, shutdown, reset or off) and optional confirm"));
+                return Err(error(
+                    400,
+                    "Expected action (pause, resume, shutdown, suspend, reset or off) and optional confirm",
+                ));
             }
             let confirm = fields.get("confirm") == Some(&Value::Bool(true));
             if matches!(action, "reset" | "off") && !confirm {

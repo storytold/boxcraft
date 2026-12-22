@@ -1,0 +1,50 @@
+click Ubuntu Server, Ubuntu Server   ·   Powered off
+click Start VM
+wait 60000
+at 500 350
+keys demo
+key Enter
+wait 2000
+keys correct-horse-battery
+key Enter
+wait 6000
+keys clear
+key Enter
+keys head -n 4 /etc/os-release
+key Enter
+keys whoami
+key Enter
+keys systemd-detect-virt
+key Enter
+keys lsblk /dev/sda
+key Enter
+keys df -h /
+key Enter
+keys ip -4 -brief address
+key Enter
+keys ls -l
+key Enter
+wait 1500
+click Console
+wait 500
+shot guest-ubuntu
+key Escape
+at 500 350
+keys sudo apt-get update
+key Enter
+wait 2500
+keys correct-horse-battery
+key Enter
+wait 60000
+keys sudo apt-get install -y qemu-guest-agent
+key Enter
+wait 60000
+click Manager
+wait 12000
+move 990 690
+scroll 480 400 -500
+wait 500
+shot guest-info
+click Show console
+click Shut down
+until 120000 Start VM

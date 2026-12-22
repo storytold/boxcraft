@@ -68,7 +68,7 @@ const FAMILIES: &[(&[&str], GuestTools)] = &[
         GuestTools {
             family: "Debian and Ubuntu",
             commands: "sudo apt install qemu-guest-agent spice-vdagent",
-            note: "",
+            note: "On minimal Debian installs, start the agent immediately with `sudo systemctl start qemu-guest-agent` or reboot.",
         },
     ),
     (
@@ -91,8 +91,8 @@ const FAMILIES: &[(&[&str], GuestTools)] = &[
         &["alpine"],
         GuestTools {
             family: "Alpine Linux",
-            commands: "apk add qemu-guest-agent spice-vdagent\nrc-update add qemu-guest-agent",
-            note: "Run as root. spice-vdagent is in the community repository.",
+            commands: "apk add qemu-guest-agent spice-vdagent\nrc-update add qemu-guest-agent\nrc-service qemu-guest-agent start",
+            note: "Run as root. Both packages are in the community repository (enable with `setup-apkrepos -c -1`).",
         },
     ),
     (

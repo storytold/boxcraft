@@ -1,0 +1,377 @@
+//! Add a machine or disk made elsewhere. Choosing a file reads its settings and disk header and shows
+//! what was found; only Import copies the disk, in the background, and the source is never changed.
+use super::*;
+use boxcraft_engine::{Architecture, Existing, ExistingKind, Firmware, import_check, inspect_existing};
+use craft_ui::choice::Checkbox;
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+pub(super) struct Review {
+    path: PathBuf,
+    found: Existing,
+    form: Form,
+    /// Whether this host can import the chosen architecture and firmware, asked once per choice.
+    host: Option<((Architecture, Firmware), Result<(), String>)>,
+    result: Option<Receiver<Result<MachineId, String>>>,
+    error: String,
+}
+
+#[derive(Default)]
+struct Form {
+    name: String,
+    architecture: Option<Architecture>,
+    firmware: Option<Firmware>,
+    trusted: bool,
+}
+
+#[derive(Debug, PartialEq)]
+struct Request {
+    name: String,
+    architecture: Architecture,
+    firmware: Firmware,
+}
+
+impl Form {
+    /// A machine file brings its firmware. A disk records none, so it starts unchosen.
+    fn new(found: &Existing) -> Self {
+        Self { name: found.name.clone(), firmware: found.firmware, ..Self::default() }
+    }
+
+    /// What Import would ask of the engine. None until every choice the source cannot answer is made
+    /// and the source is acknowledged as trusted and shut down.
+    fn request(&self, enabled: bool) -> Option<Request> {
+        let (architecture, firmware) = (self.architecture?, self.firmware?);
+        let name = self.name.trim();
+        let named = !name.is_empty() && name.chars().count() <= 80 && !name.chars().any(char::is_control);
+        (enabled && self.trusted && named).then(|| Request { name: name.to_owned(), architecture, firmware })
+    }
+}
+
+/// One of a row of exclusive choices. The chosen one is filled and reported as selected.
+fn choice(ui: &mut Ui, label: &'static str, chosen: bool) -> bool {
+    let variant = if chosen { Variant::PRIMARY } else { Variant::SECONDARY };
+    Button::new(label).selected(chosen).variant(variant).show(ui).clicked()
+}
+
+/// The file types the dialog offers, as the engine tells them apart.
+pub(super) fn dialog() -> FileDialog {
+    FileDialog::open()
+        .title("Add an existing machine or disk")
+        .filter("Machines and disks", &["vbox", "vmx", "vdi", "vhd", "vmdk"])
+        .filter("VirtualBox machine (.vbox)", &["vbox"])
+        .filter("VMware machine (.vmx)", &["vmx"])
+        .filter("Virtual disk (.vdi, .vhd, .vmdk)", &["vdi", "vhd", "vmdk"])
+}
+
+impl Review {
+    fn new(path: PathBuf, found: Existing) -> Self {
+        let form = Form::new(&found);
+        Self { path, found, form, host: None, result: None, error: String::new() }
+    }
+
+    pub(super) fn importing(&self) -> bool {
+        self.result.is_some()
+    }
+
+    /// The host's answer for the current choice. A disk guest's firmware and bitness decide it.
+    fn host_refusal(&mut self) -> Option<String> {
+        let choice = (self.form.architecture?, self.form.firmware?);
+        if self.host.as_ref().is_none_or(|(asked, _)| *asked != choice) {
+            self.host = Some((choice, import_check(self.form.name.trim(), choice.0, choice.1)));
+        }
+        self.host.as_ref().and_then(|(_, answer)| answer.clone().err())
+    }
+
+    /// True when the page should close.
+    pub(super) fn show(&mut self, ui: &mut Ui, library: &Path, idle: bool) -> bool {
+        let machine = self.found.kind != ExistingKind::Disk;
+        heading(ui, if machine { "Add existing machine" } else { "Add existing disk" });
+        caption(ui, &self.path.display().to_string());
+        if self.importing() {
+            Text::new("Copying the virtual disk…").role(TypeRole::Title).show(ui);
+            caption(ui, "Large disks can take a few minutes. The source files will not be changed.");
+            return false;
+        }
+        caption(
+            ui,
+            "Read from the file only: nothing was started, mounted, copied or changed. An import copies the disk into a new QEMU disk in your library and leaves the source as it is.",
+        );
+        ui.add_space(10.);
+        section(ui, "Found");
+        let unknown = "Not recorded in a disk file";
+        let (cpus, memory) =
+            (self.found.cpus.map(|n| n.to_string()), self.found.memory_mib.map(|n| format!("{n} MiB")));
+        for (key, value) in [
+            ("Source", self.found.kind.label()),
+            ("Name", if machine { self.found.name.as_str() } else { unknown }),
+            ("Firmware", self.found.firmware.map_or(unknown, Firmware::label)),
+            ("Processors", cpus.as_deref().unwrap_or(unknown)),
+            ("Memory", memory.as_deref().unwrap_or(unknown)),
+            ("Disk size", &activity::bytes(self.found.disk_bytes)),
+        ] {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(118.);
+                    caption(ui, key);
+                });
+                Text::new(value.to_owned()).show(ui);
+            });
+        }
+        ui.add_space(8.);
+        section(ui, "What an import does");
+        Text::new(if machine {
+            "Carried over: the name, processor count, memory, firmware and the contents of the one disk beside the settings file."
+        } else {
+            "Carried over: the contents of the disk. The new machine gets default processors and memory."
+        })
+        .show(ui);
+        Text::new(if machine {
+            "Not carried over: network adapters and port rules, shared folders, USB, sound and display settings, optical and floppy media, the guest type and further disks. The new machine is powered off and disconnected from the network."
+        } else {
+            "Not carried over: anything else, because a disk file records no machine settings. The new machine is powered off and disconnected from the network."
+        })
+        .show(ui);
+        ui.add_space(8.);
+        section(ui, "Import a copy");
+        TextField::new("Machine name", Bind::bound(&mut self.form.name)).placeholder("Machine name").show(ui);
+        ui.horizontal_wrapped(|ui| {
+            // Neither a settings file nor a disk says whether the guest is 32-bit or 64-bit.
+            Text::new("Architecture").show(ui);
+            for architecture in [Architecture::X86, Architecture::X86_64] {
+                if choice(ui, architecture.label(), self.form.architecture == Some(architecture)) {
+                    self.form.architecture = Some(architecture);
+                }
+            }
+        });
+        if !machine {
+            ui.horizontal_wrapped(|ui| {
+                Text::new("Firmware").show(ui);
+                for firmware in [Firmware::Bios, Firmware::Uefi] {
+                    if choice(ui, firmware.label(), self.form.firmware == Some(firmware)) {
+                        self.form.firmware = Some(firmware);
+                    }
+                }
+            });
+            caption(ui, "Choose the firmware the disk was installed with. The other will not find its boot loader.");
+        }
+        Checkbox::new(Bind::bound(&mut self.form.trusted))
+            .label(if machine {
+                "The source machine is shut down, and I trust its settings and disk"
+            } else {
+                "No machine has this disk open, and I trust its source"
+            })
+            .show(ui);
+        if !idle {
+            caption(ui, "End or detach the running session before importing.");
+        }
+        // The engine's own reason, shown before the copy is asked for and again if the import refuses.
+        let refusal = self.host_refusal();
+        if let Some(reason) = &refusal {
+            Text::new(format!("This import is not available here. {reason}")).show(ui);
+        }
+        if !self.error.is_empty() {
+            Text::new(self.error.clone()).show(ui);
+        }
+        let request = self.form.request(idle && refusal.is_none());
+        let mut close = false;
+        ui.horizontal_wrapped(|ui| {
+            if Button::new("Import")
+                .icon(IconId::new("drive"))
+                .enabled(request.is_some())
+                .variant(Variant::PRIMARY)
+                .show(ui)
+                .clicked()
+                && let Some(request) = request
+            {
+                self.start(library, request, ui.ctx().clone());
+            }
+            close = Button::new("Cancel").show(ui).clicked();
+        });
+        close
+    }
+
+    fn start(&mut self, library: &Path, request: Request, ctx: Context) {
+        let (tx, rx) = mpsc::channel();
+        let (path, library) = (self.path.clone(), library.to_owned());
+        self.result = Some(rx);
+        self.error.clear();
+        std::thread::spawn(move || {
+            let result = Manager::open(Some(library)).map_err(|error| error.to_string()).and_then(|mut manager| {
+                manager.import_existing(&path, Some(request.name), request.architecture, Some(request.firmware))
+            });
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+}
+
+impl Desktop {
+    /// Show what the chosen file holds. A file the engine refuses opens no page and says why.
+    pub(super) fn review_existing(&mut self, path: PathBuf) {
+        match inspect_existing(&path) {
+            Ok(found) => {
+                // Close whatever page was open and keep the selection to come back to.
+                self.select(self.selection);
+                self.existing = Some(Review::new(path, found));
+            }
+            Err(error) => self.message = error,
+        }
+    }
+
+    pub(super) fn existing_page(&mut self, ui: &mut Ui) {
+        let Some(review) = &mut self.existing else { return };
+        if review.show(ui, self.manager.path(), self.session.is_none()) {
+            self.existing = None;
+        }
+    }
+
+    pub(super) fn poll_existing_import(&mut self, ctx: &Context) {
+        let Some(review) = self.existing.as_mut() else { return };
+        let Some(result) = &review.result else { return };
+        if ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.message = "Wait for the disk copy to finish before closing.".into();
+        }
+        let outcome = match result.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("The import worker stopped unexpectedly.".into()),
+            Ok(outcome) => outcome,
+        };
+        review.result = None;
+        match outcome {
+            Ok(id) => match self.manager.reload() {
+                Ok(()) => {
+                    self.existing = None;
+                    self.filter.clear();
+                    self.select(Some(id));
+                    self.message =
+                        "Machine added. It is powered off and disconnected from the network. Review its settings before starting.".into();
+                }
+                Err(error) => review.error = format!("The disk was imported. Reload the library to see it: {error}"),
+            },
+            Err(error) => review.error = error,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(kind: ExistingKind, firmware: Option<Firmware>) -> Existing {
+        Existing { kind, name: "Legacy VM".into(), disk_bytes: 1 << 30, firmware, cpus: None, memory_mib: None }
+    }
+
+    #[test]
+    fn import_waits_for_the_trust_tick_and_every_choice_the_source_cannot_answer() {
+        // A machine file answers the firmware, so only the bitness and the acknowledgement are asked.
+        let mut form = Form::new(&found(ExistingKind::VirtualBox, Some(Firmware::Uefi)));
+        assert_eq!(form.request(true), None);
+        form.architecture = Some(Architecture::X86_64);
+        assert_eq!(form.request(true), None, "not yet acknowledged");
+        form.trusted = true;
+        assert_eq!(form.request(false), None, "a refusing host or a running session keeps Import off");
+        let request = form.request(true).unwrap();
+        assert_eq!((request.name.as_str(), request.firmware), ("Legacy VM", Firmware::Uefi));
+        form.name = "   ".into();
+        assert_eq!(form.request(true), None);
+
+        // A disk records no firmware, and none is guessed for it.
+        let mut disk = Form::new(&found(ExistingKind::Disk, None));
+        (disk.architecture, disk.trusted) = (Some(Architecture::X86), true);
+        assert_eq!(disk.request(true), None);
+        disk.firmware = Some(Firmware::Bios);
+        assert!(disk.request(true).is_some());
+    }
+
+    /// The worker Import starts, on a machine written by hand and a disk made by qemu-img. Run alone:
+    /// the desktop's own process keeps this host's native disks, and then the engine refuses.
+    #[test]
+    #[ignore = "requires qemu-img and a QEMU that runs an x86-64 BIOS disk on this host"]
+    fn import_copies_a_synthetic_machine_in_the_background_and_leaves_its_source_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (raw, disk, vbox) =
+            (dir.path().join("baseline.raw"), dir.path().join("Old Disk.vdi"), dir.path().join("Guest.vbox"));
+        std::fs::write(&raw, [7u8; 128 * 1024]).unwrap();
+        let mut convert = std::process::Command::new("qemu-img");
+        convert.args(["convert", "-f", "raw", "-O", "vdi"]).args([&raw, &disk]);
+        assert!(convert.status().unwrap().success());
+        let layout = include_str!("../../../scripts/fixtures/virtualbox-single-disk.vbox");
+        std::fs::write(&vbox, layout.replace(r#"type="EFI""#, r#"type="BIOS""#)).unwrap();
+        let before = (std::fs::read(&disk).unwrap(), std::fs::read(&vbox).unwrap());
+
+        let library = dir.path().join("library.json");
+        let mut review = Review::new(vbox.clone(), inspect_existing(&vbox).unwrap());
+        assert_eq!((review.found.cpus, review.found.firmware), (Some(3), Some(Firmware::Bios)));
+        assert!(!library.exists(), "looking at the file made no library");
+        (review.form.architecture, review.form.trusted) = (Some(Architecture::X86_64), true);
+        assert_eq!(review.host_refusal(), None);
+        let request = review.form.request(true).unwrap();
+        review.start(&library, request, Context::default());
+        assert!(review.importing());
+        let id = review.result.take().unwrap().recv_timeout(Duration::from_secs(60)).unwrap().unwrap();
+        let manager = Manager::open(Some(library)).unwrap();
+        let machine = manager.get(id).unwrap();
+        assert_eq!((machine.config.name.as_str(), machine.config.cpus), ("Legacy VM", 3));
+        assert_eq!(machine.config.network, boxcraft_engine::Network::Disconnected);
+        assert!(machine.disk.is_some() && manager.machine_state(id).unwrap() == "off");
+        assert_eq!((std::fs::read(&disk).unwrap(), std::fs::read(&vbox).unwrap()), before);
+    }
+
+    /// The keys reach the manager without a click: adding needs Shift, a file the engine refuses opens
+    /// no review, and export's key does nothing for a machine that has no disk.
+    #[test]
+    fn the_add_key_asks_for_a_file_and_the_export_key_waits_for_a_disk() {
+        use craft_keymap::{Chord, Key, Mods};
+        use std::{cell::RefCell, rc::Rc};
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library.json");
+        let mut manager = Manager::open(Some(library.clone())).unwrap();
+        manager.create(Definition { name: "Keys".into(), ..Default::default() }).unwrap();
+        let notes = dir.path().join("notes.txt");
+        std::fs::write(&notes, b"not a machine").unwrap();
+        let app = Rc::new(RefCell::new(crate::shots::Late(None, library)));
+        let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
+        fixture.window(egui::vec2(1000., 700.));
+        fixture.settle();
+        let asked = Rc::new(std::cell::Cell::new(0));
+        let count = Rc::clone(&asked);
+        app.borrow_mut().0.as_mut().unwrap().dialogs.set_override(Some(Box::new(move |_| {
+            count.set(count.get() + 1);
+            Answer::Paths(vec![notes.clone()])
+        })));
+        for chord in [Chord::new(Mods::CMD, Key::A), Chord::new(Mods::CMD, Key::E)] {
+            fixture.chord(chord);
+            fixture.settle();
+        }
+        {
+            let app = app.borrow();
+            let desktop = app.0.as_ref().unwrap();
+            assert_eq!(asked.get(), 0, "select-all's key asks for no file");
+            assert!(desktop.page.is_none() && desktop.existing.is_none());
+        }
+        fixture.chord(Chord::new(Mods { shift: true, ..Mods::CMD }, Key::A));
+        fixture.settle();
+        let app = app.borrow();
+        let desktop = app.0.as_ref().unwrap();
+        assert_eq!(asked.get(), 1);
+        assert!(desktop.existing.is_none() && desktop.message.contains(".vbox"), "{}", desktop.message);
+        assert_eq!(desktop.manager.machines().len(), 1);
+    }
+
+    #[test]
+    fn the_host_is_asked_once_per_choice_of_architecture_and_firmware() {
+        let mut review = Review::new("Guest.vbox".into(), found(ExistingKind::VirtualBox, Some(Firmware::Bios)));
+        assert_eq!(review.host_refusal(), None, "nothing to ask before the bitness is chosen");
+        assert!(review.host.is_none());
+        review.form.architecture = Some(Architecture::X86_64);
+        let first = review.host_refusal();
+        assert_eq!(review.host.as_ref().map(|(asked, _)| *asked), Some((Architecture::X86_64, Firmware::Bios)));
+        // Drawing the next frame reads the remembered answer, which is the engine's own.
+        assert_eq!(review.host.as_ref().and_then(|(_, answer)| answer.clone().err()), first);
+        assert_eq!(review.host_refusal(), first);
+        review.form.architecture = Some(Architecture::X86);
+        review.host_refusal();
+        assert_eq!(review.host.as_ref().map(|(asked, _)| asked.0), Some(Architecture::X86));
+    }
+}

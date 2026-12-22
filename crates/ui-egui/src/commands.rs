@@ -11,6 +11,8 @@ pub(super) struct Options {
     pub frame: bool,
     pub fullscreen: bool,
     pub blocked: bool,
+    /// The guest runs from a disk in a session that outlives this window, so it can be suspended to disk.
+    pub suspend: bool,
     pub optical: bool,
     /// The guest has a floppy drive whose disk can be changed.
     pub floppy: bool,
@@ -44,13 +46,16 @@ pub(super) enum Command {
     /// Switch to the other guest monitor. Offered in the toolbar of a session with two.
     Monitor,
     Shutdown,
+    /// Save the guest's memory to its folder and stop it. Offered in the Console menu of a disk guest.
+    Suspend,
     Reset,
     PowerOff,
 }
 
 use Command::*;
 const TOOLBAR: &[Command] = &[Pause, SecureAttention, Screenshot, FullScreen, Monitor, Shutdown, Reset, PowerOff];
-const MENU: &[Command] = &[Manager, Capture, Pause, SecureAttention, Screenshot, FullScreen, Shutdown, Reset, PowerOff];
+const MENU: &[Command] =
+    &[Manager, Capture, Pause, SecureAttention, Screenshot, FullScreen, Shutdown, Suspend, Reset, PowerOff];
 
 impl Command {
     fn label(self, options: Options) -> &'static str {
@@ -66,6 +71,7 @@ impl Command {
             Monitor if options.monitor == Some(1) => "Show monitor 1",
             Monitor => "Show monitor 2",
             Shutdown => "Shut down",
+            Suspend => "Suspend",
             Reset => "Reset",
             PowerOff => "Power off",
         }
@@ -80,6 +86,7 @@ impl Command {
             Screenshot => "camera",
             FullScreen | Monitor => "monitor",
             Shutdown => "circle",
+            Suspend => "drive",
             Reset => "refresh",
             PowerOff => "square",
         }
@@ -91,6 +98,8 @@ impl Command {
                 Manager | FullScreen | PowerOff => true,
                 Monitor => options.monitor.is_some(),
                 Pause => options.active || options.paused,
+                // A paused guest is saved as it stands.
+                Suspend => options.suspend && (options.active || options.paused),
                 Screenshot => options.frame,
                 Capture => options.active && options.frame,
                 SecureAttention | Shutdown | Reset => options.active,
@@ -106,7 +115,7 @@ impl Command {
             Screenshot => Some((Key::S, "Ctrl+Shift+S")),
             FullScreen => Some((Key::F11, "F11")),
             Reset => Some((Key::R, "Ctrl+R")),
-            Monitor | Shutdown | PowerOff => None,
+            Monitor | Shutdown | Suspend | PowerOff => None,
         }
     }
 
@@ -125,7 +134,7 @@ impl Command {
         let icon = IconId::new(self.icon(options));
         let variant = if self == PowerOff { Variant::SECONDARY } else { Variant::GHOST };
         let hint = match self.shortcut() {
-            Some((_, shortcut)) => format!("{label}   {shortcut}"),
+            Some((_, shortcut)) => format!("{label}   {}", host_keys(shortcut)),
             None => label.to_owned(),
         };
         if compact {
@@ -191,7 +200,7 @@ pub(super) fn menu(ui: &mut Ui, options: Options) -> Option<Command> {
     for &cmd in MENU {
         let mut item = MenuItem::new(cmd.label(options)).enabled(cmd.enabled(options));
         if let Some((_, chord)) = cmd.shortcut() {
-            item = item.shortcut(chord);
+            item = item.shortcut(host_keys(chord));
         }
         if item.show(ui).ran {
             choice = Some(cmd);
@@ -262,10 +271,48 @@ mod tests {
         for &cmd in MENU {
             assert_eq!(cmd.enabled(paused), matches!(cmd, Manager | Pause | Screenshot | FullScreen | PowerOff));
         }
+        // Only a disk guest can be suspended to disk, and a paused one is saved as it stands.
+        assert!(Suspend.enabled(Options { suspend: true, ..paused }));
+        assert!(!Suspend.enabled(Options { active: true, ..Default::default() }));
         let mut event = key(Key::P, Modifiers::CTRL);
         if let Event::Key { repeat, .. } = &mut event {
             *repeat = true;
         }
         assert!(shortcut(&event, paused).is_none());
+    }
+}
+
+/// A console shortcut or hint in the words on this computer's keyboard. The console's own keys are
+/// the Control and Option keys on a Mac, which a PC keyboard calls Ctrl and Alt. Names of keys sent
+/// to the guest, such as Ctrl+Alt+Del, are the guest's and never pass through here.
+pub(super) fn host_keys(pc: &str) -> String {
+    host_keys_on(pc, cfg!(target_os = "macos"))
+}
+
+fn host_keys_on(pc: &str, mac: bool) -> String {
+    if !mac {
+        return pc.to_owned();
+    }
+    // The key egui calls Delete is the forward delete of a Mac keyboard: Fn+Delete on a laptop.
+    pc.replace("Ctrl+Del", "Control+Fn+Delete").replace("Ctrl", "Control").replace("Alt", "Option")
+}
+
+#[test]
+fn console_hints_name_the_keys_of_the_host_keyboard() {
+    assert_eq!(host_keys_on("Click or Ctrl+G to send input", true), "Click or Control+G to send input");
+    assert_eq!(
+        host_keys_on("Guest has input  ·  Ctrl+Alt to release", true),
+        "Guest has input  ·  Control+Option to release"
+    );
+    assert_eq!(host_keys_on("Ctrl+Del", true), "Control+Fn+Delete");
+    assert_eq!(host_keys_on("Ctrl+Shift+S", true), "Control+Shift+S");
+    for hint in ["Ctrl+Alt to release", "Ctrl+Del", "F11"] {
+        assert_eq!(host_keys_on(hint, false), hint);
+    }
+    // Every console shortcut is shown through this, so none names a key a Mac keyboard lacks.
+    for command in [Manager, Capture, Pause, SecureAttention, Screenshot, FullScreen, Reset] {
+        let (_, text) = command.shortcut().unwrap();
+        let shown = host_keys_on(text, true);
+        assert!(!shown.contains("Ctrl") && !shown.contains("Alt"), "{shown}");
     }
 }

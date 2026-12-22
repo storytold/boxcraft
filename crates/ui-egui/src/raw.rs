@@ -1,13 +1,109 @@
-//! Advanced: one machine's definition as JSON. The engine validates and saves it.
+//! One machine's configuration in plain words, grouped by the place that changes each setting. The
+//! definition as JSON is under Advanced. The engine describes, validates and saves it.
 use super::*;
 use crate::drives::Response;
+use boxcraft_engine::{Place, Refusal, Setting, describe};
 use craft_ui::text::SelectableText;
 
 pub(super) struct Raw {
+    /// The JSON as edited under Advanced.
     text: String,
+    /// The JSON of the saved definition.
+    saved: String,
+    /// The text the engine last checked.
+    checked: String,
+    /// The edited definition in plain words, once the engine accepts it.
+    draft: Option<Vec<Setting>>,
+    /// Why the engine refuses the edited definition.
+    refusal: Option<Refusal>,
+    /// Why a save failed after the definition passed its checks.
     pub error: String,
+    advanced: bool,
     /// The start command for the saved definition, or why there is none.
     qemu: Option<Result<String, String>>,
+}
+
+/// The groups in page order, with the Settings button of those that have one.
+const GROUPS: [(Place, &str, &str); 5] = [
+    (Place::General, "General", "Open General settings…"),
+    (Place::Hardware, "Hardware", "Open Hardware settings…"),
+    (Place::Display, "Display", "Open Display settings…"),
+    (Place::Storage, "Storage", "Open Storage settings…"),
+    (Place::Network, "Network", "Open Network settings…"),
+];
+
+/// The button that opens a setting's own page, where this host has that page for this machine.
+fn own_page(place: Place, disk: bool) -> Option<&'static str> {
+    match place {
+        Place::Forwarding if PERSISTENT_HOST => Some("Port forwarding…"),
+        Place::Shares if SHARES_HOST => Some("Shared folders…"),
+        Place::RemoteDisplay if PERSISTENT_HOST && disk => Some("Remote display…"),
+        _ => None,
+    }
+}
+
+/// Whether this computer reads the setting. A Linux-only one is kept as saved everywhere else.
+fn used_here(setting: &Setting) -> bool {
+    PERSISTENT_HOST || !setting.linux_only
+}
+
+/// The settings whose value differs, as (label, saved value, edited value).
+fn changes<'a>(saved: &'a [Setting], edited: &'a [Setting]) -> Vec<(&'static str, &'a str, &'a str)> {
+    let before = |key| saved.iter().find(|setting| setting.key == key).map(|setting| setting.value.as_str());
+    edited
+        .iter()
+        .filter_map(|now| Some((now.label, before(now.key)?, now.value.as_str())))
+        .filter(|(_, before, now)| before != now)
+        .collect()
+}
+
+/// The label column: a share of the page, so a narrow window keeps room for the values.
+fn label_width(ui: &Ui) -> f32 {
+    (ui.available_width() * 0.3).clamp(110., 190.)
+}
+
+/// The small print under a value.
+fn note(ui: &mut Ui, text: &str) {
+    Text::new(text.to_owned()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+}
+
+fn title(ui: &mut Ui, text: &'static str) {
+    Text::new(text).role(TypeRole::Title).show(ui);
+    ui.add_space(6.);
+}
+
+fn problem(ui: &mut Ui, message: &str) {
+    ui.horizontal_top(|ui| {
+        Icon::new(IconId::new("x_circle").into()).tone(Tone::Bad).show(ui);
+        ui.vertical(|ui| Text::new(message.to_owned()).show(ui));
+    });
+}
+
+/// One setting: its label, its value, what it means, and what is wrong with the edited JSON when it is about this one.
+fn row(ui: &mut Ui, setting: &Setting, was: Option<&str>, refusal: Option<&Refusal>) {
+    let label = label_width(ui);
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(label);
+            Text::new(setting.label).show(ui);
+        });
+        ui.vertical(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                Text::new(setting.value.clone()).role(TypeRole::BodyStrong).show(ui);
+                if was.is_some() {
+                    Badge::new("Not saved yet").show(ui);
+                }
+            });
+            if let Some(was) = was {
+                note(ui, &format!("Saved: {was}"));
+            }
+            note(ui, setting.about);
+            if let Some(refusal) = refusal.filter(|r| r.setting.as_deref().is_some_and(|path| setting.holds(path))) {
+                problem(ui, &refusal.message);
+            }
+        });
+    });
+    ui.add_space(6.);
 }
 
 /// One option per line, quoted so the text can be pasted into a shell.
@@ -31,67 +127,241 @@ impl Raw {
         let disk = manager.get(id).map_err(|e| e.to_string())?.disk.is_some();
         // The preview inspects the disk once here, never on the frame loop.
         let qemu = (PERSISTENT_HOST && disk).then(|| manager.qemu_preview(id).map(|argv| shell(&argv)));
-        Ok(Self { text: manager.raw_config(id)?, error: String::new(), qemu })
+        let saved = manager.raw_config(id)?;
+        Ok(Self {
+            text: saved.clone(),
+            checked: saved.clone(),
+            saved,
+            draft: None,
+            refusal: None,
+            error: String::new(),
+            advanced: false,
+            qemu,
+        })
     }
 
-    pub fn show(&mut self, ui: &mut Ui, name: &str) -> Response {
-        heading(ui, &format!("Configuration   ·   {name}"));
+    /// Ask the engine about the edited JSON, once per edit and never per frame.
+    fn check(&mut self, manager: &Manager, id: MachineId) {
+        if self.text == self.checked {
+            return;
+        }
+        self.checked.clone_from(&self.text);
+        self.error.clear();
+        (self.draft, self.refusal) = match manager.check_raw_config(id, &self.text) {
+            _ if self.text == self.saved => (None, None),
+            Ok(edited) => (Some(describe(&edited)), None),
+            Err(refusal) => (None, Some(refusal)),
+        };
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, manager: &Manager, machine: &Machine) -> Response {
+        self.check(manager, machine.id);
+        let saved = describe(machine);
+        let shown = self.draft.as_ref().unwrap_or(&saved);
+        let changed = changes(&saved, shown);
+        let edited = self.text != self.saved;
+        let mut result = Response::None;
+        heading(ui, &format!("Configuration   ·   {}", machine.config.name));
         caption(
             ui,
-            "For advanced changes. This is the machine's entry in the BoxCraft library. Saving applies the same \
-             checks as Settings. The ID, the disk entry and shared folders cannot be changed here, and an attached disk fixes capacity, \
-             architecture and firmware.",
+            "Everything BoxCraft has saved for this machine, in plain words. Each group has a button that opens the place to change it.",
         );
-        ui.add_space(8.);
-        let mut result = Response::None;
-        ScrollArea::vertical().show(ui, |ui| {
-            // A Fill field takes all the room it is given, so give it a fixed share of the page.
-            ui.allocate_ui(egui::vec2(ui.available_width(), 290.), |ui| {
-                TextField::new("Machine definition (JSON)", Bind::bound(&mut self.text))
-                    .mono()
-                    .lines(14)
-                    .tab_inserts(true)
-                    .limit(65_536)
-                    .sizing(Sizing::Fill)
-                    .show(ui);
-            });
-            if !self.error.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    Icon::new(IconId::new("x_circle").into()).tone(Tone::Bad).show(ui);
-                    Text::new(self.error.clone()).show(ui);
-                });
-            }
+        if edited {
             ui.horizontal_wrapped(|ui| {
-                if action(ui, "Save", "check", Variant::PRIMARY) {
-                    result = Response::SaveRaw(self.text.clone());
-                }
-                if Button::new("Cancel").show(ui).clicked() {
-                    result = Response::Back;
-                }
+                Icon::new(IconId::new("warning").into()).show(ui);
+                Text::new(match (&self.refusal, changed.len()) {
+                    (Some(_), _) => {
+                        "The JSON under Advanced has a problem, so this page shows the saved settings.".to_owned()
+                    }
+                    (None, 1) => "Showing 1 change from the JSON under Advanced. It is not saved yet.".to_owned(),
+                    (None, count) => {
+                        format!("Showing {count} changes from the JSON under Advanced. They are not saved yet.")
+                    }
+                })
+                .show(ui);
             });
-            if let Some(qemu) = &self.qemu {
-                ui.separator();
-                section(ui, "QEMU command (preview, read-only)");
+        }
+        ui.add_space(8.);
+        // The Done button stays in view under the list.
+        let list = (ui.available_height() - 44.).max(120.);
+        ScrollArea::vertical().max_height(list).auto_shrink([false, false]).show(ui, |ui| {
+            let rows = |ui: &mut Ui, place: Place, here: bool| {
+                for setting in shown.iter().filter(|s| s.place == place && used_here(s) == here) {
+                    let was = changed.iter().find(|(label, ..)| *label == setting.label).map(|(_, was, _)| *was);
+                    row(ui, setting, was, self.refusal.as_ref());
+                }
+            };
+            let any = |place: Place, here: bool| shown.iter().any(|s| s.place == place && used_here(s) == here);
+            for (place, title, button) in GROUPS {
+                if !any(place, true) {
+                    continue;
+                }
+                let label = label_width(ui);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(label);
+                        Text::new(title).role(TypeRole::Title).show(ui);
+                    });
+                    // Settings would open on the saved values, not on the edited JSON.
+                    let open = Button::new(button).icon(IconId::new("settings")).variant(Variant::SECONDARY);
+                    if open.enabled(!edited).show(ui).clicked() {
+                        result = Response::Open(place);
+                    }
+                });
+                ui.add_space(6.);
+                rows(ui, place, true);
+                ui.add_space(14.);
+            }
+            title(ui, "Connections and snapshots");
+            for place in [Place::Forwarding, Place::Shares, Place::RemoteDisplay, Place::Snapshots] {
+                if !any(place, true) {
+                    continue;
+                }
+                rows(ui, place, true);
+                if let Some(button) = own_page(place, machine.disk.is_some()) {
+                    let label = label_width(ui);
+                    ui.horizontal(|ui| {
+                        // Under the value, where the row's own text is.
+                        ui.add_space(label + ui.spacing().item_spacing.x);
+                        if Button::new(button).variant(Variant::SECONDARY).enabled(!edited).show(ui).clicked() {
+                            result = Response::Open(place);
+                        }
+                    });
+                    ui.add_space(8.);
+                }
+            }
+            caption(
+                ui,
+                if DISK_COPY_HOST {
+                    "Automatic snapshots are set on the Snapshots page, from the Machine menu."
+                } else {
+                    "This computer cannot take snapshots. The saved number is kept for one that can."
+                },
+            );
+            ui.add_space(14.);
+            if !PERSISTENT_HOST {
+                title(ui, "Kept for Linux computers");
                 caption(
                     ui,
-                    "What BoxCraft would run for a start from disk with the saved definition, in the machine's disk \
-                     folder. Unsaved edits above, installer media and passthrough devices are not included, and \
-                     SESSION stands for a token chosen at each start. Host checks can still refuse a start.",
+                    "BoxCraft on a Linux computer uses these settings. This computer keeps them as saved and does not read them. They can be changed under Advanced.",
                 );
-                match qemu {
-                    Ok(line) => {
-                        SelectableText::new("QEMU command preview", line).mono().multiline().show(ui);
-                    }
-                    Err(reason) => caption(ui, &format!("No preview. {reason}")),
+                ui.add_space(6.);
+                for place in GROUPS.map(|group| group.0).into_iter().chain([Place::Forwarding, Place::RemoteDisplay]) {
+                    rows(ui, place, false);
                 }
+                ui.add_space(14.);
             }
+            title(ui, "Identity");
+            rows(ui, Place::Fixed, true);
+            caption(ui, "BoxCraft sets these once. They cannot be changed.");
+            ui.add_space(14.);
+            Section::new("Advanced: edit as JSON").id_salt("advanced-json").open(Bind::bound(&mut self.advanced)).show(
+                ui,
+                |ui, _| {
+                    caption(
+                        ui,
+                        "The same settings as this machine's entry in the BoxCraft library. Saving applies the same checks as Settings. The ID, the disk entry, data disks, the creation time and shared folders cannot be changed here, and an attached disk fixes capacity, architecture and firmware.",
+                    );
+                    ui.add_space(6.);
+                    // A Fill field takes all the room it is given, so give it a fixed share of the page.
+                    ui.allocate_ui(egui::vec2(ui.available_width(), 290.), |ui| {
+                        TextField::new("Machine definition (JSON)", Bind::bound(&mut self.text))
+                            .mono()
+                            .lines(14)
+                            .tab_inserts(true)
+                            .limit(65_536)
+                            .sizing(Sizing::Fill)
+                            .show(ui);
+                    });
+                    if let Some(refusal) = &self.refusal {
+                        problem(ui, &refusal.message);
+                    } else if !self.error.is_empty() {
+                        problem(ui, &self.error);
+                    } else if !changed.is_empty() {
+                        Text::new("Saving will change:").show(ui);
+                        for (label, was, now) in &changed {
+                            Text::new(format!("{label}: {was} → {now}")).show(ui);
+                        }
+                    } else if edited {
+                        caption(ui, "The edited JSON means the same as the saved settings.");
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let save = Button::new("Save JSON").icon(IconId::new("check")).variant(Variant::PRIMARY);
+                        if save.enabled(edited && self.refusal.is_none()).show(ui).clicked() {
+                            result = Response::SaveRaw(self.text.clone());
+                        }
+                        if Button::new("Discard JSON changes").enabled(edited).show(ui).clicked() {
+                            self.text.clone_from(&self.saved);
+                        }
+                    });
+                    if let Some(qemu) = &self.qemu {
+                        ui.separator();
+                        section(ui, "QEMU command (preview, read-only)");
+                        caption(
+                            ui,
+                            "What BoxCraft would run for a start from disk with the saved definition, in the machine's disk \
+                             folder. Unsaved edits above, installer media and passthrough devices are not included, and \
+                             SESSION stands for a token chosen at each start. Host checks can still refuse a start.",
+                        );
+                        match qemu {
+                            Ok(line) => {
+                                SelectableText::new("QEMU command preview", line).mono().multiline().show(ui);
+                            }
+                            Err(reason) => caption(ui, &format!("No preview. {reason}")),
+                        }
+                    }
+                },
+            );
         });
+        ui.separator();
+        if Button::new("Done").show(ui).clicked() {
+            result = Response::Back;
+        }
         result
     }
 }
 
-#[test]
-fn preview_quotes_arguments_that_a_shell_would_split() {
-    let argv = ["qemu", "-m", "64M", "-blockdev", "{\"a\":\"it's\"}", "-name", ""].map(String::from);
-    assert_eq!(shell(&argv), "qemu \\\n  -m 64M \\\n  -blockdev '{\"a\":\"it'\\''s\"}' \\\n  -name ''");
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boxcraft_engine::Definition;
+
+    #[test]
+    fn preview_quotes_arguments_that_a_shell_would_split() {
+        let argv = ["qemu", "-m", "64M", "-blockdev", "{\"a\":\"it's\"}", "-name", ""].map(String::from);
+        assert_eq!(shell(&argv), "qemu \\\n  -m 64M \\\n  -blockdev '{\"a\":\"it'\\''s\"}' \\\n  -name ''");
+    }
+
+    #[test]
+    fn edited_json_is_shown_in_plain_words_before_it_is_saved_and_a_refusal_keeps_the_saved_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+        let id = manager.create(Definition { name: "Lab".into(), ..Default::default() }).unwrap();
+        let mut page = Raw::new(&manager, id).unwrap();
+        let saved = describe(manager.get(id).unwrap());
+        page.check(&manager, id);
+        assert!(page.draft.is_none() && page.refusal.is_none(), "an untouched page shows the saved settings");
+
+        page.text = page.saved.replace("\"cpus\": 1", "\"cpus\": 4").replace("\"nat\"", "\"disconnected\"");
+        page.check(&manager, id);
+        let draft = page.draft.as_deref().expect("a valid edit is described");
+        assert_eq!(changes(&saved, draft), [("Virtual CPUs", "1", "4"), ("Network", "NAT", "Disconnected")]);
+        assert_eq!(manager.get(id).unwrap().config.cpus, 1, "describing an edit saves nothing");
+
+        page.text = page.saved.replace("\"cpus\": 1", "\"cpus\": 0");
+        page.check(&manager, id);
+        assert!(page.draft.is_none(), "a refused edit is never shown as the machine's settings");
+        let refusal = page.refusal.as_ref().expect("the refusal");
+        let about: Vec<_> = saved.iter().filter(|s| refusal.setting.as_deref().is_some_and(|p| s.holds(p))).collect();
+        assert_eq!(about.len(), 1, "the problem is shown beside one setting");
+        assert_eq!(about[0].label, "Virtual CPUs");
+
+        // Different spacing is the same definition: nothing to save, and nothing marked as changed.
+        page.text = page.saved.replace("  ", " ");
+        page.check(&manager, id);
+        assert!(changes(&saved, page.draft.as_deref().expect("still valid")).is_empty());
+        page.text.clone_from(&page.saved);
+        page.check(&manager, id);
+        assert!(page.draft.is_none() && page.refusal.is_none());
+    }
 }
