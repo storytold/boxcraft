@@ -66,7 +66,13 @@ pub fn find_qemu() -> Result<PathBuf, String> {
 pub fn find_qemu_for(config: &Definition) -> Result<PathBuf, String> {
     let tool =
         if config.architecture.resolved() == Architecture::Aarch64 { Tool::QemuAarch64 } else { Tool::QemuX86_64 };
-    tools::find(tool).map(|found| found.path).ok_or_else(|| NO_QEMU.into())
+    // An Arm64 guest on an Apple silicon Mac is not emulated, so the reason does not speak of emulation.
+    let missing = if tool == Tool::QemuAarch64 {
+        "QEMU's Arm64 system emulator (qemu-system-aarch64) was not found. Install it with `brew install qemu`."
+    } else {
+        NO_QEMU
+    };
+    tools::find(tool).map(|found| found.path).ok_or_else(|| missing.into())
 }
 
 /// A live ISO under QEMU in BoxCraft's own console, for the desktop: emulated x86, or Arm64 on the hypervisor.

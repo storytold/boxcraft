@@ -111,7 +111,7 @@ impl Page {
         }
         ui.separator();
         if !self.error.is_empty() {
-            Text::new(self.error.clone()).show(ui);
+            problem(ui, &self.error);
         }
         let mut result = Response::None;
         ui.horizontal_wrapped(|ui| {

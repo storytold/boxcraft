@@ -45,10 +45,11 @@ With `--ubuntu` the script installs Ubuntu Server 24.04.5 with [Guided setup](GU
 | paused.png | The installer stays visible under a dim overlay. Resume remains reachable. |
 | manager.png | The active row, hardware, live preview and Show console agree. |
 | machine-menu.png | The whole context menu of a powered-off disk machine fits. |
-| settings-general.png, settings-hardware.png, settings-display.png, settings-storage.png, settings-network.png | The tab named is selected or its sections are in view, and no row is cut at the right edge. |
+| settings-general.png, settings-system.png, settings-display.png, settings-storage.png, settings-network.png | The category named is selected in the list on the left, its sections are in view, and no row is cut at the right edge. |
 | snapshots.png, port-forwarding.png, shared-folders.png, disk-encryption.png, remote-display.png | The page shows its populated state: two snapshots as a tree with **Current state** below the second, two rules, one folder. Encryption and remote display show their warnings and stay off. The snapshots.png in docs predates the tree and still needs a recapture on Linux. |
 | snapshot-tree.png | Captured on an Apple silicon Mac with the offscreen walk, from a scratch library with an emulated x86-64 BIOS machine: a branch, a selected row with **Restore**, **Rename** and **Delete**, and **Current state** with **You are here**. |
 | traffic-capture.png, traffic-captures.png | The header shows **Capturing traffic** with a size, and the page lists the file. |
+| disks-and-media.png | The **Discs and floppies** section with a disc a machine uses selected: its path, the reason it is kept and **Delete…** switched off. Taken with the offscreen walk on a Mac, so the row where Linux and Windows draw the menu is empty. |
 | guest-info.png | **Guest agent Detected** with the reported OS, hostname and addresses. |
 | third-party.png | The page for a build without a bundled QEMU. A packaged build lists the bundle instead. |
 | debian-installer.png, freedos-shell.png | The app's Screenshot action captured only guest pixels. Check the installer language picker and the output of ver and dir. |
@@ -71,7 +72,7 @@ Always name a scratch library. The steps file has one step per line:
 | Step | Effect |
 | --- | --- |
 | `shot NAME` | Save NAME.png at 1000 × 700, and NAME.txt with the accessible role and name of every widget. |
-| `click LABEL`, `rclick LABEL` | Click or right-click the widget with that accessible name, such as `click New` or `rclick Alpine, Alpine Linux   ·   Powered off`. An open menu's item wins over a button of the same name. A name that is not on screen is listed in log.txt. |
+| `click LABEL`, `rclick LABEL` | Click or right-click the widget with that accessible name, such as `click New` or `rclick Alpine, Alpine Linux   ·   Powered off`. An open menu's item wins over a button of the same name. A name that is not on screen is listed in log.txt: `NOT FOUND` when no widget has it, and `OFF SCREEN` when the widget lies outside the window, such as a button below the fold of a long page, and nothing is clicked. Make the window taller with `size`, or `scroll` it into view first. |
 | `double LABEL` | Double-click that widget. On a machine row this starts the machine or opens its console, so it starts a real guest where `click Start VM` would. |
 | `at X Y`, `move X Y`, `scroll X Y DY` | Click a point, move the pointer there, or turn the wheel there by DY points (negative scrolls down). |
 | `type TEXT`, `key NAME`, `keys TEXT` | Type into the focused host field, press a key such as `Escape`, or press the keys of a US keyboard one by one, which is what a guest with input reads. |
