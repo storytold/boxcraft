@@ -1,6 +1,7 @@
 //! Arch Linux 2026.12.01: the live ISO runs a setup script from a NoCloud seed disc.
 //! Arch has no offline installer, so this recipe is online: packages come from the network.
-use super::{Recipe, Stage, Staged, seed_iso};
+use super::{Agent, Recipe, Stage, Staged, seed_iso};
+use boxcraft_model::Architecture;
 use zeroize::Zeroizing;
 
 pub static RECIPE: Recipe = Recipe {
@@ -8,6 +9,7 @@ pub static RECIPE: Recipe = Recipe {
     release: "2026.12.01 x86-64",
     image: "arch",
     sha256: "f8afaefe7db7f33017f6b510526f565867b4482977c68e8b2d3b6471f274f468",
+    arch: Architecture::X86_64,
     cpus: 1,
     memory_mib: 2048,
     disk_gib: 8,
@@ -15,12 +17,14 @@ pub static RECIPE: Recipe = Recipe {
     initrd: "/arch/boot/x86_64/initramfs-linux.img",
     append: "archisobasedir=arch archisosearchuuid=2026-12-01-16-10-24-00 console=tty0 ---",
     online: Some("geo.mirror.pkgbuild.com"),
+    agent: Agent::Setup,
     stage,
 };
 
 // The steps of the Arch installation guide. pacman checks every package signature against
 // the keyring on the verified ISO, but the versions are whatever the mirror has today.
 // The live ISO's cloud-init runs a user-data script as root once the network is up.
+// The guest agent's udev rule starts it whenever its port appears, so it needs no enabling.
 fn script(user: &str, hostname: &str, hash: &str) -> String {
     format!(
         "#!/bin/bash
@@ -39,7 +43,7 @@ done
 echo ',,L,*' | sfdisk --label dos /dev/sda
 mkfs.ext4 -q -F /dev/sda1
 mount /dev/sda1 /mnt
-pacstrap -K /mnt base linux grub sudo
+pacstrap -K /mnt base linux grub sudo qemu-guest-agent
 genfstab -U /mnt >>/mnt/etc/fstab
 echo '{hostname}' >/mnt/etc/hostname
 ln -sf /usr/share/zoneinfo/UTC /mnt/etc/localtime
@@ -84,7 +88,7 @@ fn script_installs_from_the_named_mirror_onto_the_whole_disk_and_reports_complet
     for line in [
         "echo 'Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch' >/etc/pacman.d/mirrorlist",
         "echo ',,L,*' | sfdisk --label dos /dev/sda",
-        "pacstrap -K /mnt base linux grub sudo",
+        "pacstrap -K /mnt base linux grub sudo qemu-guest-agent",
         "echo 'boxcraft-test' >/mnt/etc/hostname",
         "useradd -m -G wheel -p '$6$salt$hash' 'tester'",
         "passwd -l root",

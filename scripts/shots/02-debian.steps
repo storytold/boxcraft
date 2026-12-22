@@ -1,10 +1,10 @@
 click Download ISO
-until 60000 Find an OS
+until 60000 Search installers
 until 60000 Launch
 wait 1000
 move 990 690
 shot catalog
-click Find an OS
+click Search installers
 type debian
 until 60000 Launch
 click Launch

@@ -1,6 +1,7 @@
 //! The on-disk inventory and read-only appliance previews.
 mod appliance;
 pub mod catalog;
+pub mod drivers;
 pub mod guided;
 pub mod media;
 pub mod osinfo;

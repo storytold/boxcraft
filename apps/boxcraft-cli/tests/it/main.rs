@@ -2,12 +2,96 @@ use serde_json::Value;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+/// The CLI with no preferences file: what a new machine gets must not depend on the developer's own.
+fn boxcraft() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_boxcraft-cli"));
+    command.env("BOXCRAFT_CONFIG_DIR", "");
+    command
+}
+
+#[test]
+fn preferences_are_set_checked_and_reset_and_a_new_machine_starts_from_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (library, folder) = (dir.path().join("lab.json"), dir.path().join("preferences"));
+    let cli = |args: &[&str]| {
+        let mut command = boxcraft();
+        command.env("BOXCRAFT_CONFIG_DIR", &folder).arg("--library").arg(&library).args(args);
+        command.output().unwrap()
+    };
+    let json = |args: &[&str]| -> Value {
+        let output = cli(args);
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    // Reading creates nothing, and says where a change would be saved.
+    let before = json(&["preferences"]);
+    assert!(!folder.exists());
+    assert!(before["file"].as_str().unwrap().starts_with(folder.to_str().unwrap()));
+    let plain = json(&["create", "Before"]);
+
+    let set = json(&["preferences", "set", "new_machines.network", "disconnected"]);
+    assert_eq!(set["preferences"]["new_machines"]["network"], "disconnected");
+    json(&["preferences", "set", "new_machines.memory_mib", "4096"]);
+    // A refused value changes nothing and names the preference.
+    let refused = cli(&["preferences", "set", "new_machines.cpus", "0"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("new_machines.cpus"));
+    assert!(!cli(&["preferences", "set", "new_machines.network", "bridged"]).status.success());
+    let saved = json(&["preferences"]);
+    assert_eq!(saved["preferences"]["new_machines"]["cpus"], before["preferences"]["new_machines"]["cpus"]);
+    assert_eq!(saved["preferences"]["new_machines"]["network"], "disconnected");
+
+    // A new machine starts from the preferences, an option still wins, and a recognised installer keeps its own hardware.
+    let mine = json(&["create", "After"]);
+    assert_ne!(mine["config"]["network"], plain["config"]["network"]);
+    assert_eq!(mine["config"]["network"], "disconnected");
+    assert_eq!(mine["config"]["memory_mib"], 4096);
+    assert_eq!(json(&["create", "Chosen", "--network", "nat"])["config"]["network"], "nat");
+    let iso = dir.path().join("debian-13-amd64-netinst.iso");
+    std::fs::write(&iso, []).unwrap();
+    let debian = json(&["create", "Debian", "--iso", iso.to_str().unwrap()]);
+    assert_eq!(debian["config"]["guest"], "Debian");
+    assert_ne!(debian["config"]["memory_mib"], 4096);
+    assert_eq!(debian["config"]["network"], "disconnected");
+
+    // Without the file the same command gives what it gave before any preference was set.
+    let isolated = boxcraft().arg("--library").arg(&library).args(["create", "Isolated"]).output().unwrap();
+    let isolated: Value = serde_json::from_slice(&isolated.stdout).unwrap();
+    assert_eq!(isolated["config"]["network"], plain["config"]["network"]);
+    assert_eq!(isolated["config"]["memory_mib"], plain["config"]["memory_mib"]);
+
+    let reset = json(&["preferences", "reset"]);
+    assert_eq!(reset["preferences"], before["preferences"]);
+}
+
+#[test]
+fn the_library_in_the_preferences_opens_when_no_library_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let (library, folder) = (dir.path().join("chosen.json"), dir.path().join("preferences"));
+    let cli = |args: &[&str]| {
+        let mut command = boxcraft();
+        command.env("BOXCRAFT_CONFIG_DIR", &folder).args(args);
+        command.output().unwrap()
+    };
+    let named = boxcraft().arg("--library").arg(&library).args(["create", "Elsewhere"]).output().unwrap();
+    assert!(named.status.success());
+    assert!(cli(&["preferences", "set", "library.path", library.to_str().unwrap()]).status.success());
+    let listed: Value = serde_json::from_slice(&cli(&["list"]).stdout).unwrap();
+    assert_eq!(listed[0]["config"]["name"], "Elsewhere");
+    // A file that is not a library is refused when it is chosen, not when the next command opens it.
+    let other = dir.path().join("notes.json");
+    std::fs::write(&other, "{}").unwrap();
+    let refused = cli(&["preferences", "set", "library.path", other.to_str().unwrap()]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("not a BoxCraft library"));
+}
+
 #[test]
 fn cli_and_read_only_rpc_share_inventory() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lab.json");
     let cli = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_boxcraft-cli"));
+        let mut command = boxcraft();
         command.arg("--library").arg(&path);
         command
     };
@@ -49,7 +133,7 @@ fn installer_suggestions_respect_overrides_and_do_not_store_paths() {
     let path = dir.path().join("lab.json");
     let iso = dir.path().join("ubuntu-24.04-live-server-amd64.iso");
     std::fs::write(&iso, []).unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_boxcraft-cli"))
+    let result = boxcraft()
         .arg("--library")
         .arg(&path)
         .args(["create", "lab", "--iso"])
@@ -72,7 +156,7 @@ fn mcp_cli_grants_and_single_machine_inventory_are_enforced_over_stdio() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lab.json");
     let cli = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_boxcraft-cli"));
+        let mut command = boxcraft();
         command.arg("--library").arg(&path);
         command
     };
@@ -132,6 +216,19 @@ fn mcp_cli_grants_and_single_machine_inventory_are_enforced_over_stdio() {
     assert_eq!(inventory["machines"][0]["id"], id);
     assert_eq!(reply["isError"], true);
     assert!(!reply.to_string().contains("Hidden"));
+    assert!(
+        !cli()
+            .args(["mcp", "--allow-input", "--allow-library-input", "--machine", &id])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    // Input for the whole library needs no machine and leaves every machine in view.
+    let (tools, inventory, _) = request(&["--allow-library-input"]);
+    assert!(tools.iter().any(|item| item == "send_key"));
+    assert!(!tools.iter().any(|item| item == "power"));
+    assert_eq!(inventory["machines"].as_array().unwrap().len(), 2);
     assert_eq!(std::fs::read(path).unwrap(), before);
 }
 
@@ -139,7 +236,7 @@ fn mcp_cli_grants_and_single_machine_inventory_are_enforced_over_stdio() {
 fn guided_setup_rejects_extra_password_lines_without_echoing_input() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lab.json");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_boxcraft-cli"))
+    let mut child = boxcraft()
         .arg("--library")
         .arg(&path)
         .args([
@@ -172,9 +269,7 @@ fn guided_setup_rejects_extra_password_lines_without_echoing_input() {
 fn forwards_and_shares_are_refused_where_no_backend_applies_them() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lab.json");
-    let cli = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_boxcraft-cli")).arg("--library").arg(&path).args(args).output().unwrap()
-    };
+    let cli = |args: &[&str]| boxcraft().arg("--library").arg(&path).args(args).output().unwrap();
     let machine: Value = serde_json::from_slice(&cli(&["create", "Sandbox"]).stdout).unwrap();
     let id = machine["id"].as_str().unwrap();
     let mut refused = vec![["forward", id, "--rule", "tcp:2222:22"]];
@@ -189,5 +284,44 @@ fn forwards_and_shares_are_refused_where_no_backend_applies_them() {
         // Reading and clearing still work.
         assert!(cli(&args[..2]).status.success());
         assert!(cli(&[args[0], id, "--clear"]).status.success());
+    }
+}
+
+// `disk --engine` names the engine of a new disk. A named engine that cannot run the machine is
+// refused with the reason, and no disk of the other engine is made in its place.
+#[test]
+fn disk_engine_is_refused_by_name_where_it_cannot_run_the_machine() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lab.json");
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_boxcraft-cli")).arg("--library").arg(&path).args(args).output().unwrap()
+    };
+    let create = |name: &str, architecture: &str| {
+        let made: Value =
+            serde_json::from_slice(&cli(&["create", name, "--architecture", architecture]).stdout).unwrap();
+        made["id"].as_str().unwrap().to_owned()
+    };
+    let x86 = create("Old PC", "x86");
+    let unknown = cli(&["disk", &x86, "--engine", "fastest"]);
+    assert!(!unknown.status.success() && String::from_utf8_lossy(&unknown.stderr).contains("auto, qemu or native"));
+    // A 32-bit PC is nothing Apple's framework runs, and Linux has no engine of its own.
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        let refused = cli(&["disk", &x86, "--engine", "native"]);
+        let reason = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert!(!refused.status.success(), "{reason}");
+        let expected =
+            if cfg!(target_os = "linux") { "QEMU runs every disk here" } else { "Apple Virtualization cannot run" };
+        assert!(reason.contains(expected), "{reason}");
+        let listed: Value = serde_json::from_slice(&cli(&["list"]).stdout).unwrap();
+        assert!(listed[0]["disk"].is_null(), "a refusal made no disk: {listed}");
+    }
+    // Apple's own engine by name needs no QEMU, and the answer says which engine the disk belongs to.
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let arm = create("Arm", "aarch64");
+        let made = cli(&["disk", &arm, "--engine", "native"]);
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let disk: Value = serde_json::from_slice(&made.stdout).unwrap();
+        assert_eq!(disk["engine"], "Apple Virtualization");
+        assert!(std::path::Path::new(disk["directory"].as_str().unwrap()).join("disk.raw").is_file());
     }
 }

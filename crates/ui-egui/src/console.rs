@@ -25,6 +25,8 @@ pub(super) struct Running {
     pressed: BTreeSet<u32>,
     pointer: (u16, u16, u8),
     captured: bool,
+    /// What the application preferences say about this console. The desktop sets it before each draw.
+    pub rules: Rules,
     /// Whether the guest's pointer takes movement only, once a QEMU console has said, and whether
     /// View → Hold pointer in guest sends movement anyway.
     guest_relative: Option<bool>,
@@ -122,6 +124,21 @@ fn a_dropped_file_suggests_a_guest_path_and_other_input_does_not() {
     let _ = ctx.run_ui(Default::default(), |ui| assert_eq!(dropped(ui.ctx()), None));
 }
 
+/// The application preferences a console follows. The default is what every console did before there were any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rules {
+    /// A click on the display gives the guest input. Off: only the capture key does.
+    pub click_captures: bool,
+    pub ask_before_reset: bool,
+    pub ask_before_power_off: bool,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self { click_captures: true, ask_before_reset: true, ask_before_power_off: true }
+    }
+}
+
 impl Running {
     pub fn new(id: MachineId, name: String, session: LiveSession) -> Self {
         let visible = session.console().is_some();
@@ -139,6 +156,7 @@ impl Running {
             pressed: BTreeSet::new(),
             pointer: (0, 0, 0),
             captured: false,
+            rules: Rules::default(),
             guest_relative: None,
             hold: false,
             moved_from: None,
@@ -205,6 +223,10 @@ impl Running {
         self.release();
         self.visible = true;
         self.confirm = Some(Control::PowerOff);
+    }
+    /// Cut power as the preferences say: after the question, or at once when it was turned off.
+    pub fn power_off(&mut self) {
+        if self.rules.ask_before_power_off { self.ask_power_off() } else { self.power_off_now() }
     }
     /// Cut power after the manager has asked. A guest that ignores it is stopped two seconds later.
     pub fn power_off_now(&mut self) {
@@ -417,8 +439,9 @@ impl Running {
                 }
             }
             Command::Suspend => self.suspend_request = true,
-            Command::Reset => self.confirm = Some(Control::Reset),
-            Command::PowerOff => self.confirm = Some(Control::PowerOff),
+            Command::Reset if self.rules.ask_before_reset => self.confirm = Some(Control::Reset),
+            Command::Reset => self.send(Control::Reset),
+            Command::PowerOff => self.power_off(),
         }
     }
 
@@ -677,7 +700,7 @@ impl Running {
                     if Command::manager(ui, options) {
                         command = Some(Command::Manager);
                     }
-                    ui.separator();
+                    Divider::vertical().show(ui);
                     if width > 510. {
                         if width >= 760. {
                             Icon::new(IconId::new("monitor").into()).show(ui);
@@ -697,7 +720,7 @@ impl Running {
                     if width >= 760. {
                         caption(ui, &format!("{:02}:{:02}:{:02}", elapsed / 3600, (elapsed / 60) % 60, elapsed % 60));
                     }
-                    ui.separator();
+                    Divider::vertical().show(ui);
                     let (open, choice) = view.menus(ui, options);
                     self.menu_open = open && choice.is_none();
                     block_input |= open || choice.is_some();
@@ -788,7 +811,7 @@ impl Running {
                     if let Some(address) = &self.exposed {
                         Icon::new(IconId::new("warning").into()).show(ui);
                         Text::new(format!("Remote display on {address}")).show(ui);
-                        ui.separator();
+                        Divider::vertical().show(ui);
                     }
                     Icon::new(IconId::new("keyboard").into()).show(ui);
                     let hint = if self.confirm.is_some() || self.closing || self.transfer.is_some() || self.typing.is_some() {
@@ -799,6 +822,8 @@ impl Running {
                         "Guest has input and the pointer  ·  Ctrl+Alt to release"
                     } else if self.captured {
                         "Guest has input  ·  Ctrl+Alt to release"
+                    } else if !self.rules.click_captures {
+                        "Ctrl+G to send input"
                     } else if view.actual() {
                         "Click to enter   ·   Middle-drag to pan"
                     } else {
@@ -806,7 +831,7 @@ impl Running {
                     };
                     Text::new(commands::host_keys(hint)).show(ui);
                     if let Some(frame) = self.frame.as_ref() {
-                        ui.separator();
+                        Divider::vertical().show(ui);
                         let scale = if view.actual() {
                             "Actual size"
                         } else if view.follow() {
@@ -850,12 +875,15 @@ impl Running {
                         Text::new(description).shade(Shade::Muted).elide(Elide::End).show(ui);
                     }
                 });
+                // What just happened or went wrong, in the normal text colour: it is the answer to a command.
                 if !self.info.is_empty() {
-                    Text::new(self.info.clone()).shade(Shade::Muted).elide(Elide::End).show(ui);
+                    Text::new(self.info.clone()).elide(Elide::End).show(ui);
                 }
             });
         });
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| {
+        // design: allow[raw-colour](the guest's screen: black around its picture in every theme, as a monitor is)
+        let screen = egui::Frame::NONE.fill(Color32::BLACK);
+        egui::CentralPanel::default().frame(screen).show(ui, |ui| {
             let Some(texture) = &self.texture else {
                 ui.centered_and_justified(|ui| {
                     Text::new("Connecting to the display…").show(ui);
@@ -884,10 +912,12 @@ impl Running {
                 texture,
                 rect,
                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                Color32::WHITE,
+                Color32::WHITE, // design: allow(no tint: the guest's pixels are painted as they are)
             );
             if paused {
-                ui.painter().rect_filled(rect.intersect(area), 0., Color32::from_black_alpha(125));
+                // The theme's scrim, the cover it puts behind a modal surface: the guest waits behind Resume.
+                let scrim = craft_ui::runtime::env::Env::of(ui).tokens.color.surface.scrim;
+                ui.painter().rect_filled(rect.intersect(area), 0., craft_ui::style::rgba_color(scrim));
                 ui.add_space((area.height() * 0.5 - 17.).max(0.));
                 if self.confirm.is_none() && !self.closing {
                     ui.vertical_centered(|ui| {
@@ -975,7 +1005,8 @@ impl Running {
                     self.release();
                     return;
                 }
-                self.captured = true;
+                // With click capture off in the preferences, only the capture key hands over input.
+                self.captured |= self.rules.click_captures;
             }
             if !self.captured {
                 continue;

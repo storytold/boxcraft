@@ -9,7 +9,44 @@ fn main() -> Result {
     match std::env::args().nth(1).as_deref() {
         Some("parity") => parity(&std::fs::read_to_string(root.join("docs/FEATURES.md"))?),
         Some("layers") => check_layers(&root),
-        _ => Err("Usage: cargo xtask <layers|parity>".into()),
+        Some("widgets") => widgets(&root, std::env::args().nth(2).as_deref()),
+        _ => Err("Usage: cargo xtask <layers|parity|widgets [--write|--list]>".into()),
+    }
+}
+
+/// The baseline of design-lint findings the desktop had when the check was added. A count may fall, never rise.
+const DESIGN_BASELINE: &str = "design-lint.baseline.toml";
+
+/// Keeps the desktop on the suite's shared widgets, with the suite's own checker (craft-design-lint).
+///
+/// `clippy.toml` must carry the suite's template, which makes `cargo clippy` refuse stock egui widgets, stock
+/// tooltips and raw colour constructors. The sources named in `design-lint.toml` are then read for literal sizes,
+/// named colour constants and style changes, and each file's count is held at its baseline. `--list` prints every
+/// finding. `--write` merges the template into `clippy.toml` and records the counts again: use it after removing
+/// findings, never to admit one.
+fn widgets(root: &Path, option: Option<&str>) -> Result {
+    use craft_design_lint::{Baseline, Config, check, check_clippy, write_clippy};
+    let config = Config::load(&root.join("design-lint.toml"))?;
+    let baseline = root.join(DESIGN_BASELINE);
+    match option {
+        Some("--write") => {
+            write_clippy(root)?;
+            let report = check(&config, root)?;
+            std::fs::write(&baseline, Baseline::from_report(&report).to_toml())?;
+            println!("Wrote clippy.toml and {DESIGN_BASELINE}: {}", report.summary_line());
+            Ok(())
+        }
+        Some("--list") => {
+            print!("{}", check(&config, root)?.render_with_table());
+            Ok(())
+        }
+        Some(other) => Err(format!("Unknown option {other}. Usage: cargo xtask widgets [--write|--list]").into()),
+        None => {
+            check_clippy(root)?;
+            let result = Baseline::load(&baseline)?.check(&check(&config, root)?);
+            print!("{}", result.render());
+            if result.exit_code() == 0 { Ok(()) } else { Err("Design-system findings above the baseline".into()) }
+        }
     }
 }
 

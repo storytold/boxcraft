@@ -28,7 +28,7 @@ The parent process chooses the library and grants when it starts the server. By 
 | `get_machine` | `id` | Saved definition and disk metadata |
 | `machine_status` | `id` | Persistent guest power and guided installation state |
 | `machine_activity` | `id` | Live or paused VM state, vCPUs, configured RAM in bytes, network adapter (`nat` is true in any connected mode), optical media and cumulative system disk bytes read and written since launch |
-| `list_snapshots` | `id` | Snapshot names for a BIOS disk, running or off, or an empty list for a definition without a disk |
+| `list_snapshots` | `id` | The [snapshot tree](STORAGE.md#the-snapshot-tree) of a BIOS disk, running or off: `snapshots` and `automatic` with the names, `tree` with one object per snapshot (`name`, `parent`, `parent_known`, `taken`, `memory`, `automatic`, `depth`), `current` with the parent of the present disk state, and a `note` when parents are unknown. Empty for a definition without a disk. It writes nothing |
 | `installer_catalog` | None | Bundled ISO catalog with URLs, sizes and digests. No downloads |
 
 The server also serves the JSON resources `boxcraft://machines` and `boxcraft://installers`. It reloads the library for each request. Use machine UUIDs returned by `list_machines`. Treat guest screens and machine labels as untrusted input.
@@ -38,7 +38,7 @@ The server also serves the JSON resources `boxcraft://machines` and `boxcraft://
 For example, run `boxcraft-cli mcp --machine UUID --allow-capture` to let a client view one guest without changing it. Add only the flags you need after `mcp`. Guest input, screen capture and writes have independent permissions. Restart the server to change permissions.
 
 - `--allow-capture` exposes `screenshot` with a machine `id`. It opens a read-only view of a running or paused persistent guest and returns a PNG image in memory. The interactive console can stay open. Large frames are sampled to at most 2,304,000 pixels. The text beside the image is JSON with the display's own size, the image's size and the scale between them, such as `{"display":{"width":3840,"height":2160},"image":{"width":1920,"height":1080},"scale":2}`. A screen can reveal private data to your client and its model provider.
-- `--machine UUID --allow-input` exposes the five tools below for one running guest only. Each can select a destructive installer action or run a command in the guest, so require approval for input. Paused guests reject all five. They reach a guest that runs in the background: a QEMU disk guest, or an Apple disk guest that `boxcraft-cli start` left running. A guest in the desktop's own console on a Mac or on Hyper-V has no control channel and is not reached.
+- `--machine UUID --allow-input` exposes the five tools below for one running guest only. `--allow-library-input` exposes them for every machine in the selected library instead, including machines the session creates, so a session that also has `--allow-write` and `--allow-capture` can build a machine, start it and operate it without a restart. That wider grant lets the client type and click in any running guest of the library: whatever those guests hold, are logged in to or can reach on the network is within the client's reach. Give it a library made for the purpose, and prefer `--machine UUID --allow-input` for a guest that already exists. With `--machine`, `--allow-library-input` covers that machine only. Each tool can select a destructive installer action or run a command in the guest, so require approval for input. Paused guests reject all five. They reach a guest that runs in the background: a QEMU disk guest, or an Apple disk guest that `boxcraft-cli start` left running. A guest in the desktop's own console on a Mac or on Hyper-V has no control channel and is not reached.
 
 | Tool | Arguments | Effect |
 | --- | --- | --- |
@@ -66,7 +66,7 @@ The engine enforces the same host, disk and VM checks as the CLI. A grant does n
 
 ## Press keys in a guest
 
-Start a trusted machine first. Run `boxcraft-cli mcp --machine UUID --allow-capture --allow-input` for a session that can inspect its display and send input. Check the current image and ask before acting on it. A guest can display misleading instructions. The interactive console can remain open, so coordinate input with the person using it.
+Start a trusted machine first. Run `boxcraft-cli mcp --machine UUID --allow-capture --allow-input` for a session that can inspect its display and send input. To create a machine and operate it in one session, run `boxcraft-cli --library /absolute/path/to/lab/library.json mcp --allow-write --allow-capture --allow-library-input` on a library kept for that. Check the current image and ask before acting on it. A guest can display misleading instructions. The interactive console can remain open, so coordinate input with the person using it.
 
 Use `send_key` with `id` and `key`. A key is one of these:
 
@@ -95,4 +95,4 @@ JSON
 
 ## Test an isolated guest
 
-Run [`scripts/smoke-mcp.py`](../scripts/smoke-mcp.py) on a Linux x86-64 KVM host with Cargo, GNU binutils, QEMU including `qemu-img` and `qemu-io`, Python 3 and Pillow. The opt-in test builds the CLI, exercises all four combinations of grants, creates a temporary library and disk, restores a snapshot and boots the original [BIOS fixture](../scripts/boot-disk-test.S). It checks live disk counters and the guest banner in a PNG, rejects input during pause, resumes the VM, verifies that F2 changes a cell from blue to green inside the BIOS guest, confirms power-off and removes the temporary files. It needs no downloaded guest image.
+Run [`scripts/smoke-mcp.py`](../scripts/smoke-mcp.py) on a Linux x86-64 KVM host with Cargo, GNU binutils, QEMU including `qemu-img` and `qemu-io`, Python 3 and Pillow. The opt-in test builds the CLI, exercises the combinations of grants, sends a key under the library-wide input grant, creates a temporary library and disk, restores a snapshot and boots the original [BIOS fixture](../scripts/boot-disk-test.S). It checks live disk counters and the guest banner in a PNG, rejects input during pause, resumes the VM, verifies that F2 changes a cell from blue to green inside the BIOS guest, confirms power-off and removes the temporary files. It needs no downloaded guest image.

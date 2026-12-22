@@ -44,7 +44,7 @@ requests are refused before sharing that account.
 
 ## View a provider in the desktop
 
-Under **This computer**, choose **Remote Host…**. Enter the host name or alias
+Under **This computer**, choose **Remote host…**. Enter the host name or alias
 from your normal OpenSSH configuration and select **Connect**. A host with no
 BoxCraft provider that answers `pvesh` is shown as a **Remote node**,
 [described below](#a-host-without-boxcraft-that-answers-pvesh). For a provider, the separate
@@ -54,7 +54,7 @@ state. An opted-in Linux x86-64 provider can offer **Start from disk**,
 **Pause**, **Resume**, or **Shut down**, based on its capabilities and the
 selected machine’s last status. Status expires for controls after 15 seconds.
 Check again after a command or connection error: the desktop never assumes a
-new state or retries automatically. **Back to This Computer** restores the
+new state or retries automatically. **Back to this computer** restores the
 local view without waiting, but does not cancel a command already sent.
 The app does not save the host name or any SSH credentials. Remote force-off,
 reset, and console controls are not part of this view.

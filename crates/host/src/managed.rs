@@ -33,6 +33,9 @@ pub struct Setup<'a> {
     pub restarts: bool,
     pub append: &'a str,
     pub seed: Option<&'a Path>,
+    /// A driver disc the installer reads from, attached read-only after the answer disc and never
+    /// booted. Only the Arm board takes one, as a USB drive.
+    pub drivers: Option<&'a Path>,
     /// The recipe downloads packages. Attach NAT with no port forwards for this install only.
     pub online: bool,
     /// Attach the machine's TPM during setup, for an installer that checks for one.
@@ -57,6 +60,28 @@ pub struct Boot<'a> {
     /// The image in drive A: and whether the guest may write to it. A floppy boots before the disk and the disc.
     pub floppy: Option<(&'a Path, bool)>,
     pub setup: Option<Setup<'a>>,
+}
+
+/// The guided install's serial port log, where the guest writes its completion line.
+const INSTALL_LOG: &str = "install.log";
+/// The VirtIO serial port guided Windows on Arm setup writes its completion line to, and its log.
+pub const INSTALL_PORT: &str = "boxcraft.install";
+const INSTALL_PORT_LOG: &str = "install-port.log";
+
+/// The guest's OS as its agent names it. Windows 11 keeps "Windows 10" in the registry name the agent
+/// reports as `pretty-name`, and gives its own number as `version-id`, so that number wins.
+fn os_name(os: &Value, clean: impl Fn(&Value) -> String) -> String {
+    let pretty = clean(&os["pretty-name"]);
+    if pretty.is_empty() {
+        return format!("{} {}", clean(&os["name"]), clean(&os["version"])).trim().to_owned();
+    }
+    let windows = clean(&os["id"]) == "mswindows";
+    match clean(&os["version-id"]) {
+        version if windows && version != "10" && pretty.contains("Windows 10") => {
+            pretty.replacen("Windows 10", &format!("Windows {version}"), 1)
+        }
+        _ => pretty,
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -269,14 +294,18 @@ impl Instance {
         Ok(run)
     }
     pub fn installed(&self) -> bool {
-        let marker = self.dir.join("install.log");
-        if regular(&marker).is_err() {
-            return false;
-        }
-        let Ok(log) = File::open(marker) else { return false };
-        let mut data = Vec::new();
-        log.take(65536).read_to_end(&mut data).is_ok()
-            && data.split(|b| *b == b'\n').any(|line| line.trim_ascii() == b"BOXCRAFT_INSTALLED")
+        // The serial port's log, or for Windows on Arm, which has no driver for the board's serial
+        // port, the VirtIO serial port guided setup gives it.
+        [INSTALL_LOG, INSTALL_PORT_LOG].iter().any(|name| {
+            let marker = self.dir.join(name);
+            if regular(&marker).is_err() {
+                return false;
+            }
+            let Ok(log) = File::open(marker) else { return false };
+            let mut data = Vec::new();
+            log.take(65536).read_to_end(&mut data).is_ok()
+                && data.split(|b| *b == b'\n').any(|line| after_escapes(line.trim_ascii()) == b"BOXCRAFT_INSTALLED")
+        })
     }
     /// A UEFI Windows disc waits about five seconds for a key and then gives up, and the firmware
     /// goes on to the empty disk. The firmware names each boot attempt on the serial port, so wait
@@ -551,7 +580,7 @@ impl Instance {
     /// after the request; a guest gives memory back over seconds, and one without the driver never does.
     pub fn set_memory(&self, mib: u32) -> Result<u64, String> {
         if !self.balloon {
-            return Err("This session has no memory balloon. Turn on the memory balloon in Settings → Hardware (edit --balloon true), then start the machine from disk again.".into());
+            return Err("This session has no memory balloon. Turn on the memory balloon in Settings → System (edit --balloon true), then start the machine from disk again.".into());
         }
         let _lock = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(text)?;
@@ -749,7 +778,7 @@ impl Instance {
 /// Largest host file `Instance::send_file` accepts. The whole file is held in memory.
 pub const SEND_FILE_LIMIT: u64 = 64 * 1024 * 1024;
 const NO_AGENT: &str = crate::NO_GUEST_AGENT;
-const NO_AGENT_CHANNEL: &str = "This session has no guest agent channel. Turn on the guest agent channel in Settings → General (edit --guest-agent true), then start the machine from disk again.";
+const NO_AGENT_CHANNEL: &str = "This session has no guest agent channel. Turn on the guest agent channel in Settings → Devices (edit --guest-agent true), then start the machine from disk again.";
 
 /// Whether QEMU's answer to `query-chardev` lists the guest agent's port.
 fn agent_port(chardevs: &Value) -> bool {
@@ -861,11 +890,7 @@ fn info(stream: &mut Monitor) -> Result<crate::GuestInfo, String> {
     let clean = |value: &Value| -> String {
         value.as_str().unwrap_or_default().chars().filter(|c| !c.is_control()).take(120).collect()
     };
-    let os = ask(stream, "guest-get-osinfo")?;
-    let os = match clean(&os["pretty-name"]) {
-        name if name.is_empty() => format!("{} {}", clean(&os["name"]), clean(&os["version"])).trim().to_owned(),
-        name => name,
-    };
+    let os = os_name(&ask(stream, "guest-get-osinfo")?, clean);
     let hostname = clean(&ask(stream, "guest-get-host-name")?["host-name"]);
     let interfaces = ask(stream, "guest-network-get-interfaces")?;
     let addresses = interfaces
@@ -1112,7 +1137,7 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
     if !cfg!(target_os = "linux") {
         if cfg.sound && !guided {
             return Err(
-                "Sound for a QEMU disk guest needs a Linux host so far. Turn Sound off in Settings → Hardware.".into(),
+                "Sound for a QEMU disk guest needs a Linux host so far. Turn Sound off in Settings → Sound.".into()
             );
         }
         return Ok(());
@@ -1147,7 +1172,7 @@ fn memory_fits(cfg: &Definition, meminfo: Option<&str>) -> Result<(), String> {
         .map(|kib| kib / 1024);
     match available {
         Some(available) if !cfg.overcommit && u64::from(cfg.memory_mib) > available => Err(format!(
-            "This machine is set to {} MiB of memory and this computer has {available} MiB available. Starting it could push the computer into swap or make the kernel stop programs. Lower the memory in Settings → Hardware, close other programs, or allow starting without enough free memory there (edit --overcommit true).",
+            "This machine is set to {} MiB of memory and this computer has {available} MiB available. Starting it could push the computer into swap or make the kernel stop programs. Lower the memory in Settings → System, close other programs, or allow starting without enough free memory there (edit --overcommit true).",
             cfg.memory_mib
         )),
         _ => Ok(()),
@@ -1194,10 +1219,10 @@ fn the_sound_server_of_the_environment_is_named_to_qemu() {
 /// Why a guest with sound cannot start. `drivers` is the output of `qemu-system-x86_64 -audiodev help`.
 fn sound_backend(drivers: &str, server: bool) -> Result<(), String> {
     if !drivers.lines().any(|line| line.trim() == "pa") {
-        return Err("Sound is unavailable: this QEMU has no PulseAudio output. Install QEMU's PulseAudio audio module, or turn Sound off in Settings → Hardware.".into());
+        return Err("Sound is unavailable: this QEMU has no PulseAudio output. Install QEMU's PulseAudio audio module, or turn Sound off in Settings → Sound.".into());
     }
     if !server {
-        return Err("Sound is unavailable: no PulseAudio or PipeWire sound server is running for this user. Start pipewire-pulse or PulseAudio, or turn Sound off in Settings → Hardware.".into());
+        return Err("Sound is unavailable: no PulseAudio or PipeWire sound server is running for this user. Start pipewire-pulse or PulseAudio, or turn Sound off in Settings → Sound.".into());
     }
     Ok(())
 }
@@ -1213,6 +1238,18 @@ fn sound_preflight_names_the_missing_backend() {
 }
 
 /// The resolved path of a floppy image. Only its size is read.
+/// The line without the terminal control sequences in front of it. The Arm board's firmware clears
+/// the screen on the serial port and ends no line, so a guest's first line there follows those.
+fn after_escapes(mut line: &[u8]) -> &[u8] {
+    while let Some(rest) = line.strip_prefix(b"\x1b[") {
+        match rest.iter().position(|b| (0x40..=0x7e).contains(b)) {
+            Some(end) => line = &rest[end + 1..],
+            None => return line,
+        }
+    }
+    line
+}
+
 fn floppy_image(path: &Path) -> Result<String, String> {
     let file = path.canonicalize().map_err(text)?;
     if !file.metadata().is_ok_and(|meta| meta.is_file() && boxcraft_model::FLOPPY_BYTES.contains(&meta.len())) {
@@ -1278,7 +1315,7 @@ fn begin(plan: Boot<'_>, saved: Option<&suspend::Saved>) -> Result<LiveSession, 
     known.extend(plan.optical);
     known.extend(plan.shares.iter().map(|share| Path::new(&share.path)));
     known.extend(plan.efi.iter().flat_map(|(code, vars)| [code.as_path(), vars.as_path()]));
-    known.extend(plan.setup.iter().flat_map(|s| [s.kernel, s.initrd, s.seed]).flatten());
+    known.extend(plan.setup.iter().flat_map(|s| [s.kernel, s.initrd, s.seed, s.drivers]).flatten());
     if let Ok(run) = Instance::load(dir, plan.id) {
         log::note_stop(dir, &run);
     }
@@ -1338,32 +1375,43 @@ fn accelerated(cfg: &Definition) -> (Command, &'static str, String, String) {
 }
 
 /// What a QEMU disk guest has on Linux only so far. Each is refused by name instead of being left out.
+/// QEMU for macOS serves 9p folders as it does on Linux. QEMU for Windows has no such backend.
 fn unavailable_here(plan: &Boot<'_>, run: &Instance) -> Result<(), String> {
     let cfg = plan.config;
     let refused = [
         (plan.key.is_some(), "Disk encryption"),
-        (!plan.shares.is_empty() && plan.setup.is_none(), "Shared folders"),
+        (!plan.shares.is_empty() && plan.setup.is_none() && cfg!(not(target_os = "macos")), SHARES),
         (!plan.devices.is_empty(), "Device passthrough"),
         (run.floppy, "A floppy drive"),
         (two_monitors(plan), "A second monitor"),
         // An Arm64 guest on a Mac gets one from swtpm. `preflight` has checked that it is there.
         (wants_tpm(plan) && crate::tpm_for(cfg).is_err(), "A TPM"),
-        (!run.clipboard.is_off(), "Clipboard sharing"),
+        // A Mac's QEMU relays it over the display connection as on Linux. QEMU for Windows is untried.
+        (!run.clipboard.is_off() && !cfg!(target_os = "macos"), "Clipboard sharing"),
         (run.balloon, "The memory balloon"),
         (cfg.remote_display.is_some() && plan.setup.is_none(), "The remote display"),
         (cfg.serial != Default::default() && plan.setup.is_none(), "A serial port"),
         (run.network && cfg.network == Network::Internal, "The Internal network"),
         (cfg.network_delay_ms > 0, "A network delay"),
-        // Guided setup here is Windows on the Arm board, which needs no kernel handed to QEMU.
-        (plan.setup.as_ref().is_some_and(|setup| !windows_arm(cfg) || setup.kernel.is_some()), "Guided setup"),
+        // Guided setup here is on the Arm board: Windows from its disc, or Linux from the installer's
+        // kernel. Windows boots no kernel handed to QEMU.
+        (
+            plan.setup.as_ref().is_some_and(|setup| {
+                cfg.architecture.resolved() != Architecture::Aarch64 || (windows_arm(cfg) && setup.kernel.is_some())
+            }),
+            "Guided setup",
+        ),
     ];
     match refused.iter().find(|(wanted, _)| *wanted) {
         Some((_, what)) => Err(format!(
-            "{what} for a QEMU disk guest needs a Linux x86-64 host so far. Turn it off in this machine's settings to start it here."
+            "{what} for a QEMU disk guest {} a Linux x86-64 host so far. Turn it off in this machine's settings to start it here.",
+            if *what == SHARES { "need" } else { "needs" }
         )),
         None => Ok(()),
     }
 }
+
+const SHARES: &str = "Shared folders";
 
 /// Windows on Arm has drivers for NVMe and USB storage and none for VirtIO until the user adds them.
 fn windows_arm(cfg: &Definition) -> bool {
@@ -1418,6 +1466,8 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         "none",
         "-device",
         match (arm, two_monitors(plan)) {
+            // Windows Setup brings no VirtIO graphics driver. Guided setup adds it for the starts from disk.
+            (true, _) if plan.setup.is_some() && cfg.guest.starts_with("Windows") => "ramfb",
             (true, _) => super::emulation::arm_display(cfg),
             (false, true) => TWO_HEADS,
             (false, false) => super::live::display_device(cfg),
@@ -1574,6 +1624,18 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             // The answer disc is never booted. On the Arm board it comes after the installer and the disk.
             optical(&mut cmd, seed, 3, arm.then_some((3, windows_arm)))?;
         }
+        if let Some(drivers) = setup.drivers {
+            if !windows_arm {
+                return Err("A driver disc is attached only for Windows on an Arm64 machine.".into());
+            }
+            optical(&mut cmd, drivers, 4, Some((4, true)))?;
+            // Windows reports the end of setup here once the disc's VirtIO serial driver is in it.
+            if !cmd.get_args().any(|arg| arg == "virtio-serial-pci") {
+                cmd.args(["-device", "virtio-serial-pci"]);
+            }
+            cmd.args(["-chardev", &format!("file,id=installport,path={INSTALL_PORT_LOG}")]);
+            cmd.args(["-device", &format!("virtserialport,chardev=installport,name={INSTALL_PORT}")]);
+        }
         cmd.args(["-serial", "file:install.log"]);
         if let (Some(kernel), Some(initrd)) = (setup.kernel, setup.initrd) {
             cmd.arg("-kernel").arg(kernel).arg("-initrd").arg(initrd).args(["-append", setup.append]);
@@ -1628,7 +1690,8 @@ fn launch(plan: Boot<'_>, known: &[&Path], saved: Option<&suspend::Saved>) -> Re
         network: wants_network(cfg, plan.setup.as_ref()),
         clipboard: if plan.setup.is_some() { Clipboard::default() } else { cfg.clipboard },
         live: false,
-        emulated: false,
+        // An x86 disk guest on an Apple silicon Mac. Saved with the session, so a client that reconnects says so too.
+        emulated: crate::emulates(cfg),
         balloon: cfg.balloon && plan.setup.is_none(),
     };
     if !cfg!(target_os = "linux") {
@@ -1641,7 +1704,8 @@ fn launch(plan: Boot<'_>, known: &[&Path], saved: Option<&suspend::Saved>) -> Re
         cmd.args(suspend::INCOMING);
     }
     if run.guided {
-        checked_path(plan.dir, "install.log", false).map_err(text)?;
+        checked_path(plan.dir, INSTALL_LOG, false).map_err(text)?;
+        checked_path(plan.dir, INSTALL_PORT_LOG, false).map_err(text)?;
     }
     let _guard = register(&run)?;
     let serial_pipe = if run.guided { None } else { serial::prepare(plan.dir, cfg.serial)? };
@@ -1791,7 +1855,16 @@ fn a_second_monitor_gets_its_own_private_socket_on_a_disk_boot_only() {
     let disc = Some(Path::new("/nonexistent.iso"));
     assert!(two_monitors(&Boot { optical: disc, ..boot(&two, None) }));
     assert!(!two_monitors(&Boot { optical: disc, installer: true, ..boot(&two, None) }));
-    let setup = Setup { kernel: None, initrd: None, restarts: true, append: "", seed: None, online: false, tpm: false };
+    let setup = Setup {
+        kernel: None,
+        initrd: None,
+        restarts: true,
+        append: "",
+        seed: None,
+        drivers: None,
+        online: false,
+        tpm: false,
+    };
     assert!(!two_monitors(&boot(&two, Some(setup))));
     let vga = Definition { display: boxcraft_model::DisplayAdapter::Vga, ..two.clone() };
     assert!(!two_monitors(&boot(&vga, None)));
@@ -1898,7 +1971,16 @@ fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
         floppy: None,
         setup,
     };
-    let setup = Setup { kernel: None, initrd: None, restarts: true, append: "", seed: None, online: false, tpm: false };
+    let setup = Setup {
+        kernel: None,
+        initrd: None,
+        restarts: true,
+        append: "",
+        seed: None,
+        drivers: None,
+        online: false,
+        tpm: false,
+    };
     let args = |plan: &Boot<'_>| preview(plan).unwrap().join(" ");
     let with = args(&boot(&cfg, None));
     // The machine has this computer's architecture, which on a Mac is Arm64 with its own TPM device.
@@ -1908,7 +1990,16 @@ fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
     assert!(!args(&boot(&plain, None)).contains("tpm"));
     assert!(wants_tpm(&boot(&cfg, None)) && !wants_tpm(&boot(&cfg, Some(setup))));
     // An installer that checks for a TPM gets the machine's during setup.
-    let checks = Setup { kernel: None, initrd: None, restarts: true, append: "", seed: None, online: false, tpm: true };
+    let checks = Setup {
+        kernel: None,
+        initrd: None,
+        restarts: true,
+        append: "",
+        seed: None,
+        drivers: None,
+        online: false,
+        tpm: true,
+    };
     assert!(wants_tpm(&boot(&cfg, Some(checks))));
     // Secure Boot turns on SMM and write protection of the variables flash, and only when asked for.
     fs::write(dir.join("code.fd"), [0; 64]).unwrap();
@@ -2386,6 +2477,7 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
             restarts,
             append: "quiet ---",
             seed: Some(&seed),
+            drivers: None,
             online: false,
             tpm: false,
         };
@@ -2529,6 +2621,7 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
             restarts: false,
             append: "---",
             seed: None,
+            drivers: None,
             online,
             tpm: false,
         });
@@ -2770,6 +2863,7 @@ fn an_arm_disk_guest_gets_the_virt_board_with_virtio_drives_and_boot_indexes_and
         restarts: true,
         append: "",
         seed: Some(&seed),
+        drivers: None,
         online: false,
         tpm: false,
     };
@@ -2787,9 +2881,58 @@ fn an_arm_disk_guest_gets_the_virt_board_with_virtio_drives_and_boot_indexes_and
         assert!(has(&args, part), "{part}");
     }
     assert!(has(&args, "none") && !has(&args, "netdev"), "{args:?}");
+    assert!(!has(&args, "optical4") && !has(&args, "virtserialport,chardev=installport,name=boxcraft.install"));
     assert_eq!(unavailable_here(&answered, &guided), Ok(()));
-    let other = Boot { setup: Some(setup()), ..plan(true) };
-    assert!(unavailable_here(&other, &guided).unwrap_err().starts_with("Guided setup for a QEMU disk guest"));
+    // Setup has no VirtIO graphics driver, so it keeps the framebuffer when guided setup has already
+    // picked VirtIO graphics for the starts from disk that follow.
+    let picked = Boot { config: &chosen, setup: Some(setup()), ..plan(true) };
+    let args: Vec<_> =
+        command(&picked, &guided).unwrap().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert!(has(&args, "ramfb") && !has(&args, "virtio-gpu-pci"), "{args:?}");
+    // The driver disc is a third USB drive after the others, and setup still has no network adapter.
+    let drivers = file("drivers.iso");
+    let with_drivers = || Setup { drivers: Some(&drivers), ..setup() };
+    let cmd = command(&Boot { config: &windows_guest, setup: Some(with_drivers()), ..plan(true) }, &guided).unwrap();
+    let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    for part in [
+        "usb-storage,drive=optical2,bus=pointer.0,removable=on,bootindex=0",
+        "usb-storage,drive=optical3,bus=pointer.0,removable=on,bootindex=3",
+        "usb-storage,drive=optical4,bus=pointer.0,removable=on,bootindex=4",
+        "drivers.iso",
+        "virtserialport,chardev=installport,name=boxcraft.install",
+        "file,id=installport,path=install-port.log",
+    ] {
+        assert!(has(&args, part), "{part}");
+    }
+    assert!(has(&args, "none") && !has(&args, "netdev"), "{args:?}");
+    // No other guest takes one: it is refused instead of being left out.
+    assert!(command(&Boot { setup: Some(with_drivers()), ..plan(true) }, &guided).is_err());
+    // Guided Linux setup boots the installer's kernel on the same VirtIO devices a disk boot gets,
+    // with the answer disc on the SCSI controller after the installer, and nothing else.
+    let kernel = file("vmlinuz");
+    let linux =
+        || Setup { kernel: Some(&kernel), initrd: Some(&kernel), restarts: false, append: "quiet ---", ..setup() };
+    let installing = Boot { setup: Some(linux()), ..plan(true) };
+    assert_eq!(unavailable_here(&installing, &guided), Ok(()));
+    let cmd = command(&installing, &guided).unwrap();
+    let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    for part in [
+        "-kernel",
+        "virtio-blk-pci,drive=system,bootindex=1",
+        "scsi-cd,drive=optical2,bus=scsi.0,bootindex=0",
+        "scsi-cd,drive=optical3,bus=scsi.0,bootindex=3",
+        "file:install.log",
+        "-no-reboot",
+    ] {
+        assert!(has(&args, part), "{part}");
+    }
+    assert!(!has(&args, "usb-storage") && !has(&args, "netdev"), "{args:?}");
+    // Windows takes no kernel, and a PC's guided setup is not offered on this host.
+    let windows_kernel = Boot { config: &windows_guest, setup: Some(linux()), ..plan(true) };
+    assert!(unavailable_here(&windows_kernel, &guided).unwrap_err().starts_with("Guided setup for a QEMU disk guest"));
+    let pc = Definition { architecture: Architecture::X86_64, ..config.clone() };
+    let pc_setup = Boot { config: &pc, setup: Some(linux()), ..plan(true) };
+    assert!(unavailable_here(&pc_setup, &guided).unwrap_err().starts_with("Guided setup for a QEMU disk guest"));
     if cfg!(target_os = "macos") {
         assert!(has(&installer, "hvf") && !has(&installer, "tcg"));
     }
@@ -2805,4 +2948,70 @@ fn an_arm_disk_guest_gets_the_virt_board_with_virtio_drives_and_boot_indexes_and
     assert!(
         unavailable_here(&plan(true), &balloon).unwrap_err().starts_with("The memory balloon for a QEMU disk guest")
     );
+    // A Mac's QEMU relays clipboard text over the console's display connection, as on Linux, and
+    // the guest gets the agent port for it. One direction is enough.
+    let sharing: Instance = serde_json::from_value(json!({
+        "id":MachineId::nil(),"token":MachineId::nil(),"guided":false,"optical":false,"clipboard":{"to_host":true}
+    }))
+    .unwrap();
+    assert_eq!(unavailable_here(&plan(true), &sharing).is_ok(), cfg!(target_os = "macos"));
+    let args: Vec<_> =
+        command(&plan(true), &sharing).unwrap().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    assert!(has(&args, "virtserialport,chardev=vdagent,name=com.redhat.spice.0"), "{args:?}");
+    // QEMU serves folders over 9p on a Mac as on Linux. Elsewhere they are refused, in the plural.
+    let folder = dir.path().canonicalize().unwrap();
+    let shares = [Share { tag: "docs".into(), path: folder.to_str().unwrap().into(), read_only: true }];
+    let shared = Boot { shares: &shares, ..plan(false) };
+    let refused = unavailable_here(&shared, &run);
+    assert_eq!(refused.is_ok(), cfg!(target_os = "macos"), "{refused:?}");
+    match refused {
+        Ok(()) => {
+            let cmd = command(&shared, &run).unwrap();
+            let export = "mount_tag=docs,security_model=none,readonly=on";
+            assert!(cmd.get_args().any(|arg| arg.to_string_lossy().contains(export)));
+        }
+        Err(refused) => assert!(refused.starts_with("Shared folders for a QEMU disk guest need a "), "{refused}"),
+    }
+}
+
+#[test]
+fn a_completion_line_on_the_install_port_counts_as_a_finished_install() {
+    let root = tempfile::tempdir().unwrap();
+    let id = MachineId::new_v4();
+    let run = Instance {
+        dir: root.path().into(),
+        ..serde_json::from_value(json!({"id":id,"token":id,"guided":true,"optical":true})).unwrap()
+    };
+    assert!(!run.installed());
+    // Windows on Arm writes nothing on the board's serial port, only on its VirtIO serial port.
+    fs::write(root.path().join(INSTALL_LOG), "UEFI firmware lines\n").unwrap();
+    fs::write(root.path().join(INSTALL_PORT_LOG), "noise\r\nBOXCRAFT_INSTALLED \r\n").unwrap();
+    assert!(run.installed());
+    fs::write(root.path().join(INSTALL_PORT_LOG), "BOXCRAFT_INSTALLED_NOT").unwrap();
+    assert!(!run.installed());
+    fs::remove_file(root.path().join(INSTALL_PORT_LOG)).unwrap();
+    // As Fedora on the Arm board wrote it, right after the firmware cleared the screen.
+    fs::write(
+        root.path().join(INSTALL_LOG),
+        "Tcg2 - Not Found\r\n\x1b[2J\x1b[001;001H\x1b[=3h\x1b[8;042;160tBOXCRAFT_INSTALLED\r\n",
+    )
+    .unwrap();
+    assert!(run.installed());
+    fs::write(root.path().join(INSTALL_LOG), "\x1b[2Jnot BOXCRAFT_INSTALLED\r\n\x1b[2J").unwrap();
+    assert!(!run.installed());
+}
+
+#[test]
+fn a_windows_guest_is_named_by_its_version_not_its_registry_name() {
+    let clean = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    // As a Windows 11 guest's agent answered (qemu-ga 0.1.302, build 26300).
+    let eleven = json!({"name":"Microsoft Windows","version":"Microsoft Windows 11","pretty-name":"Windows 10 Pro",
+        "version-id":"11","id":"mswindows","kernel-release":"26300"});
+    assert_eq!(os_name(&eleven, clean), "Windows 11 Pro");
+    let ten = json!({"pretty-name":"Windows 10 Pro","version-id":"10","id":"mswindows"});
+    assert_eq!(os_name(&ten, clean), "Windows 10 Pro");
+    // Other guests keep their own name, and one without it is named from its parts.
+    let linux = json!({"pretty-name":"Windows 10 lookalike","version-id":"11","id":"fedora"});
+    assert_eq!(os_name(&linux, clean), "Windows 10 lookalike");
+    assert_eq!(os_name(&json!({"name":"Alpine Linux","version":"3.25"}), clean), "Alpine Linux 3.25");
 }

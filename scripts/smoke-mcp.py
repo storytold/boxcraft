@@ -16,6 +16,9 @@ from uuid import UUID
 
 from PIL import Image
 
+# No preferences file of the person running this decides what a new machine gets.
+os.environ["BOXCRAFT_CONFIG_DIR"] = ""
+
 REPO = Path(__file__).resolve().parents[1]
 
 
@@ -157,6 +160,20 @@ def main():
             assert tool("send_key", id=machine, key="f2")["sent"] == "f2"
             wait_for("green guest keyboard acknowledgement",
                      lambda: tool("screenshot", id=machine).getpixel((0, 0))[1] > 140)
+            tool("power", id=machine, action="pause")
+            wait_for("paused again", lambda: tool("machine_status", id=machine)["state"] == "paused")
+        with session(cli, "--allow-library-input", "--allow-capture", "--allow-write") as (tool, library_input):
+            # Input for the whole library keeps machine creation and reaches the machine by its ID.
+            assert library_input == both | INPUT
+            try:
+                tool("send_key", id=machine, key="f2")
+            except RuntimeError as error:
+                assert "running" in str(error)
+            else:
+                raise RuntimeError("Guest input was accepted during pause")
+            tool("power", id=machine, action="resume")
+            wait_for("resumed again", lambda: tool("machine_status", id=machine)["state"] == "running")
+            assert tool("send_key", id=machine, key="f2")["sent"] == "f2"
             tool("power", id=machine, action="off", confirm=True)
             wait_for("off", lambda: tool("machine_status", id=machine)["state"] == "off")
             active = False

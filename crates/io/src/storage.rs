@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 mod disk_export;
 #[cfg(qcow_store)]
 mod os;
+pub mod tree;
 
 /// What runs a machine's disk. It is read from the files in the machine folder, never saved in the library.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +100,8 @@ pub struct DiskLease {
     #[cfg(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64")))]
     native: Option<std::fs::File>,
     snapshots: Vec<String>,
+    /// When each snapshot was saved and whether it holds memory, where the disk says so.
+    details: Vec<tree::OnDisk>,
     #[cfg(qcow_store)]
     stamp: os::FileStamp,
     #[cfg(qcow_store)]
@@ -127,6 +130,7 @@ impl DiskLease {
             data: Vec::new(),
             _lock: None,
             native: Some(lock),
+            details: snapshots.iter().map(|name| tree::OnDisk { name: name.clone(), ..Default::default() }).collect(),
             snapshots,
             stamp: Default::default(),
             spec_stamp: Default::default(),
@@ -150,6 +154,12 @@ impl DiskLease {
             ));
         }
         Ok(self.snapshots.clone())
+    }
+
+    /// The snapshots as a tree, each below the one it was taken from, with the current state's parent.
+    pub fn snapshot_tree(&self) -> Result<tree::SnapshotTree, Error> {
+        self.snapshots()?;
+        Ok(tree::list(&self.dir, &self.details))
     }
 
     /// Export only the currently visible disk sectors, not its snapshot tree.
@@ -375,6 +385,7 @@ mod platform {
 mod platform {
     use super::RawAppliance;
     use super::os::{self, FileStamp};
+    use super::tree::{self, Change, OnDisk};
     use super::{
         Disk, DiskLease, Engine, Error, Library, MAX_SNAPSHOTS, Machine, MachineId, Path, PathBuf, SnapshotAction,
         validate_name,
@@ -477,6 +488,9 @@ mod platform {
         feed(cmd, None)
     }
 
+    const IN_USE: &str =
+        "This disk is in use, most likely by its running guest. Power the guest off first, then try again.";
+
     /// Run qemu-img with a passphrase on its standard input, read there by a secret object
     /// (`file=/dev/stdin`). It is never an argument, an environment variable or a file.
     fn feed(cmd: &mut Command, key: Option<&str>) -> Result<Vec<u8>, Error> {
@@ -495,6 +509,10 @@ mod platform {
             let detail = String::from_utf8_lossy(&out.stderr);
             if detail.contains("Invalid password") {
                 return Err(Error::Disk("Wrong passphrase. Nothing was changed.".into()));
+            }
+            // QEMU locks an image it has open. Its own wording does not say what to do.
+            if detail.contains("Failed to get") && detail.contains("lock") {
+                return Err(Error::Disk(IN_USE.into()));
             }
             return Err(Error::Disk(format!(
                 "Disk busy or unavailable. {}",
@@ -625,6 +643,10 @@ mod platform {
     }
 
     fn inspect(image: &Path, disk: &Disk) -> Result<Vec<String>, Error> {
+        Ok(inspect_details(image, disk)?.into_iter().map(|snapshot| snapshot.name).collect())
+    }
+
+    fn inspect_details(image: &Path, disk: &Disk) -> Result<Vec<OnDisk>, Error> {
         // Reject non-standalone images before asking a provider to parse or follow references.
         let mut header = [0; 104];
         private_file(image)?.read_exact(&mut header)?;
@@ -647,16 +669,18 @@ mod platform {
         {
             return Err(Error::Disk("Unexpected virtual disk size, backing file or corruption flag".into()));
         }
-        let mut snapshots = Vec::new();
+        let mut snapshots: Vec<OnDisk> = Vec::new();
         for row in data["snapshots"].as_array().into_iter().flatten() {
             let name = row["name"].as_str().unwrap_or_default();
             validate_name(name)?;
             // A snapshot of a running guest also holds memory, which offline tools leave alone.
-            if !row["vm-state-size"].is_u64() || snapshots.len() >= MAX_SNAPSHOTS || snapshots.iter().any(|s| s == name)
-            {
+            let Some(memory) = row["vm-state-size"].as_u64() else {
+                return Err(Error::Disk("Unexpected snapshot metadata".into()));
+            };
+            if snapshots.len() >= MAX_SNAPSHOTS || snapshots.iter().any(|s| s.name == name) {
                 return Err(Error::Disk("Unexpected snapshot metadata".into()));
             }
-            snapshots.push(name.to_owned());
+            snapshots.push(OnDisk { name: name.to_owned(), taken: row["date-sec"].as_u64(), memory: memory > 0 });
         }
         if snapshots.len() != count as usize {
             return Err(Error::Disk("Unexpected snapshot count".into()));
@@ -983,30 +1007,25 @@ mod platform {
         Ok(())
     }
 
-    /// Refuse a machine folder that holds anything but BoxCraft's own entries, so Trash never
-    /// collects arbitrary files or follows a link. A PID file, even a stale one, requires
-    /// separate stopped-state verification. `data` says whether a path is a data disk image.
-    fn only_managed(dir: &Path, efi: bool, data: &dyn Fn(&Path) -> bool) -> Result<(), Error> {
-        let unexpected = || Error::Disk("Expected the original private managed disk directory".into());
-        let parent = dir.parent().ok_or_else(unexpected)?;
-        for path in [parent, dir] {
-            let meta = fs::symlink_metadata(path)?;
-            if !meta.is_dir() || !os::private(&meta) {
-                return Err(unexpected());
-            }
-        }
+    /// Refuse a machine folder that holds anything but what BoxCraft keeps there: the disks, their
+    /// metadata and what a session leaves behind once its QEMU has stopped. Never collect arbitrary
+    /// files or follow a link. A PID file, even a stale one, requires separate stopped-state
+    /// verification, and a saved state is refused by the engine before this.
+    fn session_entries(dir: &Path, efi: bool, data: &[PathBuf]) -> Result<(), Error> {
         for result in fs::read_dir(dir)? {
             let entry = result?;
             let meta = fs::symlink_metadata(entry.path())?;
             let kind_ok = match entry.file_name().to_str() {
                 Some(
-                    IMAGE | SPEC | PENDING_CLONE | "runtime.json" | "install.log" | "startup.lock" | "console.lock"
-                    | "command.lock" | "agent.lock" | "boxcraft.log" | "boxcraft.log.1" | "qemu.err" | "serial.log"
-                    | "serial.log.1",
+                    IMAGE | SPEC | PENDING_CLONE | "runtime.json" | "launch.json" | "install.log" | "install-port.log" | "startup.lock"
+                    | "console.lock" | "command.lock" | "agent.lock" | "boxcraft.log" | "boxcraft.log.1" | "qemu.err"
+                    | "serial.log" | "serial.log.1" | tree::FILE
+                    // Whose disk this was, from an earlier stay in Trash.
+                    | "trashed.json",
                 ) => meta.is_file(),
                 Some(VARS) if efi => meta.is_file(),
                 Some(name) if efi && KEPT_VARS.iter().any(|(_, kept)| *kept == name) => meta.is_file(),
-                Some(_) if data(&entry.path()) => meta.is_file(),
+                Some(_) if data.contains(&entry.path()) => meta.is_file(),
                 Some("display" | "display2" | "monitor" | "commands" | "agent" | "tpm.sock" | "serial") => {
                     os::is_socket(&meta)
                 }
@@ -1019,7 +1038,10 @@ mod platform {
                 _ => false,
             };
             if !kind_ok || !os::owned(&meta) || (!os::unlinked(&meta) && !meta.is_dir()) {
-                return Err(Error::Disk("Unexpected files or session state. The managed disk was not moved.".into()));
+                return Err(Error::Disk(format!(
+                    "Unexpected entry {:?} in the machine folder. BoxCraft moves only what it keeps there: move it elsewhere and try again. The managed disk was not moved.",
+                    entry.file_name().to_string_lossy()
+                )));
             }
         }
         Ok(())
@@ -1080,12 +1102,27 @@ mod platform {
             return Err(Error::Disk("Disk identity does not match its folder. Nothing was moved.".into()));
         }
         // No definition names the data disks, so they are known by the name BoxCraft gives them.
-        let data = |path: &Path| {
+        let is_data = |path: &Path| {
             let name = path.file_name().and_then(|name| name.to_str());
             name.and_then(|name| name.strip_prefix("data-")?.strip_suffix(".qcow2")?.parse::<MachineId>().ok())
                 .is_some_and(|disk| super::data_image(&dir, disk) == path)
         };
-        only_managed(&dir, spec.disk.firmware == Firmware::Uefi, &data)?;
+        let mut data = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if is_data(&path) {
+                data.push(path);
+            }
+        }
+        let parent =
+            dir.parent().ok_or_else(|| Error::Disk("Expected the original private managed disk directory".into()))?;
+        for folder in [parent, dir.as_path()] {
+            let meta = fs::symlink_metadata(folder)?;
+            if !meta.is_dir() || !os::private(&meta) {
+                return Err(Error::Disk("Expected the original private managed disk directory".into()));
+            }
+        }
+        session_entries(&dir, spec.disk.firmware == Firmware::Uefi, &data)?;
         let trash = free_trash_path(&dir)?;
         // Windows does not rename a folder while a file in it is open, so the lease ends just before the move.
         #[cfg(windows)]
@@ -1114,7 +1151,14 @@ mod platform {
             if self.native.is_some() {
                 return super::qemu_only();
             }
-            only_managed(&self.dir, self.efi.is_some(), &|path| self.data.iter().any(|data| data == path))?;
+            let parent = self.dir.parent().expect("managed disk parent");
+            for path in [parent, self.dir.as_path()] {
+                let meta = fs::symlink_metadata(path)?;
+                if !meta.is_dir() || !os::private(&meta) {
+                    return Err(Error::Disk("Expected the original private managed disk directory".into()));
+                }
+            }
+            session_entries(&self.dir, self.efi.is_some(), &self.data)?;
             recheck(self)?;
             free_trash_path(&self.dir)
         }
@@ -1429,14 +1473,15 @@ mod platform {
         };
         let stamp = stamp(&private_file(&image)?)?;
         let mut disk = spec.disk;
-        let snapshots = match (inspect(&image, &disk), grow_from) {
+        let details = match (inspect_details(&image, &disk), grow_from) {
             // An interrupted grow recorded its target before replacing the image.
             (Err(_), Some(gib)) if gib != disk.gib => {
                 disk.gib = gib;
-                inspect(&image, &disk)?
+                inspect_details(&image, &disk)?
             }
             (result, _) => result?,
         };
+        let snapshots = details.iter().map(|snapshot| snapshot.name.clone()).collect();
         let encrypted = encrypted(&image)?;
         // Checking an encrypted image needs its passphrase. Recovery then relies on the inspection above.
         if machine.disk.is_none() && !encrypted {
@@ -1465,6 +1510,7 @@ mod platform {
             #[cfg(not(target_os = "linux"))]
             native: None,
             snapshots,
+            details,
             stamp,
             spec_stamp,
         })
@@ -1608,7 +1654,13 @@ mod platform {
                 "-d"
             }
         };
-        edit_snapshots(lease, names, &[(flag, name)])
+        let gone = [name.to_owned()];
+        let change = match action {
+            SnapshotAction::Create => Change { create: Some(name), ..Default::default() },
+            SnapshotAction::Restore => Change { restore: Some(name), ..Default::default() },
+            SnapshotAction::Delete => Change { delete: &gone, ..Default::default() },
+        };
+        edit_snapshots(lease, names, &[(flag, name)], &change)
     }
 
     pub(super) fn auto_snapshot(lease: &DiskLease, name: &str, keep: usize) -> Result<Vec<String>, Error> {
@@ -1632,7 +1684,7 @@ mod platform {
         }
         let mut steps = vec![("-c", name)];
         steps.extend(automatic.iter().map(|old| ("-d", old.as_str())));
-        edit_snapshots(lease, names, &steps)?;
+        edit_snapshots(lease, names, &steps, &Change { create: Some(name), delete: &automatic, ..Default::default() })?;
         Ok(automatic)
     }
 
@@ -1661,11 +1713,17 @@ mod platform {
         // qemu-img cannot rename an internal snapshot. On the staged copy, park the current disk,
         // save the old point again under the new name, then put the current disk back.
         let steps = [("-c", PARK), ("-a", from), ("-c", to), ("-d", from), ("-a", PARK), ("-d", PARK)];
-        edit_snapshots(lease, names, &steps)
+        edit_snapshots(lease, names, &steps, &Change { rename: Some((from, to)), ..Default::default() })
     }
 
     /// Run qemu-img snapshot steps on a private copy and publish it only when `names` is the result.
-    fn edit_snapshots(lease: &DiskLease, mut names: Vec<String>, steps: &[(&str, &str)]) -> Result<(), Error> {
+    /// The snapshot tree's record is written around the publication, as `tree` explains.
+    fn edit_snapshots(
+        lease: &DiskLease,
+        mut names: Vec<String>,
+        steps: &[(&str, &str)],
+        change: &Change,
+    ) -> Result<(), Error> {
         // Never run an in-place snapshot operation on the published image.
         // Keep the metadata lease through validation, replacement and flush.
         let stage = stage_snapshot(lease)?;
@@ -1684,7 +1742,12 @@ mod platform {
         }
         command(&["check", "-q", "-f", "qcow2"], &stage)?;
         recheck(lease)?;
-        stage.persist(&lease.image).map_err(|e| e.error)?;
+        let plan = tree::before(&lease.dir, &lease.snapshots, change);
+        if let Err(e) = stage.persist(&lease.image) {
+            tree::failed(&lease.dir, &lease.snapshots, change);
+            return Err(e.error.into());
+        }
+        tree::after(&lease.dir, &names, change, &plan);
         os::sync_dir(&lease.dir).map_err(|e| {
             Error::Disk(format!("Snapshot edit published but directory flush failed ({e}). Refresh before retrying."))
         })
@@ -1727,6 +1790,46 @@ mod platform {
             assert_eq!(crate::load(&path).unwrap(), changed);
             assert_eq!(fs::read(published.join("spec.json")).unwrap(), b"pending");
             crate::save(&path, &changed, &changed).unwrap(); // the inventory lock was released
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_folder_a_session_ran_in_can_be_moved_and_a_foreign_entry_is_named() {
+            use super::session_entries;
+            use std::os::unix::net::UnixListener;
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            // What a stopped QEMU session leaves beside the disk, as a start and a power off write it.
+            for name in ["disk.qcow2", "spec.json", "runtime.json", "launch.json", "boxcraft.log"] {
+                fs::write(dir.join(name), b"{}").unwrap();
+            }
+            for name in ["startup.lock", "command.lock", "console.lock", "agent.lock"] {
+                fs::write(dir.join(name), b"").unwrap();
+            }
+            let sockets =
+                ["display", "monitor", "commands", "agent"].map(|name| UnixListener::bind(dir.join(name)).unwrap());
+            session_entries(dir, false, &[]).unwrap();
+            drop(sockets);
+            session_entries(dir, false, &[]).unwrap();
+            let refused = |name: &str| {
+                let Err(Error::Disk(message)) = session_entries(dir, false, &[]) else { panic!("{name} was accepted") };
+                assert!(message.contains(name), "{message}");
+            };
+            // Someone else's file, and BoxCraft's own names in a form it never writes.
+            fs::write(dir.join("notes.txt"), b"mine").unwrap();
+            refused("notes.txt");
+            fs::remove_file(dir.join("notes.txt")).unwrap();
+            let outside = tempfile::NamedTempFile::new().unwrap();
+            fs::remove_file(dir.join("launch.json")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), dir.join("launch.json")).unwrap();
+            refused("launch.json");
+            fs::remove_file(dir.join("launch.json")).unwrap();
+            fs::hard_link(dir.join("runtime.json"), dir.join("launch.json")).unwrap();
+            assert!(session_entries(dir, false, &[]).is_err());
+            fs::remove_file(dir.join("launch.json")).unwrap();
+            fs::remove_file(dir.join("display")).unwrap();
+            fs::write(dir.join("display"), b"not a socket").unwrap();
+            refused("display");
         }
 
         #[cfg(unix)]
@@ -1814,6 +1917,54 @@ mod tests {
         };
         assert_eq!(engine(&path, id).unwrap(), Some(native));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), if native == Engine::Qemu { 1 } else { 2 }, "read only");
+    }
+
+    /// The snapshot tree over the real qemu-img: the record is written around each published image.
+    #[cfg(qcow_store)]
+    #[test]
+    #[ignore = "requires qemu-img"]
+    fn a_qcow2_snapshot_tree_follows_restores_deletes_renames_pruning_and_hand_made_snapshots() {
+        use super::{SnapshotAction, allocate, lease};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lab.json");
+        let (before, after, id) = fixture(&path);
+        allocate(&path, &before, &after, id).unwrap();
+        let open = || lease(&path, &after.machines[0]).unwrap();
+        let shape = || {
+            let tree = open().snapshot_tree().unwrap();
+            let parent = |parent: &Option<String>, known: bool| match parent {
+                Some(name) => name.clone(),
+                None if known => "-".into(),
+                None => "?".into(),
+            };
+            let mut parts: Vec<String> =
+                tree.nodes.iter().map(|n| format!("{}<{}", n.name, parent(&n.parent, n.parent_known))).collect();
+            parts.push(format!("current<{}", parent(&tree.current.parent, tree.current.parent_known)));
+            assert!(tree.nodes.iter().all(|n| n.taken.is_some() && !n.memory));
+            parts.join(" ")
+        };
+        assert_eq!(shape(), "current<-");
+        open().snapshot("A", SnapshotAction::Create).unwrap();
+        open().snapshot("B", SnapshotAction::Create).unwrap();
+        open().snapshot("A", SnapshotAction::Restore).unwrap();
+        open().snapshot("C", SnapshotAction::Create).unwrap();
+        assert_eq!(shape(), "A<- B<A C<A current<C");
+        // A refused edit leaves the record as it was.
+        assert!(open().snapshot("Missing", SnapshotAction::Restore).is_err());
+        assert!(open().snapshot("C", SnapshotAction::Create).is_err());
+        assert_eq!(shape(), "A<- B<A C<A current<C");
+        open().rename_snapshot("A", "Base").unwrap();
+        assert_eq!(shape(), "Base<- B<Base C<Base current<C");
+        open().snapshot("Base", SnapshotAction::Delete).unwrap();
+        assert_eq!(shape(), "B<- C<- current<C");
+        // Pruning the automatic snapshot the next one was taken from moves that one up.
+        open().auto_snapshot("Auto 2026-12-20 08.31.55", 1).unwrap();
+        assert_eq!(open().auto_snapshot("Auto 2026-12-21 08.31.55", 1).unwrap(), ["Auto 2026-12-20 08.31.55"]);
+        assert_eq!(shape(), "B<- C<- Auto 2026-12-21 08.31.55<C current<Auto 2026-12-21 08.31.55");
+        // One made with qemu-img by hand is listed with an unknown parent.
+        let image = open().image.clone();
+        super::platform::command(&["snapshot", "-f", "qcow2", "-c", "Manual"], &image).unwrap();
+        assert_eq!(shape(), "B<- C<- Auto 2026-12-21 08.31.55<C Manual<? current<Auto 2026-12-21 08.31.55");
     }
 
     /// What `remove` leaves behind: a folder with a disk identity and no definition. The image is

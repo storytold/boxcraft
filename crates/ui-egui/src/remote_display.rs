@@ -109,9 +109,9 @@ impl Page {
             crate::install::field(ui, "Password", &mut self.password, "Exactly 8 letters, digits or symbols", true);
             caption(ui, "Never saved. BoxCraft asks for it again after each start. Use one you use nowhere else.");
         }
-        ui.separator();
+        Divider::horizontal().show(ui);
         if !self.error.is_empty() {
-            Text::new(self.error.clone()).show(ui);
+            problem(ui, &self.error);
         }
         let mut result = Response::None;
         ui.horizontal_wrapped(|ui| {
