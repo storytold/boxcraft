@@ -165,7 +165,8 @@ pub(crate) fn arm_display(config: &Definition) -> &'static str {
 }
 
 /// An Arm64 live ISO on Apple's hypervisor, with the UEFI build that ships with that QEMU. The display
-/// setting picks a plain framebuffer (ramfb) that early kernels can keep, or VirtIO graphics.
+/// setting picks a plain framebuffer (ramfb) that early kernels can keep, or VirtIO graphics. A VirtIO
+/// serial controller with no ports is there for the guest's console choice alone.
 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 fn arm(config: &Definition, qemu: &Path, iso: &str, display: &str) -> Result<Command, String> {
     let share = qemu.parent().and_then(Path::parent).ok_or("Unexpected QEMU location")?.join("share/qemu");
@@ -194,6 +195,11 @@ fn arm(config: &Definition, qemu: &Path, iso: &str, display: &str) -> Result<Com
         display,
         "-device",
         adapter,
+        // The board's firmware tables name its serial port as the console, and a live session has none: a
+        // Linux guest then keeps its boot text off the screen until its desktop starts. Fedora's kernel adds
+        // the screen as a console when it finds this controller, which a disk machine has for the guest agent.
+        "-device",
+        "virtio-serial-pci",
         "-device",
         "qemu-xhci,id=usb",
         "-device",
@@ -327,6 +333,9 @@ mod tests {
         let plain = Definition { display: boxcraft_model::DisplayAdapter::Vga, ..config };
         let cmd = arm(&plain, &qemu, "/m/a.iso", "none").unwrap();
         assert!(cmd.get_args().any(|arg| arg == "ramfb"));
+        // Either display comes with the controller a disk machine has, so a guest draws its boot text in both.
+        assert!(value("-device").contains(&"virtio-serial-pci"));
+        assert!(cmd.get_args().any(|arg| arg == "virtio-serial-pci"));
     }
 
     #[test]
