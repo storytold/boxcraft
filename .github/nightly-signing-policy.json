@@ -64,6 +64,16 @@
           "error_threshold": "1"
         },
         {
+          "metric": "new_coverage",
+          "comparator": "LT",
+          "error_threshold": "80"
+        },
+        {
+          "metric": "new_duplicated_lines_density",
+          "comparator": "GT",
+          "error_threshold": "3"
+        },
+        {
           "metric": "new_security_hotspots_reviewed",
           "comparator": "LT",
           "error_threshold": "100"

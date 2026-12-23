@@ -534,8 +534,14 @@ class NightlyInstalledPolicy(unittest.TestCase):
         sonar = self.policy["candidate_policy"]["sonar"]
         accepted = {"bugs": "BUG", "vulnerabilities": "VULNERABILITY", "code_smells": "CODE_SMELL",
                     "security_rating": "VULNERABILITY", "new_security_rating": "VULNERABILITY"}
-        gate = {"new_reliability_rating", "new_security_rating", "new_maintainability_rating",
-                "new_security_hotspots_reviewed"}
+        gate = {
+            "new_reliability_rating",
+            "new_security_rating",
+            "new_maintainability_rating",
+            "new_coverage",
+            "new_duplicated_lines_density",
+            "new_security_hotspots_reviewed",
+        }
         self.assertTrue(sonar["issue_types"], "an empty issue scope is refused as unreviewed")
         self.assertEqual(len(sonar["issue_types"]), len(set(sonar["issue_types"])))
         metrics = {}
