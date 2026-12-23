@@ -105,10 +105,12 @@ STATE = {
 
 def resolve_stub_dir(raw: str) -> Path:
     resolved = os.path.realpath(raw)
+    resolved_path = Path(resolved)
     allowed = (os.path.realpath(os.getcwd()), os.path.realpath(tempfile.gettempdir()))
     for base in allowed:
-        if resolved == base or resolved.startswith(base + os.sep):
-            return Path(resolved)
+        prefix = base if base.endswith(os.sep) else base + os.sep
+        if (resolved == base or resolved.startswith(prefix)) and resolved_path.is_relative_to(base):
+            return resolved_path
     sys.exit("--stub DIR must be inside the current working directory or system temp directory")
 
 
