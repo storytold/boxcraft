@@ -27,6 +27,9 @@ log = "0.4"
 serde_json.workspace = true
 zeroize = "1"
 
+[dev-dependencies]
+craft-ui = { workspace = true, features = ["testing"] }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "wgpu"] }
 js-sys = "0.3"

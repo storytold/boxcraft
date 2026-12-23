@@ -390,6 +390,115 @@ mod tests {
             server_param("https://web.example.com/?server=https%3A%2F%2Fvm.example.com%3A8698#top").as_deref(),
             Some("https://vm.example.com:8698")
         );
+        assert_eq!(
+            server_param("https://web.example.com/?other=1&server=http%3a%2f%2flocalhost+8698").as_deref(),
+            Some("http://localhost 8698")
+        );
+        assert_eq!(server_param("https://web.example.com/?server="), None);
         assert_eq!(server_param("https://web.example.com/#?server=https://bad"), None);
+        assert_eq!(percent_decode("abc%ZZ123"), "abc%ZZ123");
+    }
+
+    #[test]
+    fn covers_state_transitions_generation_guard_and_codecs() {
+        let mut state = AppState::new("http://127.0.0.1:8698".into());
+        assert_eq!(state.public_status_json()["connected"], false);
+
+        state.token_input = Zeroizing::new("0123456789abcdef0123456789abcdef".into());
+        let Some(Outgoing::Connect { generation, server, .. }) = state.request_connect() else {
+            panic!("expected connect");
+        };
+        // Busy guards reject concurrent requests.
+        assert!(state.request_connect().is_none());
+        assert!(state.request_status(MachineId::new_v4()).is_none());
+        assert!(state.request_control(MachineId::new_v4(), RemoteControl::Pause, 1.0).is_none());
+
+        // Connection failure clears connected host and records error.
+        state.apply(Incoming::Connected { generation, server: server.clone(), result: Err("refused".into()) });
+        assert!(state.connected.is_none());
+        assert_eq!(state.error.as_deref(), Some("refused"));
+
+        // Connect cleanly, then exercise status request, mismatch, error, control success/error, and disconnect.
+        let (report, machines, id) = sample_host(true);
+        let disk = machines[0].disk.clone();
+        let Some(Outgoing::Connect { generation, .. }) = state.request_connect() else {
+            panic!("expected connect");
+        };
+        state.apply(Incoming::Connected { generation, server, result: Ok((report, machines)) });
+
+        // Reject control before fresh status exists.
+        assert!(state.request_control(id, RemoteControl::Pause, 50.0).is_none());
+        assert!(state.error.as_deref().unwrap().contains("Check current machine status"));
+
+        let Some(Outgoing::CheckStatus { generation: status_gen, .. }) = state.request_status(id) else {
+            panic!("expected status request");
+        };
+        state.apply(Incoming::Status {
+            generation: status_gen,
+            id,
+            now_secs: 50.0,
+            result: Ok(MachineStatus { id: MachineId::new_v4(), state: Some("running".into()), disk: disk.clone() }),
+        });
+        assert!(state.error.as_deref().unwrap().contains("different machine"));
+
+        let Some(Outgoing::CheckStatus { generation: status_gen, .. }) = state.request_status(id) else {
+            panic!("expected status request");
+        };
+        state.apply(Incoming::Status { generation: status_gen, id, now_secs: 50.0, result: Err("timeout".into()) });
+        assert!(state.error.as_deref().unwrap().contains("timeout"));
+
+        let Some(Outgoing::CheckStatus { generation: status_gen, .. }) = state.request_status(id) else {
+            panic!("expected status request");
+        };
+        state.apply(Incoming::Status {
+            generation: status_gen,
+            id,
+            now_secs: 50.0,
+            result: Ok(MachineStatus { id, state: Some("running".into()), disk }),
+        });
+        assert!(state.connected.as_ref().unwrap().fresh_status(MachineId::new_v4(), 55.0).is_none());
+        assert!(state.connected.as_ref().unwrap().fresh_status(id, 55.0).is_some());
+
+        let Some(Outgoing::Control { generation: ctrl_gen, target_name, .. }) =
+            state.request_control(id, RemoteControl::Pause, 55.0)
+        else {
+            panic!("expected control");
+        };
+        assert_eq!(target_name, "Lab VM");
+        state.apply(Incoming::Controlled { generation: ctrl_gen, label: "Pause", target_name, result: Ok(()) });
+        assert!(state.notice.as_deref().unwrap().contains("Pause requested"));
+
+        state.apply(Incoming::Controlled {
+            generation: ctrl_gen,
+            label: "Shut down",
+            target_name: "Lab VM".into(),
+            result: Err("io".into()),
+        });
+        assert!(state.error.as_deref().unwrap().contains("not confirmed"));
+
+        // Stale event after disconnect is ignored.
+        state.disconnect();
+        assert!(state.connected.is_none());
+        assert!(!state.busy);
+        state.apply(Incoming::Controlled {
+            generation: ctrl_gen,
+            label: "Pause",
+            target_name: "Lab VM".into(),
+            result: Ok(()),
+        });
+        assert!(state.notice.is_none());
+
+        // Wire helpers & backend descriptions.
+        let encoded = encode_request(Operation::Host {}).unwrap();
+        assert!(encoded.contains("\"host\""));
+        assert_eq!(decode_reply(br#"{"version":1,"result":{"Ok":{"ok":true}}}"#).unwrap()["ok"], true);
+        assert!(decode_reply(br#"{"version":2,"result":{"Ok":null}}"#).unwrap_err().contains("version 2"));
+        assert!(decode_reply(b"not json").is_err());
+
+        assert_eq!(describe_backend(&BackendStatus::Available), "Available");
+        assert_eq!(describe_backend(&BackendStatus::NativeReady), "Native ready");
+        assert_eq!(describe_backend(&BackendStatus::Unavailable { reason: "no kvm".into() }), "Unavailable (no kvm)");
+        assert_eq!(describe_backend(&BackendStatus::Planned), "Planned");
+        assert_eq!(describe_backend(&BackendStatus::Unsupported), "Unsupported");
     }
 }

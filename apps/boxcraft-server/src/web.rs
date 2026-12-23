@@ -619,13 +619,190 @@ mod tests {
 
     #[test]
     fn static_dir_serves_index_and_blocks_traversal() {
-        let (port, _dir, _id) = start_test_server(false, Vec::new(), true);
+        let (port, dir, _id) = start_test_server(false, Vec::new(), true);
+        fs::write(dir.path().join("web").join("app.js"), "console.log('ok');").unwrap();
         let (status, head, body) = exchange(port, &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
         assert_eq!(status, 200);
         assert!(head.contains("Content-Type: text/html; charset=utf-8"));
         assert!(body.contains("BoxCraft Web"));
 
+        let (status, head, _) = exchange(port, &format!("GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+        assert_eq!(status, 200);
+        assert!(head.contains("Content-Type: text/javascript; charset=utf-8"));
+
+        // Same-origin RPC request succeeds when serving static UI without --allow-origin.
+        let body = serde_json::to_string(&Request::new(Operation::List {})).unwrap();
+        let (status, head, _) = exchange(
+            port,
+            &format!(
+                "POST {RPC_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert_eq!(status, 200);
+        assert!(head.contains(&format!("Access-Control-Allow-Origin: http://127.0.0.1:{port}")));
+
         let (status, _, _) = exchange(port, &format!("GET /../token HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
         assert_eq!(status, 404);
+        let (status, _, _) = exchange(port, &format!("GET /%2e%2e HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+        assert_eq!(status, 404);
+        let (status, _, _) = exchange(port, &format!("GET /missing.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+        assert_eq!(status, 404);
+        let (status, _, _) = exchange(port, &format!("POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+        assert_eq!(status, 405);
+        let (status, _, _) =
+            exchange(port, &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 2\r\n\r\nhi"));
+        assert_eq!(status, 400);
+    }
+
+    #[test]
+    fn enforces_http_protocol_validation_and_helpers() {
+        let (port, _dir, _id) = start_test_server(false, Vec::new(), false);
+
+        // Bad Host header is refused on loopback listener.
+        let (status, _, _) = exchange(port, "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+        assert_eq!(status, 403);
+
+        // Missing resource without static dir.
+        let (status, _, _) = exchange(port, &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+        assert_eq!(status, 404);
+
+        // Malformed request, repeated header, chunked encoding, invalid Content-Length, oversized body.
+        let (status, _, _) = exchange(port, "NOT_HTTP\r\n\r\n");
+        assert_eq!(status, 400);
+        let (status, _, _) =
+            exchange(port, &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+        assert_eq!(status, 400);
+        let (status, _, _) = exchange(
+            port,
+            &format!("POST {RPC_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n"),
+        );
+        assert_eq!(status, 400);
+        let (status, _, _) = exchange(
+            port,
+            &format!("POST {RPC_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: nope\r\n\r\n"),
+        );
+        assert_eq!(status, 400);
+        let (status, _, _) = exchange(
+            port,
+            &format!(
+                "POST {RPC_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n",
+                MAX_REQUEST + 1
+            ),
+        );
+        assert_eq!(status, 413);
+
+        // RPC method / origin / media type / JSON / version checks.
+        let (status, _, _) = exchange(port, &format!("GET {RPC_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+        assert_eq!(status, 405);
+        let (status, _, _) = exchange(port, &format!("OPTIONS {RPC_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+        assert_eq!(status, 403);
+        let (status, _, _) = exchange(
+            port,
+            &format!(
+                "POST {RPC_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        );
+        assert_eq!(status, 415);
+        let (status, _, _) = exchange(
+            port,
+            &format!(
+                "POST {RPC_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n{{bad"
+            ),
+        );
+        assert_eq!(status, 400);
+        let bad_ver = r#"{"version":99,"command":{"operation":"host"}}"#;
+        let (status, _, _) = exchange(
+            port,
+            &format!(
+                "POST {RPC_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_ver}",
+                bad_ver.len()
+            ),
+        );
+        assert_eq!(status, 400);
+
+        // Helper coverage for content types, loopback host matching, and origin matching.
+        for (file, expected) in [
+            ("a.html", "text/html; charset=utf-8"),
+            ("a.js", "text/javascript; charset=utf-8"),
+            ("a.wasm", "application/wasm"),
+            ("a.css", "text/css; charset=utf-8"),
+            ("a.png", "image/png"),
+            ("a.svg", "image/svg+xml"),
+            ("a.ico", "image/x-icon"),
+            ("a.txt", "text/plain; charset=utf-8"),
+            ("a.json", "application/json"),
+            ("a.bin", "application/octet-stream"),
+        ] {
+            assert_eq!(content_type_for(Path::new(file)).0, expected);
+        }
+        assert!(host_matches_loopback("localhost:8698", 8698));
+        assert!(host_matches_loopback("[::1]:8698", 8698));
+        assert!(!host_matches_loopback("127.0.0.1:9999", 8698));
+        assert!(origin_matches_host("https://vm.example.com:8698", "vm.example.com:8698"));
+        assert!(!origin_matches_host("not-an-origin", "vm.example.com"));
+    }
+
+    #[test]
+    fn creates_and_validates_token_files_and_prepare_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("auto.token");
+        let generated = load_or_create_token(&token_path).unwrap();
+        assert_eq!(generated.len(), 64);
+        assert_eq!(load_or_create_token(&token_path).unwrap().as_str(), generated.as_str());
+
+        let short_path = dir.path().join("short.token");
+        fs::write(&short_path, "too-short\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&short_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(load_or_create_token(&short_path).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let public_path = dir.path().join("public.token");
+            fs::write(&public_path, format!("{TOKEN}\n")).unwrap();
+            fs::set_permissions(&public_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(load_or_create_token(&public_path).is_err());
+        }
+
+        // Invalid --allow-origin and invalid --static-dir configurations fail in prepare().
+        let bad_origin = prepare(Config {
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            allow_remote_bind: false,
+            token_file: token_path.clone(),
+            library: None,
+            allow_power: false,
+            allow_origins: vec!["https://web.example.com/with-path".into()],
+            static_dir: None,
+        });
+        assert!(bad_origin.is_err());
+
+        let empty_dir = dir.path().join("empty_static");
+        fs::create_dir(&empty_dir).unwrap();
+        let missing_index = prepare(Config {
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            allow_remote_bind: false,
+            token_file: token_path.clone(),
+            library: None,
+            allow_power: false,
+            allow_origins: Vec::new(),
+            static_dir: Some(empty_dir),
+        });
+        assert!(missing_index.is_err());
+
+        let not_a_dir = prepare(Config {
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            allow_remote_bind: false,
+            token_file: token_path,
+            library: None,
+            allow_power: false,
+            allow_origins: Vec::new(),
+            static_dir: Some(short_path),
+        });
+        assert!(not_a_dir.is_err());
     }
 }

@@ -299,8 +299,17 @@ mod tests {
         let local = ServerUrl::parse("http://127.0.0.1:8698/").unwrap();
         assert_eq!(local.origin(), "http://127.0.0.1:8698");
         assert_eq!(local.rpc_url(), "http://127.0.0.1:8698/api/v1/rpc");
+        assert_eq!(local.to_string(), "http://127.0.0.1:8698");
         assert!(local.is_loopback());
         assert!(!local.is_tls());
+
+        let root_rpc: ServerUrl = "http://[::1]:8698/api/v1/rpc".parse().unwrap();
+        assert_eq!(root_rpc.base_url(), "http://[::1]:8698");
+        assert!(root_rpc.is_loopback());
+
+        let default_http = ServerUrl::parse("http://localhost:80").unwrap();
+        assert_eq!(default_http.origin(), "http://localhost");
+        assert!(default_http.is_loopback());
 
         let proxied = ServerUrl::parse("https://vm.example.com:443/boxcraft/api/v1/rpc").unwrap();
         assert_eq!(proxied.origin(), "https://vm.example.com");
@@ -334,9 +343,15 @@ mod tests {
 
         let rw = Capabilities { managed_state: true, start_from_disk: true, power: true };
         assert_eq!(available_controls(&rw, Some("off"), true), &[RemoteControl::Start]);
+        assert_eq!(available_controls(&rw, Some("suspended"), true), &[RemoteControl::Start]);
         assert!(available_controls(&rw, Some("off"), false).is_empty());
         assert_eq!(available_controls(&rw, Some("running"), true), &[RemoteControl::Pause, RemoteControl::Shutdown]);
         assert_eq!(available_controls(&rw, Some("paused"), true), &[RemoteControl::Resume]);
         assert!(available_controls(&rw, None, true).is_empty());
+
+        assert_eq!(RemoteControl::Start.label(), "Start from disk");
+        assert_eq!(RemoteControl::Pause.label(), "Pause");
+        assert_eq!(RemoteControl::Resume.label(), "Resume");
+        assert_eq!(RemoteControl::Shutdown.label(), "Shut down");
     }
 }

@@ -213,3 +213,176 @@ fn host_summary(ui: &mut Ui, host: &ConnectedHost) {
         Badge::new("No browser console yet").show(ui);
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::CheckedStatus;
+    use boxcraft_model::{Architecture, Definition, Disk, Firmware, Machine};
+    use boxcraft_remote::{
+        BackendStatus, Capabilities, HostReport, MachineStatus, RemoteControl, ServerHost, ServerUrl,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use zeroize::Zeroizing;
+
+    fn sample_machine(name: &str, guest: &str, with_disk: bool) -> Machine {
+        Machine {
+            id: MachineId::new_v4(),
+            config: Definition { name: name.into(), guest: guest.into(), ..Default::default() },
+            disk: with_disk.then(|| Disk {
+                id: MachineId::new_v4(),
+                gib: 20,
+                architecture: Architecture::X86_64,
+                firmware: Firmware::Bios,
+            }),
+            forwards: Vec::new(),
+            shares: Vec::new(),
+            data_disks: Vec::new(),
+            created: Some(0),
+        }
+    }
+
+    fn sample_report(managed_state: bool, power: bool) -> HostReport {
+        HostReport {
+            host: ServerHost {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                backend: "KVM".into(),
+                status: BackendStatus::Available,
+            },
+            operations: Capabilities { managed_state, start_from_disk: power, power },
+        }
+    }
+
+    #[test]
+    fn disconnected_view_shows_banners_and_emits_connect_on_click() {
+        let state = Rc::new(RefCell::new(AppState::new("http://127.0.0.1:8698".into())));
+        {
+            let mut s = state.borrow_mut();
+            s.token_input = Zeroizing::new("0123456789abcdef0123456789abcdef".into());
+            s.error = Some("Previous connection failed".into());
+            s.notice = Some("Saved server URL".into());
+        }
+        let emitted: Rc<RefCell<Option<Outgoing>>> = Rc::new(RefCell::new(None));
+        let state_ref = Rc::clone(&state);
+        let emitted_ref = Rc::clone(&emitted);
+        let mut fixture = craft_ui::testing::Fixture::new(move |ui| {
+            let mut s = state_ref.borrow_mut();
+            if let Some(out) = show(ui, &mut s, 10.0) {
+                *emitted_ref.borrow_mut() = Some(out);
+            }
+        });
+        fixture.window(egui::vec2(960., 760.));
+        fixture.settle();
+
+        let connect = fixture.by_label("Connect").expect("Connect button");
+        fixture.click(&connect);
+        fixture.settle();
+
+        assert!(matches!(*emitted.borrow(), Some(Outgoing::Connect { .. })));
+        assert!(state.borrow().busy);
+
+        // Render busy state so the Working badge and disabled controls execute too.
+        fixture.idle(1);
+    }
+
+    #[test]
+    fn connected_empty_view_supports_refresh_and_disconnect() {
+        let state = Rc::new(RefCell::new(AppState::new("http://127.0.0.1:8698".into())));
+        {
+            let mut s = state.borrow_mut();
+            s.token_input = Zeroizing::new("0123456789abcdef0123456789abcdef".into());
+            s.connected = Some(ConnectedHost {
+                server: ServerUrl::parse("http://127.0.0.1:8698").unwrap(),
+                report: sample_report(false, false),
+                machines: Vec::new(),
+                selected: None,
+                checked: None,
+            });
+        }
+        let emitted: Rc<RefCell<Option<Outgoing>>> = Rc::new(RefCell::new(None));
+        let state_ref = Rc::clone(&state);
+        let emitted_ref = Rc::clone(&emitted);
+        let mut fixture = craft_ui::testing::Fixture::new(move |ui| {
+            let mut s = state_ref.borrow_mut();
+            if let Some(out) = show(ui, &mut s, 20.0) {
+                *emitted_ref.borrow_mut() = Some(out);
+            }
+        });
+        fixture.window(egui::vec2(960., 760.));
+        fixture.settle();
+
+        let refresh = fixture.by_label("Refresh").expect("Refresh button");
+        fixture.click(&refresh);
+        fixture.settle();
+        assert!(matches!(*emitted.borrow(), Some(Outgoing::Connect { .. })));
+
+        state.borrow_mut().busy = false;
+        fixture.settle();
+        let disconnect = fixture.by_label("Disconnect").expect("Disconnect button");
+        fixture.click(&disconnect);
+        fixture.settle();
+        assert!(state.borrow().connected.is_none());
+    }
+
+    #[test]
+    fn connected_machines_view_checks_status_and_triggers_controls() {
+        let machine = sample_machine("Lab VM", "Debian 12", true);
+        let id = machine.id;
+        let disk = machine.disk.clone();
+        let state = Rc::new(RefCell::new(AppState::new("http://127.0.0.1:8698".into())));
+        {
+            let mut s = state.borrow_mut();
+            s.token_input = Zeroizing::new("0123456789abcdef0123456789abcdef".into());
+            s.connected = Some(ConnectedHost {
+                server: ServerUrl::parse("http://127.0.0.1:8698").unwrap(),
+                report: sample_report(true, true),
+                machines: vec![machine],
+                selected: Some(id),
+                checked: Some(CheckedStatus {
+                    status: MachineStatus { id, state: Some("running".into()), disk: disk.clone() },
+                    checked_at_secs: 100.0,
+                }),
+            });
+        }
+        let now = Rc::new(RefCell::new(105.0_f64));
+        let emitted: Rc<RefCell<Option<Outgoing>>> = Rc::new(RefCell::new(None));
+        let state_ref = Rc::clone(&state);
+        let now_ref = Rc::clone(&now);
+        let emitted_ref = Rc::clone(&emitted);
+        let mut fixture = craft_ui::testing::Fixture::new(move |ui| {
+            let mut s = state_ref.borrow_mut();
+            let t = *now_ref.borrow();
+            if let Some(out) = show(ui, &mut s, t) {
+                *emitted_ref.borrow_mut() = Some(out);
+            }
+        });
+        fixture.window(egui::vec2(960., 760.));
+        fixture.settle();
+
+        // Click a fresh power control ("Pause").
+        let pause = fixture.by_label("Pause").expect("Pause button");
+        fixture.click(&pause);
+        fixture.settle();
+        assert!(matches!(*emitted.borrow(), Some(Outgoing::Control { control: RemoteControl::Pause, .. })));
+
+        // Advance time past the 15 s status window so the expired banner renders, then click Check status.
+        {
+            let mut s = state.borrow_mut();
+            s.busy = false;
+            if let Some(host) = s.connected.as_mut() {
+                host.checked =
+                    Some(CheckedStatus { status: MachineStatus { id, state: None, disk }, checked_at_secs: 100.0 });
+            }
+        }
+        *now.borrow_mut() = 120.0;
+        *emitted.borrow_mut() = None;
+        fixture.settle();
+
+        let check = fixture.by_label("Check status").expect("Check status button");
+        fixture.click(&check);
+        fixture.settle();
+        assert!(matches!(*emitted.borrow(), Some(Outgoing::CheckStatus { id: got, .. }) if got == id));
+    }
+}

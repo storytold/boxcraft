@@ -70,3 +70,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_stdio_and_web_cli_modes() {
+        let stdio = Args::try_parse_from(["boxcraft-server", "--allow-power"]).unwrap();
+        assert!(stdio.allow_power);
+        assert!(stdio.command.is_none());
+
+        let web = Args::try_parse_from([
+            "boxcraft-server",
+            "web",
+            "--token-file",
+            "/tmp/token",
+            "--allow-origin",
+            "https://web.example.com",
+            "--allow-power",
+        ])
+        .unwrap();
+        match web.command {
+            Some(Command::Web { listen, allow_remote_bind, allow_power, allow_origins, .. }) => {
+                assert_eq!(listen.to_string(), "127.0.0.1:8698");
+                assert!(!allow_remote_bind);
+                assert!(allow_power);
+                assert_eq!(allow_origins, vec!["https://web.example.com"]);
+            }
+            None => panic!("expected web subcommand"),
+        }
+    }
+}

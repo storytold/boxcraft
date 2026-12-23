@@ -667,5 +667,10 @@ mod tests {
         }
         assert!(power_control(Power::Off, false).is_err());
         assert!(power_control(Power::Reset, false).is_err());
+        assert!(matches!(power_control(Power::Pause, false), Ok(Control::Pause)));
+        assert!(matches!(power_control(Power::Resume, false), Ok(Control::Resume)));
+        assert!(matches!(power_control(Power::Shutdown, false), Ok(Control::Shutdown)));
+        assert!(matches!(power_control(Power::Off, true), Ok(Control::PowerOff)));
+        assert!(matches!(power_control(Power::Reset, true), Ok(Control::Reset)));
     }
 }
