@@ -28,13 +28,18 @@ pub struct ConnectedHost {
 }
 
 impl ConnectedHost {
-    pub fn fresh_status(&self, id: MachineId, now_secs: f64) -> Option<&MachineStatus> {
+    pub fn fresh_remaining_secs(&self, id: MachineId, now_secs: f64) -> Option<f64> {
         let checked = self.checked.as_ref()?;
         if checked.status.id != id {
             return None;
         }
         let age = now_secs - checked.checked_at_secs;
-        if (0.0..STATUS_MAX_AGE_SECS).contains(&age) { Some(&checked.status) } else { None }
+        if (0.0..STATUS_MAX_AGE_SECS).contains(&age) { Some(STATUS_MAX_AGE_SECS - age) } else { None }
+    }
+
+    pub fn fresh_status(&self, id: MachineId, now_secs: f64) -> Option<&MachineStatus> {
+        self.fresh_remaining_secs(id, now_secs)?;
+        self.checked.as_ref().map(|checked| &checked.status)
     }
 
     pub fn controls_for(&self, id: MachineId, now_secs: f64) -> &'static [RemoteControl] {
@@ -99,9 +104,16 @@ impl AppState {
     pub fn disconnect(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.connected = None;
+        self.token_input = Zeroizing::new(String::new());
         self.busy = false;
         self.error = None;
         self.notice = None;
+    }
+
+    pub fn cancel_connect(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.busy = false;
+        self.notice = Some("Connection attempt cancelled.".into());
     }
 
     pub fn request_connect(&mut self) -> Option<Outgoing> {
@@ -117,6 +129,12 @@ impl AppState {
                 return None;
             }
         };
+        if !server.is_tls() && !server.is_loopback() {
+            self.error = Some(
+                "Use an https:// server URL for a remote host. Plain http:// is allowed only for loopback.".into(),
+            );
+            return None;
+        }
         let token = self.token_input.trim();
         if token.is_empty() {
             self.error = Some("Enter the bearer token from the remote server's --token-file.".into());
@@ -262,48 +280,6 @@ pub fn describe_backend(status: &BackendStatus) -> String {
     }
 }
 
-/// Extract `?server=<url>` from a browser URL query string (ignoring `#fragment`).
-pub fn server_param(href: &str) -> Option<String> {
-    let page = href.split('#').next().unwrap_or(href);
-    let (_, query) = page.split_once('?')?;
-    for pair in query.split('&') {
-        if let Some(("server", raw)) = pair.split_once('=')
-            && !raw.is_empty()
-        {
-            return Some(percent_decode(raw));
-        }
-    }
-    None
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
-}
-
-const fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,18 +361,31 @@ mod tests {
     }
 
     #[test]
-    fn extracts_server_query_parameter_ignoring_fragment() {
-        assert_eq!(
-            server_param("https://web.example.com/?server=https%3A%2F%2Fvm.example.com%3A8698#top").as_deref(),
-            Some("https://vm.example.com:8698")
-        );
-        assert_eq!(
-            server_param("https://web.example.com/?other=1&server=http%3a%2f%2flocalhost+8698").as_deref(),
-            Some("http://localhost 8698")
-        );
-        assert_eq!(server_param("https://web.example.com/?server="), None);
-        assert_eq!(server_param("https://web.example.com/#?server=https://bad"), None);
-        assert_eq!(percent_decode("abc%ZZ123"), "abc%ZZ123");
+    fn refuses_cleartext_http_for_non_loopback_hosts_and_clears_token_on_disconnect() {
+        let mut state = AppState::new("http://vm-host.example.com:8698".into());
+        state.token_input = Zeroizing::new("0123456789abcdef0123456789abcdef".into());
+        assert!(state.request_connect().is_none());
+        assert!(state.error.as_deref().unwrap().contains("https://"));
+
+        // HTTPS remote host is accepted, and cancel_connect releases busy without dropping user inputs.
+        state.server_input = "https://vm-host.example.com".into();
+        let Some(Outgoing::Connect { generation, server, .. }) = state.request_connect() else {
+            panic!("expected connect for https remote host");
+        };
+        assert!(state.busy);
+        state.cancel_connect();
+        assert!(!state.busy);
+        assert_ne!(state.generation, generation);
+        assert!(!state.token_input.is_empty());
+
+        // Stale connect reply after cancel is ignored.
+        let (report, machines, _) = sample_host(false);
+        state.apply(Incoming::Connected { generation, server, result: Ok((report, machines)) });
+        assert!(state.connected.is_none());
+
+        // Disconnect clears the token from memory so changing hosts cannot submit it to another server.
+        state.disconnect();
+        assert!(state.token_input.is_empty());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Browser runtime (`craft_ui::shell::app::start_web` + `web-sys` `fetch` + `craft-web-host` + `craft-web-api`).
-use crate::state::{AppState, Incoming, Outgoing, decode_reply, encode_request, server_param};
+use crate::state::{AppState, Incoming, Outgoing, decode_reply, encode_request};
 use boxcraft_model::Machine;
 use boxcraft_remote::{HostReport, MachineStatus, Operation, ServerUrl};
 use craft_behavior::placement::Defaults;
@@ -69,14 +69,11 @@ pub fn start() {
 }
 
 fn default_server_url(window: &web_sys::Window) -> String {
-    if let Ok(href) = window.location().href()
-        && let Some(param) = server_param(&href)
-        && ServerUrl::parse(&param).is_ok()
-    {
-        return param;
-    }
+    // Only prefill the page's own origin when it uses TLS or loopback; never accept untrusted
+    // query links so a crafted URL cannot steer the bearer token to another host.
     if let Ok(origin) = window.location().origin()
-        && ServerUrl::parse(&origin).is_ok()
+        && let Ok(parsed) = ServerUrl::parse(&origin)
+        && (parsed.is_tls() || parsed.is_loopback())
     {
         return origin;
     }
@@ -126,13 +123,15 @@ fn spawn_request(ctx: egui::Context, inbox: Rc<RefCell<VecDeque<Incoming>>>, out
                 Incoming::Connected { generation, server, result }
             }
             Outgoing::CheckStatus { generation, server, token, id } => {
+                // Record the observation start time before the RPC so request latency counts toward
+                // the 15-second freshness window.
+                let now_secs = js_sys::Date::now() / 1000.0;
                 let result = async {
                     let val = rpc_call(&server, &token, Operation::Status { id }).await?;
                     serde_json::from_value::<MachineStatus>(val)
                         .map_err(|error| format!("Invalid status reply: {error}"))
                 }
                 .await;
-                let now_secs = js_sys::Date::now() / 1000.0;
                 Incoming::Status { generation, id, now_secs, result }
             }
             Outgoing::Control { generation, server, token, id, target_name, control } => {

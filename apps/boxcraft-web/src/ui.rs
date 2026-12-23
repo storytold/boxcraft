@@ -10,6 +10,7 @@ use craft_ui::display::{Badge, Divider, Icon, Text};
 use craft_ui::notices::Notice;
 use craft_ui::text::{SelectableText, TextField};
 use egui::{ScrollArea, Ui};
+use std::time::Duration;
 
 pub fn show(ui: &mut Ui, state: &mut AppState, now_secs: f64) -> Option<Outgoing> {
     let mut outgoing = None;
@@ -54,6 +55,8 @@ fn header(ui: &mut Ui, state: &mut AppState, outgoing: &mut Option<Outgoing>) {
             if Button::new("Disconnect").variant(Variant::GHOST).show(ui).clicked() {
                 state.disconnect();
             }
+        } else if state.busy && Button::new("Cancel").variant(Variant::GHOST).show(ui).clicked() {
+            state.cancel_connect();
         }
     });
 }
@@ -164,7 +167,10 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
                 .role(TypeRole::Caption)
                 .show(ui);
 
-                if let Some(status) = host.fresh_status(id, now_secs) {
+                if let Some(remaining) = host.fresh_remaining_secs(id, now_secs)
+                    && let Some(status) = host.fresh_status(id, now_secs)
+                {
+                    ui.ctx().request_repaint_after(Duration::from_secs_f64(remaining.max(0.05)));
                     let state_label = status.state.as_deref().unwrap_or("unknown");
                     Text::new(format!("Reported state: {state_label}")).show(ui);
                 } else if is_selected && host.checked.as_ref().is_some_and(|c| c.status.id == id) {
@@ -283,8 +289,12 @@ mod tests {
         assert!(matches!(*emitted.borrow(), Some(Outgoing::Connect { .. })));
         assert!(state.borrow().busy);
 
-        // Render busy state so the Working badge and disabled controls execute too.
+        // Render busy state and verify Cancel releases a stalled first connection.
         fixture.idle(1);
+        let cancel = fixture.by_label("Cancel").expect("Cancel button");
+        fixture.click(&cancel);
+        fixture.settle();
+        assert!(!state.borrow().busy);
     }
 
     #[test]

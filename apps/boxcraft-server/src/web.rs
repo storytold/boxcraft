@@ -125,7 +125,13 @@ fn prepare(config: Config) -> Result<(Server, TcpListener), Failure> {
         }
         None => None,
     };
+    if let Some(root) = &static_dir {
+        ensure_token_outside_static(&config.token_file, root)?;
+    }
     let token = load_or_create_token(&config.token_file)?;
+    if let Some(root) = &static_dir {
+        ensure_token_outside_static(&config.token_file, root)?;
+    }
     let listener =
         TcpListener::bind(config.listen).map_err(|error| format!("Cannot listen on {}: {error}", config.listen))?;
     let port = listener.local_addr()?.port();
@@ -143,19 +149,44 @@ fn prepare(config: Config) -> Result<(Server, TcpListener), Failure> {
     Ok((server, listener))
 }
 
+fn ensure_token_outside_static(token_file: &Path, static_root: &Path) -> Result<(), Failure> {
+    let candidate = if let Ok(canonical) = fs::canonicalize(token_file) {
+        canonical
+    } else if let Some(parent) = token_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let canonical_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        match token_file.file_name() {
+            Some(name) => canonical_parent.join(name),
+            None => canonical_parent,
+        }
+    } else {
+        fs::canonicalize(".").map_or_else(|_| token_file.to_path_buf(), |cwd| cwd.join(token_file))
+    };
+    if candidate.starts_with(static_root) {
+        return Err(
+            "Refusing to place --token-file inside --static-dir; keep the bearer token outside the public web root."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn load_or_create_token(path: &Path) -> Result<Zeroizing<String>, Failure> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    // Generate random bytes before creating the file so an RNG failure never leaves an empty file behind.
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *bytes).map_err(|error| format!("No random source for the token: {error}"))?;
+    let generated = Zeroizing::new(bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
     match options.open(path) {
         Ok(mut file) => {
-            let mut bytes = Zeroizing::new([0u8; 32]);
-            getrandom::fill(&mut *bytes).map_err(|error| format!("No random source for the token: {error}"))?;
-            let token = Zeroizing::new(bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
-            file.write_all(token.as_bytes())?;
-            file.write_all(b"\n")?;
-            Ok(token)
+            if let Err(error) = file.write_all(generated.as_bytes()).and_then(|()| file.write_all(b"\n")) {
+                drop(file);
+                let _ = fs::remove_file(path);
+                return Err(error.into());
+            }
+            Ok(generated)
         }
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
             let file = fs::File::open(path)?;
@@ -203,7 +234,7 @@ fn read_some(stream: &mut TcpStream, buffer: &mut Vec<u8>, deadline: Instant) ->
     }
 }
 
-fn write_response(stream: &mut TcpStream, response: &Response, timeout: Duration) {
+fn write_response(stream: &mut TcpStream, response: &Response, timeout: Duration, drain: bool) {
     let reason = match response.status {
         200 => "OK",
         204 => "No Content",
@@ -241,9 +272,21 @@ fn write_response(stream: &mut TcpStream, response: &Response, timeout: Duration
     if stream.write_all(head.as_bytes()).is_ok()
         && stream.write_all(&response.body).is_ok()
         && stream.shutdown(Shutdown::Write).is_ok()
+        && drain
     {
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-        let _ = std::io::copy(&mut (&*stream).take(64 * 1024), &mut std::io::sink());
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let mut drained = 0usize;
+        let mut buf = [0u8; 4096];
+        while drained < 64 * 1024 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+                break;
+            }
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => drained += count,
+            }
+        }
     }
 }
 
@@ -285,7 +328,7 @@ impl Server {
             let slot = slots.clone();
             if Arc::strong_count(&slots) > MAX_CONNECTIONS + 1 {
                 let busy = Response::error(503, "Too many connections", None);
-                write_response(&mut stream, &busy, Duration::from_secs(1));
+                write_response(&mut stream, &busy, Duration::from_secs(1), false);
                 continue;
             }
             let server = server.clone();
@@ -300,7 +343,7 @@ impl Server {
         let mut line = String::from("-");
         let response = self.exchange(&mut stream, &mut line).unwrap_or_else(|refusal| refusal);
         eprintln!("web: {line} {}", response.status);
-        write_response(&mut stream, &response, self.timeout);
+        write_response(&mut stream, &response, self.timeout, true);
     }
 
     fn allowed_origin(&self, origin: &str, host: &str) -> Option<String> {
@@ -804,5 +847,22 @@ mod tests {
             static_dir: Some(short_path),
         });
         assert!(not_a_dir.is_err());
+
+        // Refuses placing --token-file inside --static-dir (both absent and existing token files).
+        let web_dir = dir.path().join("public_web");
+        fs::create_dir(&web_dir).unwrap();
+        fs::write(web_dir.join("index.html"), "<!doctype html>").unwrap();
+        let token_inside_static = web_dir.join("secret.token");
+        let inside_absent = prepare(Config {
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            allow_remote_bind: false,
+            token_file: token_inside_static.clone(),
+            library: None,
+            allow_power: false,
+            allow_origins: Vec::new(),
+            static_dir: Some(web_dir),
+        });
+        assert!(inside_absent.is_err());
+        assert!(!token_inside_static.exists(), "must refuse before creating a token file inside --static-dir");
     }
 }

@@ -187,7 +187,10 @@ impl ServerUrl {
         } else {
             prefix
         };
-        Ok(Self { tls: parsed.tls, host: parsed.host, port: parsed.port, prefix })
+        let raw_host = parsed.host.trim_matches(|c| c == '[' || c == ']');
+        let host =
+            raw_host.parse::<std::net::IpAddr>().map_or_else(|_| parsed.host.to_ascii_lowercase(), |ip| ip.to_string());
+        Ok(Self { tls: parsed.tls, host, port: parsed.port, prefix })
     }
 
     /// Parse a strict browser `Origin` (`scheme://host[:port]` with no path, query, or fragment).
@@ -306,6 +309,11 @@ mod tests {
         let root_rpc: ServerUrl = "http://[::1]:8698/api/v1/rpc".parse().unwrap();
         assert_eq!(root_rpc.base_url(), "http://[::1]:8698");
         assert!(root_rpc.is_loopback());
+
+        let expanded_v6 = ServerUrl::parse("http://[0:0:0:0:0:0:0:1]:8698").unwrap();
+        assert_eq!(expanded_v6.origin(), "http://[::1]:8698");
+        assert!(expanded_v6.is_loopback());
+        assert_eq!(ServerUrl::parse_origin("http://[0:0:0:0:0:0:0:1]:8698").unwrap(), "http://[::1]:8698");
 
         let default_http = ServerUrl::parse("http://localhost:80").unwrap();
         assert_eq!(default_http.origin(), "http://localhost");

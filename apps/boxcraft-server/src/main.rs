@@ -29,7 +29,7 @@ enum Command {
         /// Explicitly allow binding a non-loopback address (put TLS in front of this listener).
         #[arg(long)]
         allow_remote_bind: bool,
-        /// Private (chmod 600) file holding the bearer token; created with a random token if absent.
+        /// Private file holding the bearer token; created with a random token if absent (mode 0600 enforced on Unix; on Windows place it in a user-private directory).
         #[arg(long)]
         token_file: PathBuf,
         /// Inventory file, defaulting to the server account's library.
