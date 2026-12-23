@@ -2468,6 +2468,34 @@ mod tests {
         super::hold_for_removal(&path, id).unwrap().deletable().unwrap();
     }
 
+    #[cfg(qcow_store)]
+    #[test]
+    fn removal_hold_blocks_concurrent_hold_and_unlocks_on_drop() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lab.json");
+        let id = super::MachineId::new_v4();
+        let dir = super::directory(&path, id).unwrap();
+        super::os::create_dir(dir.parent().unwrap()).unwrap();
+        super::os::create_dir(&dir).unwrap();
+        let spec = serde_json::json!({
+            "version": 1,
+            "machine": id,
+            "disk": { "id": super::MachineId::new_v4(), "gib": 1, "architecture": "x86_64", "firmware": "bios" }
+        });
+        std::io::Write::write_all(
+            &mut super::os::create_new(&dir.join("spec.json")).unwrap(),
+            spec.to_string().as_bytes(),
+        )
+        .unwrap();
+
+        let first = super::hold_for_removal(&path, id).unwrap();
+        let busy = super::hold_for_removal(&path, id).unwrap_err();
+        assert!(busy.to_string().contains("in use"), "{busy}");
+        drop(first);
+        let second = super::hold_for_removal(&path, id).unwrap();
+        assert_eq!(second.dir, dir);
+    }
+
     #[test]
     fn names_cannot_be_snapshot_numbers_or_option_flags() {
         for value in ["", " ", "1", "-a", "a/b", "lab\n", "hello ", "x:port", "á", "&", "..", &"a".repeat(65)] {
