@@ -57,7 +57,7 @@ pub struct RemovalHold {
     #[cfg(qcow_store)]
     efi: bool,
     #[cfg(qcow_store)]
-    _lock: std::fs::File,
+    _lock: crate::Locked,
 }
 
 /// A machine folder that was deleted for good, and the host space its files took.
@@ -1168,17 +1168,17 @@ mod platform {
             #[cfg(target_os = "linux")]
             _ => return Err(Error::Disk(format!("Disk identity does not match its folder. {nothing}"))),
         };
-        let lock = private_file(&identity)?;
-        lock.try_lock().map_err(|e| match e {
-            fs::TryLockError::WouldBlock => {
+        let lock = crate::Locked::try_new(private_file(&identity)?).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
                 Error::Disk(format!("This disk is in use by a running guest or another BoxCraft. {nothing}"))
+            } else {
+                Error::File(e)
             }
-            fs::TryLockError::Error(e) => Error::File(e),
         })?;
         // Read through the handle that holds the lock: Windows refuses a locked range to any other handle. Each
         // engine's identity file names its machine and its disk's firmware the same way.
         let mut bytes = Vec::new();
-        (&lock).take(4097).read_to_end(&mut bytes)?;
+        lock.file().take(4097).read_to_end(&mut bytes)?;
         if bytes.len() > 4096 {
             return Err(Error::Disk("Oversized disk metadata".into()));
         }

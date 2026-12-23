@@ -103,12 +103,26 @@ STATE = {
 }
 
 
-def write_stub(root):
-    (root / "bin").mkdir(parents=True, exist_ok=True)
-    stub = root / "bin" / "ssh"
+def resolve_stub_dir(raw: str) -> Path:
+    resolved = os.path.realpath(raw)
+    allowed = (os.path.realpath(os.getcwd()), os.path.realpath(tempfile.gettempdir()))
+    for base in allowed:
+        if resolved == base or resolved.startswith(base + os.sep):
+            return Path(resolved)
+    sys.exit("--stub DIR must be inside the current working directory or system temp directory")
+
+
+def write_stub(root: Path) -> None:
+    base = root.resolve()
+    bin_dir = (base / "bin").resolve()
+    stub = (bin_dir / "ssh").resolve()
+    state = (base / "state.json").resolve()
+    if not (stub.is_relative_to(base) and state.is_relative_to(base)):
+        raise ValueError("stub paths must stay within root")
+    bin_dir.mkdir(parents=True, exist_ok=True)
     stub.write_text(STUB)
     stub.chmod(0o755)
-    (root / "state.json").write_text(json.dumps(STATE))
+    state.write_text(json.dumps(STATE))
 
 
 def main(cli):
@@ -207,7 +221,7 @@ def main(cli):
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--stub":
-        write_stub(Path(sys.argv[2]))
+        write_stub(resolve_stub_dir(sys.argv[2]))
     elif len(sys.argv) == 2:
         main(sys.argv[1])
     else:

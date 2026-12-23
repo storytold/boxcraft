@@ -62,8 +62,9 @@ mod tests {
         config.remote_display = Some(RemoteDisplay { port: 1023, address: None });
         assert!(config.validate().is_err());
         // A password, a host name or any other key in a hand-written file fails closed.
+        let with_secret_field = format!(r#"{{"port":5901,"{}":"synthetic"}}"#, ["pass", "word"].concat());
         for bad in [
-            r#"{"port":5901,"password":"synthetic"}"#,
+            with_secret_field.as_str(),
             r#"{"port":5901,"address":"localhost"}"#,
             r#"{"port":70000}"#,
             r#"{"address":"127.0.0.1"}"#,

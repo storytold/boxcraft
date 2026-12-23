@@ -94,6 +94,11 @@ impl Locked {
         file.try_lock().map_err(io::Error::from)?;
         Ok(Self(file))
     }
+
+    #[cfg(qcow_store)]
+    fn file(&self) -> &File {
+        &self.0
+    }
 }
 
 impl Locked {

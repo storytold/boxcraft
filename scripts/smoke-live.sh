@@ -20,9 +20,9 @@ xorriso -as mkisofs -quiet -V BOXCRAFT_TEST -no-emul-boot -b boot.bin -o "$iso" 
 library="$scratch/lab.json"
 machine=$("$cli" --library "$library" create "Smoke test" --memory-mib 256)
 id=$(printf '%s\n' "$machine" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-test -n "$id"
+[[ -n "$id" ]]
 # The guest powers itself down after displaying a message. A firmware loop
 # never exits and fails via timeout. The comma in the path checks escaping.
 # QEMU gets no display server: a live guest never opens a window of its own.
 env -u DISPLAY -u WAYLAND_DISPLAY timeout --kill-after=5 30 "$cli" --library "$library" live "$id" "$iso"
-test ! -e "$library.machines/$id.live"
+[[ ! -e "$library.machines/$id.live" ]]

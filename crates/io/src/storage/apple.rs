@@ -124,8 +124,8 @@ pub fn allocate(path: &Path, previous: &Library, next: &Library, id: MachineId) 
 
 pub fn apple_disk_busy(path: &Path, id: MachineId) -> Result<bool, Error> {
     let lock = owned_file(&directory(path, id)?.join(SPEC))?;
-    match lock.try_lock().map_err(std::io::Error::from) {
-        Ok(()) => Ok(false),
+    match crate::Locked::try_new(lock) {
+        Ok(_held) => Ok(false),
         Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(true),
         Err(e) => Err(e.into()),
     }
