@@ -11,7 +11,12 @@ pub use guest_tools::{
 mod autosnap;
 pub mod credits;
 mod describe;
-pub use describe::{Place, Setting, describe};
+pub use describe::{Here, Place, Runner, Setting, describe, describe_for};
+mod macos;
+pub use macos::{
+    MACOS, MACOS_DISK_GIB, MACOS_HOST, MACOS_LICENSE, MACOS_MIN_DISK_GIB, MACOS_SETUP_NOTE, MacAccount, RestoreImage,
+    download_macos, is_macos, macos_download_size, macos_image, macos_refusal, suggest_macos, validate_mac_account,
+};
 mod media_library;
 pub use media_library::{
     CatalogMatch, MediaInventory, MediaItem, MediaKind, MediaPlace, MediaRemoved, MediaTotals, MediaUse, TrashOutcome,
@@ -27,15 +32,19 @@ pub use preferences::{
     Preferences, Updates as UpdatePreferences, default_library, library_choice,
 };
 mod raw;
-pub use raw::Refusal;
+pub use raw::{Refusal, rule_setting};
 mod remote_display;
 pub use boxcraft_model::RemoteDisplay;
 mod setup;
 mod shares;
+pub use shares::shares_host;
 mod snaptree;
 pub use snaptree::{CurrentState, SnapshotNode, SnapshotRow, SnapshotTree, snapshot_listing};
+mod startable;
 mod storage;
 mod support;
+mod wait;
+pub use wait::{DisplayWait, DisplayWaited, MAX_DISPLAY_QUIET, MAX_DISPLAY_WAIT, default_display_threshold};
 pub mod third_party;
 pub use boxcraft_io::storage::{
     DiskLease, Engine as DiskEngine, SnapshotAction, is_automatic as is_automatic_snapshot,
@@ -65,7 +74,9 @@ impl DriverDisc {
 }
 pub use setup::{SetupPlan, plan_install, plan_install_with};
 use std::path::{Path, PathBuf};
-pub use storage::{DiskRemoval, EngineChoice, EngineOffer, KeptDisk, disk_engines, keep_hyperv_disks};
+pub use storage::{
+    DiskRemoval, EngineChoice, EngineOffer, KeptDisk, RestoredDisk, disk_engines, keep_hyperv_disks, name_taken,
+};
 pub use support::SupportBundle;
 use thiserror::Error;
 
@@ -75,9 +86,10 @@ pub use boxcraft_host::{
     NO_GUEST_AGENT, NOT_CHECKED_ON_HARDWARE, Notice, Passthrough, Readiness3d, RenderNode, SetupStep, Status,
     boot_desktop, boot_emulated, boot_with_devices, check_vm_creation, compatibility, devices, emulates, find_qemu,
     gpu_readiness, hypervisor_qemu, live_compatibility, nested_virtualization, open_hypervisor_setup, readiness_3d,
-    renderer, secure_boot_available, tpm_available, typed_keys,
+    renderer, secure_boot_available, swtpm, tpm_available, tpm_offered, typed_keys,
 };
 pub use boxcraft_host::{CAPTURE_LIMIT, TrafficCapture};
+pub use boxcraft_host::{Memory as HostMemory, memory as host_memory};
 pub use boxcraft_host::{PointerButton, PointerStep};
 pub use boxcraft_io::catalog;
 pub use boxcraft_io::guided;
@@ -86,8 +98,15 @@ pub use boxcraft_io::{Appliance, Declared, inspect};
 use boxcraft_model::Library;
 pub use boxcraft_model::{
     Architecture, Clipboard, Clock, CpuModel, Definition, DiskController, DisplayAdapter, Firmware, Machine, MachineId,
-    Network, NetworkCard, Processor, SecureBoot, Serial, Sort, agent_by_default, balloon_floor_mib, utc_label,
+    Network, NetworkCard, Processor, SecureBoot, Serial, Sort, agent_by_default, balloon_floor_mib, time_label,
+    utc_label,
 };
+
+/// A Unix time in this computer's time zone with its offset, for the desktop. Stored times, names
+/// and CLI output stay in UTC so they read the same on every host.
+pub fn local_label(secs: u64) -> String {
+    time_label(secs, &chrono::Local)
+}
 pub use storage::SECURE_BOOT_CHANGE;
 
 const SECURE_BOOT_OWN_STEP: &str = "Changing Secure Boot on a machine with a disk replaces its UEFI variables file. Use the Secure Boot setting in Settings → Security, or edit --secure-boot with --replace-variables.";
@@ -100,6 +119,20 @@ pub enum Error {
     Missing(MachineId),
     #[error("{0}")]
     ManagedDisk(String),
+    /// A setting this computer cannot give a guest, which the definition's own limits allow.
+    #[error("{0}")]
+    Host(String),
+}
+
+impl Error {
+    /// The member of the machine the refusal is about, such as `config.name` for a name another machine has. None
+    /// when it is about no one setting.
+    pub fn setting(&self) -> Option<&'static str> {
+        match self {
+            Self::Storage(boxcraft_io::Error::Invalid(invalid)) => rule_setting(invalid),
+            _ => None,
+        }
+    }
 }
 
 pub struct Manager {
@@ -127,12 +160,27 @@ impl Manager {
         &self.library.machines
     }
 
+    /// `wanted` when no machine has that name, else a free name made from it, such as "Lab 2".
+    pub fn free_name(&self, wanted: &str) -> String {
+        self.library.free_name(wanted)
+    }
+
+    /// Whether a machine already has this name, as the library compares names.
+    pub fn has_name(&self, name: &str) -> bool {
+        self.library.has_name(name)
+    }
+
     pub fn get(&self, id: MachineId) -> Result<&Machine, Error> {
         self.machines().iter().find(|m| m.id == id).ok_or(Error::Missing(id))
     }
 
     pub fn create(&mut self, config: Definition) -> Result<MachineId, Error> {
+        boxcraft_host::cpus_fit(&config).map_err(Error::Host)?;
+        boxcraft_host::memory_exists(&config).map_err(Error::Host)?;
         firmware_change(None, &config).map_err(boxcraft_io::Error::from)?;
+        if let Some((_, why)) = self.unstartable(None, None, &config) {
+            return Err(Error::Host(why));
+        }
         let id = MachineId::new_v4();
         let mut next = self.library.clone();
         next.machines.push(Machine {
@@ -165,6 +213,17 @@ impl Manager {
         if current.disk.is_some() && current.config.secure_boot != config.secure_boot {
             return Err(Error::ManagedDisk(SECURE_BOOT_OWN_STEP.into()));
         }
+        if let Some((_, why)) = self.unstartable(Some(id), Some(&current.config), &config) {
+            return Err(Error::Host(why));
+        }
+        // A machine saved on a bigger computer keeps its count through other edits and is refused at start.
+        if current.config.cpus != config.cpus {
+            boxcraft_host::cpus_fit(&config).map_err(Error::Host)?;
+        }
+        // A machine saved on a bigger computer keeps its memory through other edits and is refused at start.
+        if current.config.memory_mib != config.memory_mib {
+            boxcraft_host::memory_exists(&config).map_err(Error::Host)?;
+        }
         let _lease = if labels(&current.config) == labels(&config) { None } else { self.edit_guard(id)? };
         let machine = next.machines.iter_mut().find(|m| m.id == id).ok_or(Error::Missing(id))?;
         machine.config = config;
@@ -178,6 +237,8 @@ impl Manager {
         let _lease = self.edit_guard(id)?;
         // An interrupted CLI can leave the files of a stopped live session behind.
         self.end_live(id);
+        // Before the definition goes, so the folder that stays says what it was and can become it again.
+        self.keep_definition(id);
         let mut next = self.library.clone();
         next.machines.retain(|m| m.id != id);
         self.commit(next)?;

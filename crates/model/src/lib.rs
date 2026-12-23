@@ -51,10 +51,11 @@ impl std::str::FromStr for Network {
 }
 
 macro_rules! choices {
-    ($name:ident, $first:ident, $($variant:ident => $label:literal),+) => {
+    ($name:ident, $first:ident, $($variant:ident => $label:literal $(| $alias:literal)*),+) => {
+        /// Each choice is also read from its `|` aliases, in the command line and in saved or automated JSON.
         #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
         #[serde(rename_all = "lowercase")]
-        pub enum $name { $($variant),+ }
+        pub enum $name { $($(#[serde(alias = $alias)])* $variant),+ }
         impl Default for $name { fn default() -> Self {Self::$first} }
         impl $name {
             pub const ALL: &'static [Self] = &[$(Self::$variant),+];
@@ -63,8 +64,13 @@ macro_rules! choices {
         impl std::str::FromStr for $name {
             type Err = String;
             fn from_str(value:&str)->Result<Self,String>{
-                $(if value.eq_ignore_ascii_case(stringify!($variant)){return Ok(Self::$variant)})+
-                Err(format!("Choose one of {}",[ $(stringify!($variant).to_ascii_lowercase()),+ ].join(", ")))
+                $(if value.eq_ignore_ascii_case(stringify!($variant)) $(|| value.eq_ignore_ascii_case($alias))* {return Ok(Self::$variant)})+
+                let listed: Vec<String> = vec![$({
+                    let aliases: &[&str] = &[$($alias),*];
+                    let name = stringify!($variant).to_ascii_lowercase();
+                    if aliases.is_empty() { name } else { format!("{name} (also {})", aliases.join(", ")) }
+                }),+];
+                Err(format!("Choose one of {}", listed.join(", ")))
             }
         }
     }
@@ -97,7 +103,8 @@ choices!(NetworkCard, E1000, E1000 => "Intel e1000", Pcnet => "AMD PCnet");
 choices!(DiskController, Sata, Sata => "SATA", Ide => "IDE");
 // "Added" keeps the order machines were saved in, so an untouched list looks as it always did.
 choices!(Sort, Added, Added => "Date added", Name => "Name", Started => "Last started");
-choices!(Architecture, Native, Native => "Native", X86 => "x86 (32-bit)", X86_64 => "x86-64", Aarch64 => "Arm64");
+// The names people read in the desktop and the docs, and the usual ones elsewhere, also select an architecture.
+choices!(Architecture, Native, Native => "Native", X86 => "x86 (32-bit)", X86_64 => "x86-64" | "x86-64" | "amd64", Aarch64 => "Arm64" | "arm64");
 
 impl DisplayAdapter {
     pub fn is_auto(&self) -> bool {
@@ -610,19 +617,24 @@ pub struct Machine {
     pub created: Option<u64>,
 }
 
-/// A Unix time as `2026-12-20 08:31 UTC`. UTC keeps the model free of host time zone lookups.
+/// A Unix time as `2026-12-20 08:31 UTC`, the same for every viewer. The CLI's settings list uses it.
 pub fn utc_label(secs: u64) -> String {
-    // Civil date from a day count, after Howard Hinnant's days_from_civil inverse.
-    let days = secs / 86_400;
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let doe = z % 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
-    let year = yoe + era * 400 + u64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02} {:02}:{:02} UTC", secs % 86_400 / 3600, secs % 3600 / 60)
+    time_label(secs, &chrono::Utc)
+}
+
+/// A Unix time in `zone` with its offset from UTC, as `2026-12-20 03:31 UTC-05:00`, or with `UTC`
+/// alone when the offset is zero. The caller picks the zone, so the model never looks up the host's.
+pub fn time_label<Tz: chrono::TimeZone>(secs: u64, zone: &Tz) -> String {
+    use chrono::Offset;
+    let Some(at) = i64::try_from(secs).ok().and_then(|secs| zone.timestamp_opt(secs, 0).single()) else {
+        return "Time unknown".into();
+    };
+    let offset = at.offset().fix();
+    if offset.local_minus_utc() == 0 {
+        format!("{} UTC", at.naive_local().format("%Y-%m-%d %H:%M"))
+    } else {
+        format!("{} UTC{offset}", at.naive_local().format("%Y-%m-%d %H:%M"))
+    }
 }
 
 impl Machine {
@@ -705,11 +717,82 @@ impl Library {
         }
         Ok(())
     }
+
+    /// Whether a machine already has this name. Names differ by more than case, as `validate` asks.
+    pub fn has_name(&self, name: &str) -> bool {
+        let name = name.trim().to_lowercase();
+        self.machines.iter().any(|machine| machine.config.name.to_lowercase() == name)
+    }
+
+    /// `wanted` when no machine has it, else the first of "wanted 2", "wanted 3" and on that is free,
+    /// shortened to stay a valid name.
+    pub fn free_name(&self, wanted: &str) -> String {
+        let wanted = wanted.trim();
+        if wanted.is_empty() || !self.has_name(wanted) {
+            return wanted.to_owned();
+        }
+        // A library holds at most 1024 machines, so one of these is free.
+        (2..=self.machines.len() + 2)
+            .map(|n| {
+                let suffix = format!(" {n}");
+                let base: String = wanted.chars().take(80 - suffix.chars().count()).collect();
+                format!("{}{suffix}", base.trim_end())
+            })
+            .find(|name| !self.has_name(name))
+            .unwrap_or_else(|| wanted.to_owned())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_free_name_is_one_no_machine_has_and_a_valid_library_accepts() {
+        let named = |name: &str| Machine {
+            id: MachineId::new_v4(),
+            config: Definition { name: name.into(), ..Default::default() },
+            disk: None,
+            forwards: vec![],
+            shares: vec![],
+            data_disks: vec![],
+            created: None,
+        };
+        let long = "x".repeat(80);
+        let mut library = Library { machines: vec![named("RT"), named(&long)] };
+        assert_eq!(library.free_name("Lab"), "Lab", "a free name is kept");
+        for wanted in ["RT", "rt", " RT ", long.as_str()] {
+            for _ in 0..3 {
+                let free = library.free_name(wanted);
+                assert!(!library.has_name(&free) && free.starts_with(wanted.trim().chars().next().unwrap()), "{free}");
+                library.machines.push(named(&free));
+                library.validate().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn the_architecture_names_people_see_select_the_same_architecture_as_the_stored_ones() {
+        for (spellings, expected) in [
+            (&["x86_64", "X86_64", "x86-64", "X86-64", "amd64", "AMD64"][..], Architecture::X86_64),
+            (&["aarch64", "AArch64", "arm64", "Arm64", "ARM64"][..], Architecture::Aarch64),
+        ] {
+            for spelling in spellings {
+                assert_eq!(spelling.parse::<Architecture>(), Ok(expected), "{spelling}");
+                let json = format!("\"{}\"", spelling.to_ascii_lowercase());
+                assert_eq!(serde_json::from_str::<Architecture>(&json).expect(&json), expected, "{json}");
+            }
+        }
+        assert_eq!("native".parse(), Ok(Architecture::Native));
+        assert_eq!("x86".parse(), Ok(Architecture::X86));
+        // What is saved stays the stored spelling.
+        assert_eq!(serde_json::to_string(&Architecture::X86_64).unwrap(), "\"x86_64\"");
+        assert_eq!(serde_json::to_string(&Architecture::Aarch64).unwrap(), "\"aarch64\"");
+        let error = "riscv".parse::<Architecture>().unwrap_err();
+        for shown in ["x86-64", "arm64", "x86_64", "aarch64"] {
+            assert!(error.contains(shown), "{error}");
+        }
+    }
 
     #[test]
     fn an_automatic_display_is_absent_and_a_chosen_one_round_trips() {
@@ -1075,6 +1158,19 @@ mod tests {
         assert_eq!(utc_label(951_782_399), "2000-02-28 23:59 UTC");
         assert_eq!(utc_label(951_868_800), "2000-03-01 00:00 UTC");
         assert_eq!(utc_label(1_797_755_460), "2026-12-20 08:31 UTC");
+        assert_eq!(utc_label(u64::MAX), "Time unknown");
+    }
+
+    #[test]
+    fn a_zone_west_of_utc_shows_the_earlier_wall_clock_and_its_offset() {
+        let east_coast = chrono::FixedOffset::west_opt(5 * 3600).unwrap();
+        let utc = utc_label(1_797_755_460);
+        let local = time_label(1_797_755_460, &east_coast);
+        assert!(local < utc, "{local} should read earlier than {utc}");
+        assert!(local.ends_with("UTC-05:00"), "{local}");
+        // Just after midnight UTC is still the previous day five hours west.
+        assert!(time_label(0, &east_coast).starts_with("1969-12-31"));
+        assert_eq!(time_label(60, &chrono::FixedOffset::east_opt(0).unwrap()), utc_label(60));
     }
 
     #[test]

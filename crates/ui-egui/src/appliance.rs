@@ -1,6 +1,6 @@
 //! Preview an appliance without touching its disks; only an explicit import starts a background copy.
 use super::*;
-use boxcraft_engine::{Appliance, Architecture, Firmware, import_check, import_notes};
+use boxcraft_engine::{Appliance, Architecture, Firmware, import_check, import_notes, name_taken};
 use craft_ui::choice::Checkbox;
 use craft_ui::display::Elide;
 use std::path::Path;
@@ -54,8 +54,9 @@ impl ImportForm {
 }
 
 impl Preview {
-    pub(super) fn new(path: PathBuf, appliance: Appliance) -> Self {
-        let name = appliance.systems.first().cloned().unwrap_or_default();
+    pub(super) fn new(path: PathBuf, appliance: Appliance, manager: &Manager) -> Self {
+        // The appliance's own name, or a free one made from it when a machine already has it.
+        let name = manager.free_name(appliance.systems.first().map_or("", String::as_str));
         // What the descriptor says is the starting choice, and stays a choice.
         let declared = appliance.machine.clone().unwrap_or_default();
         let form = ImportForm {
@@ -80,7 +81,7 @@ impl Preview {
         self.result.is_some()
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, library: &Path, idle: bool) -> bool {
+    pub(super) fn show(&mut self, ui: &mut Ui, manager: &Manager, idle: bool) -> bool {
         heading(ui, "Appliance preview");
         Text::new(self.path.display().to_string()).shade(Shade::Muted).elide(Elide::Path).show(ui);
         if self.importing() {
@@ -134,7 +135,7 @@ impl Preview {
         // An import makes a QEMU disk. The Windows desktop does not manage those yet.
         let imports = PERSISTENT_HOST || APPLE_MANAGED_HOST;
         if imports && single_disk {
-            self.show_form(ui, library, idle);
+            self.show_form(ui, manager, idle);
         } else if !imports {
             caption(
                 ui,
@@ -147,7 +148,7 @@ impl Preview {
         !self.importing() && action(ui, "Close preview", "x_circle", Variant::SECONDARY)
     }
 
-    fn show_form(&mut self, ui: &mut Ui, library: &Path, idle: bool) {
+    fn show_form(&mut self, ui: &mut Ui, manager: &Manager, idle: bool) {
         section(ui, "Import a copy");
         if APPLE_MANAGED_HOST {
             caption(ui, crate::existing::IMPORT_ENGINE);
@@ -158,14 +159,16 @@ impl Preview {
             "Import copies the disk and creates a powered-off machine with the processor count, memory and guest label the appliance states. Network devices and other appliance settings are not applied.",
         );
         TextField::new("Machine name", Bind::bound(&mut self.form.name)).placeholder("Machine name").show(ui);
+        // Said at the field, before Import, which stays off until the name is free.
+        let wanted = self.form.name.trim();
+        let taken = manager.has_name(wanted);
+        if taken {
+            problem(ui, &name_taken(wanted, &manager.free_name(wanted)));
+        }
         ui.horizontal_wrapped(|ui| {
             Text::new("Architecture").show(ui);
             for architecture in [Architecture::X86, Architecture::X86_64, Architecture::Aarch64] {
-                if Button::new(architecture.label())
-                    .selected(self.form.architecture == Some(architecture))
-                    .show(ui)
-                    .clicked()
-                {
+                if crate::existing::choice(ui, architecture.label(), self.form.architecture == Some(architecture)) {
                     self.form.architecture = Some(architecture);
                     // The Arm board starts with UEFI only, and a 32-bit PC with BIOS only.
                     match (architecture, self.form.firmware) {
@@ -179,16 +182,14 @@ impl Preview {
         ui.horizontal_wrapped(|ui| {
             Text::new("Firmware").show(ui);
             for firmware in [Firmware::Bios, Firmware::Uefi] {
-                if Button::new(firmware.label())
-                    .selected(self.form.firmware == Some(firmware))
-                    .enabled(match self.form.architecture {
-                        Some(Architecture::X86) => firmware == Firmware::Bios,
-                        Some(Architecture::Aarch64) => firmware == Firmware::Uefi,
-                        _ => true,
-                    })
-                    .show(ui)
-                    .clicked()
-                {
+                let offered = match self.form.architecture {
+                    Some(Architecture::X86) => firmware == Firmware::Bios,
+                    Some(Architecture::Aarch64) => firmware == Firmware::Uefi,
+                    _ => true,
+                };
+                let chosen = self.form.firmware == Some(firmware);
+                let variant = if chosen { Variant::PRIMARY } else { Variant::SECONDARY };
+                if Button::new(firmware.label()).selected(chosen).variant(variant).enabled(offered).show(ui).clicked() {
                     self.form.firmware = Some(firmware);
                 }
             }
@@ -214,7 +215,7 @@ impl Preview {
         if !self.error.is_empty() {
             problem(ui, &self.error);
         }
-        let request = self.form.request(idle && refusal.is_none());
+        let request = self.form.request(idle && refusal.is_none() && !taken);
         if Button::new("Import appliance")
             .icon(IconId::new("drive"))
             .enabled(request.is_some())
@@ -223,7 +224,7 @@ impl Preview {
             .clicked()
             && let Some(request) = request
         {
-            self.start(library, request, ui.ctx().clone());
+            self.start(manager.path(), request, ui.ctx().clone());
         }
     }
 

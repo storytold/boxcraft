@@ -1,10 +1,33 @@
 //! NAT preferences persist independently from the currently selected network mode.
-use super::{Error, Forward, MachineId, Manager};
+use super::{DiskEngine, Error, Forward, MachineId, Manager};
+
+/// Where QEMU runs disk guests with its user-mode network, which forwards loopback ports to the guest.
+const FORWARDING_HOST: bool =
+    cfg!(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")));
+const APPLE: &str = "Port forwarding is not available for this machine: Apple's Virtualization framework runs its disk, and BoxCraft has no way to forward a port to a guest there. Machines whose disk QEMU runs can forward ports. Saved rules are kept and stay inactive.";
+const HYPERV: &str = "Port forwarding is not available for this machine: Hyper-V runs its disk on the Default Switch, where this computer reaches the guest at the guest's own address. Saved rules are kept and stay inactive.";
+const OTHER_HOST: &str = "Port forwarding requires a Linux x86-64 host or an Apple silicon Mac, where QEMU runs the disk. Saved rules are kept and stay inactive here.";
 
 impl Manager {
-    /// Replace all rules after verifying the machine is idle and the library is current.
+    /// Whether this host applies port forwarding rules to this machine, and if not, why. Only QEMU's
+    /// user-mode network forwards ports, so the machine's disk must be one QEMU runs here.
+    pub fn forwarding(&self, id: MachineId) -> Result<(), String> {
+        self.get(id).map_err(|e| e.to_string())?;
+        match self.disk_engine(id) {
+            Some(DiskEngine::Apple) => Err(APPLE.into()),
+            Some(DiskEngine::HyperV) => Err(HYPERV.into()),
+            _ if !FORWARDING_HOST => Err(OTHER_HOST.into()),
+            Some(DiskEngine::Qemu) | None => Ok(()),
+        }
+    }
+
+    /// Replace all rules after verifying the machine is idle and the library is current. Rules are
+    /// refused where nothing would apply them. Clearing them is possible everywhere.
     pub fn set_forwards(&mut self, id: MachineId, forwards: Vec<Forward>) -> Result<(), Error> {
         let _lease = self.edit_guard(id)?;
+        if !forwards.is_empty() {
+            self.forwarding(id).map_err(Error::ManagedDisk)?;
+        }
         let mut next = self.library.clone();
         let machine = next.machines.iter_mut().find(|m| m.id == id).ok_or(Error::Missing(id))?;
         machine.forwards = forwards;
@@ -27,11 +50,23 @@ mod tests {
         let mut stale = Manager::open(Some(path.clone())).unwrap();
         let tcp = Forward { protocol: Transport::Tcp, host_port: 2222, guest_port: 22 };
         let udp = Forward { protocol: Transport::Udp, ..tcp };
+        if !super::FORWARDING_HOST {
+            // Nothing on this host would apply the rules, so none are saved.
+            assert!(manager.set_forwards(id, vec![tcp]).is_err());
+            assert!(manager.get(id).unwrap().forwards.is_empty());
+            return;
+        }
         manager.set_forwards(id, vec![tcp, udp]).unwrap();
         assert!(stale.set_forwards(id, vec![]).is_err());
+        // A QEMU disk has the Internal network on Linux only, and off Linux it is refused when saved.
+        let internal_refused = manager.runs_on_qemu(id) && cfg!(not(target_os = "linux"));
         for network in [Network::Nat, Network::HostOnly, Network::Internal, Network::Disconnected] {
             let mut config = manager.get(id).unwrap().config.clone();
             config.network = network;
+            if network == Network::Internal && internal_refused {
+                assert!(manager.update(id, config).unwrap_err().to_string().starts_with("The Internal network"));
+                continue;
+            }
             manager.update(id, config).unwrap();
             manager.reload().unwrap();
             assert_eq!(manager.get(id).unwrap().forwards, [tcp, udp]);
@@ -52,6 +87,41 @@ mod tests {
     }
 
     #[test]
+    fn rules_are_offered_only_for_a_disk_qemu_runs() {
+        use crate::Disk;
+        use boxcraft_io::storage;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lab.json");
+        let mut manager = Manager::open(Some(path.clone())).unwrap();
+        let id = manager.create(Definition { name: "Lab".into(), ..Default::default() }).unwrap();
+        let config = manager.get(id).unwrap().config.clone();
+        let disk = Disk { id, gib: 1, architecture: config.architecture, firmware: config.firmware };
+        let machine = manager.library.machines.iter_mut().find(|m| m.id == id).unwrap();
+        machine.disk = Some(disk);
+        let folder = storage::directory(&path, id).unwrap();
+        for part in [folder.parent().unwrap(), &folder] {
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(part).unwrap();
+            #[cfg(not(unix))]
+            fs::DirBuilder::new().create(part).unwrap();
+        }
+        fs::write(folder.join("spec.json"), b"{}").unwrap();
+        assert_eq!(manager.disk_engine(id), Some(crate::DiskEngine::Qemu));
+        assert_eq!(manager.forwarding(id).is_ok(), super::FORWARDING_HOST, "a QEMU disk");
+        // The host's own engine keeps the disk it made, and has no port forwarding.
+        let native = if cfg!(target_os = "macos") {
+            "apple-disk.json"
+        } else if cfg!(target_os = "windows") {
+            "hyperv-disk.json"
+        } else {
+            return;
+        };
+        fs::write(folder.join(native), b"{}").unwrap();
+        assert!(manager.disk_engine(id).is_some_and(|engine| engine != crate::DiskEngine::Qemu));
+        assert!(manager.forwarding(id).is_err());
+    }
+
+    #[test]
     fn clipboard_sharing_is_off_until_chosen_and_unknown_choices_fail_closed() {
         use crate::Clipboard;
         let dir = tempfile::tempdir().unwrap();
@@ -62,7 +132,18 @@ mod tests {
         assert!(!fs::read_to_string(&path).unwrap().contains("clipboard"));
         let one_way = Clipboard { to_guest: true, to_host: false };
         let config = Definition { clipboard: one_way, ..manager.get(id).unwrap().config.clone() };
-        manager.update(id, config).unwrap();
+        // A QEMU disk shares the clipboard on Linux and a Mac, and elsewhere it is refused when saved. A
+        // library saved on those hosts still holds it.
+        if manager.runs_on_qemu(id) && cfg!(not(any(target_os = "linux", target_os = "macos"))) {
+            assert!(manager.update(id, config).unwrap_err().to_string().starts_with("Clipboard sharing"));
+            let saved = fs::read_to_string(&path).unwrap();
+            let shared =
+                saved.replacen("\"name\": \"Lab\"", "\"name\": \"Lab\", \"clipboard\": {\"to_guest\": true}", 1);
+            assert_ne!(saved, shared);
+            fs::write(&path, shared).unwrap();
+        } else {
+            manager.update(id, config).unwrap();
+        }
         manager.reload().unwrap();
         assert_eq!(manager.get(id).unwrap().config.clipboard, one_way);
         let saved = fs::read_to_string(&path).unwrap();
@@ -122,7 +203,11 @@ mod tests {
         let path = dir.path().join("lab.json");
         let mut manager = Manager::open(Some(path.clone())).unwrap();
         let id = manager.create(Definition { name: "Lab".into(), ..Default::default() }).unwrap();
-        manager.set_forwards(id, vec!["tcp:2222:22".parse().unwrap()]).unwrap();
+        // Saved as a library from another host would carry it, since set_forwards refuses rules where
+        // nothing applies them. The reload checks below hold on every host.
+        let mut next = manager.library.clone();
+        next.machines.iter_mut().find(|m| m.id == id).unwrap().forwards = vec!["tcp:2222:22".parse().unwrap()];
+        manager.commit(next).unwrap();
         let valid = fs::read_to_string(&path).unwrap();
         let field = "\"host_port\": 2222";
         assert!(valid.contains(field));

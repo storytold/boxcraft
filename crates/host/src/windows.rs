@@ -4,12 +4,15 @@
 use boxcraft_model::tools::{Found, Origin, Tool, find};
 use std::{
     io::{self, Read},
-    os::windows::{io::AsRawHandle, process::CommandExt},
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::OnceLock,
     time::{Duration, Instant},
 };
+// Only QEMU's session folders and job objects use these, and Windows on Arm has no QEMU path yet.
+#[cfg(qemu_host)]
+use std::{os::windows::io::AsRawHandle, process::Child};
 
 const QEMU: &str = "qemu-system-x86_64.exe";
 /// QEMU is a console program. Without this flag Windows would open a console window for it.
@@ -94,6 +97,7 @@ fn only_reaching_the_firmware_proves_the_accelerator_works() {
 
 /// The UEFI code QEMU for Windows ships. It has no variables template, so a live session's variables
 /// stay in the guest's memory.
+#[cfg(qemu_host)]
 pub fn uefi_code(qemu: &Path) -> Result<PathBuf, String> {
     let installed = qemu.with_file_name("share").join("edk2-x86_64-code.fd");
     let bundled = boxcraft_model::tools::bundle_share().map(|share| share.join("edk2-x86_64-code.fd"));
@@ -159,7 +163,9 @@ pub fn private_dir(path: &Path) -> io::Result<()> {
 }
 
 /// A new private folder in this user's temporary folder, removed with this value.
+#[cfg(qemu_host)]
 pub struct TempDir(PathBuf);
+#[cfg(qemu_host)]
 impl TempDir {
     pub fn new() -> io::Result<Self> {
         let path = std::env::temp_dir().join(format!("boxcraft-{}", boxcraft_model::MachineId::new_v4().simple()));
@@ -170,6 +176,7 @@ impl TempDir {
         &self.0
     }
 }
+#[cfg(qemu_host)]
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -178,6 +185,7 @@ impl Drop for TempDir {
 
 /// Put `child` in a job that Windows ends, with QEMU, when its last handle closes: when the returned
 /// value is dropped, or when this process exits in any way. So QEMU never outlives its owner.
+#[cfg(qemu_host)]
 pub fn job(child: &Child) -> io::Result<win32job::Job> {
     let mut limits = win32job::ExtendedLimitInfo::new();
     limits.limit_kill_on_job_close();
@@ -197,18 +205,24 @@ fn a_session_folder_lets_in_only_this_user() {
     assert!(!only(&format!("{me}\nTrue\nDeny {me}\n")));
     assert!(!only(&format!("{me}\nTrue\n")));
     assert!(!only(""));
-    let dir = TempDir::new().unwrap();
-    assert!(private_dir(dir.path()).is_ok());
     // A folder that inherits the temporary folder's list is refused, and nothing is changed.
     let open = std::env::temp_dir().join(format!("boxcraft-open-{}", std::process::id()));
     std::fs::create_dir(&open).unwrap();
     assert!(private_dir(&open).is_err());
     std::fs::remove_dir(&open).unwrap();
+}
+
+#[cfg(qemu_host)]
+#[test]
+fn a_session_folder_is_private_and_removed_with_its_value() {
+    let dir = TempDir::new().unwrap();
+    assert!(private_dir(dir.path()).is_ok());
     let path = dir.path().to_owned();
     drop(dir);
     assert!(!path.exists());
 }
 
+#[cfg(qemu_host)]
 #[test]
 fn a_job_ends_its_process_when_dropped() {
     let mut child = Command::new("cmd").args(["/c", "ping -n 30 127.0.0.1 >nul"]).spawn().unwrap();

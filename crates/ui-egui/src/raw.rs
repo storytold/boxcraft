@@ -2,7 +2,7 @@
 //! definition as JSON is under Advanced. The engine describes, validates and saves it.
 use super::*;
 use crate::drives::Response;
-use boxcraft_engine::{Place, Refusal, Setting, describe};
+use boxcraft_engine::{Here, Place, Refusal, Runner, Setting, describe_for};
 use craft_ui::text::SelectableText;
 
 pub(super) struct Raw {
@@ -21,6 +21,8 @@ pub(super) struct Raw {
     advanced: bool,
     /// The start command for the saved definition, or why there is none.
     qemu: Option<Result<String, String>>,
+    /// What runs this machine here, found once: it decides which settings this computer reads.
+    runner: Runner,
 }
 
 /// The groups in page order, with the Settings button of those that have one.
@@ -37,18 +39,19 @@ const GROUPS: [(Place, &str, &str); 9] = [
 ];
 
 /// The button that opens a setting's own page, where this host has that page for this machine.
-fn own_page(place: Place, disk: bool) -> Option<&'static str> {
+fn own_page(place: Place, disk: bool, forwarding: bool, remote: bool) -> Option<&'static str> {
     match place {
-        Place::Forwarding if PERSISTENT_HOST => Some("Port forwarding…"),
+        Place::Forwarding if forwarding => Some("Port forwarding…"),
         Place::Shares if SHARES_HOST => Some("Shared folders…"),
-        Place::RemoteDisplay if PERSISTENT_HOST && disk => Some("Remote display…"),
+        Place::RemoteDisplay if remote && disk => Some("Remote display…"),
         _ => None,
     }
 }
 
-/// Whether this computer reads the setting. A Linux-only one is kept as saved everywhere else.
+/// Whether this computer reads the setting for this machine. One it cannot honour yet stays with the
+/// settings in use, because the machine does not start while it is on.
 fn used_here(setting: &Setting) -> bool {
-    PERSISTENT_HOST || !setting.linux_only
+    setting.here != Here::Unused
 }
 
 /// The settings whose value differs, as (label, saved value, edited value).
@@ -102,6 +105,11 @@ fn row(ui: &mut Ui, setting: &Setting, was: Option<&str>, refusal: Option<&Refus
                 note(ui, &format!("Saved: {was}"));
             }
             note(ui, setting.about);
+            match (setting.here, setting.here.note()) {
+                (Here::Refused, Some(text)) => problem(ui, &text),
+                (_, Some(text)) => note(ui, &text),
+                _ => {}
+            }
             if let Some(refusal) = refusal.filter(|r| r.setting.as_deref().is_some_and(|path| setting.holds(path))) {
                 problem(ui, &refusal.message);
             }
@@ -129,8 +137,11 @@ fn shell(argv: &[String]) -> String {
 impl Raw {
     pub fn new(manager: &Manager, id: MachineId) -> Result<Self, String> {
         let disk = manager.get(id).map_err(|e| e.to_string())?.disk.is_some();
+        // A disk of Apple's framework or of Hyper-V starts without QEMU, so it has no command to preview. For
+        // any other disk the engine gives the command, or why there is none, such as a host that never runs QEMU.
         // The preview inspects the disk once here, never on the frame loop.
-        let qemu = (PERSISTENT_HOST && disk).then(|| manager.qemu_preview(id).map(|argv| shell(&argv)));
+        let native = manager.disk_engine(id).is_some_and(|engine| engine != boxcraft_engine::DiskEngine::Qemu);
+        let qemu = (disk && !native).then(|| manager.qemu_preview(id).map(|argv| shell(&argv)));
         let saved = manager.raw_config(id)?;
         Ok(Self {
             text: saved.clone(),
@@ -141,6 +152,7 @@ impl Raw {
             error: String::new(),
             advanced: false,
             qemu,
+            runner: manager.runner(id),
         })
     }
 
@@ -153,17 +165,19 @@ impl Raw {
         self.error.clear();
         (self.draft, self.refusal) = match manager.check_raw_config(id, &self.text) {
             _ if self.text == self.saved => (None, None),
-            Ok(edited) => (Some(describe(&edited)), None),
+            Ok(edited) => (Some(describe_for(&edited, self.runner)), None),
             Err(refusal) => (None, Some(refusal)),
         };
     }
 
     pub fn show(&mut self, ui: &mut Ui, manager: &Manager, machine: &Machine) -> Response {
         self.check(manager, machine.id);
-        let saved = describe(machine);
+        let saved = describe_for(machine, self.runner);
         let shown = self.draft.as_ref().unwrap_or(&saved);
         let changed = changes(&saved, shown);
         let edited = self.text != self.saved;
+        let forwarding = manager.forwarding(machine.id).is_ok();
+        let remote = manager.remote_display_offered(machine.id).is_ok();
         let mut result = Response::None;
         heading(ui, &format!("Configuration   ·   {}", machine.config.name));
         caption(
@@ -222,7 +236,7 @@ impl Raw {
                     continue;
                 }
                 rows(ui, place, true);
-                if let Some(button) = own_page(place, machine.disk.is_some()) {
+                if let Some(button) = own_page(place, machine.disk.is_some(), forwarding, remote) {
                     let label = label_width(ui);
                     ui.horizontal(|ui| {
                         // Under the value, where the row's own text is.
@@ -236,19 +250,21 @@ impl Raw {
             }
             caption(
                 ui,
-                // Only Linux takes them by itself before a start. Windows keeps the page and a Mac the number.
+                // Linux and a Mac take them by itself before a start from a QEMU disk. Windows keeps the page.
                 if DISK_COPY_HOST {
                     "Automatic snapshots are set on the Snapshots page, from the Machine menu."
+                } else if APPLE_MANAGED_HOST {
+                    "For a disk QEMU runs, automatic snapshots are set on the Snapshots page, from the Machine menu. The saved number is kept."
                 } else {
                     "This computer cannot take snapshots. The saved number is kept for one that can."
                 },
             );
             ui.add_space(14.);
-            if !PERSISTENT_HOST {
+            if shown.iter().any(|setting| !used_here(setting)) {
                 title(ui, "Kept for Linux computers");
                 caption(
                     ui,
-                    "BoxCraft on a Linux computer uses these settings. This computer keeps them as saved and does not read them. They can be changed under Advanced.",
+                    "BoxCraft on a Linux computer uses these settings. For this machine, this computer keeps them as saved and does not read them. They can be changed under Advanced.",
                 );
                 ui.add_space(6.);
                 for place in GROUPS.map(|group| group.0).into_iter().chain([Place::Forwarding, Place::RemoteDisplay]) {
@@ -343,14 +359,14 @@ mod tests {
         let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
         let id = manager.create(Definition { name: "Lab".into(), ..Default::default() }).unwrap();
         let mut page = Raw::new(&manager, id).unwrap();
-        let saved = describe(manager.get(id).unwrap());
+        let saved = describe_for(manager.get(id).unwrap(), manager.runner(id));
         page.check(&manager, id);
         assert!(page.draft.is_none() && page.refusal.is_none(), "an untouched page shows the saved settings");
 
-        page.text = page.saved.replace("\"cpus\": 1", "\"cpus\": 4").replace("\"nat\"", "\"disconnected\"");
+        page.text = page.saved.replace("\"cpus\": 1", "\"cpus\": 2").replace("\"nat\"", "\"disconnected\"");
         page.check(&manager, id);
         let draft = page.draft.as_deref().expect("a valid edit is described");
-        assert_eq!(changes(&saved, draft), [("Virtual CPUs", "1", "4"), ("Network", "NAT", "Disconnected")]);
+        assert_eq!(changes(&saved, draft), [("Virtual CPUs", "1", "2"), ("Network", "NAT", "Disconnected")]);
         assert_eq!(manager.get(id).unwrap().config.cpus, 1, "describing an edit saves nothing");
 
         page.text = page.saved.replace("\"cpus\": 1", "\"cpus\": 0");

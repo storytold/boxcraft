@@ -27,6 +27,10 @@ enum Category {
 
 pub(super) struct Panel {
     store: PreferenceStore,
+    /// Isolated default library inside the nightly profile root, when running as Nightly.
+    default_library: Option<PathBuf>,
+    /// Stable BoxCraft roots that a nightly profile must never open or save in preferences.
+    forbidden_roots: Vec<PathBuf>,
     /// The page shows in place of the selected machine.
     pub(super) open: bool,
     category: Category,
@@ -41,8 +45,18 @@ pub(super) struct Panel {
 
 impl Panel {
     pub(super) fn new(store: PreferenceStore) -> Self {
+        Self::new_with_profile(store, None, Vec::new())
+    }
+
+    pub(super) fn new_with_profile(
+        store: PreferenceStore,
+        default_library: Option<PathBuf>,
+        forbidden_roots: Vec<PathBuf>,
+    ) -> Self {
         let mut panel = Self {
             store,
+            default_library,
+            forbidden_roots,
             open: false,
             category: Category::default(),
             typed: Default::default(),
@@ -97,6 +111,61 @@ impl Panel {
     }
 }
 
+/// Resolves the existing prefix of `path` so symlink or `..` segments targeting a forbidden root are detected.
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = path;
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if let Ok(mut canonical) = std::fs::canonicalize(parent) {
+            for part in suffix.into_iter().rev() {
+                canonical.push(part);
+            }
+            return canonical;
+        }
+        cursor = parent;
+    }
+    path.to_path_buf()
+}
+
+fn normalize_for_overlap(path: &Path) -> PathBuf {
+    let resolved = resolve_existing_prefix(path);
+    #[cfg(target_os = "windows")]
+    {
+        let raw = resolved.to_string_lossy();
+        let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            rest.to_owned()
+        } else {
+            raw.into_owned()
+        };
+        PathBuf::from(stripped.to_lowercase())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from(resolved.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        resolved
+    }
+}
+
+/// Whether `path` overlaps any directory in `forbidden_roots`.
+pub fn path_overlaps_any(path: &Path, forbidden_roots: &[PathBuf]) -> bool {
+    let candidate = normalize_for_overlap(path);
+    forbidden_roots.iter().filter(|root| !root.as_os_str().is_empty()).any(|root| {
+        let forbidden = normalize_for_overlap(root);
+        candidate.starts_with(&forbidden) || forbidden.starts_with(&candidate)
+    })
+}
+
 /// The library the desktop opens: the one named on the command line, else the one chosen in the
 /// preferences, else the per-user default. A chosen library that cannot be opened must not keep the
 /// window from opening, so the default opens instead and the returned note says why.
@@ -104,19 +173,51 @@ pub fn open_library(
     named: Option<PathBuf>,
     preferences: &Preferences,
 ) -> Result<(Manager, Option<String>), boxcraft_engine::Error> {
-    let (path, note) = library_to_open(named, preferences);
+    open_library_for_profile(named, preferences, None, &[])
+}
+
+/// Like [`open_library`], using `default_library` as the fallback when provided and refusing any
+/// path that overlaps `forbidden_roots` (for isolated nightly builds).
+pub fn open_library_for_profile(
+    named: Option<PathBuf>,
+    preferences: &Preferences,
+    default_library: Option<PathBuf>,
+    forbidden_roots: &[PathBuf],
+) -> Result<(Manager, Option<String>), boxcraft_engine::Error> {
+    if let Some(ref path) = named
+        && path_overlaps_any(path, forbidden_roots)
+    {
+        return Err(boxcraft_engine::Error::ManagedDisk(format!(
+            "BoxCraft Nightly refused to open a stable library path: {}",
+            path.display()
+        )));
+    }
+    let (path, note) = library_to_open(named, preferences, default_library, forbidden_roots);
     Ok((Manager::open(path)?, note))
 }
 
-/// Which library [`open_library`] opens, `None` for the per-user default, and the note when that is a fallback.
-fn library_to_open(named: Option<PathBuf>, preferences: &Preferences) -> (Option<PathBuf>, Option<String>) {
+/// Which library [`open_library_for_profile`] opens, `default_library` (or `None` for the stable
+/// per-user default), and the note when that is a fallback.
+fn library_to_open(
+    named: Option<PathBuf>,
+    preferences: &Preferences,
+    default_library: Option<PathBuf>,
+    forbidden_roots: &[PathBuf],
+) -> (Option<PathBuf>, Option<String>) {
     match (named, preferences.library()) {
         (Some(path), _) => (Some(path), None),
-        (None, None) => (None, None),
+        (None, None) => (default_library, None),
+        (None, Some(chosen)) if path_overlaps_any(&chosen, forbidden_roots) => (
+            default_library,
+            Some(format!(
+                "The library chosen in the preferences ({}) is inside a stable BoxCraft folder, so the nightly library is open instead.",
+                chosen.display()
+            )),
+        ),
         (None, Some(chosen)) => match boxcraft_engine::library_choice(&chosen) {
             Ok(()) => (Some(chosen), None),
             Err(why) => (
-                None,
+                default_library,
                 Some(format!(
                     "The library chosen in the preferences was not opened, so the default library is open. {why}"
                 )),
@@ -128,12 +229,15 @@ fn library_to_open(named: Option<PathBuf>, preferences: &Preferences) -> (Option
 impl Desktop {
     /// What the preferences ask of a start: say what their load found, with `note`, and check for an update.
     pub(super) fn start_with_preferences(&mut self, note: Option<String>) {
-        let notes: Vec<_> = note.into_iter().chain(self.preferences.store.notes().iter().cloned()).collect();
+        let mut notes: Vec<_> = note.into_iter().chain(self.preferences.store.notes().iter().cloned()).collect();
+        if self.nightly.as_ref().is_some_and(|n| n.previous_unclean) {
+            notes.push("Previous BoxCraft Nightly session ended unexpectedly.".to_owned());
+        }
         if !notes.is_empty() {
             self.message = notes.join("  ");
         }
         // The one contact BoxCraft makes without being asked each time, and only when this is on.
-        if self.preferences.get().updates.check_at_start {
+        if self.nightly.is_none() && self.preferences.get().updates.check_at_start {
             self.updates.check_at_start();
         }
     }
@@ -172,6 +276,10 @@ impl Desktop {
 
     /// A library file was chosen on the preferences page. It opens at the next start.
     pub(super) fn choose_library(&mut self, path: &Path) {
+        if path_overlaps_any(path, &self.preferences.forbidden_roots) {
+            self.preferences.refused = "Nightly builds cannot open a stable BoxCraft library.".to_owned();
+            return;
+        }
         match self.preferences.get().with("library.path", path.to_string_lossy().into_owned().into()) {
             Ok(next) => {
                 if self.preferences.apply(Ok(next)) {
@@ -183,7 +291,7 @@ impl Desktop {
     }
 
     pub(super) fn preferences_page(&mut self, ui: &mut Ui) {
-        heading(ui, "BoxCraft preferences");
+        heading(ui, if self.nightly.is_some() { "BoxCraft Nightly preferences" } else { "BoxCraft preferences" });
         caption(
             ui,
             "For every machine and library you use on this computer. A machine's own choices are in its Settings. A change is saved as you make it.",
@@ -229,13 +337,20 @@ impl Desktop {
         match self.preferences.category {
             Category::General => {
                 section(ui, "Updates");
-                Checkbox::new(Bind::bound(&mut draft.updates.check_at_start))
-                    .label("Check for updates when BoxCraft starts")
-                    .show(ui);
-                caption(
-                    ui,
-                    "Off by default: BoxCraft contacts no service unless you ask. With this on, every start asks GitHub for the newest release and says nothing unless there is one. Help → Check for Updates… works either way.",
-                );
+                if self.nightly.is_some() {
+                    caption(
+                        ui,
+                        "Update checks and self-updates are disabled in BoxCraft Nightly so it never reads or changes stable update pins.",
+                    );
+                } else {
+                    Checkbox::new(Bind::bound(&mut draft.updates.check_at_start))
+                        .label("Check for updates when BoxCraft starts")
+                        .show(ui);
+                    caption(
+                        ui,
+                        "Off by default: BoxCraft contacts no service unless you ask. With this on, every start asks GitHub for the newest release and says nothing unless there is one. Help → Check for Updates… works either way.",
+                    );
+                }
                 ui.add_space(gaps(ui).section);
                 section(ui, "Library");
                 let open_now = self.manager.path().to_owned();
@@ -245,7 +360,10 @@ impl Desktop {
                 };
                 readout(ui, "Open now", &open_now);
                 // Named on the command line, or changed since this window opened.
-                let next = current.library().or_else(boxcraft_engine::default_library);
+                let next = current
+                    .library()
+                    .or_else(|| self.preferences.default_library.clone())
+                    .or_else(boxcraft_engine::default_library);
                 if let Some(next) = next.filter(|next| *next != open_now) {
                     readout(ui, "At the next start", &next);
                 }
@@ -443,6 +561,46 @@ mod tests {
         fixture.settle();
     }
 
+    /// The names of the widgets that are switched off, as the walk's accessibility listing marks them.
+    fn disabled(fixture: &craft_ui::testing::Fixture) -> Vec<String> {
+        let tree = fixture.tree();
+        tree.keys()
+            .into_iter()
+            .filter(|key| tree.is_disabled_key(*key))
+            .filter_map(|key| tree.name_of(key).map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn the_machine_buttons_are_off_on_a_page_about_the_whole_library_as_on_the_preferences() {
+        let (_folder, app, mut fixture) = desktop("");
+        let with = |app: &Rc<RefCell<Late>>, act: &dyn Fn(&mut Desktop)| act(app.borrow_mut().0.as_mut().unwrap());
+        with(&app, &|desktop| {
+            let id = desktop.manager.machines().first().map(|m| m.id).expect("a machine");
+            desktop.select(Some(id));
+        });
+        fixture.settle();
+        assert!(!disabled(&fixture).iter().any(|name| name == "Settings"), "a selected machine has Settings");
+
+        fixture.chord(Chord::new(Mods::CMD, Key::Comma));
+        fixture.settle();
+        let preferences = disabled(&fixture);
+        assert!(preferences.iter().any(|name| name == "Settings"), "{preferences:?}");
+
+        with(&app, &|desktop| {
+            desktop.preferences.open = false;
+            desktop.open_media_library();
+        });
+        fixture.settle();
+        let media = disabled(&fixture);
+        for name in ["Settings", "Start VM"] {
+            assert_eq!(preferences.contains(&name.to_owned()), media.contains(&name.to_owned()), "{name}: {media:?}");
+        }
+        assert!(media.iter().any(|name| name == "Settings"), "{media:?}");
+        #[cfg(target_os = "macos")]
+        with(&app, &|desktop| assert!(!desktop.choose_native_menu_item("boxcraft.settings")));
+    }
+
     #[test]
     fn a_change_on_the_page_is_saved_at_once_refused_when_out_of_range_and_undone_by_restore_defaults() {
         let (folder, app, mut fixture) = desktop("");
@@ -520,14 +678,33 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let (named, chosen) = (folder.path().join("named.json"), folder.path().join("chosen.json"));
         let prefer = |path: &Path| Preferences::default().with("library.path", path.to_str().unwrap().into()).unwrap();
-        assert_eq!(library_to_open(Some(named.clone()), &prefer(&chosen)), (Some(named), None));
-        assert_eq!(library_to_open(None, &prefer(&chosen)), (Some(chosen.clone()), None));
-        assert_eq!(library_to_open(None, &Preferences::default()), (None, None));
+        assert_eq!(library_to_open(Some(named.clone()), &prefer(&chosen), None, &[]), (Some(named), None));
+        assert_eq!(library_to_open(None, &prefer(&chosen), None, &[]), (Some(chosen.clone()), None));
+        assert_eq!(library_to_open(None, &Preferences::default(), None, &[]), (None, None));
         // The file was replaced by something else after it was chosen: the window still opens, and says so.
         let preferred = prefer(&chosen);
         std::fs::write(&chosen, "not a library").unwrap();
-        let (path, note) = library_to_open(None, &preferred);
+        let (path, note) = library_to_open(None, &preferred, None, &[]);
         assert_eq!(path, None);
         assert!(note.is_some_and(|note| note.contains("default library is open")));
+    }
+
+    #[test]
+    fn nightly_profile_refuses_stable_library_paths_and_falls_back_to_isolated_default() {
+        let folder = tempfile::tempdir().unwrap();
+        let stable_dir = folder.path().join("stable-boxcraft");
+        let nightly_dir = folder.path().join("nightly-boxcraft");
+        std::fs::create_dir_all(&stable_dir).unwrap();
+        std::fs::create_dir_all(&nightly_dir).unwrap();
+        let stable_lib = stable_dir.join("library.boxcraft.json");
+        let nightly_default = nightly_dir.join("library.boxcraft.json");
+        let forbidden = vec![stable_dir.clone()];
+
+        let prefs = Preferences::default().with("library.path", stable_lib.to_str().unwrap().into()).unwrap();
+        let (resolved, note) = library_to_open(None, &prefs, Some(nightly_default.clone()), &forbidden);
+        assert_eq!(resolved, Some(nightly_default));
+        assert!(note.is_some_and(|n| n.contains("stable BoxCraft folder")));
+
+        assert!(open_library_for_profile(Some(stable_lib), &Preferences::default(), None, &forbidden).is_err());
     }
 }

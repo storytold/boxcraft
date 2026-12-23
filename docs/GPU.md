@@ -1,13 +1,13 @@
 # GPUs and 3D in guests
 
-What each host can give a guest for graphics, what BoxCraft does about it, and what it does not. Each path is its own piece of work; the [host notes](HOSTS.md) and the [feature matrix](FEATURES.md) (rows DEV10, DEV11 and VIEW03) carry the details and what was checked.
+What each host can give a guest for graphics, what BoxCraft does about it, and what it does not. Each path is its own piece of work; the [host notes](HOSTS.md) and the [feature matrix](FEATURES.md) (rows DEV10, DEV11, VIEW03 and HOST20) carry the details and what was checked.
 
 | Host | 3D without a dedicated GPU | A whole GPU for the guest | Status in BoxCraft |
 | --- | --- | --- | --- |
 | Linux x86-64, QEMU and KVM | VirtIO graphics with OpenGL (virgl) or Vulkan (Venus), rendered on the host's GPU | VFIO passthrough of a second GPU | Both offered and not yet run on GPU hardware. Passthrough: `gpu-readiness --steps` and the **USB & GPU** panel give this machine's exact host steps to run yourself ([preparation](HOSTS.md#gpu-passthrough-preparation)). 3D: **Settings → Display** or `--display virgl` / `venus`, checked with `3d-readiness` ([3D displays](HOSTS.md#3d-displays)) |
 | Windows, Hyper-V | GPU partitioning (GPU-P) for Windows guests | Discrete Device Assignment, Windows Server only | GPU partitioning: offered, not yet run on hardware ([steps](HOSTS.md#hyper-v-gpu-partitioning)). Device assignment: not offered |
 | Windows, QEMU with WHPX | None: QEMU on Windows has no OpenGL display | None | Not offered |
-| Apple silicon Mac, Apple Virtualization | Paravirtualized Metal, for macOS guests only | None | macOS guests: planned |
+| Apple silicon Mac, Apple Virtualization | Paravirtualized Metal, for macOS guests only | None | Offered: **macOS from Apple** on the New page, or `create --macos` and `install-macos`, installs Apple's restore image and gives the guest Apple's paravirtualized GPU ([macOS guests](HOSTS.md#macos-guests-on-a-mac-with-apple-silicon)). In a macOS 27.3.1 guest on an M5 Max, Metal's default device was Apple Paravirtual device (Apple1, Mac2 and Common3 families, not Metal 3) and `ioreg` listed AppleParavirtGPU |
 | Apple silicon Mac, QEMU | None with Homebrew's QEMU (see below) | None: macOS has no device passthrough | Not offered |
 
 ## Rules that shape every path

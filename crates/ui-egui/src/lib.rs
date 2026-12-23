@@ -14,11 +14,12 @@ mod guest_icons;
 mod guest_tools;
 mod guests;
 mod install;
+mod macos;
 mod manager;
 mod media_library;
 mod network;
 mod preferences;
-pub use preferences::open_library;
+pub use preferences::{open_library, open_library_for_profile, path_overlaps_any};
 mod raw;
 mod remote;
 mod remote_display;
@@ -33,16 +34,20 @@ use console::Running;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use boxcraft_engine::{Definition, Host, Machine, MachineId, Manager, Sort, Status, inspect, plan_install_with};
-use craft_behavior::IconId;
+use craft_behavior::{IconId, Selection};
 use craft_dialogs::{Answer, Dialogs, FileDialog, Wake};
 use craft_theme::variant::Tone;
 use craft_theme::{AppDefaults, AppId, ComponentSet, ModeChoice, Size, ThemeId, ThemePair, TypeRole, Variant};
 use craft_ui::buttons::Button;
-use craft_ui::contract::{Bind, PopupKind, Props as _, Show as _, ShowContainer as _, Sizing, Trigger};
+use craft_ui::contract::{
+    Bind, CollectionEvent, PopupKind, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
+    Sizing, Trigger,
+};
 use craft_ui::display::{Badge, Divider, Elide, Icon, Shade, Text};
+use craft_ui::list::{List, ListRow};
 use craft_ui::menu::{Menu, MenuItem};
 use craft_ui::notices::Notice;
 use craft_ui::runtime::access::Politeness;
@@ -130,9 +135,19 @@ enum Pick {
     Library,
 }
 
+/// Nightly-v1 configuration handed in by `boxcraft` when built on the nightly channel.
+#[derive(Clone, Debug)]
+pub struct NightlyConfig {
+    pub profile_root: PathBuf,
+    pub version: String,
+    pub previous_unclean: bool,
+    pub forbidden_roots: Vec<PathBuf>,
+}
+
 pub struct Desktop {
     #[cfg(target_os = "macos")]
     native_menu: Option<craft_menu::NativeMenu>,
+    nightly: Option<NightlyConfig>,
     manager: Manager,
     host: Host,
     remote: remote::Page,
@@ -144,13 +159,15 @@ pub struct Desktop {
     filter: String,
     /// List order for this window. Not saved.
     sort: Sort,
+    /// The groups whose machines the list hides for this window. Not saved.
+    closed_groups: std::collections::HashSet<String>,
     /// Last start per machine, read from beside the library. Refreshed on reload and after a start.
     starts: HashMap<MachineId, u64>,
     confirm_remove: bool,
     confirm_disk_trash: Option<MachineId>,
     confirm_power: Option<Control>,
-    /// Remove this machine once its guest in this window has stopped.
-    remove_when_off: Option<MachineId>,
+    /// Remove this machine once its guest has stopped, and move its disk to Trash then if asked.
+    remove_when_off: Option<RemoveWhenOff>,
     /// Samples the selected background guest. Reset it whenever the selection changes.
     meter: activity::Meter,
     message: String,
@@ -233,6 +250,18 @@ impl Desktop {
         preferences: boxcraft_engine::PreferenceStore,
         note: Option<String>,
     ) -> Self {
+        Self::with_profile(ctx, manager, installer, preferences, note, None)
+    }
+
+    /// A desktop configured for either stable or an isolated nightly profile.
+    pub fn with_profile(
+        ctx: &Context,
+        manager: Manager,
+        installer: Option<PathBuf>,
+        preferences: boxcraft_engine::PreferenceStore,
+        note: Option<String>,
+        nightly: Option<NightlyConfig>,
+    ) -> Self {
         let selection = manager.machines().first().map(|m| m.id);
         // shortcut: BoxCraft ships one dark theme, so egui's own panels stay dark on a light
         // system. Only the visuals change: switching the window theme leaves Windows with a
@@ -251,9 +280,22 @@ impl Desktop {
             },
         );
         let (ctx, egui_ctx) = (ctx.clone(), ctx.clone());
+        let updates = match &nightly {
+            Some(cfg) => updates::Updates::nightly(&cfg.profile_root, &cfg.version),
+            None => updates::Updates::default(),
+        };
+        let preferences_panel = match &nightly {
+            Some(cfg) => preferences::Panel::new_with_profile(
+                preferences,
+                Some(cfg.profile_root.join("library.boxcraft.json")),
+                cfg.forbidden_roots.clone(),
+            ),
+            None => preferences::Panel::new(preferences),
+        };
         let mut desktop = Self {
             #[cfg(target_os = "macos")]
-            native_menu: Self::install_native_menu(&ctx),
+            native_menu: Self::install_native_menu(&ctx, nightly.is_some()),
+            nightly,
             starts: manager.last_starts(),
             manager,
             host: Host::probe(),
@@ -264,6 +306,7 @@ impl Desktop {
             editor_action: None,
             filter: String::new(),
             sort: Sort::default(),
+            closed_groups: Default::default(),
             confirm_remove: false,
             confirm_disk_trash: None,
             confirm_power: None,
@@ -282,9 +325,9 @@ impl Desktop {
             devices: None,
             selected_devices: Passthrough::default(),
             about: false,
-            preferences: preferences::Panel::new(preferences),
+            preferences: preferences_panel,
             shortcuts: false,
-            updates: Default::default(),
+            updates,
             credits: Default::default(),
             support: None,
             notices: None,
@@ -313,12 +356,11 @@ impl Desktop {
             });
             desktop.autostart = Some((results, Vec::new(), Vec::new()));
         }
-        if PERSISTENT_HOST {
-            // Discs saved on this computer. A missing file is reported when the machine starts.
-            let saved =
-                desktop.manager.machines().iter().filter_map(|m| Some((m.id, desktop.manager.optical(m.id).ok()??)));
-            desktop.media = saved.collect();
-        }
+        // Discs saved on this computer, for the machines whose start inserts them. A missing file is reported when
+        // the machine starts.
+        let manager = &desktop.manager;
+        let kept = manager.machines().iter().filter(|m| PERSISTENT_HOST || manager.kept_disc(m.id).is_ok());
+        desktop.media = kept.filter_map(|m| Some((m.id, manager.optical(m.id).ok()??))).collect();
         desktop.start_with_preferences(note);
         if let Some(iso) = installer {
             desktop.editor = Some(Editor::new(None, desktop.new_machine()));
@@ -329,15 +371,39 @@ impl Desktop {
 
     /// Finish a "Power off and remove" once the guest has stopped.
     fn remove_stopped(&mut self) {
-        let Some(id) = self.remove_when_off.take() else { return };
-        match self.manager.remove(id) {
-            Ok(kept) => {
+        let Some(pending) = self.remove_when_off.take() else { return };
+        let id = pending.id;
+        let message = if pending.trash {
+            match self.manager.remove_with_disk(id) {
+                Ok(outcome) => Ok(format!("Machine powered off and removed. {}", manager::trash_note(outcome))),
+                // QEMU can hold the disk for a moment after its guest has stopped. The engine refuses before it removes
+                // anything, so try again at the next probe, and give up with its reason once the wait is over.
+                Err(_) if pending.waited.is_none_or(|since| since.elapsed() < RELEASE_WAIT) => {
+                    self.remove_when_off =
+                        Some(RemoveWhenOff { waited: pending.waited.or(Some(Instant::now())), ..pending });
+                    self.message =
+                        "Machine powered off. Waiting for QEMU to release the disk before moving it to BoxCraft Trash."
+                            .into();
+                    return;
+                }
+                Err(error) => Err(format!(
+                    "Machine powered off, but it was not removed and its disk was not moved to BoxCraft Trash. {error}"
+                )),
+            }
+        } else {
+            self.manager
+                .remove(id)
+                .map(|kept| format!("Machine powered off and its definition removed. {}", manager::kept_note(kept)))
+                .map_err(|error| format!("Machine powered off, but it was not removed. {error}"))
+        };
+        match message {
+            Ok(message) => {
                 self.media.remove(&id);
                 self.views.remove(&id);
                 self.select(self.manager.machines().first().map(|m| m.id));
-                self.message = format!("Machine powered off and its definition removed. {}", manager::kept_note(kept));
+                self.message = message;
             }
-            Err(error) => self.message = format!("Machine powered off, but it was not removed. {error}"),
+            Err(message) => self.message = message,
         }
     }
 
@@ -410,86 +476,93 @@ impl Desktop {
         });
         ui.add_space(8.);
         let query = self.filter.to_lowercase();
-        let mut chosen = None;
-        let mut menu_action = None;
-        let groups = self.manager.groups();
         let visible: Vec<_> = self
             .manager
             .listing(self.sort, &self.starts)
             .into_iter()
             .filter(|m| m.config.name.to_lowercase().contains(&query) || m.config.guest.to_lowercase().contains(&query))
             .collect();
+        if visible.is_empty() {
+            caption(
+                ui,
+                if self.manager.machines().is_empty() {
+                    "Your machines will appear here."
+                } else {
+                    "No matching machines"
+                },
+            );
+            return;
+        }
         // The status dot takes the theme's status inks, so it follows every theme.
         let tokens = craft_ui::runtime::env::Env::of(ui).tokens.clone();
         let dot = |tone: Tone| craft_ui::style::DataColor::new(craft_ui::style::rgba_color(tone.ink(tokens.tokens())));
-        ScrollArea::vertical().show(ui, |ui| {
-            let mut row = |ui: &mut Ui, machine: &Machine| {
-                let cfg = &machine.config;
-                let selected = self.preview.is_none()
-                    && self.editor.as_ref().is_none_or(|e| e.id.is_some())
-                    && Some(machine.id) == self.selection;
-                let status = self.status(machine.id);
-                if selected {
-                    let bounds =
-                        egui::Rect::from_min_size(ui.next_widget_position(), egui::vec2(ui.available_width(), 44.));
-                    ui.painter().rect_filled(bounds, 5., ui.visuals().selection.bg_fill.gamma_multiply(0.65));
+        let rows = Rows::new(&visible, &self.closed_groups);
+        // No row shows as selected while a page for a machine still to be made is open.
+        let shown = self.preview.is_none() && self.editor.as_ref().is_none_or(|e| e.id.is_some());
+        let mut selection =
+            self.selection.filter(|_| shown).map(Row::Machine).map_or_else(Selection::default, Selection::single);
+        // One Tab stop: Up, Down, Home and End move the selection, Left and Right close and open a group,
+        // Enter does what a double click does and the Menu key or Shift+F10 opens the row's menu.
+        let out = List::<Row>::new("Machines")
+            .tree(true)
+            .select(SelectMode::Single)
+            .enabled(!self.busy())
+            .selection(Bind::bound(&mut selection))
+            .show_items(ui, &rows, &mut |row, item| match row {
+                Row::Group(name) => ListRow::new(name.clone()).depth(0).group(item.row.open).state(item.row.clone()),
+                Row::Machine(id) => {
+                    let Some(machine) = visible.iter().find(|m| m.id == *id) else { return ListRow::spacer() };
+                    let cfg = &machine.config;
+                    let status = self.status(machine.id);
+                    let row = ListRow::new(cfg.name.clone()).depth(usize::from(!cfg.group.is_empty()));
+                    let row = if cfg.favorite { row.trailing_icon(IconId::new("star"), "Favorite") } else { row };
+                    row.detail(format!("{}   ·   {status}", cfg.guest))
+                        .icon({
+                            let icon = guest_icons::icon(&cfg.guest);
+                            match status {
+                                "Running" | "In background" => icon.badge(dot(Tone::Good)),
+                                "Working" | "Paused" => icon.badge(dot(Tone::Warn)),
+                                _ => icon,
+                            }
+                        })
+                        .state(item.row.clone())
                 }
-                let row = ui
-                    .allocate_ui(egui::vec2(ui.available_width(), 44.), |ui| {
-                        let row = craft_ui::list::ListRow::new(cfg.name.clone());
-                        let row = if cfg.favorite { row.trailing_icon(IconId::new("star"), "Favorite") } else { row };
-                        row.detail(format!("{}   ·   {status}", cfg.guest))
-                            .icon({
-                                let icon = guest_icons::icon(&cfg.guest);
-                                match status {
-                                    "Running" | "In background" => icon.badge(dot(Tone::Good)),
-                                    "Working" | "Paused" => icon.badge(dot(Tone::Warn)),
-                                    _ => icon,
-                                }
-                            })
-                            .state(craft_ui::contract::RowState { selected, ..Default::default() })
-                            .id_salt(machine.id.as_u128())
-                            .enabled(!self.busy())
-                            .sizing(Sizing::Fill)
-                            .show(ui)
-                    })
-                    .inner;
-                let clicked = row.response.clicked();
-                if clicked {
-                    chosen = Some(machine.id);
+            });
+        let mut chosen = None;
+        let mut menu_action = None;
+        for event in &out.events {
+            match event {
+                CollectionEvent::Selection { .. } => {
+                    if let Some(Row::Machine(id)) = selection.items.first() {
+                        chosen = Some(*id);
+                    }
                 }
-                if let Some(action) = self.machine_context_menu(ui, machine, &groups, &row.response) {
-                    menu_action = Some(action);
+                // A click on the selected row leaves a page such as Settings for the machine's overview.
+                CollectionEvent::Picked { key: Row::Machine(id), .. } => chosen = Some(*id),
+                // Enter or a double click starts the machine or opens its console, as its primary button does.
+                CollectionEvent::Activate(Row::Machine(id)) => menu_action = self.machine_double_click(*id),
+                CollectionEvent::Open(change) => {
+                    if let Row::Group(name) = &change.key {
+                        if change.open {
+                            self.closed_groups.remove(name);
+                        } else {
+                            self.closed_groups.insert(name.clone());
+                        }
+                    }
                 }
-                // A double click starts the machine or opens its console, as its primary button does.
-                if row.response.double_clicked()
-                    && let Some(action) = self.machine_double_click(machine.id)
-                {
-                    menu_action = Some(action);
+                // Enter on a group's row opens or closes it.
+                CollectionEvent::Activate(Row::Group(name)) if !self.closed_groups.remove(name) => {
+                    self.closed_groups.insert(name.clone());
                 }
-            };
-            // The listing keeps each group together: ungrouped machines first, then one heading per group.
-            for members in visible.chunk_by(|a, b| a.config.group == b.config.group) {
-                let group = &members[0].config.group;
-                if group.is_empty() {
-                    members.iter().for_each(|machine| row(ui, machine));
-                } else {
-                    Section::new(group.clone()).id_salt(group.as_str()).show(ui, |ui, _| {
-                        members.iter().for_each(|machine| row(ui, machine));
-                    });
-                }
+                _ => {}
             }
-            if visible.is_empty() {
-                caption(
-                    ui,
-                    if self.manager.machines().is_empty() {
-                        "Your machines will appear here."
-                    } else {
-                        "No matching machines"
-                    },
-                );
-            }
-        });
+        }
+        if let Some(Row::Machine(id)) = out.menu.as_ref().map(|request| &request.key)
+            && let Some(machine) = visible.iter().find(|m| m.id == *id)
+            && let Some(action) = self.machine_context_menu(ui, machine, &self.manager.groups(), &out.response)
+        {
+            menu_action = Some(action);
+        }
         if let Some(request) = menu_action {
             self.run_machine_context(request);
         } else if let Some(id) = chosen {
@@ -629,10 +702,15 @@ impl Desktop {
     }
 
     fn choose_iso(&mut self, machine: Option<MachineId>) {
-        self.dialogs.ask(
-            FileDialog::open().title("Choose a trusted installer image").filter("ISO image", &["iso"]),
-            Pick::Installer(machine),
-        );
+        let dialog = FileDialog::open().title("Choose a trusted installer image").filter("ISO image", &["iso"]);
+        // A new machine on a Mac with Apple silicon may also start from a macOS restore image.
+        let dialog = if APPLE_MANAGED_HOST && machine.is_none() && self.editor.as_ref().is_some_and(|e| e.id.is_none())
+        {
+            dialog.filter("macOS restore image", &["ipsw"])
+        } else {
+            dialog
+        };
+        self.dialogs.ask(dialog, Pick::Installer(machine));
     }
 
     fn choose_floppy(&mut self, machine: Option<MachineId>) {
@@ -666,15 +744,16 @@ impl Desktop {
         match inspect(&path) {
             Ok(appliance) => {
                 self.message.clear();
-                self.preview = Some(appliance::Preview::new(path, appliance));
+                self.preview = Some(appliance::Preview::new(path, appliance, &self.manager));
             }
             Err(err) => self.message = err.to_string(),
         }
     }
 
-    /// Select or clear a machine's disc. The Linux host also saves it beside the library.
+    /// Select or clear a machine's disc. Where QEMU runs the disk on Linux or a Mac it is also saved beside the library.
     fn set_media(&mut self, id: MachineId, iso: Option<PathBuf>) {
-        if PERSISTENT_HOST && let Err(error) = self.manager.set_optical(id, iso.as_deref()) {
+        let kept = PERSISTENT_HOST || iso.is_none() || self.manager.kept_disc(id).is_ok();
+        if kept && let Err(error) = self.manager.set_optical(id, iso.as_deref()) {
             self.message = error;
             return;
         }
@@ -693,6 +772,10 @@ impl Desktop {
         {
             // Settings for an existing machine: swap the disc and keep its hardware.
             editor.iso = Some(path);
+        } else if let Some(editor) = &mut self.editor
+            && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ipsw"))
+        {
+            editor.choose_macos(Some(path));
         } else if let Some(editor) = &mut self.editor {
             match plan_install_with(&path, &self.preferences.get().new_machine()) {
                 Ok(plan) => editor.suggest(path, plan),
@@ -701,13 +784,13 @@ impl Desktop {
         }
     }
 
-    fn save(&mut self) -> Result<(), String> {
+    fn save(&mut self) -> Result<(), editor::Refused> {
         let Some(editor) = &self.editor else { return Ok(()) };
-        let mut config = editor.definition()?;
+        let mut config = editor.checked()?;
         let mut grow = None;
         let id = if let Some(id) = editor.id {
             // An attached disk fixes the saved capacity. Save the rest, then grow it off the frame loop.
-            let saved = &self.manager.get(id).map_err(|err| err.to_string())?.config;
+            let saved = &self.manager.get(id)?.config;
             let (current, secure) = (saved.disk_gib, saved.secure_boot);
             if editor.fixed_disk && config.disk_gib != current {
                 grow = Some(std::mem::replace(&mut config.disk_gib, current));
@@ -716,20 +799,23 @@ impl Desktop {
             let mut secure_boot = None;
             if editor.fixed_disk && config.secure_boot != secure {
                 if !editor.replace_variables {
-                    return Err("Tick \"Replace this machine's UEFI variables file\" under Secure Boot to change it, or set Secure Boot back.".into());
+                    return Err(editor::Refused {
+                        message: "Tick \"Replace this machine's UEFI variables file\" under Secure Boot to change it, or set Secure Boot back.".into(),
+                        field: Some(editor::Field::SecureBoot),
+                    });
                 }
                 secure_boot = Some(std::mem::replace(&mut config.secure_boot, secure));
             }
-            self.manager.update(id, config).map_err(|err| err.to_string())?;
+            self.manager.update(id, config)?;
             if let Some(mode) = secure_boot {
                 self.manager.set_secure_boot(id, mode, true)?;
             }
             id
         } else {
-            self.manager.create(config).map_err(|err| err.to_string())?
+            self.manager.create(config)?
         };
         let iso = editor.iso.clone();
-        let floppy = (editor.fixed_disk && PERSISTENT_HOST).then(|| editor.floppy.clone());
+        let floppy = (editor.fixed_disk && editor.no_floppy.is_none()).then(|| editor.floppy.clone());
         self.filter.clear();
         self.select(Some(id));
         self.message = "Machine definition saved".into();
@@ -912,8 +998,16 @@ impl Desktop {
         } else if self.about && self.notices.is_some() {
             self.notices_page(ui);
         } else if self.about {
-            heading(ui, "About BoxCraft");
-            Text::new(format!("Version {}   ·   Experimental build", env!("CARGO_PKG_VERSION"))).show(ui);
+            match &self.nightly {
+                Some(nightly) => {
+                    heading(ui, "About BoxCraft Nightly");
+                    Text::new(format!("Version {}   ·   Nightly build", nightly.version)).show(ui);
+                }
+                None => {
+                    heading(ui, "About BoxCraft");
+                    Text::new(format!("Version {}   ·   Experimental build", env!("CARGO_PKG_VERSION"))).show(ui);
+                }
+            }
             let engines = match &self.host.qemu {
                 Some(qemu) => format!("{}   ·   {}", self.host.backend, qemu.status_line()),
                 None => self.host.backend.to_string(),
@@ -936,7 +1030,7 @@ impl Desktop {
         } else if self.existing.is_some() {
             self.existing_page(ui);
         } else if let Some(preview) = &mut self.preview {
-            if preview.show(ui, self.manager.path(), self.session.is_none()) {
+            if preview.show(ui, &self.manager, self.session.is_none()) {
                 self.preview = None;
             }
         } else if let Some(editor) = &mut self.editor {
@@ -963,7 +1057,13 @@ impl Desktop {
                     }
                 }
                 Some(Event::Save(follow_up)) => match self.save() {
-                    Err(err) => self.message = err,
+                    // Said beside the field it is about, and again in the status line.
+                    Err(refused) => {
+                        self.message.clone_from(&refused.message);
+                        if let Some(editor) = &mut self.editor {
+                            editor.refuse(refused);
+                        }
+                    }
                     Ok(()) => match follow_up {
                         Some(AfterSave::Start) => self.start_selected_live(),
                         Some(AfterSave::ReviewInstall) => {
@@ -1143,7 +1243,7 @@ impl Desktop {
         active.finished(ctx);
         let ended = active.id;
         self.next_probe = None;
-        if self.remove_when_off == Some(ended) {
+        if self.remove_when_off.is_some_and(|pending| pending.id == ended) {
             self.remove_stopped();
         }
     }
@@ -1165,6 +1265,8 @@ impl Desktop {
         {
             r.visible = true;
         }
+        #[cfg(target_os = "macos")]
+        self.console_app_keys(ui.ctx());
         if let Some(running) = &mut self.session
             && running.visible
         {
@@ -1200,14 +1302,7 @@ impl Desktop {
                 ui.add_space(4.);
             });
         }
-        Panel::left("sidebar").exact_size(260.).resizable(false).show(ui, |ui| {
-            // In a short window the machine list keeps the height: a host with nothing to fix takes one line.
-            let short = ui.available_height() < SHORT_SIDEBAR;
-            Panel::bottom("host").resizable(false).show(ui, |ui| {
-                egui::Frame::NONE.inner_margin(12).show(ui, |ui| self.host_info(ui, short));
-            });
-            egui::Frame::NONE.inner_margin(12).show(ui, |ui| self.library(ui));
-        });
+        Panel::left("sidebar").exact_size(260.).resizable(false).show(ui, |ui| self.sidebar(ui));
         egui::CentralPanel::default().show(ui, |ui| {
             // The settings page's buttons stay in view however short the window is.
             if self.editor_page()
@@ -1227,6 +1322,93 @@ impl Desktop {
             });
         });
         self.dialogs.show_pending::<eframe::Frame>(None);
+    }
+}
+
+/// A row of the machine list: a group's heading or a machine.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Row {
+    Group(String),
+    Machine(MachineId),
+}
+
+/// The machine list in its display order, as a tree one level deep: ungrouped machines first, then each group's
+/// row and, while the group is open, its machines under it.
+struct Rows<'a> {
+    rows: Vec<Row>,
+    closed: &'a std::collections::HashSet<String>,
+}
+
+impl<'a> Rows<'a> {
+    /// `listing` keeps each group's machines together, as `Manager::listing` gives them.
+    fn new(listing: &[&Machine], closed: &'a std::collections::HashSet<String>) -> Self {
+        let mut rows = Vec::new();
+        for members in listing.chunk_by(|a, b| a.config.group == b.config.group) {
+            let group = &members[0].config.group;
+            if !group.is_empty() {
+                rows.push(Row::Group(group.clone()));
+                if closed.contains(group) {
+                    continue;
+                }
+            }
+            rows.extend(members.iter().map(|machine| Row::Machine(machine.id)));
+        }
+        Rows { rows, closed }
+    }
+}
+
+impl craft_behavior::DisplayOrder<Row> for Rows<'_> {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+    fn key(&self, at: usize) -> Row {
+        self.rows[at].clone()
+    }
+    /// A machine under a group's row is one step in.
+    fn depth(&self, at: usize) -> usize {
+        let group = self.rows[..at].iter().rev().find_map(|row| match row {
+            Row::Group(_) => Some(true),
+            Row::Machine(_) => None,
+        });
+        usize::from(matches!(self.rows[at], Row::Machine(_)) && group.is_some())
+    }
+    fn has_children(&self, at: usize) -> bool {
+        matches!(self.rows[at], Row::Group(_))
+    }
+    fn open(&self, at: usize) -> bool {
+        matches!(&self.rows[at], Row::Group(name) if !self.closed.contains(name))
+    }
+}
+
+impl craft_behavior::ItemSource<Row> for Rows<'_> {}
+
+impl Desktop {
+    /// The library over the host panel. The library is laid out first, so Tab reaches the sort, the search and
+    /// the list before the host panel, in the order they are read. The host panel keeps the height it took in the
+    /// pass before.
+    fn sidebar(&mut self, ui: &mut Ui) {
+        let id = ui.scope_id().with("host panel height");
+        let room = ui.available_rect_before_wrap();
+        // In a short window the machine list keeps the height: a host with nothing to fix takes one line.
+        let short = room.height() < SHORT_SIDEBAR;
+        let height = ui.ctx().data(|data| data.get_temp::<f32>(id)).unwrap_or_default();
+        let split = (room.bottom() - height).max(room.top());
+        ui.scope_builder(egui::UiBuilder::new().max_rect(room.with_max_y(split)), |ui| {
+            egui::Frame::NONE.inner_margin(12).show(ui, |ui| self.library(ui));
+        });
+        let host = ui.scope_builder(egui::UiBuilder::new().max_rect(room.with_min_y(split)), |ui| {
+            egui::Frame::side_top_panel(ui.style()).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                egui::Frame::NONE.inner_margin(12).show(ui, |ui| self.host_info(ui, short));
+            });
+        });
+        // The line a bottom panel draws over its top edge.
+        ui.painter().hline(room.x_range(), split, ui.visuals().widgets.noninteractive.bg_stroke);
+        let taken = host.response.rect.height();
+        if (taken - height).abs() > 0.5 {
+            ui.ctx().data_mut(|data| data.insert_temp(id, taken));
+            ui.ctx().request_discard("the sidebar's host panel changed height");
+        }
     }
 }
 
@@ -1260,6 +1442,38 @@ fn heading(ui: &mut Ui, value: &str) {
     Text::new(value.to_owned()).role(TypeRole::PageTitle).show(ui);
     ui.add_space(4.);
 }
+
+/// A page's Cancel button. Escape presses it too, unless a field, a list or a menu on the page took that Escape.
+fn cancel(ui: &mut Ui) -> bool {
+    craft_ui::layout_components::Stack::new()
+        .show(ui, |ui, body| Button::new("Cancel").show(ui).clicked() | body.take_cancel())
+        .inner
+        .unwrap_or_default()
+}
+
+/// Whether the page that `id` names is shown for the first time since it opened: it was not shown in the pass
+/// before. A page opened from a shortcut puts the focus in its first field then.
+fn opened(ui: &Ui, id: egui::Id) -> bool {
+    let pass = ui.ctx().cumulative_pass_nr();
+    let last = ui.ctx().data_mut(|data| {
+        let last = data.get_temp::<u64>(id);
+        data.insert_temp(id, pass);
+        last
+    });
+    last.is_none_or(|last| last + 1 < pass)
+}
+
+/// A machine to remove once its guest has stopped. With `trash` its disk moves to BoxCraft Trash, once its
+/// QEMU has exited and released it: `waited` is when the first try found the disk still held.
+#[derive(Clone, Copy)]
+struct RemoveWhenOff {
+    id: MachineId,
+    trash: bool,
+    waited: Option<Instant>,
+}
+
+/// How long a disk to be trashed may stay held after its guest has stopped before the removal is given up.
+const RELEASE_WAIT: Duration = Duration::from_secs(30);
 
 fn action(ui: &mut Ui, text: &'static str, icon: &'static str, variant: Variant) -> bool {
     Button::new(text).icon(IconId::new(icon)).variant(variant).show(ui).clicked()

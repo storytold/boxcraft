@@ -24,7 +24,11 @@ REPO = Path(__file__).resolve().parents[1]
 
 @contextmanager
 def session(cli, *flags):
-    process = subprocess.Popen([*cli, "mcp", *flags], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    # The server takes host files only inside these two folders, and does not start without them.
+    media = Path(cli[-1]).parent / "media"
+    media.mkdir(exist_ok=True)
+    roots = ["--automation-read-root", media, "--automation-write-root", media]
+    process = subprocess.Popen([*cli, "mcp", *roots, *flags], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     request_id = 0
 
     def rpc(method, **params):
@@ -106,6 +110,7 @@ def banner(frame):
 
 
 INPUT = {"send_key", "type_text", "click", "drag", "scroll"}
+AGENT = {"guest_info", "guest_exec", "send_file", "fetch_file"}
 
 
 def main():
@@ -119,13 +124,46 @@ def main():
     cli = [binary, "--library", work / "library.json"]
     active = False
     try:
+        refused = subprocess.run([*cli, "mcp", "--allow-write"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        assert refused.returncode != 0 and not refused.stdout and "--automation-read-root" in refused.stderr
         with session(cli) as (tool, default):
             assert ({"create_machine", "screenshot", "power"} | INPUT).isdisjoint(default)
             assert tool("list_machines") == {"machines": []}
             assert tool("host_capabilities")["status"]["state"] == "available"
             assert tool("installer_catalog")["installers"]
+            # A file outside the read root is refused by name, whether or not it exists.
+            for outside in ("/etc/hostname", work / "absent.iso", work / "media" / ".." / "library.json"):
+                try:
+                    tool("plan_installer", iso=str(outside))
+                except RuntimeError as error:
+                    assert "outside the read roots" in str(error)
+                else:
+                    raise RuntimeError("A path outside the read root was planned")
         with session(cli, "--allow-write") as (tool, writes):
             assert "screenshot" not in writes
+            assert {"start_live", "download_installer"} <= writes
+            for name, args in (("start_live", dict(id=str(UUID(int=0)), iso="/etc/hostname")),
+                               ("download_installer", dict(id="debian", directory=str(work)))):
+                try:
+                    tool(name, **args)
+                except RuntimeError as error:
+                    assert "outside the" in str(error)
+                else:
+                    raise RuntimeError(f"{name} took a path outside the roots")
+            # A machine made, changed, explained and removed again, with confirm.
+            spare = tool("create_machine", name="Spare", network="disconnected")
+            assert tool("edit_machine", id=spare["id"], cpus=2, notes="smoke")["config"]["cpus"] == 2
+            assert any(row["setting"] == "config.notes" and row["value"] == "smoke"
+                       for row in tool("explain_settings", id=spare["id"])["settings"])
+            assert tool("guest_tools", id=spare["id"])["packages"]
+            assert tool("set_forwards", id=spare["id"], rules=["tcp:2222:22"])["forwards"]
+            try:
+                tool("remove_machine", id=spare["id"], confirm=False)
+            except RuntimeError as error:
+                assert "confirm" in str(error)
+            else:
+                raise RuntimeError("A machine was removed without confirm")
+            assert tool("remove_machine", id=spare["id"], confirm=True)["removed"] == spare["id"]
             vm = tool("create_machine", name="Test", firmware="bios", memory_mib=256, disk_gib=1)
             machine = str(UUID(vm["id"]))
             tool("allocate_disk", id=machine)
@@ -133,9 +171,26 @@ def main():
             active = True
             tool("start_machine", id=machine)
             wait_for("running", lambda: tool("machine_status", id=machine)["state"] == "running")
+            assert any("Start requested" in line for line in tool("machine_log", id=machine)["lines"])
+            try:
+                tool("resize_disk", id=machine, gib=2)
+            except RuntimeError:
+                pass
+            else:
+                raise RuntimeError("A running guest's disk was resized")
         with session(cli, "--allow-capture") as (tool, screens):
-            assert screens == default | {"screenshot"}
+            assert screens == default | {"screenshot", "wait_for_display", "serial_log"}
             wait_for("restored guest banner", lambda: banner(tool("screenshot", id=machine)))
+            # The fixture draws once and then waits for a key: its display settles and does not change again.
+            still = tool("wait_for_display", id=machine, until="settle", timeout_seconds=20, quiet_ms=1000)
+            assert still["reached"] and still["width"] > 0
+            assert not tool("wait_for_display", id=machine, until="change", timeout_seconds=2)["reached"]
+            try:
+                tool("serial_log", id=machine)
+            except RuntimeError as error:
+                assert "serial" in str(error).lower()
+            else:
+                raise RuntimeError("A machine without a serial log returned one")
         with session(cli, "--allow-capture", "--allow-write") as (tool, both):
             assert both == writes | screens
             tool("power", id=machine, action="pause")
@@ -144,7 +199,17 @@ def main():
             assert sample["state"] == "paused" and sample["read_bytes"] > 0
             assert sample["memory_bytes"] == 256 * 1024 * 1024 and not sample["optical_media"]
             assert banner(tool("screenshot", id=machine))
-            assert INPUT.isdisjoint(both)
+            assert INPUT.isdisjoint(both) and AGENT.isdisjoint(both)
+        with session(cli, "--allow-library-guest-agent") as (tool, agent):
+            # The fixture runs no agent: the grant reaches the engine, which says so, and nothing else is offered.
+            assert agent == default | AGENT
+            for name, args in (("guest_info", {}), ("guest_exec", dict(command=["true"], as_agent_user=True))):
+                try:
+                    tool(name, id=machine, **args)
+                except RuntimeError as error:
+                    assert "disabled" not in str(error)
+                else:
+                    raise RuntimeError("A guest without an agent answered")
         with session(cli, "--machine", machine, "--allow-input") as (tool, keys):
             assert keys == default | INPUT
             try:
@@ -154,7 +219,7 @@ def main():
             else:
                 raise RuntimeError("Guest input was accepted during pause")
         with session(cli, "--machine", machine, "--allow-input", "--allow-capture", "--allow-write") as (tool, all_tools):
-            assert all_tools == (both - {"create_machine"}) | INPUT
+            assert all_tools == (both - {"create_machine", "clone_machine"}) | INPUT
             tool("power", id=machine, action="resume")
             wait_for("resumed", lambda: tool("machine_status", id=machine)["state"] == "running")
             assert tool("send_key", id=machine, key="f2")["sent"] == "f2"
@@ -177,7 +242,7 @@ def main():
             tool("power", id=machine, action="off", confirm=True)
             wait_for("off", lambda: tool("machine_status", id=machine)["state"] == "off")
             active = False
-        print("MCP grants, snapshots, restored disk boot, guest PNG, pause, resume, F2 input and power-off passed.")
+        print("MCP roots, grants, snapshots, restored disk boot, guest PNG, pause, resume, F2 input and power-off passed.")
     finally:
         if active:
             subprocess.run([*cli, "power", machine, "off", "--confirm"], timeout=20)

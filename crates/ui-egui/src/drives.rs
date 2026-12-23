@@ -1,7 +1,7 @@
 //! Manager-side disk operations. Keep file transfers, image tools and VM startup off the frame loop.
 use super::*;
 use crate::install::{Account, Review};
-use boxcraft_engine::{Firmware, LiveSession, Machine, SnapshotAction, SnapshotRow, SnapshotTree};
+use boxcraft_engine::{LiveSession, Machine, SnapshotAction, SnapshotRow, SnapshotTree};
 use craft_behavior::{DisplayOrder, ItemSource, Selection};
 use craft_ui::contract::ShowCollection as _;
 use craft_ui::list::{List, ListRow};
@@ -17,6 +17,8 @@ pub(super) enum Page {
     Forwarding(network::Rules),
     Shares(shares::Folders),
     Install(Review),
+    /// The install of a macOS guest from Apple's restore image.
+    InstallMacos(crate::macos::Review),
     /// Recorded traffic files, and the one whose deletion awaits confirmation.
     Captures(Result<Vec<boxcraft_engine::TrafficCapture>, String>, Option<String>),
     Snapshots(Snapshots),
@@ -54,6 +56,14 @@ pub(super) enum Request {
         iso: PathBuf,
         account: Account,
         answers: crate::install::Windows,
+    },
+    /// Install macOS from the local restore image, or from Apple's latest downloaded into `directory` first,
+    /// then start the first boot in the console, with unattended setup when `setup` has the answers.
+    InstallMacos {
+        image: boxcraft_engine::RestoreImage,
+        ipsw: Option<PathBuf>,
+        directory: PathBuf,
+        setup: Option<crate::macos::MacSetup>,
     },
     Connect,
     List,
@@ -117,6 +127,8 @@ pub(super) struct Job {
     result: Receiver<ResultOfJob>,
     /// A start from disk, after which a saved remote display asks for its password.
     start: bool,
+    /// A macOS install, which can be cancelled while it downloads and installs.
+    macos: bool,
 }
 
 impl Job {
@@ -131,6 +143,7 @@ impl Job {
             Request::Start { .. } | Request::Unlock { .. } => "Starting the machine…",
             Request::StartBackground { .. } => "Starting the machine in the background…",
             Request::Install { .. } | Request::InstallWindows { .. } => "Preparing guided setup…",
+            Request::InstallMacos { .. } => "Preparing the macOS install…",
             Request::Connect => "Connecting to the running machine…",
             Request::List => "Reading disk snapshots…",
             Request::Snapshot(..) | Request::Rename(..) => "Updating disk snapshots…",
@@ -144,8 +157,10 @@ impl Job {
         };
         let phase = Arc::new(Mutex::new(text.to_owned()));
         // A Windows install may first download the driver disc, which can be cancelled like a recipe's preparation.
-        let cancel = matches!(request, Request::Install { .. } | Request::InstallWindows { .. })
-            .then(|| Arc::new(AtomicBool::new(false)));
+        let cancel =
+            matches!(request, Request::Install { .. } | Request::InstallWindows { .. } | Request::InstallMacos { .. })
+                .then(|| Arc::new(AtomicBool::new(false)));
+        let macos = matches!(request, Request::InstallMacos { .. });
         let start = matches!(request, Request::Start { .. });
         let (sender, result) = mpsc::channel();
         let message = Arc::clone(&phase);
@@ -161,7 +176,7 @@ impl Job {
             let result = run(&expected, &library, request, update);
             let _ = sender.send(result);
         });
-        Self { machine, phase, cancel, result, start }
+        Self { machine, phase, cancel, result, start, macos }
     }
 
     pub fn show(&self, ui: &mut Ui) {
@@ -178,8 +193,16 @@ impl Job {
             if flag.load(Ordering::Acquire) {
                 caption(ui, "Cancellation requested. Waiting for the current step.");
             } else {
-                caption(ui, "You can cancel preparation before the installer starts.");
-                if action(ui, "Cancel preparation", "x_circle", Variant::SECONDARY) {
+                caption(
+                    ui,
+                    if self.macos {
+                        "You can cancel the download or the install. A cancelled install leaves a disk with no macOS, which the next install uses."
+                    } else {
+                        "You can cancel preparation before the installer starts."
+                    },
+                );
+                if action(ui, if self.macos { "Cancel" } else { "Cancel preparation" }, "x_circle", Variant::SECONDARY)
+                {
                     flag.store(true, Ordering::Release);
                 }
             }
@@ -275,6 +298,47 @@ fn run(
             };
             progress("Preparing guided setup…");
             manager.install_windows(id, &iso, &answers.answers(&account), drivers.as_ref()).map(Outcome::Console)
+        }
+        Request::InstallMacos { image, ipsw, directory, setup } => {
+            let ipsw = match ipsw {
+                Some(ipsw) => ipsw,
+                None => {
+                    let mut last = String::new();
+                    manager.download_macos_install(id, &image, &directory, &mut |phase, done, total| {
+                        let step = match done.saturating_mul(100).checked_div(total) {
+                            Some(percent) => {
+                                format!("Downloading macOS {} from Apple: {phase} ({percent}%)", image.version)
+                            }
+                            None => format!("Downloading macOS {} from Apple: {phase}", image.version),
+                        };
+                        if step != last {
+                            last = step;
+                        }
+                        progress(&last)
+                    })?
+                }
+            };
+            progress(&format!("Installing macOS {}…", image.version));
+            manager.install_macos(id, &ipsw, &mut |percent| {
+                progress(&format!("Installing macOS {} ({percent}%)", image.version))
+            })?;
+            progress("Starting the first boot…");
+            match setup {
+                Some(answers) => manager.start_macos_setup(
+                    id,
+                    &boxcraft_engine::MacAccount {
+                        user: &answers.user,
+                        full_name: &answers.full_name,
+                        password: &answers.password,
+                        autologin: answers.autologin,
+                        remote_login: answers.remote_login,
+                    },
+                    answers.license,
+                    true,
+                ),
+                None => manager.start_desktop(id, None, &Passthrough::default()),
+            }
+            .map(Outcome::Console)
         }
         Request::Connect => manager.reconnect(id).map(Outcome::Console),
         Request::Power(action) => manager.control(id, action).map(|()| {
@@ -389,7 +453,18 @@ impl Desktop {
     pub(super) fn review(&mut self, id: MachineId) {
         if let Ok(machine) = self.manager.get(id) {
             self.message.clear();
-            self.page = Some(Page::Install(Review::new(machine, self.media.get(&id).cloned())));
+            let media = self.media.get(&id).cloned();
+            // A macOS guest that has no disk yet installs from Apple's restore image.
+            self.page =
+                Some(if APPLE_MANAGED_HOST && boxcraft_engine::is_macos(&machine.config) && machine.disk.is_none() {
+                    let fallback = self.manager.path().parent().unwrap_or(std::path::Path::new(".")).to_owned();
+                    Page::InstallMacos(crate::macos::Review::new(
+                        media,
+                        boxcraft_engine::catalog::download_directory(&fallback),
+                    ))
+                } else {
+                    Page::Install(Review::new(machine, media))
+                });
         }
     }
 
@@ -437,6 +512,7 @@ impl Desktop {
             Some(Page::Forwarding(rules)) => rules.show(ui, m),
             Some(Page::Shares(folders)) => folders.show(ui, m),
             Some(Page::Install(review)) => review.show(ui, m, self.manager.path(), self.manager.disk_engine(id)),
+            Some(Page::InstallMacos(review)) => review.show(ui, m, &self.manager),
             Some(Page::Captures(list, confirm)) => captures_view(ui, list, confirm, &m.config.name),
             Some(Page::Snapshots(view)) => view.show(ui, m),
             Some(Page::Clone(name)) => clone_view(ui, name, m, &self.manager),
@@ -618,7 +694,10 @@ impl Desktop {
                 Ok(Outcome::Console(session)) => {
                     self.starts = self.manager.last_starts();
                     // A saved remote display stays closed until its password is given for this session.
-                    let ask = started && PERSISTENT_HOST && session.persistent() && !session.installing();
+                    let ask = started
+                        && session.persistent()
+                        && !session.installing()
+                        && self.manager.remote_display_offered(id).is_ok();
                     let mut running = Running::new(id, name, session);
                     if ask
                         && self.selection == Some(id)
@@ -680,7 +759,7 @@ impl Desktop {
                 }
                 Err(error) => {
                     // A power-off that failed leaves the machine running, so nothing is removed later.
-                    if self.remove_when_off == Some(id) {
+                    if self.remove_when_off.is_some_and(|pending| pending.id == id) {
                         self.remove_when_off = None;
                     }
                     error
@@ -722,7 +801,7 @@ impl Desktop {
             }
             self.next_probe = Some(Instant::now() + Duration::from_secs(2));
             // A background guest that was asked to power off for removal has now stopped.
-            if let Some(id) = self.remove_when_off
+            if let Some(id) = self.remove_when_off.map(|pending| pending.id)
                 && self.job.is_none()
                 && !self.background.contains(&id)
                 && self.guest(id).is_none()
@@ -792,7 +871,7 @@ impl Snapshots {
             Text::new(prompt).show(ui);
             let mut result = Response::None;
             ui.horizontal_wrapped(|ui| {
-                if Button::new("Cancel").show(ui).clicked() {
+                if super::cancel(ui) {
                     self.confirm = None;
                 }
                 if action(ui, if restore { "Restore" } else { "Delete snapshot" }, "warning", Variant::DANGER)
@@ -813,7 +892,7 @@ impl Snapshots {
             let ready = !to.trim().is_empty() && to.trim() != from;
             let mut result = Response::None;
             ui.horizontal_wrapped(|ui| {
-                if Button::new("Cancel").show(ui).clicked() {
+                if super::cancel(ui) {
                     self.rename = None;
                 }
                 if Button::new("Rename snapshot").variant(Variant::PRIMARY).enabled(ready).show(ui).clicked()
@@ -856,8 +935,8 @@ impl Snapshots {
             ui,
             "The snapshot records the current state and becomes its parent. Start with a letter. Use up to 64 letters, numbers, spaces, dots, dashes or underscores.",
         );
-        // Windows snapshots are full disk copies, so the policy is Linux-only.
-        if PERSISTENT_HOST {
+        // Windows snapshots are full disk copies, so the policy is for the QEMU disks of Linux and a Mac.
+        if PERSISTENT_HOST || APPLE_MANAGED_HOST {
             ui.add_space(12.);
             section(ui, "Automatic snapshots");
             ui.horizontal_wrapped(|ui| {
@@ -1016,7 +1095,7 @@ impl DisplayOrder<String> for TreeRows<'_> {
 impl ItemSource<String> for TreeRows<'_> {}
 
 fn taken(secs: Option<u64>) -> String {
-    secs.map_or_else(|| "Time unknown".to_owned(), |secs| format!("Taken {}", boxcraft_engine::utc_label(secs)))
+    secs.map_or_else(|| "Time unknown".to_owned(), |secs| format!("Taken {}", boxcraft_engine::local_label(secs)))
 }
 
 /// What a screen reader says for a snapshot's row. It starts with the name the row shows.
@@ -1047,14 +1126,9 @@ fn current_detail(tree: &SnapshotTree) -> String {
 /// Whether this disk takes snapshots, which its engine decides and not the host.
 pub(super) fn snapshots_supported(machine: &Machine, engine: Option<boxcraft_engine::DiskEngine>) -> bool {
     use boxcraft_engine::DiskEngine;
-    machine.disk.as_ref().is_some_and(|d| match engine {
-        // A Hyper-V guest keeps no firmware variables between boots, so its disk is its whole state.
-        Some(DiskEngine::HyperV) => true,
-        // A QCOW2 snapshot holds the disk and not a UEFI machine's variables file.
-        Some(DiskEngine::Qemu) => d.firmware == Firmware::Bios,
-        // Apple's raw image has none.
-        Some(DiskEngine::Apple) | None => false,
-    })
+    // A Hyper-V guest keeps no firmware variables between boots, so its disk is its whole state. A
+    // QCOW2 snapshot of a UEFI disk keeps its variables file beside it. Apple's raw image has none.
+    machine.disk.is_some() && matches!(engine, Some(DiskEngine::HyperV | DiskEngine::Qemu))
 }
 
 /// Whether this disk can be copied into a clone: a QCOW2 disk or a Hyper-V VHDX, never Apple's raw image.
@@ -1174,8 +1248,12 @@ fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manage
     );
     ui.add_space(12.);
     section(ui, "Name of copy");
+    // Opened from Clone or its shortcut, the page starts in its one field.
+    let focus = super::opened(ui, ui.make_persistent_id("clone opened"));
     ui.allocate_ui(egui::vec2(ui.available_width(), 32.), |ui| {
-        TextField::new("Name of copy", Bind::bound(name)).placeholder("New machine name").sizing(Sizing::Fill).show(ui);
+        let field =
+            TextField::new("Name of copy", Bind::bound(name)).placeholder("New machine name").sizing(Sizing::Fill);
+        if focus { field.request_focus(craft_ui::runtime::focus::FocusRequest::Take) } else { field }.show(ui);
     });
     ui.add_space(12.);
     section(ui, "Full clone");
@@ -1209,7 +1287,7 @@ fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manage
         {
             result = Response::Run(Request::Clone(suggestion.to_owned()));
         }
-        if Button::new("Cancel").show(ui).clicked() {
+        if super::cancel(ui) {
             result = Response::Back;
         }
     });
@@ -1218,7 +1296,7 @@ fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manage
 
 #[test]
 fn what_a_disk_offers_follows_its_engine_and_not_the_host() {
-    use boxcraft_engine::{Architecture, Definition, Disk, DiskEngine};
+    use boxcraft_engine::{Architecture, Definition, Disk, DiskEngine, Firmware};
     let disk = |firmware| Machine {
         id: MachineId::new_v4(),
         config: Definition::default(),
@@ -1229,8 +1307,8 @@ fn what_a_disk_offers_follows_its_engine_and_not_the_host() {
         created: None,
     };
     let (bios, uefi) = (disk(Firmware::Bios), disk(Firmware::Uefi));
-    // QEMU snapshots a BIOS disk, Hyper-V any, Apple's raw image none.
-    assert!(snapshots_supported(&bios, Some(DiskEngine::Qemu)) && !snapshots_supported(&uefi, Some(DiskEngine::Qemu)));
+    // QEMU and Hyper-V snapshot either firmware's disk, Apple's raw image none.
+    assert!(snapshots_supported(&bios, Some(DiskEngine::Qemu)) && snapshots_supported(&uefi, Some(DiskEngine::Qemu)));
     assert!(snapshots_supported(&uefi, Some(DiskEngine::HyperV)));
     assert!(!snapshots_supported(&bios, Some(DiskEngine::Apple)) && !snapshots_supported(&bios, None));
     let mut none = bios.clone();

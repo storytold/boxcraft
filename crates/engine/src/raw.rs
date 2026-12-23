@@ -19,6 +19,21 @@ impl Refusal {
 /// The member a model rule is about.
 fn setting_of(invalid: &Invalid, edited: &Machine) -> Option<String> {
     let setting = match invalid {
+        Invalid::DiskProfile => match &edited.disk {
+            Some(disk) if disk.architecture != edited.config.architecture => "config.architecture",
+            Some(disk) if disk.firmware != edited.config.firmware => "config.firmware",
+            _ => "config.disk_gib",
+        },
+        other => rule_setting(other)?,
+    };
+    Some(setting.into())
+}
+
+/// The member of a machine a model rule is about, such as `config.cpus`, so a form can show the refusal beside the
+/// field that edits it. An attached disk's profile is about its capacity here; [`Refusal`] also names the
+/// architecture or firmware when the edited JSON changed those.
+pub fn rule_setting(invalid: &Invalid) -> Option<&'static str> {
+    Some(match invalid {
         Invalid::Label("Name") | Invalid::Duplicate => "config.name",
         Invalid::Label("Guest OS") => "config.guest",
         Invalid::Label(_) => "config.group",
@@ -35,19 +50,14 @@ fn setting_of(invalid: &Invalid, edited: &Machine) -> Option<String> {
         Invalid::RenderNode => "config.render_node",
         Invalid::Firmware(_) => "config.firmware",
         Invalid::RemotePort => "config.remote_display",
-        Invalid::DiskProfile => match &edited.disk {
-            Some(disk) if disk.architecture != edited.config.architecture => "config.architecture",
-            Some(disk) if disk.firmware != edited.config.firmware => "config.firmware",
-            _ => "config.disk_gib",
-        },
+        Invalid::DiskProfile => "config.disk_gib",
         Invalid::ForwardFormat | Invalid::ForwardPorts | Invalid::ForwardLimit | Invalid::ForwardConflict(..) => {
             "forwards"
         }
         Invalid::Share(_) => "shares",
         Invalid::DataDisk(_) => "data_disks",
         Invalid::DiskIdentity | Invalid::Identity | Invalid::Full => return None,
-    };
-    Some(setting.into())
+    })
 }
 
 /// The member that holds the given line and column of the text, such as `config.processor.sockets`.
@@ -187,12 +197,21 @@ impl Manager {
         if self.is_running(id) {
             return Err(Refusal::plain("Shut down the machine before editing its configuration"));
         }
+        if edited.config.cpus != current.config.cpus {
+            boxcraft_host::cpus_fit(&edited.config).map_err(|message| fixed("config.cpus", &message))?;
+        }
+        if edited.config.memory_mib != current.config.memory_mib {
+            boxcraft_host::memory_exists(&edited.config).map_err(|message| fixed("config.memory_mib", &message))?;
+        }
         let mut next = self.library.clone();
         let slot = next.machines.iter_mut().find(|m| m.id == id).ok_or_else(|| Refusal::plain("Machine not found"))?;
         *slot = edited.clone();
         next.validate()
             .and_then(|()| super::firmware_change(Some(&current.config), &edited.config))
             .map_err(|invalid| Refusal { setting: setting_of(&invalid, &edited), message: invalid.to_string() })?;
+        if let Some((setting, why)) = self.unstartable(Some(id), Some(&current.config), &edited.config) {
+            return Err(fixed(&format!("config.{setting}"), &why));
+        }
         Ok(edited)
     }
 
@@ -205,12 +224,20 @@ impl Manager {
         self.commit(next).map_err(|e| e.to_string())
     }
 
-    /// Preview of the QEMU arguments for a start from disk with the saved definition.
+    /// Preview of the QEMU arguments for a start from disk with the saved definition, built by the
+    /// code that starts a QEMU disk guest on this host: KVM on Linux, the Windows Hypervisor Platform
+    /// on Windows, and on an Apple silicon Mac Apple's hypervisor for Arm64 and emulation for x86.
     /// Media and devices chosen at start and the saved disc are not part of it, and nothing is launched.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(qemu_host)]
     pub fn qemu_preview(&self, id: MachineId) -> Result<Vec<String>, String> {
         if self.is_running(id) {
             return Err("Shut down the machine to preview its start command".into());
+        }
+        if let Some(engine) = self.disk_engine(id).filter(|engine| *engine != crate::DiskEngine::Qemu) {
+            return Err(format!(
+                "This machine's disk belongs to {}, which starts it without QEMU, so there is no QEMU command to preview.",
+                engine.label()
+            ));
         }
         let lease = self.lease(id)?;
         let machine = self.get(id).map_err(|e| e.to_string())?;
@@ -228,14 +255,15 @@ impl Manager {
             devices: &Default::default(),
             optical: None,
             installer: false,
+            disc_prompt: false,
             floppy: None,
             setup: None,
         })
     }
 
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(qemu_host))]
     pub fn qemu_preview(&self, _: MachineId) -> Result<Vec<String>, String> {
-        Err("BoxCraft starts QEMU for disk guests on Linux x86-64 only".into())
+        Err("BoxCraft starts QEMU disk guests only on Linux x86-64, an Apple silicon Mac or Windows x64".into())
     }
 }
 
@@ -348,8 +376,8 @@ mod tests {
             // Saving gives the same answer, and the check alone never writes.
             assert_eq!(manager.set_raw_config(id, &edited).unwrap_err(), refusal.message);
         }
-        let accepted = manager.check_raw_config(id, &raw.replacen("\"cpus\": 1", "\"cpus\": 4", 1)).unwrap();
-        assert_eq!(accepted.config.cpus, 4);
+        let accepted = manager.check_raw_config(id, &raw.replacen("\"cpus\": 1", "\"cpus\": 2", 1)).unwrap();
+        assert_eq!(accepted.config.cpus, 2);
         assert_eq!(manager.get(id).unwrap().config.cpus, 1);
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
@@ -371,5 +399,42 @@ mod tests {
         assert!(argv.windows(2).any(|pair| pair == ["-smp", "2"]));
         assert!(argv.contains(&"BoxCraft-SESSION".to_owned()));
         assert!(!dir.path().read_dir().unwrap().flatten().any(|e| e.path().join("runtime.json").exists()));
+    }
+
+    // The preview is the Mac's own QEMU start command: Apple's hypervisor for Arm64, emulation for x86.
+    // A disk of Apple's framework is started without QEMU, and the refusal names that engine.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires QEMU with its Arm64 UEFI firmware"]
+    fn a_mac_previews_its_own_qemu_start_and_names_the_engine_of_another_disk() {
+        use crate::{Architecture, EngineChoice};
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+        let machine = |name: &str, architecture| Definition {
+            name: name.into(),
+            architecture,
+            disk_gib: 1,
+            cpus: 2,
+            ..Default::default()
+        };
+        let arm = manager.create(machine("Arm", Architecture::Aarch64)).unwrap();
+        manager.allocate_disk_on(arm, EngineChoice::Qemu).unwrap();
+        let argv = manager.qemu_preview(arm).unwrap();
+        assert!(argv[0].ends_with("qemu-system-aarch64"), "{}", argv[0]);
+        assert!(argv.windows(2).any(|pair| pair == ["-accel", "hvf"]), "{argv:?}");
+        assert!(argv.windows(2).any(|pair| pair == ["-smp", "2"]), "{argv:?}");
+        assert!(argv.contains(&"BoxCraft-SESSION".to_owned()));
+        let pc = manager.create(machine("PC", Architecture::X86_64)).unwrap();
+        manager.allocate_disk_on(pc, EngineChoice::Qemu).unwrap();
+        let argv = manager.qemu_preview(pc).unwrap();
+        assert!(argv[0].ends_with("qemu-system-x86_64"), "{}", argv[0]);
+        assert!(argv.windows(2).any(|pair| pair == ["-accel", "tcg"]), "{argv:?}");
+        for id in [arm, pc] {
+            assert!(!manager.disk_dir(id).unwrap().join("runtime.json").exists(), "nothing was started");
+        }
+        let apple = manager.create(machine("Apple", Architecture::Aarch64)).unwrap();
+        manager.allocate_disk_on(apple, EngineChoice::Native).unwrap();
+        let error = manager.qemu_preview(apple).unwrap_err();
+        assert!(error.contains("Apple Virtualization") && !error.contains("Linux"), "{error}");
     }
 }

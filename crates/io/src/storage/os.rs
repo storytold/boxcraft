@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 
 /// Identity, size and times of a file, to notice that it was edited or replaced.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct FileStamp {
     pub length: u64,
     identity: [u64; 2],

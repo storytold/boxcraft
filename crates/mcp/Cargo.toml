@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 boxcraft-engine.workspace = true
+craft-mcp.workspace = true
 craft-mcp-server.workspace = true
 craft-png.workspace = true
 serde_json.workspace = true

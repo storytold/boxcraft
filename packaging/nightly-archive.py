@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Linux nightly archive policy, invoked from its private owned build cwd.
+
+Allows the flat launcher/GUI/icon/notices plus BoxCraft's runtime payload directories
+(osinfo-db, qemu, virtio-win) with strict path, symlink and size bounds.
+The stage and archive must both remain under that independently chosen root.
+No native build, platform signing, or malicious-same-UID sandbox is implied.
+"""
+import grp
+import gzip
+import os
+import pathlib
+import pwd
+import re
+import stat
+import sys
+import tarfile
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from nightly_paths import OwnedBuildRoot
+
+APP_DOCS = {
+    "README.md",
+    "LICENSE",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "COPYRIGHT",
+    "NOTICE",
+    "ATTRIBUTION.md",
+    "ASSETS.md",
+    "SECURITY.md",
+}
+PAYLOAD_DIRS = {"osinfo-db", "qemu", "virtio-win"}
+BANNED_NAMES = {
+    "boxcraft-cli",
+    "boxcraft-cli.exe",
+    "boxcraft-server",
+    "boxcraft-server.exe",
+    "portable.txt",
+    "apprun",
+    "install",
+    "uninstall",
+}
+BANNED_EXTENSIONS = (".desktop", ".sh", ".bat", ".cmd", ".ps1", ".dmg", ".appimage")
+MAX_MEMBER_BYTES = 512 * 1024 * 1024
+MAX_TOTAL_BYTES = 1024 * 1024 * 1024
+MAX_MEMBERS = 10000
+MAX_DEPTH = 16
+
+
+def notice(name):
+    return name in APP_DOCS or re.fullmatch(r"OFL-[A-Za-z0-9_.-]+\.txt", name) is not None
+
+
+def _valid_tar_path(arcname):
+    encoded = arcname.encode("utf-8")
+    if len(encoded) > 255:
+        return False
+    if "/" not in arcname:
+        return len(encoded) <= 100
+    prefix, leaf = arcname.rsplit("/", 1)
+    return len(prefix.encode("utf-8")) <= 155 and len(leaf.encode("utf-8")) <= 100
+
+
+def _collect_dir(root, directory, rel_prefix, depth, collected, state):
+    if depth > MAX_DEPTH:
+        raise ValueError(f"nightly stage exceeds max directory depth: {rel_prefix}")
+    entries = sorted(root.children(directory, MAX_MEMBERS), key=lambda item: item.name)
+    for entry in entries:
+        name = entry.name
+        arcname = f"{rel_prefix}/{name}" if rel_prefix else name
+        folded_name = name.casefold()
+        if folded_name in BANNED_NAMES or folded_name.endswith(BANNED_EXTENSIONS):
+            raise ValueError(f"unexpected nightly member: {arcname}")
+        if arcname.casefold() in state["folded"]:
+            raise ValueError(f"case-colliding nightly member: {arcname}")
+        # Try reading as a directory first via children() only if it is a real non-symlink dir;
+        # otherwise validate as a bounded regular file via root.reader().
+        is_dir = False
+        try:
+            root._checked_parts(entry)
+            parent, leaf = root._parent(entry)
+            try:
+                fd = os.open(leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                os.close(fd)
+                is_dir = True
+            except OSError:
+                is_dir = False
+            finally:
+                os.close(parent)
+        except OSError:
+            is_dir = False
+
+        if is_dir:
+            if depth == 0 and name not in PAYLOAD_DIRS:
+                raise ValueError(f"unexpected nightly directory (must be a regular file): {name}")
+            _collect_dir(root, entry, arcname, depth + 1, collected, state)
+            continue
+
+        if depth == 0 and name not in {"boxcraft", "boxcraft-bin", "boxcraft-nightly.png"} and not notice(name):
+            raise ValueError(f"unexpected nightly member: {name}")
+        if not _valid_tar_path(arcname):
+            raise ValueError(f"nightly member must be a short regular file: {arcname}")
+        with root.reader(entry, MAX_MEMBER_BYTES) as stream:
+            state["total"] += os.fstat(stream.fileno()).st_size
+        if state["total"] > MAX_TOTAL_BYTES:
+            raise ValueError("nightly stage exceeds its read bound")
+        if len(collected) >= MAX_MEMBERS:
+            raise ValueError("too many build stage members")
+        state["folded"].add(arcname.casefold())
+        collected.append((arcname, entry))
+
+
+def checked_entries(root, stage):
+    collected = []
+    state = {"folded": set(), "total": 0}
+    _collect_dir(root, stage, "", 0, collected, state)
+    names = {arcname for arcname, _ in collected}
+    required = {
+        "boxcraft",
+        "boxcraft-bin",
+        "boxcraft-nightly.png",
+        "README.md",
+        "LICENSE-MIT",
+        "LICENSE-APACHE",
+        "NOTICE",
+        "ATTRIBUTION.md",
+    }
+    if not required.issubset(names):
+        raise ValueError("required GUI/icon/notices missing")
+    if any(name.startswith("qemu/") for name in names):
+        if "qemu/share/doc/boxcraft-qemu/SOURCE-OFFER" not in names:
+            raise ValueError("bundled QEMU requires qemu/share/doc/boxcraft-qemu/SOURCE-OFFER")
+    return collected
+
+
+def member_info(stage_root, arcname, incoming):
+    """Header for one stage file, built from the file this run opened rather than from the archive."""
+    if not arcname or os.path.isabs(arcname):
+        raise ValueError(f"nightly member name must be relative: {arcname}")
+    parts = arcname.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"nightly member name escapes stage: {arcname}")
+    destination = os.path.realpath(os.path.join(stage_root, *parts))
+    expected = os.path.join(stage_root, *parts)
+    if not destination.startswith(stage_root + os.sep) or destination != expected:
+        raise ValueError(f"nightly member resolves outside its stage: {arcname}")
+    status = os.fstat(incoming.fileno())
+    if not stat.S_ISREG(status.st_mode):
+        raise ValueError(f"nightly member must be a regular file: {arcname}")
+    info = tarfile.TarInfo(arcname)
+    info.type = tarfile.REGTYPE
+    info.mode = stat.S_IMODE(status.st_mode)
+    info.uid, info.gid = status.st_uid, status.st_gid
+    info.size = status.st_size
+    info.mtime = status.st_mtime
+    try:
+        info.uname = pwd.getpwuid(status.st_uid).pw_name
+    except KeyError:
+        pass
+    try:
+        info.gname = grp.getgrgid(status.st_gid).gr_name
+    except KeyError:
+        pass
+    return info
+
+
+def verify_headers(root, output):
+    # Bounded ordinary headers, not a transparent PAX/GNU-normalizing reader.
+    total = 0
+    count = 0
+    with root.reader(output, MAX_TOTAL_BYTES) as incoming, gzip.GzipFile(fileobj=incoming) as stream:
+        while True:
+            header = stream.read(512)
+            if header == b"\0" * 512:
+                break
+            if len(header) != 512 or header[156:157] not in {b"0", b"\0"}:
+                raise ValueError("non-ordinary TAR record was emitted")
+            size = int(header[124:136].rstrip(b"\0 ").lstrip(b" ") or b"0", 8)
+            count += 1
+            total += size
+            if count > MAX_MEMBERS or size > MAX_MEMBER_BYTES or total > MAX_TOTAL_BYTES:
+                raise ValueError("archive exceeds its bounded member budget")
+            remaining = ((size + 511) // 512) * 512
+            while remaining:
+                chunk = stream.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise ValueError("truncated TAR member")
+                remaining -= len(chunk)
+
+
+def linux_archive(stage, output):
+    with OwnedBuildRoot() as root:
+        entries = checked_entries(root, stage)
+        stage_root = os.path.realpath(os.path.join(root.directory, stage))
+        total = 0
+        with root.create(output) as outgoing:
+            with tarfile.open(fileobj=outgoing, mode="w:gz", format=tarfile.USTAR_FORMAT) as archive:
+                for arcname, entry in entries:
+                    with root.reader(entry, MAX_MEMBER_BYTES) as incoming:
+                        info = member_info(stage_root, arcname, incoming)
+                        total += info.size
+                        if info.size > MAX_MEMBER_BYTES or total > MAX_TOTAL_BYTES:
+                            raise ValueError("nightly stage grew beyond its read bound")
+                        archive.addfile(info, incoming)
+            outgoing.flush()
+            os.fsync(outgoing.fileno())
+            verify_headers(root, output)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 4 or sys.argv[1] != "linux":
+        raise SystemExit("usage: nightly-archive.py linux STAGE OUTPUT (from owned private build cwd)")
+    linux_archive(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]))

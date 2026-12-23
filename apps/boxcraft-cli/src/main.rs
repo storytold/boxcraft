@@ -52,8 +52,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Serve the local BoxCraft MCP tools over stdio. Read-only by default.
+    /// Serve the local BoxCraft MCP tools over stdio. Read-only by default. Needs --automation-read-root
+    /// and --automation-write-root: tools take host files only inside them.
     Mcp {
+        /// Existing folder tools may read installer media from. Repeat for more. Required.
+        #[arg(long, value_name = "DIR")]
+        automation_read_root: Vec<PathBuf>,
+        /// Existing folder tools may write downloads to. Required.
+        #[arg(long, value_name = "DIR")]
+        automation_write_root: Option<PathBuf>,
         /// Restrict inventory and operations to one existing machine UUID.
         #[arg(long)]
         machine: Option<MachineId>,
@@ -70,6 +77,13 @@ enum Command {
         /// machines the session creates. With --machine it covers that machine only.
         #[arg(long, conflicts_with = "allow_input")]
         allow_library_input: bool,
+        /// Allow guest information, commands and file copies through the QEMU guest agent in the selected
+        /// machine. Requires --machine. Commands run as the agent's user, usually root.
+        #[arg(long, requires = "machine")]
+        allow_guest_agent: bool,
+        /// Allow the guest agent tools in every machine of the library. With --machine it covers that machine only.
+        #[arg(long, conflicts_with = "allow_guest_agent")]
+        allow_library_guest_agent: bool,
     },
     /// Report the native virtualization backend and its availability, and which QEMU is in use.
     Host,
@@ -196,7 +210,7 @@ enum Command {
     /// Grow a powered-off QEMU disk to a larger capacity. Never shrinks. Delete its snapshots first.
     Resize { id: MachineId, gib: u32 },
     /// List a machine's data disks. Add an empty one of a size in GiB, or delete one for good,
-    /// while the machine is powered off (Linux x86-64). Snapshots and clones do not cover data disks.
+    /// while the machine is powered off (Linux x86-64, or a QEMU disk on an Apple silicon Mac). Snapshots and clones do not cover data disks.
     DataDisk {
         id: MachineId,
         #[arg(long, value_name = "GIB")]
@@ -207,7 +221,7 @@ enum Command {
         #[arg(long, requires = "remove")]
         confirm: bool,
     },
-    /// Show the ISO kept in a machine's optical drive on this computer, save one or clear it (Linux x86-64).
+    /// Show the ISO kept in a machine's optical drive on this computer, save one or clear it (Linux x86-64, or a QEMU disk on an Apple silicon Mac).
     /// A start from disk inserts it and still boots the disk. The path is not stored in the library.
     Optical {
         id: MachineId,
@@ -258,11 +272,51 @@ enum Command {
         #[arg(long)]
         no_virtio_drivers: bool,
     },
+    /// Describe Apple's latest macOS restore image for this Mac with Apple silicon, or a local .ipsw: its
+    /// version, its download size and the least a guest needs. Nothing is downloaded.
+    MacosImage {
+        #[arg(long)]
+        ipsw: Option<PathBuf>,
+    },
+    /// Download Apple's latest macOS restore image for this Mac into a folder, from Apple's servers.
+    /// macos-image says how large it is first.
+    MacosDownload { directory: PathBuf },
+    /// Install macOS on a machine labelled macOS, onto a new Apple Virtualization disk (a Mac with Apple
+    /// silicon). The guest gets Apple's paravirtualized GPU with Metal. Without --user, start the machine
+    /// afterwards and finish Setup Assistant, which shows Apple's licence, in the desktop's console.
+    InstallMacos {
+        id: MachineId,
+        /// A local restore image (.ipsw).
+        #[arg(long, required_unless_present = "download", conflicts_with = "download")]
+        ipsw: Option<PathBuf>,
+        /// Download Apple's latest restore image for this Mac into this folder first.
+        #[arg(long, value_name = "DIR")]
+        download: Option<PathBuf>,
+        /// Unattended setup, for a macOS 27 or later guest on a macOS 27 or later Mac: the account name the
+        /// first boot makes. Reads the password as one line from a pipe and starts the guest in the background.
+        #[arg(long, requires_all = ["full_name", "password_stdin", "accept_license"])]
+        user: Option<String>,
+        /// Unattended setup: the account's full name.
+        #[arg(long, requires = "user")]
+        full_name: Option<String>,
+        #[arg(long, requires = "user")]
+        password_stdin: bool,
+        /// Unattended setup: log in to the account automatically at startup.
+        #[arg(long, requires = "user")]
+        autologin: bool,
+        /// Unattended setup: turn on Remote Login (SSH) in the guest.
+        #[arg(long, requires = "user")]
+        remote_login: bool,
+        /// Unattended setup: you accept Apple's software licence agreement for macOS, which Setup Assistant
+        /// would otherwise show you on the first boot.
+        #[arg(long, requires = "user")]
+        accept_license: bool,
+    },
     /// Start every powered-off machine marked with --autostart true, in the background, one after another (Linux
     /// x86-64 disk guests). BoxCraft has no service that runs before login: call this from your own login script.
     /// A machine that fails to start is listed under `failed` and the others still start.
     Autostart,
-    /// Set a running disk guest's clock from this computer's, for example after the host slept (Linux x86-64).
+    /// Set a running disk guest's clock from this computer's, for example after the host slept (on a Linux x86-64 or Apple silicon host).
     /// The guest must run qemu-guest-agent. `power UUID resume` does this by itself.
     SyncTime { id: MachineId },
     /// Query the persistent session and last installer state.
@@ -281,10 +335,10 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Print the last 64 KiB a disk guest wrote to its serial port (Linux x86-64, serial set to log).
+    /// Print the last 64 KiB a disk guest wrote to its serial port (Linux x86-64 or a QEMU disk on an Apple silicon Mac, serial set to log).
     /// The guest chooses this text. It can contain secrets.
     SerialLog { id: MachineId },
-    /// Print the private Unix socket of a disk guest's serial port (Linux x86-64, serial set to socket).
+    /// Print the private Unix socket of a disk guest's serial port (Linux x86-64 or a QEMU disk on an Apple silicon Mac, serial set to socket).
     /// Connect a local tool to it while the guest runs. One client at a time.
     SerialSocket { id: MachineId },
     /// Read CPU count, memory, disk I/O counters and device presence for the current boot.
@@ -292,7 +346,7 @@ enum Command {
     /// Set the memory target in MiB of a running Linux disk guest started with --balloon true, between a quarter
     /// of its memory (256 MiB at least) and all of it. Prints what the guest holds right after; `activity` follows it.
     Memory { id: MachineId, mib: u32 },
-    /// Show, set or turn off the remote display of a Linux disk guest: a VNC listener for other clients.
+    /// Show, set or turn off the remote display of a QEMU disk guest on Linux or an Apple silicon Mac: a VNC listener for other clients.
     /// VNC's password is weak (8 characters) and the traffic is not encrypted, so keep 127.0.0.1 and use an SSH
     /// tunnel. --port saves the setting and opens nothing. --password-stdin opens it on a running guest with one
     /// 8-character line from a pipe, and is needed again after each start: the password is never saved.
@@ -321,7 +375,7 @@ enum Command {
         #[arg(long, conflicts_with = "rule")]
         clear: bool,
     },
-    /// Show or set how many automatic snapshots a BIOS disk guest keeps (Linux x86-64). One is taken before each
+    /// Show or set how many automatic snapshots a disk guest keeps (Linux x86-64, or a QEMU disk on an Apple silicon Mac). One is taken before each
     /// start from disk and the oldest automatic ones are deleted. --keep 0 turns them off.
     AutoSnapshot {
         id: MachineId,
@@ -337,7 +391,7 @@ enum Command {
         #[arg(long, conflicts_with = "folder")]
         clear: bool,
     },
-    /// Show the floppy image kept in a machine's drive A: on this computer, save one or clear it (Linux x86-64 disk guests).
+    /// Show the floppy image kept in a machine's drive A: on this computer, save one or clear it (x86 QEMU disk guests on Linux x86-64 or an Apple silicon Mac).
     /// A start from disk boots the floppy first. A guest running with a floppy drive gets the new disk, or an empty
     /// drive, at once: use this to swap disks during an installation. Write-protected unless --writable.
     Floppy {
@@ -436,6 +490,24 @@ enum Command {
     },
     /// Save a guest-only PNG without interrupting the desktop console.
     Capture { id: MachineId, file: PathBuf },
+    /// Wait until a running guest's display changes, or until it has stopped changing, and say which
+    /// happened. `reached` is false when the timeout passed first.
+    WaitDisplay {
+        id: MachineId,
+        /// change: the display differs from how it looked at the start. settle: it stayed the same for --quiet-ms.
+        #[arg(long, default_value = "settle")]
+        until: boxcraft_engine::DisplayWait,
+        /// Seconds to wait at most, up to 120.
+        #[arg(long, default_value_t = 30)]
+        timeout: u64,
+        /// For settle: how long the display must stay the same, in milliseconds, up to 30000.
+        #[arg(long, default_value_t = 2000)]
+        quiet_ms: u64,
+        /// Pixels that must differ for two frames to count as different. By default a thousandth of the
+        /// display, which a blinking text cursor stays under. 1 counts any pixel.
+        #[arg(long)]
+        threshold: Option<usize>,
+    },
     /// Record a running disk guest's network traffic as a pcap file for tcpdump or Wireshark (Linux x86-64).
     /// Files go to the captures folder inside the machine's private folder and stop at 256 MiB.
     /// They hold everything the guest sent and received, including passwords and personal data
@@ -460,7 +532,7 @@ enum Command {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Work with BIOS disk snapshots, or on Windows full copies of a powered-off disk with either firmware. On a running Linux guest they include memory. Restore and delete require --confirm. Rename takes --to and a powered-off guest.
+    /// Work with QEMU disk snapshots, which on a UEFI disk keep its UEFI variables too, or on Windows full copies of a powered-off Hyper-V disk. On a running Linux BIOS guest they include memory. Restore and delete require --confirm. Rename takes --to and a powered-off guest.
     Snapshot {
         id: MachineId,
         action: Snapshot,
@@ -515,6 +587,10 @@ enum Command {
         /// Start with the hardware and OS suggested for this installer.
         #[arg(long)]
         iso: Option<PathBuf>,
+        /// A macOS guest (a Mac with Apple silicon): start with what Apple's latest restore image for this Mac
+        /// needs. Asks Apple's framework about the image and downloads nothing.
+        #[arg(long, conflicts_with = "iso")]
+        macos: bool,
         #[command(flatten)]
         options: Options,
     },
@@ -537,11 +613,14 @@ enum Command {
         /// Validate this JSON file and save it. The ID, disk entry, creation time and shared folders must stay as printed.
         #[arg(long, conflicts_with = "qemu")]
         set: Option<PathBuf>,
-        /// Preview the QEMU arguments for a start from disk (Linux x86-64). Nothing is launched.
+        /// Preview the QEMU arguments for a start from a QEMU disk (Linux x86-64, an Apple silicon Mac or Windows x64).
+        /// Nothing is launched.
         #[arg(long)]
         qemu: bool,
         /// List every setting with its label, value, a short explanation and where to change it, as the
-        /// desktop's Configuration page shows them.
+        /// desktop's Configuration page shows them. `here` says what this computer does with the setting for
+        /// this machine: used, replaced (with `gets`, what the guest has instead), refused (the machine does
+        /// not start from its disk while it is on) or unused.
         #[arg(long, conflicts_with_all = ["qemu", "set"])]
         explain: bool,
     },
@@ -562,13 +641,20 @@ enum Command {
         action: Option<MediaAction>,
     },
     /// List the machine folders of this library that no definition points to, as `remove` leaves them, with
-    /// the space each takes on this computer. Reads only. --trash UUID --confirm moves one folder, whole,
-    /// to BoxCraft Trash (QEMU disks): nothing is deleted and no space is freed.
+    /// the space each takes on this computer and the name, guest, CPUs and memory of the definition `remove`
+    /// saved there. Reads only. --trash UUID --confirm moves one folder, whole, to BoxCraft Trash (QEMU disks):
+    /// nothing is deleted and no space is freed. --restore UUID makes one a powered-off machine again in place,
+    /// disconnected from the network; nothing is copied. --name renames it, and a folder kept before
+    /// definitions were saved needs one.
     KeptDisks {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "restore")]
         trash: Option<MachineId>,
         #[arg(long, requires = "trash")]
         confirm: bool,
+        #[arg(long)]
+        restore: Option<MachineId>,
+        #[arg(long, requires = "restore")]
+        name: Option<String>,
     },
     /// Use an SSH-configured host instead of this computer: a BoxCraft provider, or a node that
     /// answers pvesh (compatible with Proxmox VE; untested against a real node).
@@ -580,6 +666,9 @@ enum Command {
         /// Allow start and power requests to a pvesh node. A BoxCraft provider is allowed on its server.
         #[arg(long)]
         allow_power: bool,
+        /// After an error, also print what SSH and the remote shell reported.
+        #[arg(long)]
+        diagnostics: bool,
         #[command(subcommand)]
         request: RemoteRequest,
     },
@@ -635,6 +724,7 @@ struct Options {
     /// is recognized, and is labelled Other otherwise.
     #[arg(long)]
     guest: Option<String>,
+    /// Virtual CPUs, from 1 to the number of CPUs this computer has.
     #[arg(long)]
     cpus: Option<u16>,
     /// Sockets the virtual CPUs are split across evenly, for QEMU guests on Linux. 1 is the default.
@@ -647,6 +737,7 @@ struct Options {
     /// Unset, host passthrough exposes it when the host kernel allows nesting and baseline does not.
     #[arg(long)]
     nested: Option<bool>,
+    /// Memory in MiB, at most what this computer has.
     #[arg(long)]
     memory_mib: Option<u32>,
     #[arg(long)]
@@ -677,7 +768,7 @@ struct Options {
     /// Linux disk guests, from the next start. It adds a varying delay and slows transfers; it is not a bandwidth limit.
     #[arg(long)]
     network_delay_ms: Option<u16>,
-    /// Guest serial port for a QEMU disk boot on Linux: off, log (a capped file) or socket (a private Unix socket).
+    /// Guest serial port for a QEMU disk boot on Linux or an Apple silicon Mac: off, log (a capped file) or socket (a private Unix socket).
     #[arg(long)]
     serial: Option<Serial>,
     /// true or false. Let the desktop console send host clipboard text to a guest running spice-vdagent.
@@ -702,7 +793,7 @@ struct Options {
     /// A guest without the virtio balloon driver ignores it.
     #[arg(long)]
     balloon: Option<bool>,
-    /// true or false. Start a Linux disk guest even when the host has less memory available than the guest is given.
+    /// true or false. Start a disk guest on Linux or a Mac even when the host has less memory available than the guest is given.
     #[arg(long)]
     overcommit: Option<bool>,
     /// true or false. Start this Linux disk guest in the background when the BoxCraft desktop opens or
@@ -889,13 +980,34 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
     let open = || Manager::open(library.clone());
     let value = match cli.command {
         Command::Preferences { action } => preferences(action)?,
-        Command::Mcp { machine, allow_write, allow_capture, allow_input, allow_library_input } => {
-            let input = match (allow_input, allow_library_input) {
-                (_, true) => boxcraft_mcp::Input::Library,
-                (true, false) => boxcraft_mcp::Input::Machine,
-                (false, false) => boxcraft_mcp::Input::Off,
+        Command::Mcp {
+            automation_read_root,
+            automation_write_root,
+            machine,
+            allow_write,
+            allow_capture,
+            allow_input,
+            allow_library_input,
+            allow_guest_agent,
+            allow_library_guest_agent,
+        } => {
+            let scope = |machine: bool, library: bool| match (machine, library) {
+                (_, true) => boxcraft_mcp::Scope::Library,
+                (true, false) => boxcraft_mcp::Scope::Machine,
+                (false, false) => boxcraft_mcp::Scope::Off,
             };
-            boxcraft_mcp::serve(library, machine, allow_write, allow_capture, input)?;
+            let input = scope(allow_input, allow_library_input);
+            let guest_agent = scope(allow_guest_agent, allow_library_guest_agent);
+            boxcraft_mcp::serve(boxcraft_mcp::Session {
+                library,
+                machine,
+                allow_write,
+                allow_capture,
+                input,
+                guest_agent,
+                read_roots: automation_read_root,
+                write_roots: automation_write_root.into_iter().collect(),
+            })?;
             return Ok(None);
         }
         Command::Host => json!(Host::probe()),
@@ -927,7 +1039,14 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::ImportAppliance { path, name, architecture, firmware, guest, trust_source: true } => {
             let mut manager = open()?;
-            let tpm_left_out = inspect(&path)?.machine.is_some_and(|machine| machine.tpm_left_out);
+            let appliance = inspect(&path)?;
+            let tpm_left_out = appliance.machine.is_some_and(|machine| machine.tpm_left_out);
+            // The engine refuses a taken name too. Here the refusal also says how to give another.
+            let wanted = name.clone().or_else(|| appliance.systems.first().cloned()).unwrap_or_default();
+            if manager.has_name(&wanted) {
+                let taken = boxcraft_engine::name_taken(wanted.trim(), &manager.free_name(&wanted));
+                return Err(format!("{taken} Pass it with --name.").into());
+            }
             let id = manager.import_appliance(&path, name, architecture, firmware, guest)?;
             imported(&manager, id, tpm_left_out)?
         }
@@ -964,6 +1083,98 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::Catalog { osinfo_dir: None, .. } => json!(boxcraft_engine::catalog::IMAGES),
         Command::Catalog { osinfo_dir: Some(dir), .. } => json!(boxcraft_engine::osinfo::browse(&dir)?),
+        Command::MacosImage { ipsw } => {
+            let image = boxcraft_engine::macos_image(ipsw.as_deref())?;
+            let size = boxcraft_engine::macos_download_size(&image)?;
+            let suggested = boxcraft_engine::suggest_macos(&image, preferred.new_machine());
+            json!({
+                "version": image.version,
+                "build": image.build,
+                "url": image.url,
+                "download_bytes": size,
+                "supported": image.supported,
+                "minimum_cpus": image.cpus,
+                "minimum_memory_mib": image.memory.div_ceil(1 << 20),
+                "suggested": {"cpus": suggested.cpus, "memory_mib": suggested.memory_mib, "disk_gib": suggested.disk_gib},
+                "licence": "Apple's software. It is downloaded from Apple at your request and is never bundled or shared by BoxCraft.",
+            })
+        }
+        Command::MacosDownload { directory } => json!({"ipsw": macos_download(&directory, None)?}),
+        Command::InstallMacos {
+            id,
+            ipsw,
+            download,
+            user,
+            full_name,
+            password_stdin,
+            autologin,
+            remote_login,
+            accept_license,
+        } => {
+            let mut manager = open()?;
+            // Read the password before anything long starts, so a missing pipe fails at once.
+            let password = match &user {
+                Some(_) => {
+                    if !password_stdin || std::io::stdin().is_terminal() {
+                        return Err("Supply one password line through a pipe with --password-stdin".into());
+                    }
+                    let mut text = Zeroizing::new(String::new());
+                    std::io::stdin().lock().take(131).read_to_string(&mut text)?;
+                    let line = Zeroizing::new(text.lines().next().unwrap_or_default().to_owned());
+                    if text.lines().count() != 1 || line.contains('\r') || line.chars().count() > 128 {
+                        return Err("Supply exactly one password line of at most 128 characters".into());
+                    }
+                    Some(line)
+                }
+                None => None,
+            };
+            let account = match (&user, &full_name, &password) {
+                (Some(user), Some(full_name), Some(password)) => {
+                    Some(boxcraft_engine::MacAccount { user, full_name, password, autologin, remote_login })
+                }
+                _ => None,
+            };
+            if let Some(account) = &account {
+                boxcraft_engine::validate_mac_account(account)?;
+                if !accept_license {
+                    return Err(format!("{} Pass --accept-license.", boxcraft_engine::MACOS_LICENSE).into());
+                }
+            }
+            if let Some(refusal) = boxcraft_engine::macos_refusal(&manager.get(id)?.config, None) {
+                return Err(refusal.into());
+            }
+            let ipsw = match (ipsw, download) {
+                (Some(ipsw), _) => ipsw,
+                (None, Some(directory)) => macos_download(&directory, Some((&manager, id)))?,
+                (None, None) => return Err("Pass --ipsw or --download".into()),
+            };
+            let image = boxcraft_engine::macos_image(Some(&ipsw))?;
+            if let Some(refusal) = boxcraft_engine::macos_refusal(&manager.get(id)?.config, Some(&image)) {
+                return Err(refusal.into());
+            }
+            eprintln!("Installing macOS {} ({}) from {}", image.version, image.build, ipsw.display());
+            let mut shown = None;
+            manager.install_macos(id, &ipsw, &mut |percent| {
+                if shown != Some(percent) && percent % 5 == 0 {
+                    eprintln!("Installing macOS: {percent}%");
+                }
+                shown = Some(percent);
+                true
+            })?;
+            let started = match &account {
+                Some(account) => {
+                    let mut session = manager.start_macos_setup(id, account, accept_license, false)?;
+                    session.release_console();
+                    eprintln!("Started the first boot with unattended setup. Watch it in the BoxCraft desktop.");
+                    true
+                }
+                None => {
+                    eprintln!("Start the machine and finish Setup Assistant in the BoxCraft desktop's console.");
+                    false
+                }
+            };
+            json!({"id": id, "installed": true, "version": image.version, "build": image.build, "ipsw": ipsw, "started": started, "unattended": account.is_some()})
+        }
         Command::Download { id, directory } => {
             json!({"iso":boxcraft_engine::catalog::download(&id,&directory,&mut |_,_,_|true).map_err(|e|e.to_string())?})
         }
@@ -1027,6 +1238,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             } else {
                 manager.start_foreground(id, installer.as_deref(), &devices)?
             };
+            let notice = session.notice();
             // A Hyper-V guest ends with its session, so stay until VMConnect closes or it powers off.
             // QEMU for Windows cannot detach either: its guest ends with this command.
             if cfg!(target_os = "windows") {
@@ -1049,7 +1261,12 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 (false, Some(_)) => "installer",
                 (false, None) => "disk",
             };
-            json!({"id":id,"state":manager.machine_state(id)?,"boot":boot})
+            let mut result = json!({"id":id,"state":manager.machine_state(id)?,"boot":boot});
+            if let Some(notice) = notice {
+                eprintln!("{notice}");
+                result["notice"] = json!(notice);
+            }
+            result
         }
         Command::Install {
             id,
@@ -1201,10 +1418,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Forward { id, rule, clear } => {
             let mut manager = open()?;
             if clear || !rule.is_empty() {
-                // Only QEMU applies them. Clearing stays possible everywhere.
-                if !rule.is_empty() && !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-                    return Err("Port forwarding requires a Linux x86-64 host. Rules saved elsewhere are kept and stay inactive here.".into());
-                }
+                // The engine refuses rules nothing here would apply. Clearing stays possible everywhere.
                 manager.set_forwards(id, rule)?;
             }
             json!({"id":id,"forwards":manager.get(id)?.forwards})
@@ -1220,13 +1434,8 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let mut manager = open()?;
             if clear || !folder.is_empty() {
                 // QEMU on Linux and Apple's framework serve folders. Hyper-V has no backend for them.
-                if !folder.is_empty()
-                    && !cfg!(any(
-                        all(target_os = "linux", target_arch = "x86_64"),
-                        all(target_os = "macos", target_arch = "aarch64")
-                    ))
-                {
-                    return Err("Shared folders require a Linux x86-64 or Apple silicon host. Folders saved elsewhere are kept and stay inactive here.".into());
+                if !folder.is_empty() {
+                    boxcraft_engine::shares_host()?;
                 }
                 manager.set_shares(id, folder)?;
             }
@@ -1314,6 +1523,14 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 &frame.pixels,
             )?;
             json!({"file":file,"width":frame.width,"height":frame.height})
+        }
+        Command::WaitDisplay { id, until, timeout, quiet_ms, threshold } => {
+            let (timeout, quiet) =
+                (std::time::Duration::from_secs(timeout), std::time::Duration::from_millis(quiet_ms));
+            let waited = open()?.wait_display(id, until, timeout, quiet, threshold)?;
+            let mut value = json!(waited);
+            value["id"] = json!(id);
+            value
         }
         Command::CaptureTraffic { id, action, name } => {
             let manager = open()?;
@@ -1420,13 +1637,17 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let guest = &config.guest;
             json!({"id":id,"guest":guest,"packages":boxcraft_engine::GUEST_PACKAGES,"install":boxcraft_engine::guest_tools(guest),"network_driver":boxcraft_engine::network_driver(id, config),"scope":boxcraft_engine::GUEST_TOOLS_SCOPE})
         }
-        Command::Create { name, iso, options } => {
+        Command::Create { name, iso, macos, options } => {
             let mut manager = open()?;
             // Without media or --guest nothing says what will run, so the label claims no system.
             // The preferences say what a new machine starts with. An installer's own suggestions and any option win.
             let new = preferred.new_machine();
             let plan = iso.as_deref().map(|iso| plan_install_with(iso, &new)).transpose()?;
-            let defaults = plan.map_or_else(|| Definition { guest: "Other".into(), ..new }, |plan| plan.config);
+            let defaults = if macos {
+                boxcraft_engine::suggest_macos(&boxcraft_engine::macos_image(None)?, new)
+            } else {
+                plan.map_or_else(|| Definition { guest: "Other".into(), ..new }, |plan| plan.config)
+            };
             let id = manager.create(options.apply(defaults, Some(name)))?;
             let machine = manager.get(id)?;
             // A definition allocates nothing, so it is saved. `disk` refuses until the capacity fits.
@@ -1454,9 +1675,20 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!({"id": id, "preview": true, "excludes": "installer media, passthrough devices and the per-start session token", "argv": open()?.qemu_preview(id)?})
         }
         Command::Config { id, explain: true, .. } => {
-            let settings: Vec<_> = boxcraft_engine::describe(open()?.get(id)?)
+            let manager = open()?;
+            // `here` is what this computer does with the setting for this machine, and `gets` what the guest has instead.
+            let settings: Vec<_> = boxcraft_engine::describe_for(manager.get(id)?, manager.runner(id))
                 .into_iter()
-                .map(|s| json!({"setting": s.key, "label": s.label, "value": s.value, "about": s.about, "change": s.place.label(), "linux_only": s.linux_only}))
+                .map(|s| {
+                    let mut row = json!({"setting": s.key, "label": s.label, "value": s.value, "about": s.about, "change": s.place.label(), "linux_only": s.linux_only, "here": s.here.word()});
+                    if let boxcraft_engine::Here::Instead(given) = s.here {
+                        row["gets"] = json!(given);
+                    }
+                    if let Some(note) = s.here.note() {
+                        row["note"] = json!(note);
+                    }
+                    row
+                })
                 .collect();
             json!({"id": id, "settings": settings})
         }
@@ -1477,7 +1709,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             Some(kept) => json!({
                 "removed": id,
                 "kept": kept,
-                "note": "The definition is gone and the machine's folder was kept with its disk. `kept-disks` lists such folders and `kept-disks --trash UUID --confirm` moves one to BoxCraft Trash.",
+                "note": "The definition is gone and the machine's folder was kept with its disk. `kept-disks` lists such folders, `kept-disks --restore UUID` makes one a machine again and `kept-disks --trash UUID --confirm` moves one to BoxCraft Trash.",
             }),
             None => json!({"removed": id, "kept": null}),
         },
@@ -1519,18 +1751,28 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let freed: u64 = outcomes.iter().filter(|outcome| outcome.deleted).map(|outcome| outcome.bytes).sum();
             json!({"freed_bytes": freed, "folders": outcomes})
         }
-        Command::KeptDisks { trash: Some(id), confirm: true } => {
+        Command::KeptDisks { restore: Some(id), name, .. } => json!({"restored": open()?.restore_kept_disk(id, name)?}),
+        Command::KeptDisks { trash: Some(id), confirm: true, .. } => {
             json!({"trashed": id, "path": open()?.trash_kept_disk(id)?})
         }
         Command::KeptDisks { trash: Some(_), .. } => {
             return Err("This moves the folder and its disk to BoxCraft Trash. Add --confirm to continue.".into());
         }
         Command::KeptDisks { trash: None, .. } => json!({"kept_disks": open()?.kept_disks()?}),
-        Command::Remote { destination, request, ssh_config, allow_power } => {
+        Command::Remote { destination, request, ssh_config, allow_power, diagnostics } => {
             if cli.library.is_some() {
                 return Err("For remote access, the library is selected on the server.".into());
             }
-            remote_request(&destination, ssh_config.as_deref(), allow_power, request)?
+            remote_request(&destination, ssh_config.as_deref(), allow_power, request).map_err(|error| {
+                let reported = remote::diagnostics(&*error);
+                match (reported.is_empty(), diagnostics) {
+                    (true, _) => error,
+                    (false, true) => format!("{error}\nSSH reported:\n{reported}").into(),
+                    (false, false) => {
+                        format!("{error} Add --diagnostics before the request to see what SSH reported.").into()
+                    }
+                }
+            })?
         }
         Command::Rest { port, token_file, machine, allow_write } => {
             rest::serve(library, machine, allow_write, port, &token_file)?;
@@ -1626,15 +1868,11 @@ fn remote_request(
         remote::request(destination, ssh_config, operation)
     };
     let node = || remote::pve::Node::probe(destination, ssh_config);
-    let neither = |first: Box<dyn std::error::Error>, second: Box<dyn std::error::Error>| {
-        format!("No BoxCraft provider answered ({first}), and the host did not answer as a pvesh node ({second})")
-    };
+    let ask = |operation| move || remote::request(destination, ssh_config, operation);
     Ok(match request {
-        RemoteRequest::Host {} => match remote::request(destination, ssh_config, remote::Operation::Host {}) {
-            Ok(value) => value,
-            Err(first) => {
-                let node = node().map_err(|second| neither(first, second))?;
-                json!({
+        RemoteRequest::Host {} => {
+            remote::provider_or_node(destination, ssh_config, ask(remote::Operation::Host {}), |node| {
+                Ok(json!({
                     "kind": "pvesh",
                     "node": node.name.as_str(),
                     "version": node.version,
@@ -1644,13 +1882,14 @@ fn remote_request(
                         "power": allow_power, "interactive_console": false,
                     },
                     "not_offered": remote::pve::NOT_OFFERED,
-                })
-            }
-        },
-        RemoteRequest::List {} => match remote::request(destination, ssh_config, remote::Operation::List {}) {
-            Ok(value) => value,
-            Err(first) => json!(node().and_then(|node| node.list()).map_err(|second| neither(first, second))?),
-        },
+                }))
+            })?
+        }
+        RemoteRequest::List {} => {
+            remote::provider_or_node(destination, ssh_config, ask(remote::Operation::List {}), |node| {
+                Ok(json!(node.list()?))
+            })?
+        }
         RemoteRequest::Status { id: Machine(id) } => provider(remote::Operation::Status { id })?,
         RemoteRequest::Start { id: Machine(id) } => provider(remote::Operation::Start { id })?,
         RemoteRequest::Power { id: Machine(id), action, confirm } => {
@@ -1710,4 +1949,42 @@ fn execute() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// Download Apple's latest restore image for this Mac into `directory`, saying its size first. With a machine to
+/// install it on, the engine first checks that the whole install fits, and downloads nothing when it does not.
+fn macos_download(
+    directory: &std::path::Path,
+    install: Option<(&Manager, MachineId)>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let image = boxcraft_engine::macos_image(None)?;
+    if !image.supported {
+        return Err(format!("This Mac cannot run macOS {} ({}).", image.version, image.build).into());
+    }
+    let size = boxcraft_engine::macos_download_size(&image)?;
+    if let Some((manager, id)) = install
+        && let Some(why) = manager.macos_space_refusal(id, size.map(|bytes| (directory, bytes)))
+    {
+        return Err(why.into());
+    }
+    eprintln!(
+        "Downloading macOS {} ({}) from Apple: {:.1} GB into {}",
+        image.version,
+        image.build,
+        size.unwrap_or_default() as f64 / 1e9,
+        directory.display()
+    );
+    let mut last = u64::MAX;
+    let mut progress = |phase: &'static str, done: u64, total: u64| {
+        let percent = done.saturating_mul(100).checked_div(total).unwrap_or(0);
+        if percent != last && percent.is_multiple_of(5) {
+            eprintln!("{phase}: {percent}%");
+            last = percent;
+        }
+        true
+    };
+    Ok(match install {
+        Some((manager, id)) => manager.download_macos_install(id, &image, directory, &mut progress)?,
+        None => boxcraft_engine::download_macos(&image, directory, &mut progress)?,
+    })
 }

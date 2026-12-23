@@ -4,14 +4,18 @@ use boxcraft_engine::{
     MachineId, Network, NetworkCard, Place, Processor, SecureBoot, Serial, Setting, SetupPlan, Status,
     agent_by_default, describe, live_compatibility,
 };
-use craft_behavior::{Selection, keyed};
+use craft_behavior::{IconId, Selection, keyed};
 use craft_theme::Variant;
+use craft_theme::variant::Tone;
 use craft_ui::buttons::Button;
 use craft_ui::choice::Checkbox;
 use craft_ui::contract::{Bind, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, Sizing, TooltipSpec};
 use craft_ui::display::Text;
 use craft_ui::list::{List, ListRow};
+use craft_ui::notices::Notice;
 use craft_ui::pickers::ComboBox;
+use craft_ui::runtime::access::Politeness;
+use craft_ui::runtime::focus::FocusRequest;
 use craft_ui::style::TypeRole;
 use craft_ui::text::{SelectableText, TextField};
 use egui::Ui;
@@ -36,6 +40,7 @@ const GUEST_OS: &[&str] = &[
     "Linux",
     "FreeBSD",
     "FreeDOS",
+    "macOS",
     "Other",
 ];
 
@@ -135,6 +140,106 @@ struct Links {
     encrypted: Option<bool>,
     /// The pages this machine can open now, as the Machine menu offers them.
     open: Vec<Linked>,
+    /// Why this host does not forward ports for this machine. None where it does.
+    no_forwarding: Option<String>,
+}
+
+/// A field that Save changes can refuse, named by the member of the definition it edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Field {
+    Name,
+    Guest,
+    Group,
+    Notes,
+    Cpus,
+    Sockets,
+    Memory,
+    Disk,
+    NetworkDelay,
+    SecureBoot,
+}
+
+impl Field {
+    /// The field that edits a member of the definition, such as `config.cpus`, as the engine names it. None for a
+    /// member no field of Settings edits.
+    pub(super) fn of(setting: &str) -> Option<Self> {
+        Some(match setting {
+            "config.name" => Self::Name,
+            "config.guest" => Self::Guest,
+            "config.group" => Self::Group,
+            "config.notes" => Self::Notes,
+            "config.cpus" => Self::Cpus,
+            "config.processor.sockets" => Self::Sockets,
+            "config.memory_mib" => Self::Memory,
+            "config.disk_gib" => Self::Disk,
+            "config.network_delay_ms" => Self::NetworkDelay,
+            "config.secure_boot" => Self::SecureBoot,
+            _ => return None,
+        })
+    }
+
+    fn category(self) -> Category {
+        match self {
+            Self::Name | Self::Guest | Self::Group | Self::Notes => Category::General,
+            Self::Cpus | Self::Sockets | Self::Memory => Category::System,
+            Self::Disk => Category::Storage,
+            Self::NetworkDelay => Category::Network,
+            Self::SecureBoot => Category::Security,
+        }
+    }
+}
+
+/// Why Save changes was refused, and the field it is about. One about no field is shown above Save changes.
+#[derive(Debug)]
+pub(super) struct Refused {
+    pub message: String,
+    pub field: Option<Field>,
+}
+
+impl Refused {
+    fn at(field: Field, message: impl Into<String>) -> Self {
+        Self { message: message.into(), field: Some(field) }
+    }
+}
+
+impl From<String> for Refused {
+    fn from(message: String) -> Self {
+        Self { message, field: None }
+    }
+}
+
+impl From<boxcraft_engine::Error> for Refused {
+    fn from(error: boxcraft_engine::Error) -> Self {
+        Self { field: error.setting().and_then(Field::of), message: error.to_string() }
+    }
+}
+
+/// The last refusal of Save changes, and whether its field still has to take the keyboard focus.
+#[derive(Default)]
+struct Problem {
+    refused: Option<Refused>,
+    focus: bool,
+}
+
+impl Problem {
+    /// The message to show beside `field`, if the refusal is about it.
+    fn about(&self, field: Field) -> Option<&str> {
+        self.refused.as_ref().filter(|refused| refused.field == Some(field)).map(|refused| refused.message.as_str())
+    }
+
+    /// Whether `field` takes the focus in this pass. It asks once.
+    fn focus(&mut self, field: Field) -> bool {
+        let take = self.focus && self.about(field).is_some();
+        self.focus &= !take;
+        take
+    }
+
+    /// The field was edited: its message no longer describes it.
+    fn edited(&mut self, field: Field, changed: bool) {
+        if changed && self.about(field).is_some() {
+            self.refused = None;
+        }
+    }
 }
 
 /// The category list's column. The widest label, Shared folders, fits on one line.
@@ -146,12 +251,28 @@ const ELSEWHERE: &str = "This computer keeps what is saved and does not use it. 
 pub struct Editor {
     pub id: Option<MachineId>,
     pub iso: Option<PathBuf>,
+    /// A new macOS guest: what Apple's framework said about its restore image, asked off the frame loop.
+    macos: Option<crate::macos::MacosPlan>,
+    macos_job: Option<std::sync::mpsc::Receiver<Result<crate::macos::MacosPlan, String>>>,
     /// The image in drive A: and whether the guest may write to it. Linux disk guests only.
     pub floppy: Option<(PathBuf, bool)>,
     iso_boot_modes: Option<(bool, bool)>,
     pub fixed_disk: bool,
     /// The disk that exists belongs to QEMU: it can grow, and on a Mac shares no clipboard.
     pub qemu_disk: bool,
+    /// QEMU runs this machine's disk on this computer, or would run the disk it gets, read when Settings
+    /// opens. Off Linux it decides the TPM.
+    pub runs_on_qemu: bool,
+    /// Why a start from this machine's disk has no serial port here, read when Settings opens. None where it has one.
+    pub no_serial_port: Option<String>,
+    /// Why this machine cannot have data disks here, read when Settings opens. None where it can.
+    pub no_data_disks: Option<String>,
+    /// Why this machine has no floppy drive here, read when Settings opens. None where it has one.
+    pub no_floppy: Option<String>,
+    /// Why a start from this machine's disk has no remote display here, read when Settings opens.
+    pub no_remote_display: Option<String>,
+    /// Whether this computer keeps the chosen disc for the next starts, read when Settings opens.
+    pub kept_disc: bool,
     /// Folder and host bytes of the attached disk, read when Settings opens.
     pub disk_usage: Option<(PathBuf, u64)>,
     /// Data disks as the library holds them. Adding and removing one is its own operation, not part of Save.
@@ -162,6 +283,7 @@ pub struct Editor {
     hint: String,
     expanded: bool,
     category: Category,
+    problem: Problem,
     links: Links,
     suggested: Definition,
     name: String,
@@ -183,7 +305,7 @@ pub struct Editor {
     clipboard: Clipboard,
     auto_snapshots: u8,
     tpm: bool,
-    /// Why this host cannot run a TPM, read once when the settings open.
+    /// Why this host cannot serve a TPM it offers, read once when the settings open.
     tpm_missing: Option<String>,
     secure_boot: SecureBoot,
     /// The saved setting. A machine with a disk needs a new variables file to leave it.
@@ -240,6 +362,8 @@ enum BootOffer {
     None,
     Live,
     LiveAndInstall,
+    /// Install only, as for macOS.
+    Install,
 }
 
 impl Editor {
@@ -247,10 +371,27 @@ impl Editor {
         Self {
             id,
             iso: None,
+            macos: None,
+            macos_job: None,
             floppy: None,
             iso_boot_modes: None,
             fixed_disk: false,
             qemu_disk: false,
+            runs_on_qemu: false,
+            // A new machine's disk is made by the host's own engine off Linux, which has no serial port.
+            no_serial_port: (!super::PERSISTENT_HOST).then(|| {
+                "A serial port is offered for QEMU disk guests on Linux x86-64 and on an Apple silicon Mac.".into()
+            }),
+            no_data_disks: (!super::PERSISTENT_HOST).then(|| {
+                "Data disks are offered for QEMU disk guests on Linux x86-64 and on an Apple silicon Mac.".into()
+            }),
+            no_floppy: (!super::PERSISTENT_HOST).then(|| {
+                "A floppy drive is offered for x86 QEMU disk guests on Linux x86-64 and on an Apple silicon Mac.".into()
+            }),
+            kept_disc: super::PERSISTENT_HOST,
+            no_remote_display: (!super::PERSISTENT_HOST).then(|| {
+                "Remote display is offered for QEMU disk guests on Linux x86-64 and on an Apple silicon Mac.".into()
+            }),
             disk_usage: None,
             data_disks: Vec::new(),
             data_disk_limit: 0,
@@ -259,6 +400,7 @@ impl Editor {
             hint: String::new(),
             expanded: true,
             category: Category::default(),
+            problem: Problem::default(),
             links: Links::default(),
             suggested: config.clone(),
             name: config.name,
@@ -278,7 +420,7 @@ impl Editor {
             auto_snapshots: config.auto_snapshots,
             clipboard: config.clipboard,
             tpm: config.tpm,
-            tpm_missing: boxcraft_engine::tpm_available().err(),
+            tpm_missing: boxcraft_engine::swtpm().err(),
             secure_boot: config.secure_boot,
             secure_boot_saved: config.secure_boot,
             replace_variables: false,
@@ -311,13 +453,31 @@ impl Editor {
         self.category = Category::of(place).unwrap_or_default();
     }
 
+    /// Show why Save changes was refused: beside its field, in the category that holds it, with the focus moved
+    /// there; above Save changes when it is about no one field.
+    pub(super) fn refuse(&mut self, refused: Refused) {
+        if let Some(field) = refused.field {
+            self.category = field.category();
+            // A new machine shows every field on one page once its hardware is open.
+            self.expanded = true;
+        }
+        self.problem = Problem { refused: Some(refused), focus: true };
+    }
+
     /// Take from the library what Settings shows and does not edit: the pages it links to, the disk and the two
     /// settings those pages save. `encrypted` and `open` are read by the caller, off the frame loop.
-    pub(super) fn refresh(&mut self, machine: &Machine, encrypted: Option<bool>, open: Vec<Linked>) {
+    pub(super) fn refresh(
+        &mut self,
+        machine: &Machine,
+        encrypted: Option<bool>,
+        open: Vec<Linked>,
+        forwarding: Result<(), String>,
+    ) {
         self.links = Links {
             rows: describe(machine).into_iter().filter(|row| Linked::of(row.place).is_some()).collect(),
             encrypted,
             open,
+            no_forwarding: forwarding.err(),
         };
         // Saved by the Remote display and Snapshots pages. Saving Settings must not put the old values back.
         self.remote_display = machine.config.remote_display;
@@ -378,21 +538,68 @@ impl Editor {
             Some((false, true)) => " · UEFI",
             _ => "",
         };
-        self.hint = format!(
-            "{} · {}{modes}\n{}",
-            plan.source,
-            plan.architecture.unwrap_or("Architecture unknown"),
-            plan.guidance
-        );
+        let architecture = plan
+            .architecture
+            .and_then(|a| a.parse::<boxcraft_engine::Architecture>().ok().map(|a| a.label()))
+            .or(plan.architecture)
+            .unwrap_or("Architecture unknown");
+        self.hint = format!("{} · {architecture}{modes}\n{}", plan.source, plan.guidance);
+    }
+
+    /// Ask Apple's framework about the latest macOS restore image for this Mac, or about a local `.ipsw`.
+    /// The answer fills in the page as an installer's suggestions do.
+    pub fn choose_macos(&mut self, ipsw: Option<PathBuf>) {
+        self.hint = "Asking Apple's framework about the macOS restore image…".into();
+        self.macos_job = Some(crate::macos::fetch_macos(ipsw));
+    }
+
+    /// Take what a macOS restore image needs, keeping what the user changed, as [`Self::suggest`] does.
+    fn suggest_macos(&mut self, plan: crate::macos::MacosPlan) {
+        let old = self.suggested.clone();
+        let next = boxcraft_engine::suggest_macos(&plan.image, old.clone());
+        if self.name.is_empty() || self.name == old.name {
+            self.name.clone_from(&next.name);
+        }
+        self.guest.clone_from(&next.guest);
+        self.guest_overridden = false;
+        for (field, old, new) in [
+            (&mut self.cpus, old.cpus.to_string(), next.cpus.to_string()),
+            (&mut self.memory, old.memory_mib.to_string(), next.memory_mib.to_string()),
+            (&mut self.disk, old.disk_gib.to_string(), next.disk_gib.to_string()),
+        ] {
+            if *field == old {
+                *field = new;
+            }
+        }
+        self.architecture = next.architecture;
+        self.firmware = next.firmware;
+        self.network = next.network;
+        self.tpm = false;
+        self.secure_boot = SecureBoot::Off;
+        self.expanded = false;
+        self.hint = plan.summary();
+        self.iso = plan.ipsw.clone();
+        self.iso_boot_modes = None;
+        self.suggested = next;
+        self.macos = Some(plan);
     }
 
     pub fn definition(&self) -> Result<Definition, String> {
+        self.checked().map_err(|refused| refused.message)
+    }
+
+    /// The definition the fields describe, or why it cannot be saved and the field that is about.
+    pub(super) fn checked(&self) -> Result<Definition, Refused> {
         let definition = Definition {
             name: self.name.trim().to_owned(),
             guest: self.guest.trim().to_owned(),
-            cpus: self.cpus.trim().parse().map_err(|_| "Enter a whole CPU count")?,
-            memory_mib: self.memory.trim().parse().map_err(|_| "Enter memory in whole MiB")?,
-            disk_gib: self.disk.trim().parse().map_err(|_| "Enter disk size in whole GiB")?,
+            cpus: self.cpus.trim().parse().map_err(|_| Refused::at(Field::Cpus, "Enter a whole CPU count"))?,
+            memory_mib: self
+                .memory
+                .trim()
+                .parse()
+                .map_err(|_| Refused::at(Field::Memory, "Enter memory in whole MiB"))?,
+            disk_gib: self.disk.trim().parse().map_err(|_| Refused::at(Field::Disk, "Enter disk size in whole GiB"))?,
             network: self.network,
             architecture: self.architecture,
             firmware: self.firmware,
@@ -404,7 +611,11 @@ impl Editor {
             tpm: self.tpm,
             secure_boot: self.secure_boot,
             processor: Processor {
-                sockets: self.sockets.trim().parse().map_err(|_| "Enter a whole socket count")?,
+                sockets: self
+                    .sockets
+                    .trim()
+                    .parse()
+                    .map_err(|_| Refused::at(Field::Sockets, "Enter a whole socket count"))?,
                 ..self.processor
             },
             serial: self.serial,
@@ -415,7 +626,7 @@ impl Editor {
                 .network_delay
                 .trim()
                 .parse()
-                .map_err(|_| "Enter the packet delay in whole milliseconds")?,
+                .map_err(|_| Refused::at(Field::NetworkDelay, "Enter the packet delay in whole milliseconds"))?,
             remote_display: self.remote_display,
             notes: self.notes.trim().to_owned(),
             group: self.group.trim().to_owned(),
@@ -429,11 +640,27 @@ impl Editor {
             guest_agent: self.guest_agent.filter(|&on| on != agent_by_default(self.guest.trim())),
             gpu_partition: self.gpu_partition,
         };
-        definition.validate().map_err(|err| err.to_string())?;
+        definition.validate().map_err(|invalid| Refused {
+            field: boxcraft_engine::rule_setting(&invalid).and_then(Field::of),
+            message: invalid.to_string(),
+        })?;
         Ok(definition)
     }
 
     fn boot_offer(&self, status: &Status, session_open: bool) -> Result<BootOffer, String> {
+        // A macOS guest is installed from its restore image and never previewed.
+        if self.id.is_none()
+            && let Some(plan) = &self.macos
+        {
+            if session_open {
+                return Err("Finish or detach the current session before starting another.".into());
+            }
+            let config = self.definition()?;
+            return match boxcraft_engine::macos_refusal(&config, Some(&plan.image)) {
+                Some(refusal) => Err(refusal),
+                None => Ok(BootOffer::Install),
+            };
+        }
         if self.id.is_some() || self.iso.is_none() {
             return Ok(BootOffer::None);
         }
@@ -483,10 +710,13 @@ impl Editor {
     /// The page's fields. Its buttons are in [`Self::actions`], which the window keeps in view.
     pub fn show(&mut self, ui: &mut Ui) -> Option<Event> {
         let mut event = None;
-        if self.id.is_none() {
-            self.setup(ui, &mut event);
+        let new = self.id.is_none();
+        // A page opened from New or Settings, by its button or its shortcut, starts with the focus in it.
+        let focus = super::opened(ui, ui.make_persistent_id("editor opened"));
+        if new {
+            self.setup(ui, &mut event, focus);
         } else {
-            self.settings(ui, &mut event);
+            self.settings(ui, &mut event, focus);
         }
         event
     }
@@ -508,6 +738,9 @@ impl Editor {
                         "This preview boots the ISO without a writable disk or network. Changes are discarded at power off."
                     }
                     Ok(BootOffer::None) => "Choose or download an ISO to start the machine from here.",
+                    Ok(BootOffer::Install) => {
+                        "Review the macOS install next: Apple's restore image, the new disk and how setup is finished."
+                    }
                     Err(reason) => reason,
                 },
             );
@@ -515,9 +748,14 @@ impl Editor {
             caption(ui, "CPU, memory and network changes apply at the next disk boot.");
         }
         ui.add_space(8.);
+        // A refusal about no one field, such as the library changing on disk, is said here, where it was asked.
+        if let Some(refused) = self.problem.refused.as_ref().filter(|refused| refused.field.is_none()) {
+            refusal(ui, &refused.message);
+            ui.add_space(super::gaps(ui).stack);
+        }
         ui.horizontal_wrapped(|ui| {
             let start = matches!(boot, Ok(BootOffer::Live | BootOffer::LiveAndInstall));
-            let install = matches!(boot, Ok(BootOffer::LiveAndInstall));
+            let install = matches!(boot, Ok(BootOffer::LiveAndInstall | BootOffer::Install));
             if install && action(ui, "Create and Install…", "drive", Variant::PRIMARY) {
                 event = Some(Event::Save(Some(AfterSave::ReviewInstall)));
             }
@@ -545,16 +783,42 @@ impl Editor {
             ) {
                 event = Some(Event::Save(None));
             }
-            if Button::new("Cancel").show(ui).clicked() {
+            if super::cancel(ui) {
                 event = Some(Event::Cancel);
             }
         });
         event
     }
 
-    fn setup(&mut self, ui: &mut Ui, event: &mut Option<Event>) {
+    fn setup(&mut self, ui: &mut Ui, event: &mut Option<Event>, focus: bool) {
+        if let Some(job) = &self.macos_job {
+            match job.try_recv() {
+                Ok(Ok(plan)) => {
+                    self.macos_job = None;
+                    self.suggest_macos(plan);
+                }
+                Ok(Err(why)) => {
+                    self.macos_job = None;
+                    self.hint = why;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.macos_job = None;
+                    self.hint = "Apple's framework did not answer.".into();
+                }
+            }
+        }
         heading(ui, "New virtual machine");
-        caption(ui, "Choose an installer for suggested settings, or fill in the details yourself.");
+        caption(
+            ui,
+            if super::APPLE_MANAGED_HOST {
+                "Choose an installer or a macOS restore image for suggested settings, or fill in the details yourself."
+            } else {
+                "Choose an installer for suggested settings, or fill in the details yourself."
+            },
+        );
         ui.add_space(12.);
         ui.horizontal(|ui| {
             if action(ui, "Choose ISO", "folder_open", Variant::SECONDARY) {
@@ -562,6 +826,17 @@ impl Editor {
             }
             if action(ui, "Download ISO", "arrow_line_down", Variant::GHOST) {
                 *event = Some(Event::Catalog);
+            }
+            // Apple's framework runs macOS on a Mac with Apple silicon only.
+            if super::APPLE_MANAGED_HOST
+                && Button::new("macOS from Apple")
+                    .icon(IconId::new("monitor"))
+                    .variant(Variant::GHOST)
+                    .enabled(self.macos_job.is_none())
+                    .show(ui)
+                    .clicked()
+            {
+                self.choose_macos(None);
             }
             if let Some(iso) = &self.iso {
                 Text::new(iso.file_name().unwrap_or_default().to_string_lossy().into_owned()).show(ui);
@@ -572,7 +847,7 @@ impl Editor {
         }
         ui.add_space(18.);
         super::section(ui, "Machine");
-        self.general(ui);
+        self.general(ui, focus);
         ui.add_space(14.);
         super::section(ui, "Hardware");
         if self.expanded {
@@ -604,14 +879,14 @@ impl Editor {
         }
     }
 
-    fn settings(&mut self, ui: &mut Ui, event: &mut Option<Event>) {
+    fn settings(&mut self, ui: &mut Ui, event: &mut Option<Event>, focus: bool) {
         heading(ui, "Machine settings");
         caption(ui, &self.suggested.name);
         ui.add_space(12.);
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(CATEGORY_LIST_WIDTH);
-                self.category_list(ui);
+                self.category_list(ui, focus);
             });
             ui.add_space(super::gaps(ui).item);
             ui.vertical(|ui| {
@@ -622,16 +897,23 @@ impl Editor {
         });
     }
 
-    /// The categories as one list: a single Tab stop before the fields, with arrow keys between its rows.
-    fn category_list(&mut self, ui: &mut Ui) {
+    /// The categories as one list: a single Tab stop before the fields, with arrow keys between its rows. With
+    /// `focus` it takes the focus, as the first control of the page.
+    fn category_list(&mut self, ui: &mut Ui, focus: bool) {
         let rows = keyed(&Category::ALL, |category| *category).with_text(|category| category.label().into());
         let mut selection = Selection::single(self.category);
-        List::<Category>::new("Settings category")
-            .select(SelectMode::Single)
+        let refused = self.problem.refused.as_ref().and_then(|refused| refused.field).map(Field::category);
+        let list = List::<Category>::new("Settings category");
+        let list = if focus { list.request_focus(FocusRequest::Take) } else { list };
+        list.select(SelectMode::Single)
             .sizing(Sizing::FillWidth)
             .natural_height(true)
             .selection(Bind::bound(&mut selection))
-            .show_items(ui, &rows, &mut |category, _| ListRow::new(category.label()));
+            .show_items(ui, &rows, &mut |category, _| {
+                let row = ListRow::new(category.label());
+                // The words say it as well as the tint, and a screen reader reads them with the row.
+                if refused == Some(*category) { row.status_tone(Tone::Bad).detail("Not saved") } else { row }
+            });
         // A click that clears the selection keeps the category that is shown.
         if let Some(&picked) = selection.items.first() {
             self.category = picked;
@@ -658,15 +940,16 @@ impl Editor {
             }
             Category::Network => self.network_page(ui, event),
             Category::Ports => {
-                // Only a QEMU disk boot has the port.
-                if super::PERSISTENT_HOST {
+                // Only a QEMU disk boot has the port, on Linux and on a Mac.
+                if let Some(why) = &self.no_serial_port {
+                    readout(ui, "Serial port", self.serial.label());
+                    caption(ui, &format!("{why} {ELSEWHERE}"));
+                } else {
                     choices(ui, "Serial port", &mut self.serial, Serial::ALL, Serial::label);
                     caption(
                         ui,
                         "Off by default. Log file keeps what the guest writes to its first serial port in the VM's folder, up to 2 MiB, shown from the troubleshooting log page. Socket gives one local program at a time a private Unix socket in the VM's folder; boxcraft-cli serial-socket prints its path. Nothing listens on the network. Serial output can contain anything the guest prints, including passwords. Applies at the next start from disk, never during guided setup.",
                     );
-                } else {
-                    elsewhere(ui, "Serial port", self.serial.label(), "The serial port is");
                 }
             }
             Category::Devices => self.devices_page(ui),
@@ -692,6 +975,19 @@ impl Editor {
         self.link_button(ui, event, page, button, why);
     }
 
+    /// swtpm runs beside QEMU only. Other engines keep a saved choice and refuse to start it.
+    fn tpm_section(&mut self, ui: &mut Ui) {
+        super::section(ui, "Trusted Platform Module");
+        Checkbox::new(Bind::bound(&mut self.tpm)).label("Add a TPM 2.0 device").show(ui);
+        caption(
+            ui,
+            "Off by default. Applies at the next start from disk. Its keys stay unencrypted in the machine folder and move to Trash with the disk. While it is on, snapshots and exports are refused, and a clone starts with a new, empty TPM.",
+        );
+        if let Some(reason) = self.tpm_missing.as_ref().filter(|_| self.tpm) {
+            caption(ui, reason);
+        }
+    }
+
     fn link_button(&self, ui: &mut Ui, event: &mut Option<Event>, page: Linked, button: &'static str, why: &str) {
         if self.links.open.contains(&page) {
             if Button::new(button).variant(Variant::SECONDARY).show(ui).clicked() {
@@ -704,21 +1000,24 @@ impl Editor {
     }
 
     fn general_page(&mut self, ui: &mut Ui) {
-        self.general(ui);
-        field(ui, "Group", &mut self.group, "No group");
+        self.general(ui, false);
+        checked_field(ui, "Group", &mut self.group, "No group", &mut self.problem, Field::Group);
+        let notes = self.notes.clone();
         ui.horizontal(|ui| {
             field_label(ui, "Notes");
             ui.allocate_ui(egui::vec2(ui.available_width(), 96.), |ui| {
-                TextField::new("Notes", Bind::bound(&mut self.notes))
+                let field = TextField::new("Notes", Bind::bound(&mut self.notes))
                     .id_salt("Notes")
                     .placeholder("What this machine is for")
                     .lines(4)
                     .wraps()
                     .limit(2000)
-                    .sizing(Sizing::Fill)
-                    .show(ui);
+                    .sizing(Sizing::Fill);
+                take_focus(field, &mut self.problem, Field::Notes).show(ui);
             });
         });
+        self.problem.edited(Field::Notes, self.notes != notes);
+        beside(ui, &self.problem, Field::Notes);
         Checkbox::new(Bind::bound(&mut self.favorite)).label("Favorite, listed first in its group").show(ui);
         caption(
             ui,
@@ -760,13 +1059,23 @@ impl Editor {
         }
         ui.add_space(14.);
         super::section(ui, "Starting and closing");
-        // Only a QEMU disk guest on Linux keeps running without its window.
+        // A QEMU disk guest on Linux and on a Mac keeps running without its window. Only Linux starts with BoxCraft.
+        let keeps = super::PERSISTENT_HOST || (super::APPLE_MANAGED_HOST && self.qemu_disk);
         if super::PERSISTENT_HOST {
             Checkbox::new(Bind::bound(&mut self.autostart)).label("Start when BoxCraft opens").show(ui);
             caption(
                 ui,
                 "Off by default. When the BoxCraft desktop opens, powered-off machines with this setting start from disk in the background, one after another, and the status line names them. Nothing starts before you log in or while BoxCraft is closed: there is no system service. To start them without the desktop, run boxcraft-cli autostart from your own login script.",
             );
+        } else if keeps {
+            caption(
+                ui,
+                &format!(
+                    "Starting with BoxCraft is offered for QEMU disk guests on Linux x86-64. On this Mac, choose Start in background on the machine page. {ELSEWHERE}"
+                ),
+            );
+        }
+        if keeps {
             Checkbox::new(Bind::bound(&mut self.keep_running_on_close))
                 .label("Keep running when the BoxCraft window closes")
                 .show(ui);
@@ -778,7 +1087,7 @@ impl Editor {
             caption(
                 ui,
                 &format!(
-                    "Starting with BoxCraft and running without its window are offered for QEMU disk guests on Linux x86-64. {ELSEWHERE}"
+                    "Starting with BoxCraft is offered for QEMU disk guests on Linux x86-64, and running without its window also on a Mac with Apple silicon. {ELSEWHERE}"
                 ),
             );
         }
@@ -786,15 +1095,19 @@ impl Editor {
 
     fn system_page(&mut self, ui: &mut Ui) {
         self.hardware(ui);
-        // Only a QEMU disk boot on Linux has the balloon and the host memory check, and only QEMU reads the clock.
+        // A disk boot on Linux or a Mac has the host memory check. Only a QEMU disk boot on Linux has
+        // the balloon, and only QEMU reads the clock.
         if !super::PERSISTENT_HOST {
+            let offered = if cfg!(target_os = "macos") {
+                ui.add_space(super::gaps(ui).section);
+                super::section(ui, "Memory management");
+                self.overcommit(ui);
+                "Sockets, the CPU model, nested virtualization, the memory balloon and the hardware clock"
+            } else {
+                "Sockets, the CPU model, nested virtualization, the memory balloon, starting without enough free memory and the hardware clock"
+            };
             ui.add_space(super::gaps(ui).section);
-            caption(
-                ui,
-                &format!(
-                    "Sockets, the CPU model, nested virtualization, the memory balloon, starting without enough free memory and the hardware clock are offered for QEMU disk guests on Linux x86-64. {ELSEWHERE}"
-                ),
-            );
+            caption(ui, &format!("{offered} are offered for QEMU disk guests on Linux x86-64. {ELSEWHERE}"));
             return;
         }
         ui.add_space(14.);
@@ -804,19 +1117,23 @@ impl Editor {
             ui,
             "Off by default. At the next disk boot the console's Devices menu can lower the running guest's memory to as little as a quarter, 256 MiB at least, and give it back. The guest needs the virtio balloon driver, which Linux includes; a guest without it keeps all its memory.",
         );
-        Checkbox::new(Bind::bound(&mut self.overcommit))
-            .label("Allow starting without enough free host memory")
-            .show(ui);
-        caption(
-            ui,
-            "Off by default. A start is refused when the memory above exceeds what this computer has available, because the computer would swap or the kernel would stop programs.",
-        );
+        self.overcommit(ui);
         ui.add_space(14.);
         super::section(ui, "Clock");
         choices(ui, "Hardware clock", &mut self.clock, Clock::ALL, Clock::label);
         caption(
             ui,
             "What the guest's hardware clock reads at the next start from disk. UTC suits Linux guests. Windows guests expect host local time. When a paused guest is resumed, BoxCraft sets its clock from this computer if the guest runs qemu-guest-agent, and says so when it does not. A host sleep is not detected: run boxcraft-cli sync-time afterwards.",
+        );
+    }
+
+    fn overcommit(&mut self, ui: &mut Ui) {
+        Checkbox::new(Bind::bound(&mut self.overcommit))
+            .label("Allow starting without enough free host memory")
+            .show(ui);
+        caption(
+            ui,
+            "Off by default. A start is refused when the memory above exceeds what this computer has available, because the computer would swap or the kernel would stop programs.",
         );
     }
 
@@ -846,15 +1163,15 @@ impl Editor {
         self.acceleration(ui);
         ui.add_space(14.);
         super::section(ui, "Remote display");
-        let why = if !super::PERSISTENT_HOST {
-            "Remote display is offered for QEMU disk guests on Linux x86-64."
-        } else {
-            "Remote display needs a disk. Create one from the machine overview."
-        };
-        if super::PERSISTENT_HOST {
-            self.link(ui, event, Linked::RemoteDisplay, "Remote display…", why);
-        } else {
-            caption(ui, why);
+        match self.no_remote_display.clone() {
+            None => self.link(
+                ui,
+                event,
+                Linked::RemoteDisplay,
+                "Remote display…",
+                "Remote display needs a disk. Create one from the machine overview.",
+            ),
+            Some(why) => caption(ui, &why),
         }
     }
 
@@ -964,21 +1281,21 @@ impl Editor {
             readout(ui, "Saved network", self.network.label());
             caption(ui, "Guests on this host run offline. The saved configuration is unchanged.");
         }
-        // Only QEMU on Linux forwards ports. The line above says so on Windows.
-        if super::PERSISTENT_HOST {
-            ui.add_space(14.);
-            super::section(ui, "Port forwarding");
-            self.link(
+        // Only QEMU forwards ports, for the disks it runs on Linux and on a Mac. The line above says so on Windows.
+        if super::HYPERV_MANAGED_HOST {
+            return;
+        }
+        ui.add_space(14.);
+        super::section(ui, "Port forwarding");
+        match &self.links.no_forwarding {
+            None => self.link(
                 ui,
                 event,
                 Linked::Forwarding,
                 "Port forwarding…",
                 "Port forwarding cannot be changed for this machine right now.",
-            );
-        } else if !super::HYPERV_MANAGED_HOST {
-            ui.add_space(14.);
-            super::section(ui, "Port forwarding");
-            caption(ui, "Port forwarding is offered for QEMU disk guests on Linux x86-64.");
+            ),
+            Some(why) => caption(ui, why),
         }
     }
 
@@ -1059,26 +1376,25 @@ impl Editor {
 
     fn security_page(&mut self, ui: &mut Ui, event: &mut Option<Event>) {
         if !super::PERSISTENT_HOST {
-            readout(ui, "Saved TPM", if self.tpm { "On" } else { "Off" });
+            // QEMU gives an Arm64 guest on a Mac a TPM from swtpm, as `create --tpm` and `start` do.
+            let tpm = self.runs_on_qemu && boxcraft_engine::tpm_offered(self.architecture).is_ok();
+            if tpm {
+                self.tpm_section(ui);
+                ui.add_space(super::gaps(ui).section);
+            } else {
+                readout(ui, "Saved TPM", if self.tpm { "On" } else { "Off" });
+            }
             readout(ui, "Saved Secure Boot", self.secure_boot.label());
-            caption(
-                ui,
-                &format!(
-                    "The TPM, Secure Boot and disk encryption are offered for QEMU disk guests on Linux x86-64. {ELSEWHERE}"
-                ),
-            );
+            beside(ui, &self.problem, Field::SecureBoot);
+            let limits = if tpm {
+                "Secure Boot and disk encryption are offered for QEMU disk guests on Linux x86-64."
+            } else {
+                "The TPM is offered for QEMU disk guests on Linux x86-64 and for Arm64 QEMU disk guests on an Apple silicon Mac. Secure Boot and disk encryption are offered for QEMU disk guests on Linux x86-64."
+            };
+            caption(ui, &format!("{limits} {ELSEWHERE}"));
             return;
         }
-        // swtpm runs beside QEMU only. Other hosts keep a saved choice and refuse to start it.
-        super::section(ui, "Trusted Platform Module");
-        Checkbox::new(Bind::bound(&mut self.tpm)).label("Add a TPM 2.0 device").show(ui);
-        caption(
-            ui,
-            "Off by default. Applies at the next start from disk. Its keys stay unencrypted in the machine folder and move to Trash with the disk. While it is on, snapshots and exports are refused, and a clone starts with a new, empty TPM.",
-        );
-        if let Some(reason) = self.tpm_missing.as_ref().filter(|_| self.tpm) {
-            caption(ui, reason);
-        }
+        self.tpm_section(ui);
         // Only a QEMU disk boot on Linux configures it. Other hosts refuse to start a machine that has it on.
         ui.add_space(14.);
         super::section(ui, "Secure Boot");
@@ -1176,15 +1492,16 @@ impl Editor {
                 "A 32-bit machine always has its disk and CD on IDE ports, so it has no disk controller choice.",
             );
         }
-        if self.fixed_disk && super::PERSISTENT_HOST {
-            self.data_disk_rows(ui, event);
-        } else if super::PERSISTENT_HOST {
-            caption(ui, "Data disks and the floppy drive are offered once this machine has a disk.");
-        } else {
-            caption(
-                ui,
-                "The disk controller choice, data disks and the floppy drive are offered for QEMU disk guests on Linux x86-64.",
-            );
+        match &self.no_data_disks {
+            None if self.fixed_disk => self.data_disk_rows(ui, event),
+            None if super::PERSISTENT_HOST => {
+                caption(ui, "Data disks and the floppy drive are offered once this machine has a disk.")
+            }
+            None => caption(ui, "Data disks are offered once this machine has a disk."),
+            Some(why) => caption(ui, why),
+        }
+        if !super::PERSISTENT_HOST {
+            caption(ui, "The disk controller choice is offered for QEMU disk guests on Linux x86-64.");
         }
         ui.add_space(14.);
         super::section(ui, "Optical drive");
@@ -1200,24 +1517,30 @@ impl Editor {
         });
         caption(
             ui,
-            if super::PERSISTENT_HOST {
+            if self.kept_disc {
                 "Read-only. The disc applies when you save and is remembered on this computer until you remove it. Start from disk inserts it and boots the disk. Boot installer boots the disc once."
             } else {
                 "Read-only. The disc applies when you save and stays selected until you close BoxCraft."
             },
         );
-        // Only QEMU disk guests on Linux have the drive. Hyper-V and Apple guests are not offered one.
-        if self.fixed_disk && super::PERSISTENT_HOST {
-            self.floppy_rows(ui, event);
+        // Only x86 QEMU disk guests on Linux and on a Mac have the drive. Hyper-V and Apple guests are not offered one.
+        match &self.no_floppy {
+            None if self.fixed_disk => self.floppy_rows(ui, event),
+            Some(why) if !super::PERSISTENT_HOST => {
+                ui.add_space(super::gaps(ui).section);
+                super::section(ui, "Floppy drive");
+                caption(ui, why);
+            }
+            _ => {}
         }
         ui.add_space(14.);
         super::section(ui, "Snapshots");
-        let why = if !super::DISK_COPY_HOST {
+        let why = if super::APPLE_MANAGED_HOST {
+            "On a Mac, snapshots and automatic snapshots are offered for a disk QEMU runs. Apple's Virtualization framework has no snapshots. The saved number is kept."
+        } else if !super::DISK_COPY_HOST {
             "This computer cannot take snapshots. The saved number is kept for one that can."
         } else if !self.fixed_disk {
             "Snapshots need a disk. Create one from the machine overview."
-        } else if super::PERSISTENT_HOST {
-            "Snapshots are not available for this machine right now. On Linux they need a disk with BIOS firmware."
         } else {
             "Snapshots are not available for this machine right now."
         };
@@ -1250,23 +1573,28 @@ impl Editor {
         );
     }
 
-    fn general(&mut self, ui: &mut Ui) {
-        field(ui, "Name", &mut self.name, "My virtual machine");
+    /// The name and guest fields. With `focus` the name takes the focus, as the first field of the page.
+    fn general(&mut self, ui: &mut Ui, focus: bool) {
+        focused_checked_field(ui, "Name", &mut self.name, "My virtual machine", &mut self.problem, Field::Name, focus);
         self.guest_picker(ui);
     }
 
     fn guest_picker(&mut self, ui: &mut Ui) {
+        let guest = self.guest.clone();
         ui.horizontal(|ui| {
             field_label(ui, "Guest OS");
             ui.allocate_ui(egui::vec2(ui.available_width(), 30.), |ui| {
-                let picked = ComboBox::new("Guest OS", Bind::bound(&mut self.guest), &self.guest_options)
+                let picker = ComboBox::new("Guest OS", Bind::bound(&mut self.guest), &self.guest_options)
                     .id_salt("Guest OS")
                     .placeholder("Choose an operating system")
-                    .sizing(Sizing::Fill)
-                    .show(ui);
+                    .sizing(Sizing::Fill);
+                let picker = take_focus(picker, &mut self.problem, Field::Guest);
+                let picked = picker.show(ui);
                 self.guest_overridden |= picked.edit.response.changed() || picked.edit.submitted;
             });
         });
+        self.problem.edited(Field::Guest, self.guest != guest);
+        beside(ui, &self.problem, Field::Guest);
     }
 
     fn secure_boot(&mut self, ui: &mut Ui) {
@@ -1275,6 +1603,7 @@ impl Editor {
             || self.disk_controller == DiskController::Ide
         {
             caption(ui, "Secure Boot needs UEFI firmware on a 64-bit machine with the SATA disk controller.");
+            beside(ui, &self.problem, Field::SecureBoot);
             return;
         }
         choices(ui, "Secure Boot", &mut self.secure_boot, SecureBoot::ALL, SecureBoot::label);
@@ -1295,10 +1624,13 @@ impl Editor {
         }
         if self.fixed_disk && self.secure_boot != self.secure_boot_saved {
             caption(ui, boxcraft_engine::SECURE_BOOT_CHANGE);
-            Checkbox::new(Bind::bound(&mut self.replace_variables))
-                .label("Replace this machine's UEFI variables file")
-                .show(ui);
+            let before = self.replace_variables;
+            let replace = Checkbox::new(Bind::bound(&mut self.replace_variables))
+                .label("Replace this machine's UEFI variables file");
+            take_focus(replace, &mut self.problem, Field::SecureBoot).show(ui);
+            self.problem.edited(Field::SecureBoot, self.replace_variables != before);
         }
+        beside(ui, &self.problem, Field::SecureBoot);
     }
 
     fn hardware(&mut self, ui: &mut Ui) {
@@ -1318,16 +1650,16 @@ impl Editor {
                 architecture.firmware_refusal(firmware)
             });
         }
-        field(ui, "Virtual CPUs", &mut self.cpus, "Count");
+        checked_field(ui, "Virtual CPUs", &mut self.cpus, "Count", &mut self.problem, Field::Cpus);
         // Only QEMU reads the processor settings. Hyper-V and Apple guests get the count alone.
         if super::PERSISTENT_HOST {
             self.processor(ui);
         }
-        field(ui, "Memory (MiB)", &mut self.memory, "MiB");
+        checked_field(ui, "Memory (MiB)", &mut self.memory, "MiB", &mut self.problem, Field::Memory);
     }
 
     fn processor(&mut self, ui: &mut Ui) {
-        field(ui, "Sockets", &mut self.sockets, "Count");
+        checked_field(ui, "Sockets", &mut self.sockets, "Count", &mut self.problem, Field::Sockets);
         let cores = match (self.cpus.trim().parse::<u16>(), self.sockets.trim().parse::<u16>()) {
             (Ok(cpus), Ok(sockets)) if sockets > 0 && cpus.is_multiple_of(sockets) => (cpus / sockets).to_string(),
             _ => "The sockets must divide the virtual CPUs evenly".into(),
@@ -1365,11 +1697,12 @@ impl Editor {
 
     fn disk_capacity(&mut self, ui: &mut Ui) {
         if !self.fixed_disk {
-            field(ui, "Planned disk (GiB)", &mut self.disk, "GiB");
+            checked_field(ui, "Planned disk (GiB)", &mut self.disk, "GiB", &mut self.problem, Field::Disk);
         } else if super::PERSISTENT_HOST {
-            field(ui, "Disk capacity (GiB)", &mut self.disk, "GiB");
+            checked_field(ui, "Disk capacity (GiB)", &mut self.disk, "GiB", &mut self.problem, Field::Disk);
         } else {
             readout(ui, "Disk capacity", &format!("{} GiB", self.disk));
+            beside(ui, &self.problem, Field::Disk);
         }
     }
 
@@ -1399,7 +1732,14 @@ impl Editor {
                 );
             }
             if self.id.is_some() && matches!(self.network, Network::Nat | Network::HostOnly | Network::Internal) {
-                field(ui, "Hold packets (ms)", &mut self.network_delay, "ms");
+                checked_field(
+                    ui,
+                    "Hold packets (ms)",
+                    &mut self.network_delay,
+                    "ms",
+                    &mut self.problem,
+                    Field::NetworkDelay,
+                );
                 caption(
                     ui,
                     "0 is off. Otherwise QEMU holds this adapter's packets in both directions and releases them together every so many milliseconds, up to 1000. A reply from another computer takes between one and two intervals longer, and transfers slow down sharply. This is not a fixed latency, a bandwidth limit or packet loss.",
@@ -1473,9 +1813,12 @@ fn choices_where<T: Copy + PartialEq>(
     });
 }
 
+/// The label column of a field row.
+const FIELD_LABEL_WIDTH: f32 = 118.;
+
 fn field_label(ui: &mut Ui, label: &'static str) {
     ui.vertical(|ui| {
-        ui.set_width(118.);
+        ui.set_width(FIELD_LABEL_WIDTH);
         Text::new(label).show(ui);
     });
 }
@@ -1503,12 +1846,69 @@ fn readout(ui: &mut Ui, label: &'static str, value: &str) {
 }
 
 fn field(ui: &mut Ui, label: &'static str, value: &mut String, hint: &'static str) {
+    text_field(ui, label, value, hint, false);
+}
+
+/// A field Save changes can refuse: its refusal is shown under it, and it takes the focus once when refused.
+fn checked_field(
+    ui: &mut Ui,
+    label: &'static str,
+    value: &mut String,
+    hint: &'static str,
+    problem: &mut Problem,
+    field: Field,
+) {
+    focused_checked_field(ui, label, value, hint, problem, field, false);
+}
+
+/// A field Save changes can refuse, which also takes the focus with `focus`, as the first field of a page.
+fn focused_checked_field(
+    ui: &mut Ui,
+    label: &'static str,
+    value: &mut String,
+    hint: &'static str,
+    problem: &mut Problem,
+    field: Field,
+    focus: bool,
+) {
+    let changed = text_field(ui, label, value, hint, problem.focus(field) || focus);
+    problem.edited(field, changed);
+    beside(ui, problem, field);
+}
+
+/// Whether the text changed in this pass.
+fn text_field(ui: &mut Ui, label: &'static str, value: &mut String, hint: &'static str, focus: bool) -> bool {
+    let before = value.clone();
     ui.horizontal(|ui| {
         field_label(ui, label);
         ui.allocate_ui(egui::vec2(ui.available_width(), 30.), |ui| {
-            TextField::new(label, Bind::bound(value)).id_salt(label).placeholder(hint).sizing(Sizing::Fill).show(ui);
+            let text =
+                TextField::new(label, Bind::bound(&mut *value)).id_salt(label).placeholder(hint).sizing(Sizing::Fill);
+            let text = if focus { text.request_focus(FocusRequest::Take) } else { text };
+            text.show(ui);
         });
     });
+    *value != before
+}
+
+/// Asks for the focus on a field's control when its refusal is new.
+fn take_focus<C: craft_ui::contract::Props>(control: C, problem: &mut Problem, field: Field) -> C {
+    if problem.focus(field) { control.request_focus(FocusRequest::Take) } else { control }
+}
+
+/// The refusal about `field`, under it and lined up with the controls.
+fn beside(ui: &mut Ui, problem: &Problem, field: Field) {
+    if let Some(message) = problem.about(field) {
+        ui.horizontal_top(|ui| {
+            ui.add_space(FIELD_LABEL_WIDTH + ui.spacing().item_spacing.x);
+            ui.vertical(|ui| refusal(ui, message));
+        });
+    }
+}
+
+/// Something Save changes refused: the theme's failure mark beside the words, read out as an alert when it appears.
+fn refusal(ui: &mut Ui, message: &str) {
+    Notice::new(Tone::Bad, message.to_owned()).announce(Politeness::Assertive).show(ui);
 }
 
 #[cfg(test)]
@@ -1518,7 +1918,7 @@ mod tests {
     fn plan(guest: &str, cpus: u16) -> SetupPlan {
         SetupPlan {
             config: Definition { name: guest.into(), guest: guest.into(), cpus, ..Definition::default() },
-            source: "ISO filename",
+            source: "Recognised from its file name",
             volume: None,
             boot: None,
             architecture: None,
@@ -1660,7 +2060,7 @@ mod tests {
         // The Snapshots and Remote display pages save on their own while Settings waits under them.
         machine.config.auto_snapshots = 5;
         machine.config.remote_display = Some(RemoteDisplay { port: 5901, address: None });
-        editor.refresh(&machine, None, Vec::new());
+        editor.refresh(&machine, None, Vec::new(), Ok(()));
         let saved = editor.definition().unwrap();
         assert_eq!(saved.auto_snapshots, 5);
         assert_eq!(saved.remote_display.map(|remote| remote.port), Some(5901));

@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+chrono = { workspace = true, features = ["now"] }
 serde.workspace = true
 boxcraft-model.workspace = true
 
@@ -33,6 +34,11 @@ win32job = "2.1"
 # The Hyper-V WMI provider for GPU partitioning, through a safe API and no script host. MIT OR Apache-2.0.
 wmi = { version = "0.18", default-features = false }
 
+# Linux reads /proc/meminfo. Other hosts have no file to read for the memory they have.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+
 # Tests on every host use temporary folders; the Linux build also needs it at run time.
 [dev-dependencies]
 tempfile.workspace = true
+serde_json.workspace = true

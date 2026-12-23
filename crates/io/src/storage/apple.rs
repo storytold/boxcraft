@@ -9,6 +9,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 const IMAGE: &str = "disk.raw";
 const EFI: &str = "apple-efi";
 const SPEC: &str = "apple-disk.json";
+/// The platform of a macOS guest: its hardware model, its machine identifier and its auxiliary
+/// storage. The helper (crates/host/native/main.swift) publishes all three once an install finishes.
+const MAC_PLATFORM: [&str; 3] = ["mac-hardware-model", "mac-machine-id", "mac-aux"];
 const GIB: u64 = 1024 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
@@ -24,6 +27,20 @@ pub(super) const ENGINE: super::Engine = super::Engine::Apple;
 /// Whether the disk in this machine folder is this engine's: its identity file is there.
 pub(super) fn owns(dir: &Path) -> bool {
     dir.join(SPEC).symlink_metadata().is_ok()
+}
+
+/// The disk a machine folder of this engine holds, as its identity file describes it.
+pub(super) fn folder_disk(dir: &Path, id: MachineId) -> Result<Disk, Error> {
+    let mut bytes = Vec::new();
+    owned_file(&dir.join(SPEC))?.take(4097).read_to_end(&mut bytes)?;
+    if bytes.len() > 4096 {
+        return Err(disk_error("Oversized disk metadata"));
+    }
+    let spec: Spec = serde_json::from_slice(&bytes)?;
+    if spec.version != 1 || spec.machine != id {
+        return Err(disk_error("Disk identity does not match its folder"));
+    }
+    Ok(spec.disk)
 }
 
 fn disk_error(message: &str) -> Error {
@@ -156,6 +173,38 @@ impl DiskLease {
         let lock = self.native.as_ref().ok_or_else(|| disk_error("This is not an Apple disk"))?;
         Ok((self.dir.join(EFI), lock.try_clone()?))
     }
+
+    /// Whether macOS is installed on this disk: its platform files are all there, each private. None of
+    /// them means no install has finished. Some of them, or one that is not a private file, is refused.
+    pub fn apple_macos(&self) -> Result<bool, Error> {
+        self.native.as_ref().ok_or_else(|| disk_error("This is not an Apple disk"))?;
+        let mut found = 0;
+        for name in MAC_PLATFORM {
+            match owned_file(&self.dir.join(name)) {
+                Ok(_) => found += 1,
+                Err(Error::File(e)) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        match found {
+            0 => Ok(false),
+            3 => Ok(true),
+            _ => Err(disk_error("The macOS platform files of this machine are incomplete")),
+        }
+    }
+
+    /// Remove what an install that was stopped left behind: the helper's unpublished auxiliary storage.
+    pub fn apple_install_leftovers(&self) -> Result<(), Error> {
+        for entry in fs::read_dir(&self.dir)? {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            let temporary = name.strip_prefix("mac-aux-").or_else(|| name.strip_prefix("mac-"));
+            if temporary.is_some_and(|rest| rest.parse::<MachineId>().is_ok()) {
+                fs::remove_file(self.dir.join(&*name))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn unsupported<T>() -> Result<T, Error> {
@@ -229,5 +278,54 @@ mod tests {
         fs::rename(&image, image.with_extension("original")).unwrap();
         symlink(image.with_extension("original"), &image).unwrap();
         assert!(lease(&path, &machine).unwrap_err().to_string().contains("private regular"));
+    }
+
+    #[test]
+    fn macos_is_installed_only_when_every_platform_file_is_private_and_present() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("library.json");
+        let id = MachineId::new_v4();
+        let disk =
+            Disk { id: MachineId::new_v4(), gib: 1, architecture: Architecture::Aarch64, firmware: Firmware::Uefi };
+        let config = Definition {
+            name: "Mac".into(),
+            disk_gib: 1,
+            architecture: Architecture::Aarch64,
+            firmware: Firmware::Uefi,
+            ..Definition::default()
+        };
+        let machine = Machine {
+            id,
+            config,
+            disk: Some(disk),
+            forwards: vec![],
+            shares: vec![],
+            data_disks: vec![],
+            created: None,
+        };
+        let after = Library { machines: vec![machine.clone()] };
+        allocate(&path, &Library::default(), &after, id).unwrap();
+        let leased = lease(&path, &machine).unwrap();
+        let private = |name: &str| {
+            OpenOptions::new().write(true).create_new(true).mode(0o600).open(leased.dir.join(name)).unwrap();
+        };
+        assert!(!leased.apple_macos().unwrap());
+        // A stopped install leaves its temporary files, which are cleared, and nothing else is touched.
+        private(&format!("mac-aux-{}", MachineId::new_v4()));
+        private(&format!("mac-{}", MachineId::new_v4()));
+        private("mac-notes");
+        leased.apple_install_leftovers().unwrap();
+        let mut left: Vec<_> =
+            fs::read_dir(&leased.dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, [SPEC, IMAGE, "mac-notes"]);
+        private(MAC_PLATFORM[0]);
+        assert!(leased.apple_macos().unwrap_err().to_string().contains("incomplete"));
+        private(MAC_PLATFORM[1]);
+        symlink(leased.dir.join(MAC_PLATFORM[0]), leased.dir.join(MAC_PLATFORM[2])).unwrap();
+        assert!(leased.apple_macos().is_err());
+        fs::remove_file(leased.dir.join(MAC_PLATFORM[2])).unwrap();
+        private(MAC_PLATFORM[2]);
+        assert!(leased.apple_macos().unwrap());
     }
 }

@@ -1,6 +1,7 @@
 // Built and signed separately by scripts/build-apple.sh on macOS 13+.
 import AppKit
 import Darwin
+import Metal
 import Virtualization
 
 func fail(_ message: String) -> Never {
@@ -269,10 +270,10 @@ private func leaveLoop(_ error: Error?) -> Bool {
 /// and "state", which answer once. A client that leaves changes nothing.
 final class Embedded: NSObject, VZVirtualMachineDelegate {
     private let machine: VZVirtualMachine
-    private let view = VZVirtualMachineView(frame: NSRect(x: 0, y: 0, width: 1024, height: 768))
-    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1024, height: 768),
-                                  styleMask: [.borderless], backing: .buffered, defer: false)
+    private let view: VZVirtualMachineView
+    private let window: NSWindow
     private var observation: NSKeyValueObservation?
+    private var offscreen: (renderer: CARenderer, texture: MTLTexture)?
     private var last = Data()
     private var size = (0, 0)
     private var blind = 0
@@ -284,8 +285,12 @@ final class Embedded: NSObject, VZVirtualMachineDelegate {
     private var detached: Bool { listener != nil }
     var failed = false
 
-    init(_ vm: VZVirtualMachine, listener: Int32? = nil) {
+    /// `size` is the view's, in points: a macOS guest's display is drawn at it, one pixel to a point.
+    init(_ vm: VZVirtualMachine, listener: Int32? = nil, size: NSSize = NSSize(width: 1024, height: 768)) {
         machine = vm
+        view = VZVirtualMachineView(frame: NSRect(origin: .zero, size: size))
+        window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                          styleMask: [.borderless], backing: .buffered, defer: false)
         self.listener = listener
         if listener != nil { client = -1 }
         super.init()
@@ -378,23 +383,60 @@ final class Embedded: NSObject, VZVirtualMachineDelegate {
         return nil
     }
 
-    private func capture() {
-        guard machine.state == .running else { return }
+    /// The guest display of a Linux guest: Virtualization puts it on a layer as an IOSurface.
+    private func framebuffer() -> (Int, Int, Data)? {
         guard let surface = surface(view.layer), surface.pixelFormat == kCVPixelFormatType_32BGRA,
               surface.width > 0, surface.height > 0
-        else {
-            blind += 1
-            // Ten seconds of a running guest with no readable framebuffer layer.
-            if blind == 200 { say("E This macOS version does not give BoxCraft the guest display.") }
-            return
-        }
+        else { return nil }
         let width = surface.width, height = surface.height, stride = surface.bytesPerRow
-        guard stride >= width * 4, surface.allocationSize >= stride * (height - 1) + width * 4 else { return }
+        guard stride >= width * 4, surface.allocationSize >= stride * (height - 1) + width * 4 else { return nil }
         surface.lock(options: .readOnly, seed: nil)
         let base = surface.baseAddress.assumingMemoryBound(to: UInt8.self)
         var frame = Data(capacity: width * height * 4)
         for row in 0..<height { frame.append(base + row * stride, count: width * 4) }
         surface.unlock(options: .readOnly, seed: nil)
+        return (width, height, frame)
+    }
+
+    /// The guest display of a macOS guest, which Apple's GPU draws on a Metal layer with no IOSurface
+    /// to read: Core Animation's offscreen renderer draws the view's layers into a texture of their size.
+    private func rendered() -> (Int, Int, Data)? {
+        guard let layer = view.layer, layer.sublayers?.contains(where: { $0 is CAMetalLayer }) == true else { return nil }
+        let width = Int(view.bounds.width), height = Int(view.bounds.height)
+        guard width > 0, height > 0 else { return nil }
+        if offscreen?.texture.width != width || offscreen?.texture.height != height {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+            descriptor.usage = [.renderTarget, .shaderRead]
+            descriptor.storageMode = .shared
+            guard let device = MTLCreateSystemDefaultDevice(), let texture = device.makeTexture(descriptor: descriptor)
+            else { return nil }
+            let renderer = CARenderer(mtlTexture: texture, options: nil)
+            renderer.layer = layer
+            renderer.bounds = CGRect(x: 0, y: 0, width: width, height: height)
+            offscreen = (renderer, texture)
+        }
+        guard let (renderer, texture) = offscreen else { return nil }
+        renderer.beginFrame(atTime: CACurrentMediaTime(), timeStamp: nil)
+        renderer.addUpdate(renderer.bounds)
+        renderer.render()
+        renderer.endFrame()
+        var frame = Data(count: width * height * 4)
+        frame.withUnsafeMutableBytes { raw in
+            texture.getBytes(raw.baseAddress!, bytesPerRow: width * 4,
+                             from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        }
+        return (width, height, frame)
+    }
+
+    private func capture() {
+        guard machine.state == .running else { return }
+        guard let (width, height, frame) = framebuffer() ?? rendered() else {
+            blind += 1
+            // Ten seconds of a running guest with no readable framebuffer layer.
+            if blind == 200 { say("E This macOS version does not give BoxCraft the guest display.") }
+            return
+        }
         if frame == last && size == (width, height) { return }
         size = (width, height)
         last = frame
@@ -540,7 +582,9 @@ private func privateFile(_ url: URL) throws -> stat {
     return info
 }
 
-private func persistentStorage(_ efi: URL, loader: VZEFIBootLoader) throws -> VZVirtioBlockDeviceConfiguration {
+/// The machine's raw disk, once the inherited lease is checked: standard input is the locked identity
+/// file of the machine folder that holds `efi`.
+private func leasedDisk(_ efi: URL) throws -> VZVirtioBlockDeviceConfiguration {
     let dir = efi.deletingLastPathComponent()
     var inherited = stat()
     guard efi.lastPathComponent == "apple-efi",
@@ -553,6 +597,13 @@ private func persistentStorage(_ efi: URL, loader: VZEFIBootLoader) throws -> VZ
     else { throw storageError("BoxCraft disk lease does not match the machine.") }
     let image = dir.appendingPathComponent("disk.raw")
     _ = try privateFile(image)
+    let attachment = try VZDiskImageStorageDeviceAttachment(url: image, readOnly: false)
+    return VZVirtioBlockDeviceConfiguration(attachment: attachment)
+}
+
+private func persistentStorage(_ efi: URL, loader: VZEFIBootLoader) throws -> VZVirtioBlockDeviceConfiguration {
+    let disk = try leasedDisk(efi)
+    let dir = efi.deletingLastPathComponent()
     if !FileManager.default.fileExists(atPath: efi.path) {
         // No overwrite, even if a stale file or dangling link occupies the final name.
         let temp = dir.appendingPathComponent("efi-" + UUID().uuidString)
@@ -564,8 +615,7 @@ private func persistentStorage(_ efi: URL, loader: VZEFIBootLoader) throws -> VZ
     }
     _ = try privateFile(efi)
     loader.variableStore = VZEFIVariableStore(url: efi)
-    let attachment = try VZDiskImageStorageDeviceAttachment(url: image, readOnly: false)
-    return VZVirtioBlockDeviceConfiguration(attachment: attachment)
+    return disk
 }
 
 /// The control socket of a guest that runs detached. The caller holds the disk lease, so a socket
@@ -603,11 +653,216 @@ private func networkDevice(_ efi: URL) throws -> VZVirtioNetworkDeviceConfigurat
     return adapter
 }
 
+// macOS guests run on Apple silicon only: the framework declares its Mac platform classes for arm64.
+#if arch(arm64)
+/// The files that make a macOS guest's platform, published together once its install has finished.
+/// crates/io/src/storage/apple.rs reads the same names.
+private let macFiles = (model: "mac-hardware-model", identity: "mac-machine-id", aux: "mac-aux")
+
+/// Wait on the main run loop for a framework callback. Each answer is moved to the main queue,
+/// which wakes the loop whatever queue the framework answered on.
+private func wait<T>(_ body: (@escaping (Result<T, Error>) -> Void) -> Void) throws -> T {
+    var outcome: Result<T, Error>?
+    body { result in DispatchQueue.main.async { outcome = result } }
+    while outcome == nil { _ = RunLoop.main.run(mode: .default, before: .distantFuture) }
+    return try outcome!.get()
+}
+
+private func say(_ line: String) {
+    FileHandle.standardOutput.write(Data((line + "\n").utf8))
+}
+
+/// Apple's latest restore image for this Mac, or the one at BOXCRAFT_IPSW. Nothing is downloaded.
+private func restoreImage(_ env: [String: String]) throws -> VZMacOSRestoreImage {
+    if let path = env["BOXCRAFT_IPSW"] {
+        return try wait { done in VZMacOSRestoreImage.load(from: URL(fileURLWithPath: path), completionHandler: done) }
+    }
+    return try wait { done in VZMacOSRestoreImage.fetchLatestSupported(completionHandler: done) }
+}
+
+/// One JSON line: where the image is, which macOS it holds, and whether and with how much this Mac runs it.
+private func describeImage(_ image: VZMacOSRestoreImage) throws {
+    let version = image.operatingSystemVersion
+    var info: [String: Any] = [
+        "url": image.url.absoluteString,
+        "build": image.buildVersion,
+        "version": "\(version.majorVersion).\(version.minorVersion)"
+            + (version.patchVersion > 0 ? ".\(version.patchVersion)" : ""),
+        "supported": false,
+    ]
+    if image.isSupported, let needs = image.mostFeaturefulSupportedConfiguration, needs.hardwareModel.isSupported {
+        info["supported"] = true
+        info["cpus"] = needs.minimumSupportedCPUCount
+        info["memory"] = needs.minimumSupportedMemorySize
+    }
+    let json = try JSONSerialization.data(withJSONObject: info, options: [.sortedKeys])
+    say(String(decoding: json, as: UTF8.self))
+}
+
+/// A display of Apple's paravirtualized GPU, which gives a macOS guest Metal.
+private func macGraphics() -> VZMacGraphicsDeviceConfiguration {
+    let gpu = VZMacGraphicsDeviceConfiguration()
+    gpu.displays = [VZMacGraphicsDisplayConfiguration(widthInPixels: 1920, heightInPixels: 1200, pixelsPerInch: 80)]
+    return gpu
+}
+
+/// Write `data` as a private file under a name of its own, then link it to `name`, never over a file there.
+private func publish(_ data: Data, as name: String, in dir: URL) throws {
+    let temp = dir.appendingPathComponent("mac-" + UUID().uuidString)
+    defer { unlink(temp.path) }
+    guard FileManager.default.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600]),
+          link(temp.path, dir.appendingPathComponent(name).path) == 0
+    else { throw storageError("Cannot save the macOS platform files.") }
+}
+
+/// Install macOS from BOXCRAFT_IPSW onto the leased disk. "P percent" lines report progress. The
+/// platform files appear only once the installer has finished, so a machine without them has no macOS.
+private func installMac(_ env: [String: String]) throws {
+    guard let path = env["BOXCRAFT_EFI"], let ipsw = env["BOXCRAFT_IPSW"],
+          let cpus = Int(env["BOXCRAFT_CPUS"] ?? ""), let mib = UInt64(env["BOXCRAFT_MIB"] ?? ""), mib <= 16777216
+    else { fail("Invalid VM configuration.") }
+    let efi = URL(fileURLWithPath: path), dir = efi.deletingLastPathComponent()
+    let disk = try leasedDisk(efi)
+    for name in [macFiles.model, macFiles.identity, macFiles.aux] {
+        var info = stat()
+        if lstat(dir.appendingPathComponent(name).path, &info) == 0 {
+            throw storageError("macOS is already installed on this machine's disk.")
+        }
+    }
+    let source = URL(fileURLWithPath: ipsw)
+    let image = try wait { done in VZMacOSRestoreImage.load(from: source, completionHandler: done) }
+    guard image.isSupported, let needs = image.mostFeaturefulSupportedConfiguration, needs.hardwareModel.isSupported
+    else { throw storageError("This Mac cannot run the macOS version in this restore image.") }
+    let memory = mib * 1024 * 1024
+    guard cpus >= needs.minimumSupportedCPUCount, memory >= needs.minimumSupportedMemorySize else {
+        throw storageError("This macOS version needs at least \(needs.minimumSupportedCPUCount) virtual CPUs and "
+            + "\(needs.minimumSupportedMemorySize / 1024 / 1024) MiB of memory.")
+    }
+    umask(0o077)
+    let aux = dir.appendingPathComponent("mac-aux-" + UUID().uuidString)
+    defer { unlink(aux.path) }
+    let platform = VZMacPlatformConfiguration()
+    platform.auxiliaryStorage = try VZMacAuxiliaryStorage(
+        creatingStorageAt: aux, hardwareModel: needs.hardwareModel, options: [])
+    platform.hardwareModel = needs.hardwareModel
+    let identity = VZMacMachineIdentifier()
+    platform.machineIdentifier = identity
+    let config = VZVirtualMachineConfiguration()
+    config.platform = platform
+    config.bootLoader = VZMacOSBootLoader()
+    config.cpuCount = cpus
+    config.memorySize = memory
+    config.storageDevices = [disk]
+    config.graphicsDevices = [macGraphics()]
+    config.keyboards = [VZUSBKeyboardConfiguration()]
+    config.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
+    try config.validate()
+    let vm = VZVirtualMachine(configuration: config)
+    let installer = VZMacOSInstaller(virtualMachine: vm, restoringFromImageAt: source)
+    var shown = -1
+    let observation = installer.progress.observe(\.fractionCompleted, options: [.initial, .new]) { progress, _ in
+        let percent = Int(progress.fractionCompleted * 100)
+        DispatchQueue.main.async {
+            if percent != shown { shown = percent; say("P \(percent)") }
+        }
+    }
+    defer { observation.invalidate() }
+    try wait { done in installer.install(completionHandler: done) }
+    // All three or none: a machine with only some of them is refused at its next start.
+    var published: [String] = []
+    do {
+        try publish(identity.dataRepresentation, as: macFiles.identity, in: dir)
+        published.append(macFiles.identity)
+        try publish(needs.hardwareModel.dataRepresentation, as: macFiles.model, in: dir)
+        published.append(macFiles.model)
+        guard link(aux.path, dir.appendingPathComponent(macFiles.aux).path) == 0 else {
+            throw storageError("Cannot save the macOS platform files.")
+        }
+    } catch {
+        for name in published { unlink(dir.appendingPathComponent(name).path) }
+        throw error
+    }
+}
+
+/// The platform of an installed macOS guest, read from the files its install published.
+private func macPlatform(_ efi: URL) throws -> VZMacPlatformConfiguration {
+    let dir = efi.deletingLastPathComponent()
+    let file = { (name: String) throws -> URL in
+        let url = dir.appendingPathComponent(name)
+        _ = try privateFile(url)
+        return url
+    }
+    let model = try file(macFiles.model), identity = try file(macFiles.identity), aux = try file(macFiles.aux)
+    guard let hardware = VZMacHardwareModel(dataRepresentation: try Data(contentsOf: model)),
+          let machine = VZMacMachineIdentifier(dataRepresentation: try Data(contentsOf: identity))
+    else { throw storageError("The macOS platform files of this machine are damaged.") }
+    guard hardware.isSupported else {
+        throw storageError("This Mac cannot run the macOS version installed in this machine.")
+    }
+    let platform = VZMacPlatformConfiguration()
+    platform.hardwareModel = hardware
+    platform.machineIdentifier = machine
+    platform.auxiliaryStorage = VZMacAuxiliaryStorage(url: aux)
+    return platform
+}
+
+/// One line read from `fd` a byte at a time, so nothing after it is taken from the socket.
+private func readLine(_ fd: Int32) -> String? {
+    var bytes = [UInt8](), byte: UInt8 = 0
+    while bytes.count <= 4096 {
+        let count = read(fd, &byte, 1)
+        if count < 0 && errno == EINTR { continue }
+        if count <= 0 { return nil }
+        if byte == 10 { return String(decoding: bytes, as: UTF8.self) }
+        bytes.append(byte)
+    }
+    return nil
+}
+
+/// Start options that set up the first boot after an install with the account the user chose, which
+/// arrives as one JSON line on the console socket and is never written to disk.
+private func provisioning() throws -> VZMacOSVirtualMachineStartOptions {
+    guard let line = readLine(STDOUT_FILENO),
+          let answers = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+          let user = answers["user"] as? String, let name = answers["full_name"] as? String,
+          let password = answers["password"] as? String
+    else { throw storageError("Missing answers for unattended setup.") }
+    #if compiler(>=6.4)
+    if #available(macOS 27.0, *) {
+        let options = VZMacGuestProvisioningOptions()
+        options.username = user
+        options.fullName = name
+        options.password = password
+        options.logsInAutomatically = answers["autologin"] as? Bool ?? false
+        options.enablesRemoteLogin = answers["remote_login"] as? Bool ?? false
+        let start = VZMacOSVirtualMachineStartOptions()
+        try start.setGuestProvisioning(options)
+        return start
+    }
+    #endif
+    throw storageError("Unattended macOS setup needs macOS 27 or later on this Mac.")
+}
+#endif
+
 func run(_ action: String, machineName: String?) throws -> Bool {
     guard VZVirtualMachine.isSupported else { fail("Virtualization is unavailable on this Mac.") }
     let persistent = action.hasPrefix("disk")
     let embedded = action.hasSuffix("console")
     let env = ProcessInfo.processInfo.environment
+    // A macOS guest boots Apple's own loader on the Mac platform its install saved, from a disk only.
+    let mac = persistent && env["BOXCRAFT_PLATFORM"] == "mac"
+    #if arch(arm64)
+    if action == "mac-image" {
+        try describeImage(try restoreImage(env))
+        return true
+    }
+    if action == "mac-install" {
+        try installMac(env)
+        return true
+    }
+    #else
+    if mac || action.hasPrefix("mac-") { fail("macOS guests need a Mac with Apple silicon.") }
+    #endif
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("BoxCraft-" + UUID().uuidString)
     if !persistent { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false) }
     defer { if !persistent { try? FileManager.default.removeItem(at: dir) } }
@@ -629,6 +884,7 @@ func run(_ action: String, machineName: String?) throws -> Bool {
         return true
     }
     let media = env["BOXCRAFT_ISO"]
+    if mac && media != nil { fail("A macOS guest boots from its disk only.") }
     guard persistent || media != nil,
           let cpus = Int(env["BOXCRAFT_CPUS"] ?? ""), let mib = UInt64(env["BOXCRAFT_MIB"] ?? ""),
           mib <= 16777216, env["BOXCRAFT_FIRMWARE"] == "UEFI" else { fail("Invalid VM configuration.") }
@@ -638,16 +894,27 @@ func run(_ action: String, machineName: String?) throws -> Bool {
         let iso = try VZDiskImageStorageDeviceAttachment(url: URL(fileURLWithPath: media), readOnly: true)
         config.storageDevices.append(VZUSBMassStorageDeviceConfiguration(attachment: iso))
     }
+    var startOptions: VZVirtualMachineStartOptions?
     if persistent {
         guard let path = env["BOXCRAFT_EFI"] else { fail("Missing Apple EFI storage.") }
         let efi = URL(fileURLWithPath: path)
-        config.storageDevices.append(try persistentStorage(efi, loader: loader))
+        #if arch(arm64)
+        if mac {
+            config.platform = try macPlatform(efi)
+            config.bootLoader = VZMacOSBootLoader()
+            config.storageDevices.append(try leasedDisk(efi))
+            if env["BOXCRAFT_PROVISION"] == "1" { startOptions = try provisioning() }
+        }
+        #endif
+        if !mac { config.storageDevices.append(try persistentStorage(efi, loader: loader)) }
         if embedded, env["BOXCRAFT_DETACHED"] == "1" {
             listener = try controlSocket(efi.deletingLastPathComponent())
         }
         if env["BOXCRAFT_NAT"] == "1" { config.networkDevices = [try networkDevice(efi)] }
     }
     // Rust passes folders for a disk boot only. "tag=/folder" is read-only, "tag:rw=/folder" is writable.
+    // A macOS guest mounts them all by itself, each as a folder named by its tag, in one device.
+    var automount: [String: VZSharedDirectory] = [:]
     for index in 0..<8 where persistent {
         guard let text = env["BOXCRAFT_SHARE_\(index)"] else { break }
         guard let cut = text.firstIndex(of: "=") else { fail("Invalid shared folder.") }
@@ -658,12 +925,29 @@ func run(_ action: String, machineName: String?) throws -> Bool {
               (try? VZVirtioFileSystemDeviceConfiguration.validateTag(tag)) != nil,
               FileManager.default.fileExists(atPath: path, isDirectory: &folder), folder.boolValue
         else { fail("Invalid shared folder.") }
+        let directory = VZSharedDirectory(url: URL(fileURLWithPath: path), readOnly: name.count == 1)
+        if mac {
+            automount[tag] = directory
+            continue
+        }
         let device = VZVirtioFileSystemDeviceConfiguration(tag: tag)
-        device.share = VZSingleDirectoryShare(
-            directory: VZSharedDirectory(url: URL(fileURLWithPath: path), readOnly: name.count == 1))
+        device.share = VZSingleDirectoryShare(directory: directory)
         config.directorySharingDevices.append(device)
     }
-    if persistent, embedded, env["BOXCRAFT_CLIPBOARD"] == "1" {
+    if !automount.isEmpty {
+        let device = VZVirtioFileSystemDeviceConfiguration(tag: VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag)
+        device.share = VZMultipleDirectoryShare(directories: automount)
+        config.directorySharingDevices.append(device)
+    }
+    if mac, env["BOXCRAFT_SOUND"] == "1" {
+        // Playback only, as on other disk guests: the guest never gets a microphone.
+        let output = VZVirtioSoundDeviceOutputStreamConfiguration()
+        output.sink = VZHostAudioOutputStreamSink()
+        let sound = VZVirtioSoundDeviceConfiguration()
+        sound.streams = [output]
+        config.audioDevices = [sound]
+    }
+    if persistent, embedded, !mac, env["BOXCRAFT_CLIPBOARD"] == "1" {
         // The framework keeps the Mac pasteboard and a guest running spice-vdagent in step by itself,
         // in both directions. Rust asks for it only when the machine allows both.
         let agent = VZSpiceAgentPortAttachment()
@@ -675,20 +959,36 @@ func run(_ action: String, machineName: String?) throws -> Bool {
         serial.ports[0] = port
         config.consoleDevices = [serial]
     }
-    let gpu = VZVirtioGraphicsDeviceConfiguration()
-    gpu.scanouts = [VZVirtioGraphicsScanoutConfiguration(widthInPixels: 1024, heightInPixels: 768)]
-    config.graphicsDevices = [gpu]
-    config.keyboards = [VZUSBKeyboardConfiguration()]
-    config.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
-    config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+    #if arch(arm64)
+    if mac {
+        config.graphicsDevices = [macGraphics()]
+        if #available(macOS 14.0, *) { config.keyboards = [VZMacKeyboardConfiguration()] } else {
+            config.keyboards = [VZUSBKeyboardConfiguration()]
+        }
+        // The console places the pointer at a spot on the display. The trackpad adds gestures.
+        config.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration(), VZMacTrackpadConfiguration()]
+    }
+    #endif
+    if !mac {
+        let gpu = VZVirtioGraphicsDeviceConfiguration()
+        gpu.scanouts = [VZVirtioGraphicsScanoutConfiguration(widthInPixels: 1024, heightInPixels: 768)]
+        config.graphicsDevices = [gpu]
+        config.keyboards = [VZUSBKeyboardConfiguration()]
+        config.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
+        config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+    }
     try config.validate()
     let app = NSApplication.shared
     let vm = VZVirtualMachine(configuration: config)
     if embedded {
         // No Dock icon, menu bar or window: the desktop that started this helper shows the guest.
         app.setActivationPolicy(.prohibited)
-        let console = Embedded(vm, listener: listener)
-        DispatchQueue.main.async { vm.start(completionHandler: console.didStart) }
+        let console = mac ? Embedded(vm, listener: listener, size: NSSize(width: 1920, height: 1200))
+                          : Embedded(vm, listener: listener)
+        DispatchQueue.main.async {
+            guard let startOptions else { return vm.start(completionHandler: console.didStart) }
+            vm.start(options: startOptions) { error in console.didStart(error.map { .failure($0) } ?? .success(())) }
+        }
         app.run()
         if listener != nil { unlink("apple-console") }
         return !console.failed
@@ -708,8 +1008,8 @@ func run(_ action: String, machineName: String?) throws -> Bool {
 do {
     let arguments = CommandLine.arguments.dropFirst()
     guard let action = arguments.first,
-          ["probe", "check", "live", "console", "disk-console"].contains(action),
-          arguments.count == 1 || (!["probe", "check"].contains(action) && arguments.count == 2)
-    else { fail("Expected probe, check, live, console or disk-console [machine name].") }
+          ["probe", "check", "live", "console", "disk-console", "mac-image", "mac-install"].contains(action),
+          arguments.count == 1 || (!["probe", "check", "mac-image", "mac-install"].contains(action) && arguments.count == 2)
+    else { fail("Expected probe, check, mac-image, mac-install, live, console or disk-console [machine name].") }
     exit(try run(action, machineName: arguments.dropFirst().first) ? 0 : 1)
 } catch { fail(error.localizedDescription) }

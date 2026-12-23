@@ -8,7 +8,7 @@ On Linux, install QEMU with KVM support and `qemu-img`. UEFI guests also need a 
 
 In **New machine**, select an Arm64 UEFI installer ISO, set the disk size, then choose **Create and Install…**. Choose NAT in the machine's Network settings when the installer needs internet access. The installer opens in the embedded console and can write to the virtual disk. After it shuts down, choose **Start from disk** or clear the ISO and choose **Start VM**.
 
-**Live preview** is separate and does not attach a writable disk or network. Guided setup, snapshots, cloning and host port forwarding are not available on Apple silicon. [Shared folders](#share-a-host-folder-with-a-linux-guest) are. Outside Linux x86-64, `boxcraft-cli forward --rule` refuses to save a rule, and on Windows `share --folder` refuses a folder, because nothing would apply them. Showing and `--clear` still work, and entries saved on Linux are kept.
+**Live preview** is separate and does not attach a writable disk or network. Guided setup, snapshots, cloning and host port forwarding are not available for these Apple raw disks. [Shared folders](#share-a-host-folder-with-a-linux-guest) are. [Port forwarding](#reach-a-guest-service-over-nat) works for a [QEMU disk on a Mac](HOSTS.md#qemu-disk-machines-on-a-mac). `boxcraft-cli forward --rule` refuses to save a rule for a machine whose disk Apple's framework or Hyper-V runs, and on any host other than Linux x86-64 and Apple silicon, and on Windows `share --folder` refuses a folder, because nothing would apply them. Showing and `--clear` still work, and entries saved on Linux are kept.
 
 ## Install on Windows
 
@@ -88,7 +88,9 @@ A whole session on Linux, from a new machine to a first snapshot, with the comma
 
 ## Take and restore a snapshot
 
-With a BIOS guest powered off, a snapshot records the system disk's contents only. A machine with [data disks](#add-data-disks) cannot create or restore one. Memory, guest devices, host settings and network preferences stay outside it. A running guest can be snapshotted with its memory, as described below. UEFI snapshots are unavailable because restoring a disk without its corresponding firmware variables could leave an inconsistent guest.
+With a guest powered off, a snapshot records the system disk's contents and, for a UEFI disk, its UEFI variables. A machine with [data disks](#add-data-disks) cannot create or restore one, and neither can one with a TPM, whose state stays outside. Memory, guest devices, host settings and network preferences stay outside it. A running BIOS guest on Linux x86-64 can be snapshotted with its memory, as described below.
+
+A UEFI disk keeps its boot entries, Secure Boot keys and other firmware settings in `vars.fd`, beside the image. Each snapshot of such a disk saves a copy of that file in the machine's `snapshot-vars` folder, named by the snapshot, and a restore puts the disk and that copy back together, so a restored disk never boots with variables from another moment. The copy keeps the file's empty ranges, so it takes little space: about 1 MiB for an Arm64 guest whose file is 64 MiB. A rename moves the copy and a delete removes it. A snapshot made with `qemu-img` by hand has no copy, so restoring it is refused and nothing changes. A restore replaces the image first and then `vars.fd`. If BoxCraft is stopped in between, the next use of the disk finishes the restore, or undoes it when the image was not replaced yet, before anything else reads either file. A [Secure Boot change](HOSTS.md#secure-boot) replaces the variables file with one for another firmware build, so it is refused while the disk has snapshots.
 
 ![The Snapshots page on Linux with a name field, the automatic snapshot choices and one disk snapshot offering Restore, Rename and Delete](snapshots.png)
 
@@ -150,7 +152,7 @@ On Linux x86-64, the same commands work while a BIOS disk guest is running or pa
 
 Restoring such a snapshot into the running guest replaces its disk, memory and devices, so the guest continues from the saved moment. It keeps running, or stays paused, as it was before the restore. **Everything since the snapshot is lost, including unsaved work in memory.** Status and activity requests can fail for the moment a save or load takes.
 
-- UEFI guests and guided setup sessions are refused, because EFI variables and the installer's boot files are outside the snapshot.
+- Taking, restoring and deleting a snapshot of a running UEFI guest is refused, because QEMU saves the disk with memory but not the variables file an offline snapshot keeps. Power it off first. Listing works. Guided setup sessions are refused, because the installer's boot files are outside the snapshot.
 - A snapshot taken while powered off holds no memory. A running guest refuses to restore it. Power off first.
 - Restoring a memory snapshot while the guest is off restores only its disk, as if power had been cut at that moment. The guest then boots normally and may run a filesystem check.
 - Memory only loads into the same virtual hardware. If memory size, CPU count, network mode or attached media differ from when the snapshot was taken, the load fails. BoxCraft then powers the guest off so stale memory cannot write to the disk. Restore the snapshot again while off to get its disk contents.
@@ -159,7 +161,7 @@ Restoring such a snapshot into the running guest replaces its disk, memory and d
 
 ### Automatic snapshots
 
-On Linux x86-64 a BIOS disk guest can take a snapshot by itself before each start from disk. It is off by default. Turn it on per machine with the number of automatic snapshots to keep, from 1 to 32, on the desktop Snapshots page or from the CLI:
+On Linux x86-64, and on an Apple silicon Mac for a disk QEMU runs, a BIOS or UEFI disk guest can take a snapshot by itself before each start from disk. It is off by default. Turn it on per machine with the number of automatic snapshots to keep, from 1 to 32, on the desktop Snapshots page or from the CLI:
 
 ```sh
 "$cli" auto-snapshot "$id" --keep 3
@@ -167,12 +169,12 @@ On Linux x86-64 a BIOS disk guest can take a snapshot by itself before each star
 "$cli" auto-snapshot "$id" --keep 0   # off, existing snapshots stay
 ```
 
-- **When.** Each start from disk first saves the powered-off disk, then boots. The snapshot is named `Auto` with the UTC date and time, for example `Auto 2026-12-20 08.31.55`. It holds the disk as the last session left it and no memory. Guided setup and disposable ISO sessions take none.
+- **When.** Each start from disk first saves the powered-off disk, then boots. The snapshot is named `Auto` with the UTC date and time, for example `Auto 2026-12-20 08.31.55`. The name stays in UTC while the desktop shows the snapshot's time in the computer's time zone, so a name never changes with the zone it is read in and never repeats when clocks go back. It holds the disk as the last session left it and no memory. Guided setup and disposable ISO sessions take none.
 - **Retention.** The same edit deletes the oldest automatic snapshots beyond the number kept. Only names of exactly that form are deleted. A snapshot you created is never deleted, and renaming an automatic one keeps it for good. You cannot give a snapshot a name of that form yourself.
 - **Failure never blocks the start.** With less than 1 GiB free, or less than the disk file's size plus 1 GiB on a filesystem without reflinks, the snapshot is skipped. So is one that fails for any other reason, such as the 128-snapshot limit. The guest starts anyway and the troubleshooting log (`"$cli" log "$id"`) records `Automatic snapshot skipped` with the reason, or the name taken and the names pruned. There is no option to stop the start instead.
 - **Cost.** Like every offline snapshot edit, it works on a private copy of the disk file. On a filesystem without reflinks each start therefore copies the whole disk file first, which can take minutes for a large disk.
 - **No timed snapshots.** Nothing is saved while the guest runs. That needs a supervisor that outlives the app and the CLI, and BoxCraft has none. A guest left running for days gets no automatic snapshot until its next start.
-- A clone copies the setting with the other machine settings and starts with no snapshots. The setting is unavailable for UEFI disks, on Windows, where each snapshot is a full copy of the disk, and on Apple silicon.
+- A clone copies the setting with the other machine settings and starts with no snapshots. The setting is unavailable on Windows, where each snapshot is a full copy of the disk, and on Apple silicon. A UEFI disk's automatic snapshots save its variables too, like any other.
 
 ## Suspend a guest to disk
 
@@ -221,7 +223,7 @@ BoxCraft records the new capacity in `spec.json`, replaces the image and then up
 
 ## Add data disks
 
-On Linux x86-64, a powered-off machine with a system disk can get extra empty disks. A 64-bit machine takes up to 3, and a 32-bit machine or a 64-bit one with its disk controller set to IDE takes 1, because they use the drive slots the system disk and the optical drives leave free. They appear in the guest as further IDE or SATA disks after the system disk, in the order shown.
+On Linux x86-64, and on an Apple silicon Mac for a disk QEMU runs, a powered-off machine with a system disk can get extra empty disks. A 64-bit machine takes up to 3, and a 32-bit machine or a 64-bit one with its disk controller set to IDE takes 1, because they use the drive slots the system disk and the optical drives leave free. They appear in the guest as further IDE or SATA disks after the system disk, in the order shown. An Arm64 guest sees them as VirtIO disks (`vdb` and on), and Windows on Arm as NVMe disks.
 
 ![The Storage tab of Machine settings on Linux with one 4 GiB data disk, an ISO in the optical drive and an image in the floppy drive](settings-storage.png)
 
@@ -255,11 +257,11 @@ What the other disk operations do with data disks:
 | Remove and trash disk | Moves the data disks to Trash together with the system disk. |
 | Remove definition only | Leaves all files in place. |
 
-Data disks are not available for UEFI boot order changes, hot-plug, existing or imported images, other bus types, or on Apple and Windows hosts. Those hosts refuse to start or edit the disk of a machine whose library entry has data disks.
+Data disks are not available for UEFI boot order changes, hot-plug, existing or imported images, other bus types, or for a disk run by Apple's Virtualization framework or by Hyper-V. Those refuse to start or edit the disk of a machine whose library entry has data disks, and say which engine runs it.
 
 ## Keep a disc in the optical drive
 
-On Linux x86-64, the ISO you choose for a machine is remembered on this computer until you remove it. In the desktop, **Choose ISO…** on the machine overview or in **Settings → Storage** saves it, and **Clear ISO** or **Remove disc** forgets it. From the CLI:
+On Linux x86-64, and on an Apple silicon Mac for a disk QEMU runs, the ISO you choose for a machine is remembered on this computer until you remove it. A disk run by Apple's Virtualization framework or by Hyper-V keeps the disc only until BoxCraft closes, and `optical --iso` refuses it with the engine that runs the disk. In the desktop, **Choose ISO…** on the machine overview or in **Settings → Storage** saves it, and **Clear ISO** or **Remove disc** forgets it. From the CLI:
 
 ```sh
 "$cli" optical "$id" --iso /path/to/tools.iso
@@ -273,7 +275,7 @@ The path is kept in `lab.json.media.json` beside the inventory, not inside it, s
 
 ## Use floppy images
 
-On Linux x86-64, a machine with a system disk can have one floppy drive, A:, for installers and boot disks that come on floppies. It is absent until you save an image, so a machine without one starts exactly as before. In the desktop, **Settings → Storage → Floppy drive → Choose floppy image…** saves it and **Remove floppy** forgets it. From the CLI:
+On Linux x86-64, and on an Apple silicon Mac for a disk QEMU runs, an x86 or x86-64 machine with a system disk can have one floppy drive, A:, for installers and boot disks that come on floppies. The Arm board has no floppy controller, and Apple's framework and Hyper-V have no floppy drive, so saving an image is refused there with the reason. It is absent until you save an image, so a machine without one starts exactly as before. In the desktop, **Settings → Storage → Floppy drive → Choose floppy image…** saves it and **Remove floppy** forgets it. From the CLI:
 
 ```sh
 "$cli" floppy "$id" --image /path/to/disk1.img
@@ -304,7 +306,7 @@ Power off the machine before changing its network mode or rules. This example fo
 "$cli" forward "$id"
 ```
 
-Start the guest and connect to `127.0.0.1:2222` on the host once the guest SSH service is listening. Each rule binds only to IPv4 loopback. Choose TCP or UDP, a host port from 1024 to 65535 and a guest port from 1 to 65535. Each protocol and host port pair must be unique within the machine. A port in use by another process can prevent startup.
+Start the guest and connect to `127.0.0.1:2222` on the host once the guest SSH service is listening. Each rule binds only to IPv4 loopback. This works for disk guests that QEMU runs: on Linux x86-64, and on an Apple silicon Mac for a QCOW2 disk, whether an Arm64 guest on Apple's hypervisor or an x86 guest under emulation. A machine whose disk Apple's framework or Hyper-V runs is refused with the reason, and its saved rules stay inactive. Rules apply at the next start from disk, not to a running guest. Choose TCP or UDP, a host port from 1024 to 65535 and a guest port from 1 to 65535. Each protocol and host port pair must be unique within the machine. A host port that another program or guest already uses refuses the start, and the message names the port and its rule.
 
 Each edit replaces the entire list. Repeat `--rule` in one command to save up to 32 rules, or use `"$cli" forward "$id" --clear` to remove all of them. Disconnected and Internal modes keep the rules inactive. Disposable ISO sessions and guided installation leave networking disabled.
 
@@ -418,9 +420,11 @@ For an inventory called `lab.json`, storage lives under `lab.json.machines/<mach
 
 | File | Purpose |
 | --- | --- |
-| `disk.qcow2` | Guest sectors and any internal BIOS disk snapshots |
+| `disk.qcow2` | Guest sectors and any internal disk snapshots |
 | `data-<disk-uuid>.qcow2` | An added data disk. It never holds snapshots |
 | `vars.fd` | Writable UEFI variables private to this guest, present for UEFI only |
+| `snapshot-vars/` | The UEFI variables each snapshot of a UEFI disk was taken with, one file per snapshot named by its name in hexadecimal |
+| `vars.fd.restoring`, `restore.json` | A restore's variables and the record of the image it replaces, present only while a UEFI restore runs |
 | `vars.fd.before-secure-boot`, `vars.fd.without-keys`, `vars.fd.with-keys` | The variables file a [Secure Boot change](HOSTS.md#secure-boot) replaced, one at most, kept until the next successful start |
 | `snapshots.json` | Which snapshot each snapshot and the current state were taken from, and when. See [the snapshot tree](#the-snapshot-tree) |
 | `spec.json` | Machine and disk identity, boot profile, firmware choice and the advisory lock used during setup and offline operations |
@@ -431,7 +435,7 @@ For an inventory called `lab.json`, storage lives under `lab.json.machines/<mach
 | `qemu.err` | On Windows, what QEMU printed in its last run. Elsewhere its startup messages go to the troubleshooting log |
 | `tpm/`, `tpm.sock` | State of the machine's [TPM](#add-a-tpm) and the socket swtpm serves it on while the guest runs |
 | `boxcraft.log`, `boxcraft.log.1` | Troubleshooting log of recent launches, at most 64 KiB each |
-| `serial.log`, `serial.log.1`, `serial.fifo` | Guest serial output when the serial port is set to Log file, at most 1 MiB each, and the pipe QEMU writes it to |
+| `serial.log`, `serial.log.1`, `serial.fifo` | Guest serial output when the serial port is set to Log file, or for a manual installer start that [answers a Windows disc's key prompt](GUIDED-SETUP.md#windows-11-from-unverified-media), at most 1 MiB each, and the pipe QEMU writes it to |
 | `serial` | Unix socket of the guest serial port when it is set to Socket |
 | `captures/` | Traffic captures as `.pcap` files named after their UTC start time, at most 256 MiB each and 16 per machine, and a `.pcap.fifo` pipe beside the one being recorded |
 
@@ -449,7 +453,7 @@ Snapshot edits try a filesystem reflink first. Without reflink support, BoxCraft
 
 ## Failure and recovery
 
-- **Serial output** is off until you choose **Settings → Serial port** or `"$cli" edit UUID --serial log`. It applies to the next start from disk on Linux x86-64, never to guided setup. `"$cli" serial-log UUID` prints the last 64 KiB, with the end of the previous boot first. A new start moves the current file to `serial.log.1`. With `--serial socket`, `"$cli" serial-socket UUID` prints the socket path and whether the guest is running, and a local tool such as `socat - UNIX-CONNECT:serial` run inside the machine folder talks to the port. One client is served at a time. The guest must use its first serial port itself, for example with `console=ttyS0` on a Linux kernel command line. See [security](../SECURITY.md) before sharing serial output.
+- **Serial output** is off until you choose **Settings → Serial port** or `"$cli" edit UUID --serial log`. It applies to the next start from disk on Linux x86-64, and on an Apple silicon Mac for a disk QEMU runs, never to guided setup. A disk run by Apple's Virtualization framework or Hyper-V has no serial port. `"$cli" serial-log UUID` prints the last 64 KiB, with the end of the previous boot first. A new start moves the current file to `serial.log.1`. With `--serial socket`, `"$cli" serial-socket UUID` prints the socket path and whether the guest is running, and a local tool such as `socat - UNIX-CONNECT:serial` run inside the machine folder talks to the port. One client is served at a time. The guest must use its first serial port itself, for example with `console=ttyS0` on a Linux kernel command line. An Arm64 guest's first serial port is `ttyAMA0`. See [security](../SECURITY.md) before sharing serial output.
 - **Traffic captures** record a running Linux disk guest's network adapter into a pcap file for Wireshark or `tcpdump -r`. `"$cli" capture-traffic UUID start` begins one in the machine folder's `captures` folder and `stop` ends it; `list` prints names, sizes and the folder, and `delete NAME` removes a finished one. A capture also ends when the guest stops or the file reaches 256 MiB, a machine keeps at most 16, and a start needs 256 MiB plus 1 GiB free. Packet times in a capture started long after power-on run ahead by the guest's running time. A capture holds everything the guest sent and received, see [security](../SECURITY.md) before sharing one.
 - **A guest that will not start or stopped unexpectedly** leaves lines in its troubleshooting log. Read it with `"$cli" log UUID` or choose Troubleshooting log from the machine menu, where Copy log puts the text on the clipboard. Each entry has a UTC time. The log records start requests with CPU count, memory, firmware and network mode, start failures with the messages QEMU printed while starting, shutdown, reset and power-off requests, and an exit noticed at the next start or read. Host paths outside the machine folder are replaced with `<host path>`. The command line, guest screen, serial output, keystrokes and passwords are not recorded. QEMU detaches after startup, so later QEMU messages are not captured. When the file reaches 64 KiB it becomes `boxcraft.log.1` and replaces the previous one. To hand the log and a description of the host to someone else, choose **Support bundle** from the Help menu or run `"$cli" support-bundle FILE.zip`, with `--machine UUID` for one machine. Both show every entry first (`--dry-run` in the CLI) and replace your home, library and shared-folder paths and MAC addresses. See [what a bundle holds](../SECURITY.md).
 - **A suspended guest that will not resume** keeps its saved state and its disk. The message names the cause: a changed setting or disc, a changed disk file, another QEMU version or a state file QEMU cannot read. Undo the change and start again, or discard the saved state with `"$cli" suspend "$id" --discard` and start from the disk. A `suspend.state` without `suspend.json` is what an interrupted suspend or discard leaves: it is never loaded and the next suspend replaces it.
@@ -488,12 +492,12 @@ The result lists what the file holds (`carried`) and what it leaves out (`not_ca
 
 On Linux x86-64, BoxCraft can copy one trusted raw or standalone stream-optimized VMDK disk from a local OVF or a descriptor-first OVA. It creates a private standalone QCOW2, checks its guest-visible bytes against the source, and registers a new powered-off machine with networking disconnected. The original files are never changed.
 
-In the desktop app, choose **Inspect appliance**, open the OVF or OVA, then choose the source architecture and firmware, confirm the source, and select **Import appliance**. The disk copy runs in the background. Import never powers on the new machine. The command-line equivalent is:
+In the desktop app, choose **Inspect appliance**, open the OVF or OVA, then choose the source architecture and firmware, confirm the source, and select **Import appliance**. The page selects the architecture and firmware the appliance states. The machine is named after the appliance, or after it with a number, such as `RT 2`, when a machine already has that name. A name that is taken is said at the name field, and **Import appliance** stays off until the name is free. The disk copy runs in the background. Import never powers on the new machine. The command-line equivalent is:
 
     boxcraft-cli inspect appliance.ova
     boxcraft-cli import-appliance appliance.ova --architecture x86_64 --firmware bios --trust-source
 
-`--architecture` takes `x86`, `x86_64` or `aarch64`, and `--firmware` `bios` or `uefi`. An Arm64 machine is UEFI only and is imported wherever QEMU can run one from a disk, which today is an Apple silicon Mac. Both flags may be left out for an appliance that states them: [one BoxCraft exported](#export-a-powered-off-appliance) states both, and another product's states UEFI when it carries VMware's `firmware` key. An appliance that says neither is refused until you choose, and a flag you give wins over the descriptor. `inspect` prints what the descriptor states under `machine`, the capacity it states for a single disk under `disk_bytes`, and under `not_carried` what an import of it will not bring. The processor count and memory are taken from the descriptor's virtual hardware section each on its own: one that is missing, listed twice, out of range or in an unknown unit shows as `null` and the import keeps the default of a new machine for it. What it does state goes through the same validation as a new machine's settings, and a value that fails it refuses the import with nothing registered.
+`--architecture` takes `x86`, `x86_64` or `aarch64` (`x86-64`, `amd64` and `arm64` work too, in any letter case), and `--firmware` `bios` or `uefi`. An Arm64 machine is UEFI only and is imported wherever QEMU can run one from a disk, which today is an Apple silicon Mac. Both flags may be left out for an appliance that states them: [one BoxCraft exported](#export-a-powered-off-appliance) states both, and another product's states UEFI when it carries VMware's `firmware` key. An appliance that says neither is refused until you choose, and a flag you give wins over the descriptor. A name a machine already has, the appliance's or one given with `--name`, is refused before anything is copied, with the clash named and a free name to pass with `--name`. `inspect` prints what the descriptor states under `machine`, the capacity it states for a single disk under `disk_bytes`, and under `not_carried` what an import of it will not bring. The processor count and memory are taken from the descriptor's virtual hardware section each on its own: one that is missing, listed twice, out of range or in an unknown unit shows as `null` and the import keeps the default of a new machine for it. What it does state goes through the same validation as a new machine's settings, and a value that fails it refuses the import with nothing registered.
 
 The import takes the processor count and memory from the descriptor's hardware items when each is listed once in a unit BoxCraft knows, and the standard defaults otherwise. The guest label comes from a BoxCraft appliance or from `--guest`, and is `Imported appliance` otherwise. The label matters on Arm64: a machine whose label starts with `Windows` gets an NVMe disk and a USB disc drive, which Windows on Arm has drivers for, and any other label gets VirtIO devices. Its disk is rounded up to a whole GiB with zero-filled padding. UEFI requires [firmware on the host](HOSTS.md#uefi-firmware) and starts with new variables, so the firmware finds only the fallback loader on the disk, `\EFI\BOOT\BOOTX64.EFI` or `BOOTAA64.EFI`. BoxCraft does not look for that file, and an import does not say the guest will start. The machine arrives powered off, disconnected from the network, with Secure Boot and the TPM off. OVF descriptors must declare one virtual system and one supported disk, referenced by a plain adjacent filename. For VMDK, the descriptor must use the streamOptimized format URI and the virtual capacity must match the disk. OVA members must be simple regular files; the disk is capped at 128 GiB. Allow free space for both the staged raw bytes and the new disk.
 
@@ -564,7 +568,7 @@ This importer was built from the public `.vmx` key names and checked against han
 
 ## See every disk and disc
 
-**File → Disks and media…** is one page for everything the library keeps on this computer or points at, across all machines. It has three sections, each a table you can sort by any heading:
+**File → Disks and media…** is one page for everything the library keeps on this computer or points at, across all machines. While it is open, the top row's machine buttons (Settings, Choose ISO, Start) are switched off, as on the preferences and About pages, because the page is not about one machine. It has three sections, each a table you can sort by any heading:
 
 ![The Discs and floppies section of Disks and media on a Mac: four files with their sizes and the machine that uses each, and below them the selected disc's path, the reason it is kept and Delete switched off](disks-and-media.png)
 
@@ -582,6 +586,8 @@ What the page deletes, each after a question that names what goes and how much i
 
 - **Delete…** removes one file from the `Media` folder for good. It is off, with the reason, while any machine has the file as its disc or floppy, and while a running or suspended guest was started with it.
 - **Move to Trash…** moves a kept disk's whole folder to Trash, as `kept-disks --trash` does. Nothing is deleted by this. Only a QEMU disk moves; an Apple or Hyper-V disk is listed and stays where it is.
+
+A kept disk is listed under the name of the machine it belonged to, or its folder ID when it was kept before BoxCraft saved definitions. **Restore as a machine…** asks for the machine name, filled in with the saved one, and makes the folder a machine again as `kept-disks --restore` does: see [disks a removed machine left behind](#disks-a-removed-machine-left-behind).
 - **Delete for good…** and **Empty Trash…** delete one Trash folder or all of them. **This is the only place BoxCraft deletes a system disk**, and it cannot be undone.
 
 A machine's own disks have no delete button here. Remove the machine to move its disk to Trash, or remove a data disk in its Settings.
@@ -609,6 +615,8 @@ Not there yet: restoring a disk from Trash as a machine, a checksum check from t
 
 **Remove definition only** leaves all disk files where they were. On Linux x86-64, a stopped machine with a BoxCraft-managed disk also offers **Remove and trash disk…**. Confirm the next step to move its disk, data disks, internal snapshots, EFI variables, TPM state and BoxCraft session files together. Attached or downloaded ISOs outside the managed disk directory are never moved. A machine that has run moves like one that never started: what its last session left in the folder (the control sockets, `runtime.json`, `launch.json`, the logs and lock files) goes along. A folder that holds anything else, or one of these names as a link or another kind of file, is not moved, and the message names the entry so you can move it elsewhere first.
 
+In the desktop, **Remove…** on a running guest asks to power it off first and then offers the same: it names the folder that stays and its size, and offers **Power off and remove definition only** and, for a QEMU disk, **Power off and trash disk…**. The disk moves once the guest's QEMU has exited and released it. If the disk is still held 30 seconds after the guest stopped, the machine is not removed and the status line gives the reason; remove it again once it is off. The CLI does not power a guest off for `remove`: it refuses a running machine and keeps nothing.
+
 BoxCraft keeps the complete disk directory as a private sibling ending in `.trash`. This is not the operating system's Trash: the files remain recoverable and the move does not immediately free space. [Disks and media](#see-every-disk-and-disc) lists what is in Trash and empties it. If moving the disk fails after the definition is removed, BoxCraft reports where the files were kept.
 
 ### Disks a removed machine left behind
@@ -618,12 +626,16 @@ Removing only the definition keeps the machine's folder, so its disk goes on tak
 ```sh
 "$cli" remove "$id"
 "$cli" kept-disks
+"$cli" kept-disks --restore "$id"
+"$cli" kept-disks --restore "$id" --name "Lab again"
 "$cli" kept-disks --trash "$id" --confirm
 ```
 
-`remove` prints the folder under `kept`, with `bytes_on_host`, or `"kept": null` for a machine that had no folder. `kept-disks` lists every machine folder of this library that no definition points to, with its ID, path, engine and size. It only reads folder names and file sizes. `--trash UUID --confirm` moves one folder with a QEMU disk, whole, to the same BoxCraft Trash described above: nothing is deleted and no space is freed until you [empty Trash](#see-every-disk-and-disc). A folder that a definition points to, whose disk is in use, that holds a file BoxCraft did not put there, or whose Trash path already exists is not moved. A folder with an Apple or Hyper-V disk is listed and stays where it is.
+Before the definition goes, `remove` saves it in the folder as `definition.json`, without what belongs to this computer rather than to the guest: shared folders, port forwarding rules, the remote display, the render node and starting at login. `remove` prints the folder under `kept`, with `bytes_on_host`, or `"kept": null` for a machine that had no folder. `kept-disks` lists every machine folder of this library that no definition points to, with its ID, path, engine and size, and the `name`, `guest`, `cpus` and `memory_mib` of the saved definition, which are `null` for a folder kept before BoxCraft saved one. It only reads folder names, file sizes and that small file.
 
-The desktop lists kept disks under **Virtual disks** in [Disks and media](#see-every-disk-and-disc) and moves one to Trash from there. BoxCraft cannot yet attach a kept disk to a new definition.
+`--restore UUID` makes a kept folder a machine again, in place: it is registered with its own ID and nothing is copied, moved or changed on the disk, so the image and its firmware variables stay byte for byte as they were. The saved definition comes back, powered off and disconnected from the network as an import is; the capacity, architecture, firmware and Secure Boot setting come from the disk's own identity file. `--name NAME` renames it. A folder kept before BoxCraft saved definitions has no name, so `--name` is required there, and every setting other than the disk is a new machine's: check CPUs, memory and the guest label in Settings, and add its data disks again if it had any. A name already in the library, a folder a definition points to, a disk another program has open and a disk that no longer matches its identity file are refused, and nothing is registered. The result lists what was left off in `notes`. The desktop does the same from [Disks and media](#see-every-disk-and-disc), and an MCP session with `--allow-write` from `list_kept_disks` and `restore_kept_disk`. `--trash UUID --confirm` moves one folder with a QEMU disk, whole, to the same BoxCraft Trash described above: nothing is deleted and no space is freed until you [empty Trash](#see-every-disk-and-disc). A folder that a definition points to, whose disk is in use, that holds a file BoxCraft did not put there, or whose Trash path already exists is not moved. A folder with an Apple or Hyper-V disk is listed and stays where it is.
+
+The desktop lists kept disks under **Virtual disks** in [Disks and media](#see-every-disk-and-disc), restores one as a machine and moves one to Trash from there. A kept disk cannot yet be attached to a definition that already exists, and a disk in Trash is not restored.
 
 The CLI uses the same checks: `boxcraft-cli remove ID` removes the definition only; `boxcraft-cli remove ID --trash-disk --confirm` requests both steps. Running or uncertain sessions, links, unknown files and pre-existing Trash paths are refused. A machine is also kept while a live ISO session of it runs, with or without a disk, and while that session gives no status: power it off first. A running disk guest is refused the same way before its disk is opened, and so are a change to its settings or shared folders, a clone and an export: settings are not saved for the next start, because a guest suspended later would resume with hardware its saved state does not match. On a Mac a live ISO that Apple's framework runs, which happens only when QEMU is not installed, leaves no session record, so removing its machine is not refused yet.
 

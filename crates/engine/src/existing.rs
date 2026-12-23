@@ -85,7 +85,7 @@ pub fn import_check(name: &str, architecture: Architecture, firmware: Firmware) 
 /// and its result. `tpm_left_out` is an appliance's record that its source had a TPM.
 pub fn import_notes(architecture: Architecture, firmware: Firmware, tpm_left_out: bool) -> Vec<String> {
     let mut notes = vec![
-        "A network connection: the machine arrives powered off and disconnected. Connect it in Settings or with edit --network once you trust it.".to_owned(),
+        "A network connection: the machine arrives powered off and disconnected. Choose its network in the machine's settings once you trust it.".to_owned(),
     ];
     if firmware == Firmware::Uefi {
         notes.push(super::uefi_variables_note(architecture));

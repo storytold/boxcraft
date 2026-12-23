@@ -6,18 +6,33 @@ use std::sync::{Mutex, mpsc};
 /// The helper's standard output is one end of a socket pair. Frames come back on it and
 /// command lines go out on it, which leaves standard input free for the disk lease.
 #[cfg(target_os = "macos")]
-pub(crate) fn spawn(mut command: std::process::Command) -> Result<super::LiveSession, String> {
+pub(crate) fn spawn(command: std::process::Command) -> Result<super::LiveSession, String> {
+    spawn_with(command, None)
+}
+
+/// Spawn with `first` as the first line the helper reads, before any command.
+#[cfg(target_os = "macos")]
+pub(crate) fn spawn_with(
+    mut command: std::process::Command,
+    first: Option<&str>,
+) -> Result<super::LiveSession, String> {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
     let (mut ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
     let input = ours.try_clone().map_err(|e| e.to_string())?;
-    let child = command
+    let mut child = command
         .stdout(std::os::fd::OwnedFd::from(theirs))
         .spawn()
         .map_err(|e| format!("Cannot start the Apple VM console ({e})"))?;
     // Only the helper may hold its end, so that its exit ends the reader.
     drop(command);
+    if let Some(first) = first
+        && let Err(e) = writeln!(ours, "{first}")
+    {
+        let _ = child.kill();
+        return Err(format!("Cannot reach the Apple VM console ({e})"));
+    }
     let (tx, rx) = mpsc::sync_channel::<Control>(256);
     let (notices, events) = mpsc::channel();
     let frame = Arc::new(Mutex::new(None));
@@ -358,7 +373,9 @@ fn apple_shared_folder_roundtrip() {
     let config =
         boxcraft_model::Definition { name: "Shares".into(), memory_mib: 1024, clipboard, ..Default::default() };
     let iso = std::path::Path::new(&iso);
-    let session = crate::boot_apple_disk(&config, &shares, Some(iso), &machine.join("apple-efi"), lock, true).unwrap();
+    let efi = machine.join("apple-efi");
+    let session =
+        crate::boot_apple_disk(&config, &shares, Some(iso), &efi, lock, true, &crate::AppleGuest::Generic).unwrap();
     let console = session.console().unwrap();
     let type_line = |text: &str| {
         for sym in text.bytes().map(u32::from).chain([0xff0d]) {

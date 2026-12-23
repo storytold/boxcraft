@@ -594,20 +594,22 @@ impl Manager {
             let (disk, logical) = disk_in(&folder.path);
             let movable = disk.is_none_or(|(_, engine)| engine == storage::Engine::Qemu);
             let kept_because = if movable {
-                "Its definition was removed and its disk kept. It is not in Trash yet: move it to Trash, and \
-                 emptying Trash then deletes it."
+                "Its definition was removed and its disk kept. It is not in Trash yet: restore it as a machine, \
+                 or move it to Trash, and emptying Trash then deletes it."
                     .to_owned()
             } else {
                 format!(
                     "Its definition was removed and its disk kept. A disk of {} does not move to BoxCraft Trash, \
-                     so BoxCraft does not delete it. Show it in the file manager to deal with it yourself.",
+                     so BoxCraft does not delete it. Restore it as a machine, or show it in the file manager to deal \
+                     with it yourself.",
                     disk.map_or("this engine", |(_, engine)| engine.label())
                 )
             };
             items.push(MediaItem {
                 kind: MediaKind::LeftoverDisk,
                 place: MediaPlace::Library,
-                name: folder.id.to_string(),
+                // The name `remove` saved with the folder, or its ID for a folder kept before that.
+                name: folder.name.clone().unwrap_or_else(|| folder.id.to_string()),
                 machine: Some(folder.id),
                 path: folder.path,
                 exists: true,

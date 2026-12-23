@@ -21,6 +21,7 @@ pub fn finish_update(args: &[std::ffi::OsString]) -> Option<Result<(), String>> 
 
 pub(super) struct Updates {
     updater: Updater,
+    version: String,
     dialogs: DialogHost,
     /// The check-result dialog, while it is open.
     result: Option<DialogId>,
@@ -54,6 +55,7 @@ impl Default for Updates {
         };
         Self {
             updater,
+            version: VERSION.to_owned(),
             dialogs: DialogHost::new(),
             result: None,
             open: false,
@@ -65,6 +67,25 @@ impl Default for Updates {
 }
 
 impl Updates {
+    /// Isolated update state for a nightly profile: checks and stable pins/paths stay disabled
+    /// and any update outcome records are scoped inside `profile_root`.
+    pub(super) fn nightly(profile_root: &std::path::Path, version: &str) -> Self {
+        let updater = Updater::new(&UPDATE_APP, version)
+            .with_checks_enabled(false)
+            .with_paths(craft_update::Paths::under(profile_root))
+            .with_pins_path(profile_root.join("update-pins.json"));
+        Self {
+            updater,
+            version: version.to_owned(),
+            dialogs: DialogHost::new(),
+            result: None,
+            open: false,
+            announced: false,
+            #[cfg(test)]
+            asked: std::sync::Arc::default(),
+        }
+    }
+
     /// The check at start, for a user who turned it on in the preferences. Quiet unless it finds a release.
     pub(super) fn check_at_start(&mut self) {
         self.updater.check_at_start();
@@ -108,7 +129,7 @@ impl Updates {
         // A release that was found shows in the updater's own prompt instead.
         let wanted = self.open && *self.updater.status() != Status::Idle && !self.updater.prompt_open();
         if wanted {
-            if let Ok(id) = self.dialogs.open_unless_open(UpdateCheckDialog::new(VERSION)) {
+            if let Ok(id) = self.dialogs.open_unless_open(UpdateCheckDialog::new(self.version.clone())) {
                 self.result = Some(id);
             }
             if let Some(dialog) = self.result.and_then(|id| self.dialogs.get_mut_by_id::<UpdateCheckDialog>(id)) {
@@ -130,4 +151,15 @@ fn nothing_is_checked_or_shown_until_the_user_asks() {
     updates.check_now();
     assert!(updates.open);
     assert_ne!(*updates.updater.status(), Status::Idle);
+}
+
+#[test]
+fn nightly_updates_stay_off_and_never_read_stable_pins() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut updates = Updates::nightly(dir.path(), "0.1.0-nightly.20261222.1.1.gabcdef012345");
+    updates.check_at_start();
+    assert_eq!(*updates.updater.status(), Status::Idle);
+    updates.check_now();
+    assert_eq!(*updates.updater.status(), Status::Off);
+    assert!(!dir.path().join("update-pins.json").exists());
 }

@@ -14,6 +14,8 @@ pub struct LiveSession {
     pub(crate) emulated: bool,
     /// A QEMU child on the host's hypervisor where BoxCraft would otherwise use a native provider.
     pub(crate) hypervisor: bool,
+    /// Something about this start the guest cannot report itself, such as NAT that will not answer DNS.
+    pub(crate) notice: Option<&'static str>,
     /// The exclusive lease on a managed Hyper-V disk, held for as long as this session.
     #[cfg(target_os = "windows")]
     pub(crate) _disk_lock: Option<std::fs::File>,
@@ -68,9 +70,14 @@ impl LiveSession {
             disk: None,
             emulated: false,
             hypervisor: false,
+            notice: None,
             #[cfg(target_os = "windows")]
             _disk_lock: None,
         }
+    }
+    /// Something about this start that the user should act on while the guest runs.
+    pub fn notice(&self) -> Option<&'static str> {
+        self.notice
     }
     /// Changes outlive the session on a virtual disk.
     pub fn has_disk(&self) -> bool {
@@ -256,6 +263,8 @@ fn boot(config: &Definition, iso: &Path, devices: &Passthrough, embedded: bool) 
 }
 fn checked(config: &Definition, iso: &Path, devices: &Passthrough) -> Result<(std::path::PathBuf, Firmware), String> {
     config.validate().map_err(|e| e.to_string())?;
+    crate::cpus_fit(config)?;
+    crate::memory_exists(config)?;
     crate::no_secure_boot(config)?;
     let firmware = compatibility(config)?;
     let iso = iso.canonicalize().map_err(|e| format!("Cannot locate ISO ({e})"))?;
@@ -308,7 +317,8 @@ fn launch(
 ) -> Result<LiveSession, String> {
     use std::process::Stdio;
     // QEMU with the Windows Hypervisor Platform comes first. Hyper-V runs the guest when it cannot.
-    #[cfg(target_os = "windows")]
+    // Windows on Arm has no QEMU path yet, so `compatibility` refuses its live boots before this point.
+    #[cfg(all(target_os = "windows", qemu_host))]
     if embedded && super::windows::ready().is_ok() {
         return super::console::qemu::launch(prepare(config, iso, firmware, _devices)?)
             .map_err(|e| format!("Cannot start QEMU ({e})"));
@@ -365,6 +375,8 @@ pub fn boot_hyperv_disk(
 ) -> Result<LiveSession, String> {
     use std::process::Stdio;
     config.validate().map_err(|e| e.to_string())?;
+    crate::cpus_fit(config)?;
+    crate::memory_exists(config)?;
     crate::no_secure_boot(config)?;
     let firmware = compatibility(config)?;
     let local = |path: &Path| {
@@ -426,6 +438,7 @@ pub fn boot_hyperv_disk(
             disk: Some(nat),
             emulated: false,
             hypervisor: false,
+            notice: None,
             _disk_lock: Some(lock),
         });
     }
@@ -446,6 +459,7 @@ pub fn boot_hyperv_disk(
         disk: Some(nat),
         emulated: false,
         hypervisor: false,
+        notice: None,
         _disk_lock: Some(lock),
     })
 }
@@ -511,6 +525,41 @@ fn apple_shares_are_read_only_unless_asked_and_must_still_be_the_saved_folder() 
     }
 }
 
+/// Apple's NAT answers a guest's DNS on the gateway address through the Mac's own DNS proxy. When the Mac's
+/// resolver is a local DNS proxy listening on a loopback address, that proxy cannot take port 53 for IPv4,
+/// so the guest is told to use a server that refuses it. Seen with privacy and VPN software on 127.0.2.x.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn apple_nat_dns_notice() -> Option<&'static str> {
+    let resolv = std::fs::read_to_string("/etc/resolv.conf").ok()?;
+    loopback_resolver(&resolv).then_some(
+        "This Mac's DNS goes through a local proxy, so the NAT gateway will not answer the guest's DNS. Set a DNS server in the guest, such as your router or a public resolver.",
+    )
+}
+
+/// Whether a resolv.conf names an IPv4 loopback address as a name server.
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+fn loopback_resolver(resolv: &str) -> bool {
+    resolv.lines().filter_map(|line| line.trim().strip_prefix("nameserver")).any(|server| {
+        match server.trim().split('%').next().and_then(|address| address.parse::<std::net::IpAddr>().ok()) {
+            Some(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+            Some(std::net::IpAddr::V6(v6)) => v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+            None => false,
+        }
+    })
+}
+
+#[test]
+fn only_an_ipv4_loopback_name_server_counts_as_a_local_proxy() {
+    let local = "# from the system\nsearch example.net\nnameserver 127.0.2.2\nnameserver 127.0.2.3\n";
+    assert!(loopback_resolver(local));
+    assert!(loopback_resolver("nameserver 192.168.1.1\nnameserver ::ffff:127.0.0.1\n"));
+    for other in
+        ["nameserver 192.168.1.1\nnameserver fe80::1%en0\n", "nameserver ::1\n", "# nameserver 127.0.0.1\n", ""]
+    {
+        assert!(!loopback_resolver(other), "{other}");
+    }
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub fn boot_apple_disk(
     config: &Definition,
@@ -519,12 +568,26 @@ pub fn boot_apple_disk(
     efi: &Path,
     lock: std::fs::File,
     embedded: bool,
+    guest: &super::AppleGuest<'_>,
 ) -> Result<LiveSession, String> {
+    use super::AppleGuest;
     use boxcraft_model::Network;
     use std::process::Stdio;
     config.validate().map_err(|e| e.to_string())?;
+    crate::cpus_fit(config)?;
+    crate::memory_exists(config)?;
+    crate::memory_free(config, crate::memory().available_mib)?;
     crate::no_secure_boot(config)?;
     let firmware = compatibility(config)?;
+    let mac = !matches!(guest, AppleGuest::Generic);
+    if mac && iso.is_some() {
+        return Err("A macOS guest starts from its disk only. Remove the installer disc.".into());
+    }
+    // Unattended setup's answers go to the helper on its console socket, never in a file or the environment.
+    let answers = match guest {
+        AppleGuest::Setup(account) => Some(serde_json::to_string(account).map_err(|e| e.to_string())?),
+        _ => None,
+    };
     let nat = match config.network {
         Network::Disconnected => false,
         Network::Nat => true,
@@ -540,7 +603,11 @@ pub fn boot_apple_disk(
         .env("BOXCRAFT_EFI", efi)
         .env("BOXCRAFT_NAT", if nat { "1" } else { "0" })
         // The helper shares the Mac clipboard both ways or not at all, and only in BoxCraft's console.
-        .env("BOXCRAFT_CLIPBOARD", if config.clipboard.both() { "1" } else { "0" })
+        // A macOS guest has no agent to share it with.
+        .env("BOXCRAFT_CLIPBOARD", if config.clipboard.both() && !mac { "1" } else { "0" })
+        .env("BOXCRAFT_PLATFORM", if mac { "mac" } else { "generic" })
+        .env("BOXCRAFT_SOUND", if mac && config.sound { "1" } else { "0" })
+        .env("BOXCRAFT_PROVISION", if answers.is_some() { "1" } else { "0" })
         .env_remove("BOXCRAFT_ISO")
         .stdin(Stdio::from(lock))
         .stdout(Stdio::null());
@@ -558,11 +625,29 @@ pub fn boot_apple_disk(
             None => cmd.env_remove(format!("BOXCRAFT_SHARE_{index}")),
         };
     }
+    let notice = nat.then(apple_nat_dns_notice).flatten();
     if embedded {
-        let mut session = super::vz::spawn(cmd)?;
+        let mut session = super::vz::spawn_with(cmd, answers.as_deref())?;
         session.disk = Some(nat);
+        session.notice = notice;
         return Ok(session);
     }
+    // A detached guest reads the answers from a socket of its own, which closes once they are written.
+    let answering = match &answers {
+        Some(answers) => {
+            use std::io::Write;
+            let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().map_err(|e| e.to_string())?;
+            cmd.stdout(std::os::fd::OwnedFd::from(theirs));
+            Some(move |child: &mut std::process::Child| {
+                let written = writeln!(ours, "{answers}");
+                if written.is_err() {
+                    let _ = child.kill();
+                }
+                written.map_err(|e| format!("Cannot reach the Apple VM helper ({e})"))
+            })
+        }
+        None => None,
+    };
     let dir = efi.parent().ok_or("Unexpected Apple EFI storage")?;
     // The guest outlives this process, so its messages go to a file and not to our terminal.
     let log = dir.join("helper.log");
@@ -571,11 +656,18 @@ pub fn boot_apple_disk(
         .open(&log)
         .map_err(|e| format!("Cannot write {} ({e})", log.display()))?;
     let mut child = cmd.stderr(errors).spawn().map_err(|e| format!("Cannot start the Apple VM helper ({e})"))?;
+    // Only the helper may hold its end of the answers' socket.
+    drop(cmd);
+    if let Some(mut answer) = answering {
+        answer(&mut child)?;
+    }
     // The helper answers once the guest runs.
     let started = std::time::Instant::now();
     while started.elapsed().as_secs() < 20 {
         if super::vz::paused(dir).is_ok() {
-            return Ok(LiveSession::local(child, None));
+            let mut session = LiveSession::local(child, None);
+            session.notice = notice;
+            return Ok(session);
         }
         if !matches!(child.try_wait(), Ok(None)) {
             break;
@@ -648,7 +740,7 @@ fn prepare(
 }
 
 /// The same machine as on Linux, run by QEMU for Windows with the Windows Hypervisor Platform.
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", qemu_host))]
 fn prepare(
     config: &Definition,
     iso: &Path,
@@ -685,7 +777,7 @@ fn command(config: &Definition, path: &str) -> std::process::Command {
     command_with(boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuX86_64), "kvm", config, path, None)
 }
 
-#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "windows"))]
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "windows", qemu_host)))]
 fn command_with(
     mut cmd: std::process::Command,
     accel: &str,

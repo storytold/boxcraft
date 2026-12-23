@@ -363,7 +363,16 @@ impl PreferenceStore {
     /// The user's preferences without creating, probing or renaming anything, for a command that only
     /// reads them: the values, what the load found wrong, and the file they would be saved in.
     pub fn read() -> (Preferences, Vec<String>, Option<PathBuf>) {
-        let (loaded, report) = SettingsStore::<Preferences>::read(&OpenOptions::new(Location::Auto));
+        Self::read_location(Location::Auto)
+    }
+
+    /// Read preferences from `folder` without creating, probing or renaming anything.
+    pub fn read_at(folder: impl Into<PathBuf>) -> (Preferences, Vec<String>, Option<PathBuf>) {
+        Self::read_location(Location::Dir(folder.into()))
+    }
+
+    fn read_location(location: Location) -> (Preferences, Vec<String>, Option<PathBuf>) {
+        let (loaded, report) = SettingsStore::<Preferences>::read(&OpenOptions::new(location));
         let mut notes = load_notes(&report);
         (in_range(loaded, &mut notes), notes, report.dir.map(|folder| folder.join("config.toml")))
     }
