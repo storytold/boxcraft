@@ -713,6 +713,7 @@ name = "boxcraft-provider"
 version = "0.1.0"
 dependencies = [
  "boxcraft-engine",
+ "boxcraft-remote",
  "clap",
  "craft-jsonrpc",
  "serde",
@@ -721,11 +722,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "boxcraft-remote"
+version = "0.1.0"
+dependencies = [
+ "boxcraft-model",
+ "clap",
+ "craft-http-url",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "boxcraft-server"
 version = "0.1.0"
 dependencies = [
+ "boxcraft-engine",
  "boxcraft-provider",
+ "boxcraft-remote",
  "clap",
+ "getrandom 0.4.4",
+ "httparse",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "zeroize",
 ]
 
 [[package]]
@@ -747,6 +767,29 @@ dependencies = [
  "egui",
  "egui_kittest",
  "tempfile",
+ "zeroize",
+]
+
+[[package]]
+name = "boxcraft-web"
+version = "0.1.0"
+dependencies = [
+ "boxcraft-model",
+ "boxcraft-remote",
+ "craft-behavior",
+ "craft-theme",
+ "craft-ui",
+ "craft-web-api",
+ "craft-web-host",
+ "eframe",
+ "egui",
+ "js-sys",
+ "log",
+ "serde_json",
+ "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "zeroize",
 ]
 
@@ -1298,6 +1341,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-http-url"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=a982bf798916cd96264b76322b7cc937878b04bd#a982bf798916cd96264b76322b7cc937878b04bd"
+
+[[package]]
 name = "craft-i18n"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=a982bf798916cd96264b76322b7cc937878b04bd#a982bf798916cd96264b76322b7cc937878b04bd"
@@ -1792,6 +1840,29 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
+]
+
+[[package]]
+name = "craft-web-api"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=a982bf798916cd96264b76322b7cc937878b04bd#a982bf798916cd96264b76322b7cc937878b04bd"
+dependencies = [
+ "js-sys",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "craft-web-host"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=a982bf798916cd96264b76322b7cc937878b04bd#a982bf798916cd96264b76322b7cc937878b04bd"
+dependencies = [
+ "craft-host",
+ "craft-platform",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

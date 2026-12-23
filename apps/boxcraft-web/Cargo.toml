@@ -1,0 +1,47 @@
+[package]
+name = "boxcraft-web"
+description = "BoxCraft remote-server browser client (wasm32; connects only to a remote boxcraft-server web instance)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "boxcraft-web"
+path = "src/main.rs"
+
+[dependencies]
+boxcraft-model.workspace = true
+boxcraft-remote.workspace = true
+craft-behavior.workspace = true
+craft-theme.workspace = true
+craft-ui.workspace = true
+craft-web-api.workspace = true
+craft-web-host.workspace = true
+egui.workspace = true
+log = "0.4"
+serde_json.workspace = true
+zeroize = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "wgpu"] }
+js-sys = "0.3"
+uuid = { workspace = true, features = ["js"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "Document",
+    "Element",
+    "Headers",
+    "HtmlCanvasElement",
+    "Location",
+    "Request",
+    "RequestInit",
+    "RequestMode",
+    "Response",
+    "Window",
+] }

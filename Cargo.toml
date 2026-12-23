@@ -12,6 +12,7 @@ publish = false
 
 [workspace.dependencies]
 boxcraft-model = { path = "crates/model" }
+boxcraft-remote = { path = "crates/remote" }
 boxcraft-host = { path = "crates/host" }
 boxcraft-io = { path = "crates/io" }
 boxcraft-engine = { path = "crates/engine" }
@@ -37,6 +38,9 @@ craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "a982bf7989
 craft-png = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 craft-xml = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 craft-jsonrpc = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
+craft-http-url = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
+craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
+craft-web-host = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 craft-mcp = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 
@@ -75,6 +79,12 @@ opt-level = 3
 
 [profile.release]
 lto = "thin"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+strip = "debuginfo"
 
 # Cargo only applies these patches at the root. Keep aligned with craft-libs.
 [patch.crates-io]

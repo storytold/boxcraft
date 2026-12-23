@@ -1,0 +1,22 @@
+[package]
+name = "boxcraft-remote"
+description = "Transport-independent remote BoxCraft provider protocol and URL validation (native and wasm32)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+clap = ["dep:clap"]
+
+[dependencies]
+boxcraft-model.workspace = true
+clap = { workspace = true, optional = true }
+craft-http-url.workspace = true
+serde.workspace = true
+serde_json.workspace = true

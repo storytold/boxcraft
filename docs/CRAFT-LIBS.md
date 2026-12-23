@@ -14,6 +14,8 @@ Use [storytold/craft-libs at the workspace revision](https://github.com/storytol
 | craft-xml | Strict namespace-aware OVF reader with explicit resource limits and DTD rejection |
 | craft-tar | OVA first member listing and bounded descriptor location, no extraction |
 | craft-jsonrpc | Line framing, request validation, error envelopes and batches for the read-only CLI endpoint |
+| craft-http-url | Bounded HTTP/HTTPS URL and browser origin validation in `boxcraft-remote` for `boxcraft-web` and `boxcraft-server web` |
+| craft-web-host, craft-web-api | Host-page message bridge (`boxcraft:ready`) and read-only `window.boxcraft` status surface in `apps/boxcraft-web` |
 | craft-mcp | The [automation roots](MCP.md#host-files-and-the-automation-roots) of the MCP server: a host path a tool names is made absolute, has its links followed and must lie inside a read or write root |
 | craft-mcp-server | [Local MCP](MCP.md) negotiation, bounded stdio, typed tool schemas, resources and PNG image results, following the DeckCraft and CADCraft server pattern |
 | craft-zip | Read the named ISO from the verified FreeDOS archive with an output size limit. Write the support bundle |

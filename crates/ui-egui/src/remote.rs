@@ -220,8 +220,7 @@ impl Page {
                 // the page can replay a mutation, and an old status cannot enable another one.
                 host.checked = None;
                 self.start(ctx, move || {
-                    control
-                        .send(&destination, id)
+                    boxcraft_provider::send_control(control, &destination, id)
                         .map(|()| {
                             Reply::Controlled(format!("{label} requested for {target}. Check status to confirm."))
                         })

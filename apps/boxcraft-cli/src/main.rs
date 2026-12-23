@@ -1483,7 +1483,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!({"id":id,"network_delay_ms":ms})
         }
         Command::Power { id, action, confirm } => {
-            let control = action.control(confirm)?;
+            let control = boxcraft_provider::power_control(action, confirm)?;
             let manager = open()?;
             manager.control(id, control)?;
             let mut done = json!({"id":id,"requested":format!("{control:?}")});

@@ -1,8 +1,11 @@
 //! Bounded, one-request protocol behind OS-owned SSH authentication.
-use boxcraft_engine::{Control, Disk, Host, Machine, MachineId, Manager, Passthrough, Status};
-use clap::{Subcommand, ValueEnum};
+use boxcraft_engine::{Control, Host, Machine, MachineId, Manager, Passthrough, Status};
+pub use boxcraft_remote::{
+    BackendStatus, Capabilities, HostReport, MAX_REPLY, MAX_REQUEST, MachineStatus, Operation, PROTOCOL_VERSION, Power,
+    RemoteControl, Reply, Request, ServerHost,
+};
 use craft_jsonrpc::{LineError, read_line};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, BufReader, Write},
@@ -16,33 +19,19 @@ use std::{
 
 pub mod pve;
 
-#[derive(Clone, Copy, ValueEnum, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Power {
-    Pause,
-    Resume,
-    Shutdown,
-    Reset,
-    Off,
+pub fn power_control(power: Power, confirm: bool) -> Result<Control, &'static str> {
+    power.validate(confirm)?;
+    Ok(match power {
+        Power::Pause => Control::Pause,
+        Power::Resume => Control::Resume,
+        Power::Shutdown => Control::Shutdown,
+        Power::Off => Control::PowerOff,
+        Power::Reset => Control::Reset,
+    })
 }
 
-impl Power {
-    pub fn control(self, confirm: bool) -> Result<Control, &'static str> {
-        Ok(match self {
-            Self::Pause => Control::Pause,
-            Self::Resume => Control::Resume,
-            Self::Shutdown => Control::Shutdown,
-            Self::Off if confirm => Control::PowerOff,
-            Self::Reset if confirm => Control::Reset,
-            _ => return Err("Unsaved changes may be lost. Add --confirm to continue."),
-        })
-    }
-}
-
-const VERSION: u16 = 1;
+const VERSION: u16 = PROTOCOL_VERSION;
 const SUBSYSTEM: &str = "boxcraft-provider";
-const MAX_REQUEST: usize = 4096;
-const MAX_REPLY: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(45);
 type Error = Box<dyn std::error::Error>;
 
@@ -75,40 +64,6 @@ impl FromStr for Destination {
     }
 }
 
-#[derive(Serialize, Deserialize, Subcommand)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Operation {
-    /// Inspect the server OS, backend and supported remote operations.
-    Host {},
-    /// List definitions stored on the server.
-    List {},
-    /// Read persistent state for a saved machine.
-    Status { id: MachineId },
-    /// Start from an existing server-side disk. Requires server approval.
-    Start { id: MachineId },
-    /// Send power control. Off and reset require --confirm.
-    Power {
-        id: MachineId,
-        action: Power,
-        #[arg(long)]
-        confirm: bool,
-    },
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    version: u16,
-    command: Operation,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Reply {
-    version: u16,
-    result: Result<Value, String>,
-}
-
 fn frame(input: &mut impl BufRead, max: usize) -> Result<Vec<u8>, Error> {
     match read_line(input, max) {
         Ok(Some(line)) => Ok(line),
@@ -131,7 +86,7 @@ fn write_frame(output: &mut impl Write, value: &impl Serialize, max: usize) -> R
 
 pub fn request(destination: &Destination, ssh_config: Option<&Path>, operation: Operation) -> Result<Value, Error> {
     if let Operation::Power { action, confirm, .. } = &operation {
-        action.control(*confirm)?;
+        power_control(*action, *confirm)?;
     }
     let mut command = Command::new("ssh");
     if let Some(config) = ssh_config {
@@ -359,13 +314,6 @@ pub fn detect(destination: &Destination, ssh_config: Option<&Path>) -> Result<Re
     })
 }
 
-#[derive(Deserialize)]
-pub struct MachineStatus {
-    pub id: MachineId,
-    pub state: Option<String>,
-    pub disk: Option<Disk>,
-}
-
 pub fn machine_status(destination: &Destination, id: MachineId) -> Result<MachineStatus, Error> {
     let reply: MachineStatus = serde_json::from_value(request(destination, None, Operation::Status { id })?)?;
     if reply.id != id {
@@ -374,65 +322,13 @@ pub fn machine_status(destination: &Destination, id: MachineId) -> Result<Machin
     Ok(reply)
 }
 
-/// Bounded control surface for the desktop. Force-off and reset remain CLI-only.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RemoteControl {
-    Start,
-    Pause,
-    Resume,
-    Shutdown,
-}
-
-impl RemoteControl {
-    fn operation(self, id: MachineId) -> Operation {
-        let action = match self {
-            Self::Start => return Operation::Start { id },
-            Self::Pause => Power::Pause,
-            Self::Resume => Power::Resume,
-            Self::Shutdown => Power::Shutdown,
-        };
-        Operation::Power { id, action, confirm: false }
+/// Make exactly one control request over SSH. A lost reply does not imply that the command failed.
+pub fn send_control(control: RemoteControl, destination: &Destination, id: MachineId) -> Result<(), Error> {
+    let reply = request(destination, None, control.operation(id))?;
+    if reply.get("id") != Some(&json!(id)) {
+        return Err("Provider acknowledged a different machine".into());
     }
-
-    /// Make exactly one request. A lost reply does not imply that the command failed.
-    pub fn send(self, destination: &Destination, id: MachineId) -> Result<(), Error> {
-        let reply = request(destination, None, self.operation(id))?;
-        if reply.get("id") != Some(&json!(id)) {
-            return Err("Provider acknowledged a different machine".into());
-        }
-        Ok(())
-    }
-}
-
-#[derive(Deserialize)]
-pub struct HostReport {
-    pub host: ServerHost,
-    pub operations: Capabilities,
-}
-
-#[derive(Deserialize)]
-pub struct ServerHost {
-    pub os: String,
-    pub arch: String,
-    pub backend: String,
-    pub status: BackendStatus,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum BackendStatus {
-    Available,
-    NativeReady,
-    Unavailable { reason: String },
-    Planned,
-    Unsupported,
-}
-
-#[derive(Deserialize)]
-pub struct Capabilities {
-    pub managed_state: bool,
-    pub start_from_disk: bool,
-    pub power: bool,
+    Ok(())
 }
 
 /// Wait for the child to exit until `until`, then stop it. `None` when it had to be stopped.
@@ -543,7 +439,7 @@ fn exchange(
     write_frame(output, &reply, MAX_REPLY)
 }
 
-fn execute(operation: Operation, library: Option<PathBuf>, allow_power: bool) -> Result<Value, Error> {
+pub fn execute(operation: Operation, library: Option<PathBuf>, allow_power: bool) -> Result<Value, Error> {
     let headless_power = cfg!(all(target_os = "linux", target_arch = "x86_64"));
     let managed_state = headless_power || cfg!(all(target_os = "macos", target_arch = "aarch64"));
     let power_enabled = headless_power && allow_power;
@@ -575,7 +471,7 @@ fn execute(operation: Operation, library: Option<PathBuf>, allow_power: bool) ->
             Ok(json!({"id": id, "state": manager.machine_state(id)?}))
         }
         Operation::Power { id, action, confirm } => {
-            let control = action.control(confirm)?;
+            let control = power_control(action, confirm)?;
             Manager::open(library)?.control(id, control)?;
             Ok(json!({"id": id, "requested": format!("{control:?}")}))
         }
@@ -769,7 +665,7 @@ mod tests {
         for request in input {
             assert!(transact(None, false, request).result.is_err());
         }
-        assert!(Power::Off.control(false).is_err());
-        assert!(Power::Reset.control(false).is_err());
+        assert!(power_control(Power::Off, false).is_err());
+        assert!(power_control(Power::Reset, false).is_err());
     }
 }
