@@ -506,7 +506,20 @@ fn start_disposable_refuses_installer_and_diskless_machines() {
     let no_disk =
         boxcraft().args(["--library", library.to_str().unwrap(), "start", &id, "--disposable"]).output().unwrap();
     assert!(!no_disk.status.success());
-    assert!(String::from_utf8_lossy(&no_disk.stderr).contains("No disk"));
+    let no_disk_err = String::from_utf8_lossy(&no_disk.stderr);
+    #[cfg(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64")
+    ))]
+    const EXPECTED_NO_DISK: &str = "No disk";
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64")
+    )))]
+    const EXPECTED_NO_DISK: &str = "this host does not run";
+    assert!(no_disk_err.contains(EXPECTED_NO_DISK), "{no_disk_err}");
 
     let status = boxcraft().args(["--library", library.to_str().unwrap(), "status", &id]).output().unwrap();
     assert!(status.status.success());

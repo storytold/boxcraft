@@ -132,7 +132,12 @@ def main() -> None:
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
                 # The guest prints the first half before it writes, so only a finished line counts.
-                lines = [line for line in log.read_text(errors="replace").splitlines(keepends=True) if ">" in line]
+                try:
+                    text = log.read_text(errors="replace")
+                except FileNotFoundError:
+                    time.sleep(0.2)
+                    continue
+                lines = [line for line in text.splitlines(keepends=True) if ">" in line]
                 if lines and lines[-1].endswith("\n"):
                     return lines[-1].strip()
                 time.sleep(0.2)

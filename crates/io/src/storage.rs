@@ -2171,9 +2171,8 @@ mod platform {
                 file.sync_all()?;
                 drop(file);
                 let final_path = lease.dir.join(name);
-                // Hard-linking refuses any existing file or symlink at the destination without following links.
-                fs::hard_link(&staged, &final_path)?;
-                fs::remove_file(&staged)?;
+                // Atomically publish without replacing any existing file or symlink at the destination.
+                os::rename_new(&staged, &final_path)?;
                 Ok(final_path)
             };
             let system = create_overlay(super::DISPOSABLE_SYSTEM, lease.disk.gib)?;

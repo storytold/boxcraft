@@ -1250,13 +1250,12 @@ impl Desktop {
                 }
             }
             Ok(Some(status)) => {
-                if active.session.disposable() {
-                    let _ = self.manager.finish_disposable(active.id);
-                }
-                self.message = match active.start_error() {
+                let cleaned = !active.session.disposable() || self.manager.finish_disposable(active.id);
+                let base = match active.start_error() {
                     Some(reason) => reason.to_owned(),
                     None => format!("Console ended ({status}). Check firmware, device access and media."),
-                }
+                };
+                self.message = disposable_error_message(base, cleaned);
             }
             Err(err) => self.message = err.to_string(),
         }
@@ -1510,10 +1509,23 @@ fn disposable_end_message(cleaned: bool) -> &'static str {
     }
 }
 
+fn disposable_error_message(base: String, cleaned: bool) -> String {
+    if cleaned {
+        base
+    } else {
+        format!(
+            "{base} Temporary disposable files could not be deleted yet. The machine's disks are unchanged, and the next start deletes them."
+        )
+    }
+}
+
 #[test]
 fn disposable_end_message_distinguishes_confirmed_cleanup_from_leftovers() {
     assert!(disposable_end_message(true).contains("discarded"));
     assert!(disposable_end_message(false).contains("could not be deleted yet"));
+    assert_eq!(disposable_error_message("boom".into(), true), "boom");
+    let kept = disposable_error_message("boom".into(), false);
+    assert!(kept.starts_with("boom ") && kept.contains("could not be deleted yet"), "{kept}");
 }
 
 fn action(ui: &mut Ui, text: &'static str, icon: &'static str, variant: Variant) -> bool {
