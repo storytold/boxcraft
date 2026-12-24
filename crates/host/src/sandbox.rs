@@ -147,32 +147,37 @@ impl FsPolicy {
         tap_bridged: bool,
     ) -> Self {
         let mut policy = Self::system_defaults(qemu);
-        push_unique(&mut policy.read_write, dir.to_path_buf());
-        if !image.starts_with(dir) {
-            push_unique(&mut policy.read_write, image.to_path_buf());
+        let dir = resolve_policy_path(dir);
+        push_unique(&mut policy.read_write, dir.clone());
+        let image = resolve_policy_path(image);
+        if !image.starts_with(&dir) {
+            push_unique(&mut policy.read_write, image);
         }
         for disk in data {
-            if !disk.starts_with(dir) {
-                push_unique(&mut policy.read_write, disk.to_path_buf());
+            let disk = resolve_policy_path(disk);
+            if !disk.starts_with(&dir) {
+                push_unique(&mut policy.read_write, disk);
             }
         }
         if let Some((code, vars)) = efi {
-            push_unique(&mut policy.read_only, code.to_path_buf());
-            if !vars.starts_with(dir) {
-                push_unique(&mut policy.read_write, vars.to_path_buf());
+            push_unique(&mut policy.read_only, resolve_policy_path(code));
+            let vars = resolve_policy_path(vars);
+            if !vars.starts_with(&dir) {
+                push_unique(&mut policy.read_write, vars);
             }
         }
         if let Some(iso) = optical {
-            push_unique(&mut policy.read_only, iso.to_path_buf());
+            push_unique(&mut policy.read_only, resolve_policy_path(iso));
         }
         for file in setup_files {
-            push_unique(&mut policy.read_only, file.to_path_buf());
+            push_unique(&mut policy.read_only, resolve_policy_path(file));
         }
         for share in shares {
+            let target = resolve_policy_path(Path::new(&share.path));
             if share.read_only {
-                push_unique(&mut policy.read_only, PathBuf::from(&share.path));
+                push_unique(&mut policy.read_only, target);
             } else {
-                push_unique(&mut policy.read_write, PathBuf::from(&share.path));
+                push_unique(&mut policy.read_write, target);
             }
         }
         if tap_bridged {
@@ -185,20 +190,36 @@ impl FsPolicy {
     pub fn for_live(qemu: &Path, session_dir: Option<&Path>, iso: &Path, efi: Option<(&Path, &Path)>) -> Self {
         let mut policy = Self::system_defaults(qemu);
         if let Some(dir) = session_dir {
-            push_unique(&mut policy.read_write, dir.to_path_buf());
+            push_unique(&mut policy.read_write, resolve_policy_path(dir));
         }
-        push_unique(&mut policy.read_only, iso.to_path_buf());
+        push_unique(&mut policy.read_only, resolve_policy_path(iso));
         if let Some((code, vars)) = efi {
-            push_unique(&mut policy.read_only, code.to_path_buf());
-            push_unique(&mut policy.read_only, vars.to_path_buf());
+            push_unique(&mut policy.read_only, resolve_policy_path(code));
+            push_unique(&mut policy.read_only, resolve_policy_path(vars));
         }
         policy
     }
 
     /// Add a required read-write directory (for example, an embedded live console's private socket dir).
     pub fn allow_read_write(&mut self, path: PathBuf) {
-        push_unique(&mut self.read_write, path);
+        push_unique(&mut self.read_write, resolve_policy_path(&path));
     }
+}
+
+/// Resolve caller-supplied paths before QEMU changes working directory to the machine folder.
+/// Canonicalizes existing targets (including symlinks) and resolves non-existent relative paths
+/// against the current working directory.
+#[cfg(any(test, target_os = "linux"))]
+fn resolve_policy_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    if path.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        return cwd.join(path);
+    }
+    path.to_path_buf()
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -340,6 +361,9 @@ fn apply_landlock(policy: &FsPolicy) -> Result<(), String> {
 }
 
 /// Build the trampoline command that re-execs `launcher`, applies `policy`, and `exec`s `cmd`.
+///
+/// The trampoline always inherits the parent process environment and replays explicit `env` /
+/// `env_remove` entries from `cmd`; callers must not rely on `Command::env_clear()`.
 #[cfg(any(test, target_os = "linux"))]
 fn build_trampoline_command(
     launcher: &Path,
@@ -754,5 +778,27 @@ mod tests {
         std::fs::set_permissions(&qemu, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(!probe(&qemu));
         assert!(args(qemu.as_os_str(), false, false).is_none());
+    }
+
+    #[test]
+    fn policy_resolves_relative_and_existing_media_paths_before_chdir() {
+        let cwd = std::env::current_dir().unwrap();
+        let rel_existing = Path::new("Cargo.toml");
+        let rel_missing = Path::new("nonexistent-relative-media.iso");
+        let policy = FsPolicy::for_managed(
+            Path::new("/usr/bin/qemu-system-x86_64"),
+            Path::new("/var/lib/boxcraft/vm"),
+            Path::new("/var/lib/boxcraft/vm/disk.qcow2"),
+            &[],
+            None,
+            Some(rel_existing),
+            &[],
+            &[rel_missing],
+            false,
+        );
+        let expected_existing = std::fs::canonicalize(rel_existing).unwrap();
+        assert!(policy.read_only.contains(&expected_existing), "{:?}", policy.read_only);
+        assert!(policy.read_only.contains(&cwd.join(rel_missing)), "{:?}", policy.read_only);
+        assert!(policy.read_only.iter().all(|p| p.is_absolute()));
     }
 }
