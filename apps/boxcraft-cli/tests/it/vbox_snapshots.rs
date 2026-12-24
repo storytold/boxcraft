@@ -214,6 +214,161 @@ fn cold_uefi_import_requires_explicit_choice_and_recovers_every_checkpoint() {
     assert_eq!(fs::read_to_string(path).unwrap(), xml);
 }
 
+#[test]
+fn multi_disk_branched_cold_import_restores_every_disk_branch_and_historical_hardware() {
+    let required = cfg!(target_os = "linux") && std::env::var_os("CI").is_some();
+    if !std::process::Command::new("qemu-img").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        assert!(!required, "Linux CI must install qemu-utils");
+        eprintln!("qemu-img is not installed; multi-disk checkpoint fixture unavailable");
+        return;
+    }
+
+    const S_ROOT: &str = "00000000-0000-0000-0000-000000000101";
+    const S_A: &str = "00000000-0000-0000-0000-000000000102";
+    const S_B: &str = "00000000-0000-0000-0000-000000000103";
+    const S_CUR: &str = "00000000-0000-0000-0000-000000000104";
+    const RS_ROOT: &str = "00000000-0000-0000-0000-000000000111";
+    const RS_A: &str = "00000000-0000-0000-0000-000000000112";
+    const RS_B: &str = "00000000-0000-0000-0000-000000000113";
+    const RS_CUR: &str = "00000000-0000-0000-0000-000000000114";
+
+    const D_ROOT: &str = "00000000-0000-0000-0000-000000000201";
+    const D_A: &str = "00000000-0000-0000-0000-000000000202";
+    const D_B: &str = "00000000-0000-0000-0000-000000000203";
+    const D_CUR: &str = "00000000-0000-0000-0000-000000000204";
+    const RD_ROOT: &str = "00000000-0000-0000-0000-000000000211";
+    const RD_A: &str = "00000000-0000-0000-0000-000000000212";
+    const RD_B: &str = "00000000-0000-0000-0000-000000000213";
+    const RD_CUR: &str = "00000000-0000-0000-0000-000000000214";
+
+    const SNAP_ROOT: &str = "00000000-0000-0000-0000-000000000301";
+    const SNAP_A: &str = "00000000-0000-0000-0000-000000000302";
+    const SNAP_B: &str = "00000000-0000-0000-0000-000000000303";
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let path = dir.join("multi.vbox");
+    let library = dir.join("lab.json");
+    fs::create_dir(dir.join("Snapshots")).unwrap();
+    let free = u32::MAX;
+    let zero = u32::MAX - 1;
+    let files = [
+        ("sys.vdi", vdi(S_ROOT, RS_ROOT, None, [0, 1, zero], &[1, 2])),
+        ("Snapshots/sys-a.vdi", vdi(S_A, RS_A, Some((S_ROOT, RS_ROOT)), [free, 0, 1], &[3, 4])),
+        ("Snapshots/sys-b.vdi", vdi(S_B, RS_B, Some((S_ROOT, RS_ROOT)), [free, 0, zero], &[5])),
+        ("Snapshots/sys-cur.vdi", vdi(S_CUR, RS_CUR, Some((S_B, RS_B)), [free, 0, 1], &[6, 7])),
+        ("data.vdi", vdi(D_ROOT, RD_ROOT, None, [0, 1, zero], &[10, 20])),
+        ("Snapshots/data-a.vdi", vdi(D_A, RD_A, Some((D_ROOT, RD_ROOT)), [free, 0, 1], &[30, 40])),
+        ("Snapshots/data-b.vdi", vdi(D_B, RD_B, Some((D_ROOT, RD_ROOT)), [free, 0, 1], &[50, 60])),
+        ("Snapshots/data-cur.vdi", vdi(D_CUR, RD_CUR, Some((D_B, RD_B)), [free, 0, free], &[70])),
+    ];
+    for (name, bytes) in &files {
+        fs::write(dir.join(name), bytes).unwrap();
+    }
+    // Intentionally put the data disk ahead of the system disk in both MediaRegistry and StorageController
+    // so slot ordering by port (0 before 2) is verified end to end.
+    let attach = |sys, data| {
+        format!(
+            r#"<StorageControllers><StorageController name="SATA"><AttachedDevice type="HardDisk" port="2" device="0"><Image uuid="{{{data}}}"/></AttachedDevice><AttachedDevice type="HardDisk" port="0" device="0"><Image uuid="{{{sys}}}"/></AttachedDevice></StorageController></StorageControllers>"#
+        )
+    };
+    let hw = |cpus, ram| {
+        format!(
+            r#"<Platform architecture="x86"><CPU count="{cpus}"/></Platform><Hardware><Memory RAMSize="{ram}"/></Hardware>"#
+        )
+    };
+    let xml = format!(
+        r#"<VirtualBox xmlns="http://www.virtualbox.org/" version="1.20-linux"><Machine name="Branched Multi" currentSnapshot="{{{SNAP_B}}}"><MediaRegistry><HardDisks><HardDisk uuid="{{{D_ROOT}}}" location="data.vdi" format="VDI"><HardDisk uuid="{{{D_A}}}" location="Snapshots/data-a.vdi" format="VDI"/><HardDisk uuid="{{{D_B}}}" location="Snapshots/data-b.vdi" format="VDI"><HardDisk uuid="{{{D_CUR}}}" location="Snapshots/data-cur.vdi" format="VDI"/></HardDisk></HardDisk><HardDisk uuid="{{{S_ROOT}}}" location="sys.vdi" format="VDI"><HardDisk uuid="{{{S_A}}}" location="Snapshots/sys-a.vdi" format="VDI"/><HardDisk uuid="{{{S_B}}}" location="Snapshots/sys-b.vdi" format="VDI"><HardDisk uuid="{{{S_CUR}}}" location="Snapshots/sys-cur.vdi" format="VDI"/></HardDisk></HardDisk></HardDisks></MediaRegistry>{}{}<Snapshot name="Root" uuid="{{{SNAP_ROOT}}}">{}{}<Snapshots><Snapshot name="BranchA" uuid="{{{SNAP_A}}}">{}{}</Snapshot><Snapshot name="BranchB" uuid="{{{SNAP_B}}}">{}{}</Snapshot></Snapshots></Snapshot></Machine></VirtualBox>"#,
+        hw(2, 1536),
+        attach(S_CUR, D_CUR),
+        hw(1, 512),
+        attach(S_ROOT, D_ROOT),
+        hw(2, 1024),
+        attach(S_A, D_A),
+        hw(4, 2048),
+        attach(S_B, D_B),
+    );
+    fs::write(&path, &xml).unwrap();
+    let cli = |args: &[&str]| boxcraft().arg("--library").arg(&library).args(args).output().unwrap();
+
+    let inspected = check(cli(&["inspect", path.to_str().unwrap()]));
+    assert_eq!(inspected["disk_bytes"], 1536);
+    assert_eq!(inspected["data_disk_bytes"], serde_json::json!([1536]));
+    assert_eq!(inspected["snapshot_names"], serde_json::json!(["Root", "BranchA", "BranchB"]));
+    assert_eq!(inspected["fresh_snapshot_firmware_required"], false);
+
+    let imported =
+        check(cli(&["import-virtualbox", path.to_str().unwrap(), "--architecture", "x86_64", "--trust-source"]));
+    let id = imported["id"].as_str().unwrap();
+    let data_id = imported["machine"]["data_disks"][0]["id"].as_str().unwrap();
+    let folder = dir.join("lab.json.machines").join(id);
+    let sys_image = folder.join("disk.qcow2");
+    let data_image = folder.join(format!("data-{data_id}.qcow2"));
+
+    let verify_image = |image: &Path, state: [u8; 3]| {
+        let expected = dir.join("expected.raw");
+        fs::write(&expected, state.into_iter().flat_map(|n| [n; 512]).collect::<Vec<_>>()).unwrap();
+        let output = std::process::Command::new("qemu-img")
+            .args(["compare", "-q", "-f", "raw", "-F", "qcow2"])
+            .arg(&expected)
+            .arg(image)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}: {}", image.display(), String::from_utf8_lossy(&output.stderr));
+    };
+    let verify_both = |sys_state: [u8; 3], data_state: [u8; 3]| {
+        verify_image(&sys_image, sys_state);
+        verify_image(&data_image, data_state);
+    };
+    let machine_hw = || {
+        let list = check(cli(&["list"]));
+        let entry = list.as_array().unwrap().iter().find(|m| m["id"] == id).unwrap();
+        (entry["config"]["cpus"].as_u64().unwrap(), entry["config"]["memory_mib"].as_u64().unwrap())
+    };
+
+    // Current state matches BranchB's child on both disks and keeps Current's hardware.
+    verify_both([1, 6, 7], [10, 70, 60]);
+    assert_eq!(machine_hw(), (2, 1536));
+
+    // Check branched parent relationships in snapshot list.
+    let tree = check(cli(&["snapshot", id, "list"]));
+    assert_eq!(tree["current"]["parent"], "BranchB");
+    let nodes = tree["tree"].as_array().unwrap();
+    let parent_of = |name: &str| nodes.iter().find(|n| n["name"] == name).unwrap()["parent"].clone();
+    assert_eq!(parent_of("Root"), Value::Null);
+    assert_eq!(parent_of("BranchA"), "Root");
+    assert_eq!(parent_of("BranchB"), "Root");
+
+    // Restoring each branch updates both disks AND restores that checkpoint's historical CPU and RAM.
+    check(cli(&["snapshot", id, "restore", "Root", "--confirm"]));
+    verify_both([1, 2, 0], [10, 20, 0]);
+    assert_eq!(machine_hw(), (1, 512));
+
+    check(cli(&["snapshot", id, "restore", "BranchA", "--confirm"]));
+    verify_both([1, 3, 4], [10, 30, 40]);
+    assert_eq!(machine_hw(), (2, 1024));
+
+    check(cli(&["snapshot", id, "restore", "BranchB", "--confirm"]));
+    verify_both([1, 5, 0], [10, 50, 60]);
+    assert_eq!(machine_hw(), (4, 2048));
+
+    // Independent later edits and a new checkpoint leave earlier imported branches intact.
+    check(cli(&["edit", id, "--cpus", "3", "--memory-mib", "768"]));
+    check(cli(&["snapshot", id, "create", "AfterBranchB"]));
+    check(cli(&["snapshot", id, "restore", "BranchA", "--confirm"]));
+    verify_both([1, 3, 4], [10, 30, 40]);
+    assert_eq!(machine_hw(), (2, 1024));
+    check(cli(&["snapshot", id, "restore", "AfterBranchB", "--confirm"]));
+    verify_both([1, 5, 0], [10, 50, 60]);
+    assert_eq!(machine_hw(), (3, 768));
+
+    // Every source VDI and .vbox file stays untouched.
+    for (name, bytes) in files {
+        assert_eq!(fs::read(dir.join(name)).unwrap(), bytes);
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), xml);
+}
+
 fn restrict(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();

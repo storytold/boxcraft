@@ -820,6 +820,14 @@ impl Manager {
             config.memory_mib = memory_mib;
         }
         config.validate().map_err(|e| e.to_string())?;
+        for (snap_name, cpus, memory_mib) in raw.snapshot_resources() {
+            let mut historical = config.clone();
+            historical.cpus = cpus;
+            historical.memory_mib = memory_mib;
+            historical
+                .validate()
+                .map_err(|e| format!("VirtualBox snapshot “{snap_name}” has unsupported hardware settings: {e}"))?;
+        }
         qemu_import(&config)?;
         let disk = Disk { id: MachineId::new_v4(), gib: config.disk_gib, architecture, firmware };
         let data_disks = extra

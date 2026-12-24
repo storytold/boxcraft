@@ -378,6 +378,18 @@ impl RawAppliance {
         }
         Vec::new()
     }
+
+    pub fn snapshot_resources(&self) -> Vec<(String, u16, u32)> {
+        #[cfg(qcow_store)]
+        if let Some(snapshots) = &self.snapshots {
+            return snapshots
+                .states
+                .iter()
+                .filter_map(|s| s.resources.map(|(cpus, memory_mib)| (s.name.clone(), cpus, memory_mib)))
+                .collect();
+        }
+        Vec::new()
+    }
 }
 
 #[cfg(qcow_store)]
@@ -392,6 +404,7 @@ struct SnapshotDisk {
     name: String,
     parent: Option<String>,
     raw: RawAppliance,
+    resources: Option<(u16, u32)>,
 }
 
 #[cfg(target_os = "windows")]
@@ -969,31 +982,54 @@ mod platform {
             };
             // Open each source once. Every reconstructed state uses the same opened file
             // and original stamp, so renames/replacements cannot mix different revisions.
-            let mut opened = std::collections::HashMap::new();
+            let mut opened: std::collections::HashMap<MachineId, (File, os::FileStamp)> =
+                std::collections::HashMap::new();
             for medium in &plan.media {
                 let file = open(&medium.file)?;
                 let before = stamp(&file)?;
-                opened.insert(medium.id, (file, before));
-            }
-            let (mut current, mut map_bytes) = read_vdi_chain(&plan.media, plan.current, &opened)?;
-            let mut states = Vec::new();
-            for state in plan.snapshots {
-                let (raw, size) = read_vdi_chain(&plan.media, state.medium, &opened)?;
-                map_bytes += size;
-                if map_bytes > 64 * 1024 * 1024 || raw.bytes != current.bytes {
+                if opened.values().any(|(_, existing)| before.same_file(existing)) {
                     return Err(Error::Appliance(
-                        "Snapshot disk geometries differ or the snapshot chain exceeds the metadata budget",
+                        "Multiple VirtualBox snapshot entries reference the same source file",
                     ));
                 }
-                states.push(super::SnapshotDisk { name: state.name, parent: state.parent, raw });
+                opened.insert(medium.id, (file, before));
             }
-            current.source_checks.push((descriptor, source));
-            current.snapshots =
-                Some(super::SnapshotImport { fresh_firmware: false, states, current_parent: plan.current_parent });
-            if !source_is_unchanged(&current)? {
-                return Err(Error::Appliance("VDI chain changed during import"));
+            let mut map_bytes = 0usize;
+            let mut disks = Vec::with_capacity(plan.current.len());
+            for (slot_idx, current_id) in plan.current.iter().copied().enumerate() {
+                let (mut current, size) = read_vdi_chain(&plan.media, current_id, &opened)?;
+                map_bytes += size;
+                if map_bytes > 64 * 1024 * 1024 {
+                    return Err(Error::Appliance("The snapshot chain exceeds the metadata budget"));
+                }
+                let mut states = Vec::with_capacity(plan.snapshots.len());
+                for state in &plan.snapshots {
+                    let (raw, size) = read_vdi_chain(&plan.media, state.media[slot_idx], &opened)?;
+                    map_bytes += size;
+                    if map_bytes > 64 * 1024 * 1024 || raw.bytes != current.bytes {
+                        return Err(Error::Appliance(
+                            "Snapshot disk geometries differ or the snapshot chain exceeds the metadata budget",
+                        ));
+                    }
+                    states.push(super::SnapshotDisk {
+                        name: state.name.clone(),
+                        parent: state.parent.clone(),
+                        raw,
+                        resources: (slot_idx == 0).then_some((state.cpus, state.memory_mib)),
+                    });
+                }
+                current.source_checks.push((descriptor.try_clone()?, source.clone()));
+                current.snapshots = Some(super::SnapshotImport {
+                    fresh_firmware: false,
+                    states,
+                    current_parent: plan.current_parent.clone(),
+                });
+                if !source_is_unchanged(&current)? {
+                    return Err(Error::Appliance("VDI chain changed during import"));
+                }
+                disks.push(current);
             }
-            return Ok((vec![current], vm.settings));
+            return Ok((disks, vm.settings));
         }
         // The parser permits only a plain basename; lookup stays on the same directory handle.
         let disks = vm
@@ -1361,7 +1397,13 @@ mod platform {
         Ok(())
     }
 
-    fn make_image(parent: &Path, image: &Path, disk: &Disk, source: &mut Source<'_>) -> Result<(), Error> {
+    fn make_image(
+        parent: &Path,
+        image: &Path,
+        disk: &Disk,
+        source: &mut Source<'_>,
+        write_tree: bool,
+    ) -> Result<(), Error> {
         let mut cmd = boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg);
         if let Source::Clone(source) = source {
             if !try_fast_clone(parent, image, source)? {
@@ -1386,12 +1428,14 @@ mod platform {
                     command(&["snapshot", "-f", "qcow2", "-c", &state.name], image)?;
                 }
                 write_raw(parent, image, disk, source, true)?;
-                let folder = image.parent().ok_or(Error::Appliance("Missing snapshot staging directory"))?;
-                tree::imported(
-                    folder,
-                    snapshots.states.iter().map(|s| (s.name.as_str(), s.parent.as_deref())),
-                    &snapshots.current_parent,
-                )?;
+                if write_tree {
+                    let folder = image.parent().ok_or(Error::Appliance("Missing snapshot staging directory"))?;
+                    tree::imported(
+                        folder,
+                        snapshots.states.iter().map(|s| (s.name.as_str(), s.parent.as_deref())),
+                        &snapshots.current_parent,
+                    )?;
+                }
                 source.snapshots = Some(snapshots);
             } else {
                 write_raw(parent, image, disk, source, false)?;
@@ -1691,11 +1735,11 @@ mod platform {
             }
             let stage = os::stage_dir(parent, "allocating-")?;
             let image = stage.path().join(IMAGE);
-            make_image(parent, &image, &disk, &mut source)?;
+            make_image(parent, &image, &disk, &mut source, true)?;
             for (extra, source) in machine.data_disks.iter().zip(&mut extra_sources) {
                 let data = super::data_image(stage.path(), extra.id);
                 let identity = Disk { id: extra.id, gib: extra.gib, ..disk.clone() };
-                make_image(parent, &data, &identity, source)?;
+                make_image(parent, &data, &identity, source, false)?;
             }
             if let Some((_, template)) = &pair {
                 // A clone's source is already a private raw copy.
@@ -1719,6 +1763,29 @@ mod platform {
                     }
                     os::sync_dir(&saved)?;
                 }
+            }
+            if let Source::Raw(raw) = &source
+                && let Some(snapshots) = &raw.snapshots
+            {
+                tx::ensure_private_subdir(stage.path(), tx::SNAPSHOT_META, true)?;
+                for state in &snapshots.states {
+                    let mut snap_config = machine.config.clone();
+                    if let Some((cpus, memory_mib)) = state.resources {
+                        snap_config.cpus = cpus;
+                        snap_config.memory_mib = memory_mib;
+                    }
+                    let meta = tx::SnapshotMeta {
+                        version: 1,
+                        disk: disk.clone(),
+                        data_disks: machine.data_disks.clone(),
+                        secure_boot,
+                        hardware: boxcraft_model::SnapshotHardware::from_definition(&snap_config),
+                    };
+                    let mut file = os::create_new(&tx::saved_meta_path(stage.path(), &state.name))?;
+                    file.write_all(&serde_json::to_vec_pretty(&meta)?)?;
+                    file.sync_all()?;
+                }
+                os::sync_dir(&stage.path().join(tx::SNAPSHOT_META))?;
             }
             let spec = Spec {
                 version: 1,
