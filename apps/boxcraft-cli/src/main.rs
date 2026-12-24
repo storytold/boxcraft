@@ -840,7 +840,8 @@ struct Options {
     /// a machine with a disk, use edit with --replace-variables.
     #[arg(long)]
     secure_boot: Option<boxcraft_engine::SecureBoot>,
-    /// true or false. Give a Linux disk guest a playback-only sound card through PulseAudio or PipeWire. No microphone.
+    /// true or false. Give a QEMU disk guest on Linux or on an Apple silicon Mac a playback-only sound card
+    /// (PulseAudio or PipeWire on Linux, CoreAudio on macOS). No microphone.
     #[arg(long)]
     sound: Option<bool>,
     /// true or false. Give a Linux disk guest a virtio memory balloon, so `memory` can lower its memory while it runs.

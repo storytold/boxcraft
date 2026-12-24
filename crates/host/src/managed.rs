@@ -1372,6 +1372,13 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
         // Windows has no free memory check yet.
         if cfg!(target_os = "macos") {
             crate::memory_free(cfg, crate::memory().available_mib)?;
+            preflight_coreaudio(guided, cfg, |tool| {
+                tools::command(tool)
+                    .args(["-audiodev", "help"])
+                    .output()
+                    .ok()
+                    .map(|out| String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned())
+            })?;
         }
         if guided {
             return Ok(());
@@ -1443,13 +1450,49 @@ fn the_sound_server_of_the_environment_is_named_to_qemu() {
     assert_eq!(audiodev(Some("a,b")), "pa,id=sound,in.voices=0,server=a,,b");
 }
 
-/// Why a guest with sound cannot start. `drivers` is the output of `qemu-system-x86_64 -audiodev help`.
+/// The `-audiodev` option of a QEMU disk boot: CoreAudio on a Mac and PulseAudio (or PipeWire's
+/// PulseAudio socket) elsewhere, always playback-only with `in.voices=0`.
+fn sound_arg(server: Option<&str>) -> String {
+    sound_arg_for(cfg!(target_os = "macos"), server)
+}
+
+fn sound_arg_for(macos: bool, server: Option<&str>) -> String {
+    if macos { "coreaudio,id=sound,in.voices=0".into() } else { audiodev(server) }
+}
+
+fn preflight_coreaudio(
+    guided: bool,
+    cfg: &Definition,
+    probe: impl FnOnce(Tool) -> Option<String>,
+) -> Result<(), String> {
+    if guided || !cfg.sound {
+        return Ok(());
+    }
+    let tool = match cfg.architecture.resolved() {
+        Architecture::Aarch64 => Tool::QemuAarch64,
+        _ => Tool::QemuX86_64,
+    };
+    if let Some(drivers) = probe(tool) {
+        coreaudio_backend(&drivers)?;
+    }
+    Ok(())
+}
+
+/// Why a guest with sound cannot start on Linux. `drivers` is the output of `qemu-system-x86_64 -audiodev help`.
 fn sound_backend(drivers: &str, server: bool) -> Result<(), String> {
     if !drivers.lines().any(|line| line.trim() == "pa") {
         return Err("Sound is unavailable: this QEMU has no PulseAudio output. Install QEMU's PulseAudio audio module, or turn Sound off in Settings → Sound.".into());
     }
     if !server {
         return Err("Sound is unavailable: no PulseAudio or PipeWire sound server is running for this user. Start pipewire-pulse or PulseAudio, or turn Sound off in Settings → Sound.".into());
+    }
+    Ok(())
+}
+
+/// Why a guest with sound cannot start on a Mac. `drivers` is the output of `qemu-system-* -audiodev help`.
+fn coreaudio_backend(drivers: &str) -> Result<(), String> {
+    if !drivers.lines().any(|line| line.trim() == "coreaudio") {
+        return Err("Sound is unavailable: this QEMU has no CoreAudio output. Install a QEMU built with CoreAudio, or turn Sound off in Settings → Sound.".into());
     }
     Ok(())
 }
@@ -1462,6 +1505,36 @@ fn sound_preflight_names_the_missing_backend() {
     assert!(
         sound_backend("Available audio drivers:\nnone\nspa\nalsa\n", true).unwrap_err().contains("PulseAudio output")
     );
+    assert_eq!(coreaudio_backend("Available audio drivers:\nnone\ncoreaudio\nwav\n"), Ok(()));
+    assert!(coreaudio_backend("Available audio drivers:\nnone\nwav\n").unwrap_err().contains("CoreAudio output"));
+    assert_eq!(sound_arg_for(true, Some("unix:/tmp/pulse")), "coreaudio,id=sound,in.voices=0");
+    assert_eq!(sound_arg_for(false, None), "pa,id=sound,in.voices=0");
+    assert_eq!(sound_arg(None), sound_arg_for(cfg!(target_os = "macos"), None));
+
+    let arm_sound = Definition { architecture: Architecture::Aarch64, sound: true, ..Default::default() };
+    let x86_sound = Definition { architecture: Architecture::X86_64, sound: true, ..Default::default() };
+    assert_eq!(preflight_coreaudio(true, &arm_sound, |_| panic!("guided skips probe")), Ok(()));
+    assert_eq!(preflight_coreaudio(false, &Definition::default(), |_| panic!("sound off skips probe")), Ok(()));
+    assert_eq!(
+        preflight_coreaudio(false, &arm_sound, |tool| {
+            assert_eq!(tool, Tool::QemuAarch64);
+            Some("none\ncoreaudio\n".into())
+        }),
+        Ok(())
+    );
+    assert!(
+        preflight_coreaudio(false, &x86_sound, |tool| {
+            assert_eq!(tool, Tool::QemuX86_64);
+            Some("none\nwav\n".into())
+        })
+        .unwrap_err()
+        .contains("CoreAudio output")
+    );
+    assert_eq!(preflight_coreaudio(false, &x86_sound, |_| None), Ok(()));
+    assert!(unsupported_sound(false, false, true).unwrap().1.contains("Linux or macOS host"));
+    assert!(unsupported_sound(false, true, true).is_none());
+    assert!(unsupported_sound(true, false, true).is_none());
+    assert!(unsupported_sound(false, false, false).is_none());
 }
 
 /// The resolved path of a floppy image. Only its size is read.
@@ -1666,6 +1739,16 @@ fn mac_qemu_disk_selects_the_saved_cpu_model_only_for_x86_64() {
     assert_eq!(args(Architecture::Aarch64, CpuModel::Baseline), ("hvf", "host".into()));
 }
 
+fn unsupported_sound(linux: bool, macos: bool, sound: bool) -> Option<(&'static str, String)> {
+    (sound && !linux && !macos).then(|| {
+        (
+            "sound",
+            "Sound for a QEMU disk guest needs a Linux or macOS host so far. Turn Sound off in Settings → Sound."
+                .into(),
+        )
+    })
+}
+
 /// The saved settings a start from a QEMU disk refuses on this host, each with the member of the definition
 /// it is about and the reason. `create`, `edit` and the raw configuration refuse them with the same reason
 /// before they are saved, and every start refuses them again. Empty on Linux x86-64, where QEMU has them
@@ -1680,12 +1763,9 @@ pub fn unsupported(cfg: &Definition) -> Vec<(&'static str, String)> {
     if cfg!(target_os = "linux") {
         return refused;
     }
-    // Sound has no checked backend off Linux yet.
-    if cfg.sound {
-        refused.push((
-            "sound",
-            "Sound for a QEMU disk guest needs a Linux host so far. Turn Sound off in Settings → Sound.".into(),
-        ));
+    // Sound has no checked backend on Windows QEMU yet.
+    if let Some(entry) = unsupported_sound(false, cfg!(target_os = "macos"), cfg.sound) {
+        refused.push(entry);
     }
     let linux_only = [
         (cfg.monitors == 2 && super::live::display_device(cfg) == "virtio-vga", "monitors", "A second monitor"),
@@ -2192,7 +2272,7 @@ fn command_with_backing(
         cmd.args(tpm_args(arm));
     }
     if cfg.sound && plan.setup.is_none() {
-        cmd.arg("-audiodev").arg(audiodev(std::env::var("PULSE_SERVER").ok().as_deref())).args(SOUND);
+        cmd.arg("-audiodev").arg(sound_arg(std::env::var("PULSE_SERVER").ok().as_deref())).args(SOUND);
     }
     if run.balloon {
         cmd.args(BALLOON);
@@ -2469,6 +2549,7 @@ fn every_linux_only_setting_the_definition_asks_for_is_refused_off_linux_under_i
             Definition { remote_display: Some(RemoteDisplay { port: 5901, address: None }), ..x86() },
         ),
         (LinuxOnly::Serial, Definition { serial: Serial::Log, ..x86() }),
+        (LinuxOnly::Sound, Definition { sound: true, ..x86() }),
         (LinuxOnly::InternalNetwork, Definition { network: Network::Internal, ..x86() }),
         (LinuxOnly::NetworkDelay, Definition { network_delay_ms: 20, ..x86() }),
     ];
@@ -3757,9 +3838,9 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     // A host-local clock is asked for by name.
     assert!(has(&disk, "-rtc", "base=localtime"));
     // A disk boot with sound plays through an output-only codec and opens no capture stream. An install has no card.
+    let expected_sound = sound_arg(None);
     assert!(
-        disk.iter().any(|arg| arg.starts_with("pa,id=sound,in.voices=0"))
-            && has(&disk, "-device", "hda-output,audiodev=sound")
+        disk.iter().any(|arg| arg.starts_with(&expected_sound)) && has(&disk, "-device", "hda-output,audiodev=sound")
     );
     assert!(!disk.iter().any(|arg| arg.contains("hda-duplex") || arg.contains("hda-micro")));
     assert!(!argv(Network::Nat, Some(true)).iter().any(|arg| arg.contains("audiodev") || arg.contains("hda")));
@@ -4053,7 +4134,11 @@ fn an_arm_disk_guest_gets_the_virt_board_with_virtio_drives_and_boot_indexes_and
             "The memory balloon for a QEMU disk guest",
             cfg!(not(target_os = "linux")),
         ),
-        (Definition { sound: true, ..config.clone() }, "Sound for a QEMU disk guest", cfg!(not(target_os = "linux"))),
+        (
+            Definition { sound: true, ..config.clone() },
+            "Sound for a QEMU disk guest",
+            cfg!(not(any(target_os = "linux", target_os = "macos"))),
+        ),
         (
             Definition { serial: boxcraft_model::Serial::Log, ..config.clone() },
             "A serial port for a QEMU disk guest",
