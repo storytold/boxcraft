@@ -13,9 +13,8 @@
 //! valid guests.
 
 use std::ffi::OsStr;
-use std::path::Path;
 #[cfg(any(test, target_os = "linux"))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(any(test, target_os = "linux"))]
 use std::process::Command;
 
