@@ -81,15 +81,21 @@ fn multi_disk_current_and_full_history_clones_stay_independent_and_restore_branc
     check(cli(&["snapshot", id, "create", "Root"]));
     check(cli(&["snapshot", id, "describe", "Root", "--description", "Base install"]));
 
-    // BranchA: sys=0x22, data=0xa2, 2 CPUs / 1024 MiB.
-    check(cli(&["edit", id, "--cpus", "2", "--memory-mib", "1024"]));
+    let host_cpus = std::thread::available_parallelism().map(usize::from).unwrap_or(1);
+    let cpus_a = host_cpus.min(2).to_string();
+    let cpus_b = host_cpus.min(3).to_string();
+    let cpus_a_u64 = host_cpus.min(2) as u64;
+    let cpus_b_u64 = host_cpus.min(3) as u64;
+
+    // BranchA: sys=0x22, data=0xa2, capped CPUs / 1024 MiB.
+    check(cli(&["edit", id, "--cpus", &cpus_a, "--memory-mib", "1024"]));
     stamp_qcow2(&origin_sys, 0x22, dir);
     stamp_qcow2(&origin_data, 0xa2, dir);
     check(cli(&["snapshot", id, "create", "BranchA"]));
 
-    // Branch back to Root -> BranchB: sys=0x33, data=0xa3, 3 CPUs / 1536 MiB.
+    // Branch back to Root -> BranchB: sys=0x33, data=0xa3, capped CPUs / 1536 MiB.
     check(cli(&["snapshot", id, "restore", "Root", "--confirm"]));
-    check(cli(&["edit", id, "--cpus", "3", "--memory-mib", "1536"]));
+    check(cli(&["edit", id, "--cpus", &cpus_b, "--memory-mib", "1536"]));
     stamp_qcow2(&origin_sys, 0x33, dir);
     stamp_qcow2(&origin_data, 0xa3, dir);
     check(cli(&["snapshot", id, "create", "BranchB"]));
@@ -156,12 +162,12 @@ fn multi_disk_current_and_full_history_clones_stay_independent_and_restore_branc
     check(cli(&["snapshot", hist_id, "restore", "BranchA", "--confirm"]));
     verify_qcow2_first_sector(&hist_sys, 0x22, dir);
     verify_qcow2_first_sector(&hist_data, 0xa2, dir);
-    assert_eq!(hist_hw(), (2, 1024));
+    assert_eq!(hist_hw(), (cpus_a_u64, 1024));
 
     check(cli(&["snapshot", hist_id, "restore", "BranchB", "--confirm"]));
     verify_qcow2_first_sector(&hist_sys, 0x33, dir);
     verify_qcow2_first_sector(&hist_data, 0xa3, dir);
-    assert_eq!(hist_hw(), (3, 1536));
+    assert_eq!(hist_hw(), (cpus_b_u64, 1536));
 
     // Creating a new snapshot on the clone works cleanly on top of the cloned tree.
     check(cli(&["snapshot", hist_id, "create", "AfterClone"]));

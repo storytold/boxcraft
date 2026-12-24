@@ -279,7 +279,7 @@ What the other disk operations do with data disks:
 | Offline snapshot create, restore, rename and delete | Covers the system disk, all attached data disks, UEFI variables and portable hardware settings atomically through `snapshot-tx.json`. Restoring a snapshot taken with a different set of attached data disks is refused, and removing a data disk is refused until snapshots that include it are deleted. |
 | Running-guest snapshot with memory | Refused: power off first. Listing works while running on Linux x86-64. |
 | Automatic snapshots | Covers the system disk and all attached data disks before each start from disk, pruning the oldest automatic checkpoints across every disk together. |
-| Clone | Refused. A clone copies one disk. |
+| Clone | Copies the system disk and every attached data disk into the new machine folder with fresh disk IDs (current state by default, or full offline snapshot history with `--with-snapshots` on QEMU disks). |
 | Resize | Grows the system disk as before. A data disk has a fixed size. Add a larger one and copy the data inside the guest. |
 | `export-disk` | Exports the system disk only, as its help says. |
 | `export-appliance` | Refused. The appliance holds one disk. |

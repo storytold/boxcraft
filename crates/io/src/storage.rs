@@ -1948,30 +1948,49 @@ mod platform {
         }
     }
 
+    /// Marker persisted inside `clone.pending.json` for pending clone/import registration.
+    /// Existing files serialize a bare `Machine`, which parses as `Legacy` with strict import checks.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(untagged)]
+    enum PendingMarker {
+        Clone { machine: Machine, allow_unknown_parents: bool },
+        Legacy(Machine),
+    }
+
+    impl PendingMarker {
+        fn into_parts(self) -> (Machine, bool) {
+            match self {
+                Self::Clone { machine, allow_unknown_parents } => (machine, allow_unknown_parents),
+                Self::Legacy(machine) => (machine, false),
+            }
+        }
+    }
+
     /// An interrupted clone has no pre-existing diskless definition. Read its
     /// exact target under the same lease as the image before adding it back.
     pub fn pending_clone(path: &Path, id: MachineId) -> Result<(Machine, DiskLease), Error> {
         let dir = directory(path, id)?;
         let marker = dir.join(PENDING_CLONE);
-        let read = || -> Result<Machine, Error> {
+        let read = || -> Result<(Machine, bool), Error> {
             let file = private_file(&marker)?;
             if file.metadata()?.len() > 4096 {
                 return Err(Error::Disk("Oversized clone metadata".into()));
             }
-            Ok(serde_json::from_reader(file)?)
+            Ok(serde_json::from_reader::<_, PendingMarker>(file)?.into_parts())
         };
-        let machine = read()?;
+        let (machine, allow_unknown_parents) = read()?;
         if machine.id != id || machine.disk.is_none() || !machine.forwards.is_empty() || !machine.shares.is_empty() {
             return Err(Error::Disk("Invalid pending clone identity or settings".into()));
         }
         Library { machines: vec![machine.clone()] }.validate()?;
         let pending = lease_or_grow(path, &machine, None)?;
-        if machine != read()? {
+        if (machine.clone(), allow_unknown_parents) != read()? {
             return Err(Error::Disk("Pending clone changed. Reload before recovery.".into()));
         }
         if !pending.snapshots.is_empty() {
             let tree = tree::list(&pending.dir, &pending.details);
-            if tree.note.is_some() || !tree.current.parent_known || tree.nodes.iter().any(|n| !n.parent_known) {
+            let unknown_parents = !tree.current.parent_known || tree.nodes.iter().any(|n| !n.parent_known);
+            if tree.note.is_some() || (!allow_unknown_parents && unknown_parents) {
                 return Err(Error::Disk(
                     "Pending snapshot import metadata is incomplete. No machine was registered.".into(),
                 ));
@@ -2176,7 +2195,16 @@ mod platform {
             }
             if pending_registration {
                 let mut marker = os::create_new(&stage.path().join(PENDING_CLONE))?;
-                marker.write_all(&serde_json::to_vec(machine)?)?;
+                let bytes = match &source {
+                    Source::Clone { mode: super::CloneMode::FullHistory, .. } => {
+                        serde_json::to_vec(&PendingMarker::Clone {
+                            machine: machine.clone(),
+                            allow_unknown_parents: true,
+                        })?
+                    }
+                    _ => serde_json::to_vec(machine)?,
+                };
+                marker.write_all(&bytes)?;
                 marker.sync_all()?;
             }
             // Earlier disks must remain unchanged while later disks are copied.
@@ -3797,18 +3825,23 @@ mod tests {
         let disk = lease(&path, &machine(&extra)).unwrap();
         assert_eq!((disk.disk.gib, disk.data.len()), (2, 1));
         assert!(data_image(&disk.dir, extra.machines[0].data_disks[0].id).is_file());
-        // A clone is an independent machine with the same sectors.
+        // A clone is an independent machine with the same sectors, including attached data disks.
         let mut cloned = extra.clone();
         let copy = super::MachineId::new_v4();
-        let mut source = machine(&grown);
+        let mut source = machine(&extra);
         source.config.name = "Copy".into();
+        let cloned_data_disks =
+            source.data_disks.iter().map(|data| DataDisk { id: super::MachineId::new_v4(), gib: data.gib }).collect();
         cloned.machines.push(super::Machine {
             id: copy,
             disk: Some(Disk { id: super::MachineId::new_v4(), ..source.disk.clone().unwrap() }),
+            data_disks: cloned_data_disks,
             ..source
         });
         copy_disk(&path, &extra, &cloned, copy, &disk).unwrap();
-        assert_eq!(lease(&path, &cloned.machines[1]).unwrap().disk.gib, 2);
+        let cloned_lease = lease(&path, &cloned.machines[1]).unwrap();
+        assert_eq!((cloned_lease.disk.gib, cloned_lease.data.len()), (2, 1));
+        drop(cloned_lease);
         // Each VirtualBox, Hyper-V and VMware format is written beside the library, and what the disk
         // operations left in the folder is all BoxCraft's, so removing the machine can delete it.
         for name in ["out.vdi", "out.vhd", "out.vmdk"] {
@@ -3943,5 +3976,64 @@ mod tests {
         }
         assert!(validate_name("Before update 2.0-final_2").is_ok());
         assert!(validate_name(&"a".repeat(64)).is_ok());
+    }
+
+    #[cfg(qcow_store)]
+    #[test]
+    fn pending_full_history_clone_allows_unknown_parents_while_legacy_imports_still_require_tree() {
+        use super::{CloneMode, SnapshotAction, allocate, copy_disk_with_mode, lease, pending_clone};
+        if boxcraft_model::tools::find(boxcraft_model::tools::Tool::QemuImg).is_none() {
+            eprintln!("qemu-img is not installed; disk-tool fixture unavailable");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lab.json");
+        let (before, after, id) = fixture(&path);
+        allocate(&path, &before, &after, id).unwrap();
+        lease(&path, &after.machines[0]).unwrap().snapshot("Manual", SnapshotAction::Create).unwrap();
+
+        // Remove snapshots.json to mirror a legacy or hand-snapshotted BIOS disk with unknown parents.
+        let src_dir = super::directory(&path, id).unwrap();
+        let _ = std::fs::remove_file(src_dir.join("snapshots.json"));
+
+        // Clone with full history into a second machine, then simulate an interrupted registration by
+        // saving a pending clone marker (both new full-history format and legacy import format).
+        let src_lease = lease(&path, &after.machines[0]).unwrap();
+        let copy_id = super::MachineId::new_v4();
+        let mut copy_machine = after.machines[0].clone();
+        copy_machine.id = copy_id;
+        copy_machine.config.name = "RecoveredCopy".into();
+        copy_machine.disk.as_mut().unwrap().id = super::MachineId::new_v4();
+        let mut next = after.clone();
+        next.machines.push(copy_machine.clone());
+        copy_disk_with_mode(&path, &after, &next, copy_id, &src_lease, CloneMode::FullHistory).unwrap();
+        drop(src_lease);
+
+        let copy_dir = super::directory(&path, copy_id).unwrap();
+        assert!(!copy_dir.join("snapshots.json").exists());
+        let pending_path = copy_dir.join("clone.pending.json");
+
+        // 1. Legacy import marker with snapshots and no snapshots.json is still refused.
+        let mut legacy = super::os::create_new(&pending_path).unwrap();
+        std::io::Write::write_all(&mut legacy, &serde_json::to_vec(&copy_machine).unwrap()).unwrap();
+        drop(legacy);
+        assert!(pending_clone(&path, copy_id).is_err());
+        std::fs::remove_file(&pending_path).unwrap();
+
+        // 2. Full-history clone marker allows unknown-parent history without snapshots.json.
+        let mut clone_marker = super::os::create_new(&pending_path).unwrap();
+        let payload = serde_json::json!({ "machine": &copy_machine, "allow_unknown_parents": true });
+        std::io::Write::write_all(&mut clone_marker, &serde_json::to_vec(&payload).unwrap()).unwrap();
+        drop(clone_marker);
+        let (recovered, recovered_lease) = pending_clone(&path, copy_id).unwrap();
+        assert_eq!(recovered.id, copy_id);
+        assert_eq!(recovered_lease.snapshots, ["Manual"]);
+        drop(recovered_lease);
+
+        // 3. Even a full-history clone marker still rejects a corrupt snapshots.json.
+        let mut corrupt = super::os::create_new(&copy_dir.join("snapshots.json")).unwrap();
+        std::io::Write::write_all(&mut corrupt, b"{not valid json").unwrap();
+        drop(corrupt);
+        assert!(pending_clone(&path, copy_id).is_err());
     }
 }
