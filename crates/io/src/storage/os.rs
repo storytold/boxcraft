@@ -82,12 +82,13 @@ mod unix {
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
-    pub fn stamp(md: &Metadata) -> FileStamp {
-        FileStamp {
+    pub fn stamp(file: &File) -> io::Result<FileStamp> {
+        let md = file.metadata()?;
+        Ok(FileStamp {
             length: md.len(),
             identity: [md.dev(), md.ino()],
             times: [md.ctime(), md.ctime_nsec(), md.mtime(), md.mtime_nsec()],
-        }
+        })
     }
     pub fn owned(md: &Metadata) -> bool {
         md.uid() == rustix::process::geteuid().as_raw()
@@ -281,12 +282,14 @@ mod windows {
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
-    pub fn stamp(md: &Metadata) -> FileStamp {
-        FileStamp {
+    pub fn stamp(file: &File) -> io::Result<FileStamp> {
+        let md = file.metadata()?;
+        let info = winapi_util::file::information(file)?;
+        Ok(FileStamp {
             length: md.len(),
-            identity: [0; 2],
+            identity: [info.volume_serial_number(), info.file_index()],
             times: [md.creation_time() as i64, md.last_write_time() as i64, 0, 0],
-        }
+        })
     }
     // shortcut: no owner or ACL check, as for Hyper-V disks. The machine folders inherit the permissions
     // of the library's folder, so keep the library in a private folder. Add an ACL check for shared computers.
@@ -420,7 +423,7 @@ mod stage_tests {
         let stage = stage_image(dir.path(), &source).unwrap();
         let staged = File::options().read(true).write(true).open(&stage).unwrap();
         assert_eq!(staged.metadata().unwrap().len(), source.metadata().unwrap().len());
-        assert!(!stamp(&source.metadata().unwrap()).same_file(&stamp(&staged.metadata().unwrap())));
+        assert!(!stamp(&source).unwrap().same_file(&stamp(&staged).unwrap()));
         assert!(private(&staged.metadata().unwrap()));
         let mut block = [0; 5];
         staged.read_exact_at(&mut block, 0).unwrap();
@@ -437,4 +440,19 @@ mod stage_tests {
         drop(stage);
         assert!(!path.exists());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn file_stamp_distinguishes_distinct_files_and_matches_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.bin");
+    let second = dir.path().join("second.bin");
+    fs::write(&first, b"one").unwrap();
+    fs::write(&second, b"two").unwrap();
+    let f1 = File::open(&first).unwrap();
+    let f1_again = File::open(&first).unwrap();
+    let f2 = File::open(&second).unwrap();
+    assert!(stamp(&f1).unwrap().same_file(&stamp(&f1_again).unwrap()));
+    assert!(!stamp(&f1).unwrap().same_file(&stamp(&f2).unwrap()));
 }

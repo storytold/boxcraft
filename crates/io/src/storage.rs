@@ -673,7 +673,7 @@ mod platform {
     // Internal snapshots replace the image inode. The lease is on spec.json,
     // which stays in place across the rename. Reject an intervening image edit.
     fn stamp(file: &File) -> Result<FileStamp, Error> {
-        Ok(os::stamp(&file.metadata()?))
+        Ok(os::stamp(file)?)
     }
 
     pub(super) fn recheck(lease: &DiskLease) -> Result<(), Error> {
