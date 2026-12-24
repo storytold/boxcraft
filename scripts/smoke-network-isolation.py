@@ -6,10 +6,15 @@ with no external media or internet dependency, and checks real Ethernet, ARP, IP
 DNS, TCP and UDP frames against host-loopback sentinel listeners:
   1. NAT control: outbound guest IPv4 UDP and TCP to 10.0.2.2 reach the host loopback
      sentinel (demonstrating that NAT is not a host isolation boundary).
-  2. Host-only (restrict=on): outbound guest IPv4 UDP/TCP to 10.0.2.2, IPv6 UDP to fec0::2,
-     and IPv4/IPv6 DNS queries to 10.0.2.3, fec0::3, 198.51.100.1 and 2001:db8::1 are blocked
-     before reaching the host sentinel, while an explicit host-to-guest loopback port forward
-     still delivers TCP SYNs into the guest.
+  2. Host-only (restrict=on): outbound guest IPv4 UDP/TCP to 10.0.2.2 are blocked before
+     reaching the host sentinel, while an explicit host-to-guest loopback port forward still
+     delivers TCP SYNs into the guest. The guest also sends IPv6 UDP to fec0::2 and DNS queries
+     to 10.0.2.3, fec0::3, 198.51.100.1 and 2001:db8::1. The script claims only what the NAT
+     control showed working: IPv6 UDP is claimed blocked when NAT delivered the fec0::2 frame to
+     the sentinel and the guest got an IPv6 UDP reply back (any such reply logs IP6_RX), and
+     IPv4 DNS is claimed blocked when NAT gave the guest some IPv4 DNS reply (any UDP source
+     port 53 frame logs DNS_RX, in practice from 10.0.2.3). No NAT run proves the paths to
+     fec0::3, 198.51.100.1 or 2001:db8::1 individually.
   3. Internal: on Linux, saved port forwards open no host listener, outbound traffic reaches
      neither 10.0.2.2 nor the host sentinel, two running Internal guests of the same library
      exchange Ethernet frames over their loopback multicast segment, and an Internal guest in a
@@ -1131,7 +1136,7 @@ def main() -> None:
         if nat_v6_verified:
             nat_parts.append("IPv6 UDP and reply")
         if nat_dns_verified:
-            nat_parts.append("DNS")
+            nat_parts.append("an IPv4 DNS reply")
         print(f"1/3 NAT control verified: guest reached host-loopback sentinels ({', '.join(nat_parts)}).", flush=True)
 
         # 2. Host-only barrier check: fresh listener ports ensure no late NAT packets spill into this phase.
@@ -1176,12 +1181,12 @@ def main() -> None:
         if nat_v6_verified:
             blocked_parts.append("IPv6")
         if nat_dns_verified:
-            blocked_parts.append("DNS")
+            blocked_parts.append("IPv4 DNS")
         extra_notes = []
         if not nat_v6_verified:
-            extra_notes.append("IPv6 loopback sentinel unavailable")
+            extra_notes.append("NAT showed no IPv6 UDP reply, so IPv6 is not claimed")
         if not nat_dns_verified:
-            extra_notes.append("NAT saw no host DNS reply; guest DNS_RX remained empty")
+            extra_notes.append("NAT showed no IPv4 DNS reply, so DNS is not claimed")
         suffix = f" ({'; '.join(extra_notes)})" if extra_notes else ""
         print(
             f"2/3 Host-only barrier verified: outbound {'/'.join(blocked_parts)} blocked{suffix}; loopback hostfwd reached guest.",
