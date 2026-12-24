@@ -2168,7 +2168,6 @@ mod platform {
                     .arg(format!("{gib}G")))?;
                 let file = private_file(&staged)?;
                 os::restrict(&staged)?;
-                file.sync_all()?;
                 drop(file);
                 let final_path = lease.dir.join(name);
                 // Atomically publish without replacing any existing file or symlink at the destination.
