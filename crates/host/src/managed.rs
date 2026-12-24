@@ -1971,6 +1971,9 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     // The legacy PC has the IDE ports. A 64-bit guest that asks for IDE gets it with its own processor and pointer.
     let ide = cfg.legacy_pc();
     cmd.current_dir(plan.dir).args(["-no-user-config", "-nodefaults"]);
+    if let Some(sandbox) = crate::sandbox::args(cmd.get_program(), true, plan.devices.gpu.is_some()) {
+        cmd.args(sandbox);
+    }
     // Ahead of every device that takes a free slot, so its own slot is never taken.
     if cfg.rng {
         cmd.args(rng_args());

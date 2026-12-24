@@ -16,6 +16,7 @@ mod keys;
 mod live;
 mod macos;
 pub mod pointer;
+mod sandbox;
 #[cfg(any(test, target_os = "windows"))]
 pub(crate) use console::check_send_file;
 pub use console::{Console, Control, Frame, Notice, Paste, clipboard_text_limit, clipboard_text_too_large};
@@ -119,6 +120,9 @@ pub struct Qemu {
     /// The first line QEMU prints for `--version`, or why it printed none.
     pub version: String,
     pub origin: boxcraft_model::tools::Origin,
+    /// On Linux, whether this QEMU binary supports `-sandbox` seccomp filtering.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seccomp_sandbox: Option<bool>,
 }
 
 impl Qemu {
@@ -136,7 +140,8 @@ impl Qemu {
             .output()
             .map(|out| version_line(&String::from_utf8_lossy(&out.stdout)))
             .unwrap_or_else(|e| format!("could not run ({e})"));
-        Some(Self { path: found.path, version, origin: found.origin })
+        let seccomp_sandbox = cfg!(target_os = "linux").then(|| sandbox::probe(&found.path));
+        Some(Self { path: found.path, version, origin: found.origin, seccomp_sandbox })
     }
 
     /// "11.1.4, bundled" for display.
