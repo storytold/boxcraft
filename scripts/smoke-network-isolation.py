@@ -1176,14 +1176,17 @@ def main() -> None:
         assert "DNS_RX" not in ho_log and "IP6_RX" not in ho_log, f"Host-only received unexpected DNS/IPv6 reply: {ho_log!r}"
         stop_if_running(cli, lib1, ho_id)
         ho_sentinel.close()
+        # The IPv6 claim needs the NAT control to have seen the frame and this phase's own IPv6 listener to
+        # have existed (and, through assert_alive above, to have kept running).
+        ho_v6_observed = nat_v6_verified and ho_sentinel.udp6 is not None
         blocked_parts = ["IPv4"]
-        if nat_v6_verified:
+        if ho_v6_observed:
             blocked_parts.append("IPv6")
         if nat_dns_verified:
             blocked_parts.append("IPv4 DNS")
         extra_notes = []
-        if not nat_v6_verified:
-            extra_notes.append("IPv6 loopback sentinel unavailable")
+        if not ho_v6_observed:
+            extra_notes.append("IPv6 not claimed: the NAT control or the Host-only run had no IPv6 loopback sentinel")
         if not nat_dns_verified:
             extra_notes.append("NAT showed no IPv4 DNS reply, so DNS is not claimed")
         suffix = f" ({'; '.join(extra_notes)})" if extra_notes else ""
