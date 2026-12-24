@@ -1888,7 +1888,10 @@ impl Editor {
             return self.runs_on_qemu;
         }
         let key = (self.architecture.resolved(), self.firmware);
-        if self.id.is_some() && key == (self.suggested.architecture.resolved(), self.suggested.firmware) {
+        if self.id.is_some()
+            && !self.suggested.guest.trim().starts_with(boxcraft_engine::MACOS)
+            && key == (self.suggested.architecture.resolved(), self.suggested.firmware)
+        {
             return self.runs_on_qemu;
         }
         if !apple_host {
@@ -2340,6 +2343,13 @@ mod tests {
         assert!(!saved.qemu_network_modes_with(true, |_, _| true));
         saved.normalize_network_on(false, false, true, true, false);
         assert_eq!(saved.network, Network::HostOnly);
+
+        // Changing a saved diskless macOS machine to Debian re-probes instead of reusing saved macOS runs_on_qemu=false.
+        let saved_macos = Definition { name: "Mac".into(), guest: "macOS 27".into(), ..Definition::default() };
+        let mut switched = Editor::new(Some(MachineId::new_v4()), saved_macos);
+        switched.runs_on_qemu = false;
+        switched.guest = "Debian".into();
+        assert!(switched.qemu_network_modes_with(true, |_, _| true));
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

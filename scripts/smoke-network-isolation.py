@@ -1023,24 +1023,38 @@ def main() -> None:
     work = Path(tempfile.mkdtemp(prefix="boxcraft-net-isolation-")).resolve(strict=True)
     lib1 = work / "lab1.json"
     lib2 = work / "lab2.json"
-    sentinel = Sentinel()
+    sentinels: list[Sentinel] = []
     started: list[tuple[Path, str]] = []
     clean = False
 
+    def new_sentinel() -> Sentinel:
+        s = Sentinel()
+        sentinels.append(s)
+        return s
+
     try:
         dns_query = build_dns_payload()
-        probe_frames = [
-            (False, build_arp_request(GW_IP)),
-            (True, build_ipv4_udp(GW_IP, 40000, sentinel.udp4_port, b"BOXCRAFT_SENTINEL_V4")),
-            (True, build_ipv4_tcp_syn(GW_IP, 40001, sentinel.tcp4_port)),
-            (True, build_ipv4_udp(DNS_IP, 40002, 53, dns_query)),
-            (True, build_ipv4_udp(EXT_IP, 40003, 53, dns_query)),
-            (True, build_ipv6_udp(GW_IP6, 40004, sentinel.udp6_port, b"BOXCRAFT_SENTINEL_V6")),
-            (True, build_ipv6_udp(DNS_IP6, 40005, 53, dns_query)),
-            (True, build_ipv6_udp(EXT_IP6, 40006, 53, dns_query)),
-        ]
 
-        def create_guest(library: Path, name: str, network: str, tag: str, extra_frames: list[tuple[bool, bytes]]) -> str:
+        def probe_frames_for(sentinel: Sentinel) -> list[tuple[bool, bytes]]:
+            return [
+                (False, build_arp_request(GW_IP)),
+                (True, build_ipv4_udp(GW_IP, 40000, sentinel.udp4_port, b"BOXCRAFT_SENTINEL_V4")),
+                (True, build_ipv4_tcp_syn(GW_IP, 40001, sentinel.tcp4_port)),
+                (True, build_ipv4_udp(DNS_IP, 40002, 53, dns_query)),
+                (True, build_ipv4_udp(EXT_IP, 40003, 53, dns_query)),
+                (True, build_ipv6_udp(GW_IP6, 40004, sentinel.udp6_port, b"BOXCRAFT_SENTINEL_V6")),
+                (True, build_ipv6_udp(DNS_IP6, 40005, 53, dns_query)),
+                (True, build_ipv6_udp(EXT_IP6, 40006, 53, dns_query)),
+            ]
+
+        def create_guest(
+            library: Path,
+            name: str,
+            network: str,
+            tag: str,
+            sentinel: Sentinel,
+            extra_frames: list[tuple[bool, bytes]],
+        ) -> str:
             created = run_cli(
                 cli,
                 library,
@@ -1065,33 +1079,34 @@ def main() -> None:
             disk_info = run_cli(cli, library, "disk", mid, "--engine", "qemu")
             assert disk_info["engine"] == "QEMU", disk_info
             qcow2 = Path(disk_info["directory"]) / "disk.qcow2"
-            write_guest_disk(work, qcow2, build_boot_image(ord(tag), probe_frames + extra_frames))
+            write_guest_disk(work, qcow2, build_boot_image(ord(tag), probe_frames_for(sentinel) + extra_frames))
             return mid
 
         # 1. NAT control check: prove the guest's outbound IPv4 (and IPv6 when available) packets reach the host sentinel.
-        sentinel.clear()
-        nat_id = create_guest(lib1, "NAT Control", "nat", "N", [])
+        nat_sentinel = new_sentinel()
+        nat_id = create_guest(lib1, "NAT Control", "nat", "N", nat_sentinel, [])
         started.append((lib1, nat_id))
         run_cli(cli, lib1, "start", nat_id)
         wait_serial(cli, lib1, nat_id, "ARP_GW")
         nat_log = ""
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
-            udp4_n, tcp4_n, udp6_n = sentinel.snapshot()
+            udp4_n, tcp4_n, udp6_n = nat_sentinel.snapshot()
             nat_log = read_serial(cli, lib1, nat_id)
-            v6_ready = sentinel.udp6 is None or udp6_n > 0
+            v6_ready = nat_sentinel.udp6 is None or udp6_n > 0
             if udp4_n > 0 and tcp4_n > 0 and v6_ready and "DNS_RX" in nat_log:
                 break
             time.sleep(0.2)
-        sentinel.assert_alive()
-        udp4_n, tcp4_n, udp6_n = sentinel.snapshot()
+        nat_sentinel.assert_alive()
+        udp4_n, tcp4_n, udp6_n = nat_sentinel.snapshot()
         nat_log = read_serial(cli, lib1, nat_id)
         assert udp4_n > 0 and tcp4_n > 0, f"NAT control failed to reach host sentinel: {(udp4_n, tcp4_n)}"
-        nat_v6_verified = sentinel.udp6 is not None and udp6_n > 0
-        if sentinel.udp6 is not None:
+        nat_v6_verified = nat_sentinel.udp6 is not None and udp6_n > 0
+        if nat_sentinel.udp6 is not None:
             assert nat_v6_verified, f"NAT control did not reach IPv6 host sentinel: udp6={udp6_n}, log={nat_log!r}"
         nat_dns_verified = "DNS_RX" in nat_log
         stop_if_running(cli, lib1, nat_id)
+        nat_sentinel.close()
         nat_parts = ["IPv4 UDP/TCP"]
         if nat_v6_verified:
             nat_parts.append("IPv6 UDP")
@@ -1099,9 +1114,9 @@ def main() -> None:
             nat_parts.append("DNS")
         print(f"1/3 NAT control verified: guest reached host-loopback sentinels ({', '.join(nat_parts)}).", flush=True)
 
-        # 2. Host-only barrier check: outbound IPv4/IPv6/DNS blocked, inbound loopback hostfwd admitted.
-        sentinel.clear()
-        ho_id = create_guest(lib1, "Host-only Barrier", "host-only", "H", [])
+        # 2. Host-only barrier check: fresh listener ports ensure no late NAT packets spill into this phase.
+        ho_sentinel = new_sentinel()
+        ho_id = create_guest(lib1, "Host-only Barrier", "host-only", "H", ho_sentinel, [])
         started.append((lib1, ho_id))
         fwd_port = 0
         for attempt in range(4):
@@ -1130,11 +1145,12 @@ def main() -> None:
         wait_serial(cli, lib1, ho_id, "FWD_SYN", timeout=10.0)
         # Keep listening across several guest transmit sweeps to ensure no outbound packet leaks.
         time.sleep(1.5)
-        sentinel.assert_alive()
+        ho_sentinel.assert_alive()
         ho_log = read_serial(cli, lib1, ho_id)
-        assert sentinel.snapshot() == (0, 0, 0), f"Host-only leaked traffic to host sentinel: {sentinel.snapshot()}"
+        assert ho_sentinel.snapshot() == (0, 0, 0), f"Host-only leaked traffic to host sentinel: {ho_sentinel.snapshot()}"
         assert "DNS_RX" not in ho_log and "IP6_RX" not in ho_log, f"Host-only received unexpected DNS/IPv6 reply: {ho_log!r}"
         stop_if_running(cli, lib1, ho_id)
+        ho_sentinel.close()
         blocked_parts = ["IPv4"]
         if nat_v6_verified:
             blocked_parts.append("IPv6")
@@ -1170,10 +1186,12 @@ def main() -> None:
             print("3/3 macOS Internal refusal verified: Internal is explicitly refused by name.", flush=True)
             return
 
-        sentinel.clear()
-        int_a = create_guest(lib1, "Internal A", "internal", "A", [(False, build_peer_frame(ord("A")))])
-        int_b = create_guest(lib1, "Internal B", "internal", "B", [(False, build_peer_frame(ord("B")))])
-        int_c = create_guest(lib2, "Internal Other Library", "internal", "C", [(False, build_peer_frame(ord("C")))])
+        int_sentinel = new_sentinel()
+        int_a = create_guest(lib1, "Internal A", "internal", "A", int_sentinel, [(False, build_peer_frame(ord("A")))])
+        int_b = create_guest(lib1, "Internal B", "internal", "B", int_sentinel, [(False, build_peer_frame(ord("B")))])
+        int_c = create_guest(
+            lib2, "Internal Other Library", "internal", "C", int_sentinel, [(False, build_peer_frame(ord("C")))]
+        )
         inactive_port = free_loopback_port()
         run_cli(cli, lib1, "forward", int_a, "--rule", f"tcp:{inactive_port}:8080")
 
@@ -1196,8 +1214,8 @@ def main() -> None:
             rc = probe.connect_ex(("127.0.0.1", inactive_port))
             assert rc != 0, f"Internal guest unexpectedly opened saved forward port {inactive_port}"
 
-        sentinel.assert_alive()
-        assert sentinel.snapshot() == (0, 0, 0), f"Internal leaked traffic to host sentinel: {sentinel.snapshot()}"
+        int_sentinel.assert_alive()
+        assert int_sentinel.snapshot() == (0, 0, 0), f"Internal leaked traffic to host sentinel: {int_sentinel.snapshot()}"
         for label, log_text in [("A", log_a), ("B", log_b), ("C", log_c)]:
             for forbidden in ("ARP_GW", "DNS_RX", "IP6_RX", "FWD_SYN"):
                 assert forbidden not in log_text, f"Internal guest {label} saw {forbidden}: {log_text!r}"
@@ -1209,7 +1227,8 @@ def main() -> None:
         clean = True
         print("3/3 Internal barrier verified: lib1 peers exchanged frames; lib2, host forwards and sentinels isolated.")
     finally:
-        sentinel.close()
+        for s in sentinels:
+            s.close()
         cleanup_errors: list[str] = []
         if not clean:
             for lib, mid in reversed(started):

@@ -363,6 +363,10 @@ impl Review {
             if machine.disk.is_some() {
                 return Err("This machine already has a disk.".into());
             }
+            if self.engine == Some(DiskEngine::Apple) && !super::editor::network_offered(machine.config.network, false)
+            {
+                return Err("For a disk boot, select another network mode in Settings.".into());
+            }
             return Ok(Request::Allocate(self.choice()));
         }
         let iso = self.iso.clone().ok_or("Choose a trusted installer image.")?;
@@ -913,7 +917,7 @@ mod tests {
         fixture.click(&target);
         fixture.settle();
         drop(fixture);
-        let expected = (!crate::APPLE_MANAGED_HOST).then_some(true);
+        let expected = super::editor::network_offered(Network::HostOnly, false).then_some(true);
         assert_eq!(*outcome.borrow(), expected);
     }
 
