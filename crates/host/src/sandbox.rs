@@ -214,7 +214,7 @@ fn resolve_policy_path(path: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return canonical;
     }
-    if path.is_relative()
+    if !path.has_root()
         && let Ok(cwd) = std::env::current_dir()
     {
         return cwd.join(path);
