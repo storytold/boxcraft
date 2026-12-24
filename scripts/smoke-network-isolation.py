@@ -1099,13 +1099,15 @@ def main() -> None:
             if "FWD_SYN" in read_serial(cli, lib1, ho_id):
                 break
             time.sleep(0.25)
-        ho_log = wait_serial(cli, lib1, ho_id, "FWD_SYN", timeout=10.0)
+        wait_serial(cli, lib1, ho_id, "FWD_SYN", timeout=10.0)
         # Keep listening across several guest transmit sweeps to ensure no outbound packet leaks.
         time.sleep(1.5)
+        ho_log = read_serial(cli, lib1, ho_id)
         assert sentinel.snapshot() == (0, 0, 0), f"Host-only leaked traffic to host sentinel: {sentinel.snapshot()}"
         assert "DNS_RX" not in ho_log and "IP6_RX" not in ho_log, f"Host-only received unexpected DNS/IPv6 reply: {ho_log!r}"
         stop_if_running(cli, lib1, ho_id)
-        print("2/3 Host-only barrier verified: outbound IPv4/IPv6/DNS blocked; loopback hostfwd reached guest.", flush=True)
+        v6_note = "IPv4/IPv6/DNS" if sentinel.udp6 is not None else "IPv4/DNS (IPv6 loopback sentinel unavailable; guest IP6_RX empty)"
+        print(f"2/3 Host-only barrier verified: outbound {v6_note} blocked; loopback hostfwd reached guest.", flush=True)
 
         # 3. Internal segment check:
         #    On Linux, two peers in lib1 exchange Ethernet frames, lib2 is isolated, saved port forwards stay

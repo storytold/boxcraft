@@ -790,6 +790,7 @@ impl Editor {
     pub fn show(&mut self, ui: &mut Ui) -> Option<Event> {
         let mut event = None;
         let new = self.id.is_none();
+        self.normalize_network();
         // A page opened from New or Settings, by its button or its shortcut, starts with the focus in it.
         let focus = super::opened(ui, ui.make_persistent_id("editor opened"));
         if new {
@@ -1892,7 +1893,7 @@ impl Editor {
         }
     }
 
-    fn network_choices(&mut self, ui: &mut Ui) {
+    fn normalize_network(&mut self) {
         let qemu_modes = self.qemu_network_modes();
         if !self.fixed_disk
             && !network_offered(self.network, qemu_modes)
@@ -1900,6 +1901,11 @@ impl Editor {
         {
             self.network = Network::Nat;
         }
+    }
+
+    fn network_choices(&mut self, ui: &mut Ui) {
+        let qemu_modes = self.qemu_network_modes();
+        self.normalize_network();
         ui.horizontal_wrapped(|ui| {
             field_label(ui, "Network");
             for mode in Network::ALL {
@@ -2242,19 +2248,24 @@ mod tests {
         let (host_only, internal, ..) = check(true, "macOS 27");
         assert!(host_only && internal);
 
-        // Switching a new machine to a macOS label clears an unsaved Host-only pick back to NAT.
-        let mut draft = Editor::new(None, Definition { name: "New".into(), ..Definition::default() });
-        draft.network = Network::HostOnly;
-        draft.guest = "macOS 27".into();
-        let seen = std::rc::Rc::new(std::cell::Cell::new(Network::HostOnly));
-        let recorded = std::rc::Rc::clone(&seen);
-        let mut fixture = Fixture::new(move |ui| {
-            let _ = draft.show(ui);
-            recorded.set(draft.network);
-        });
-        fixture.room(egui::vec2(960., 720.)).settle();
-        drop(fixture);
-        assert_eq!(seen.get(), Network::Nat);
+        // Switching a diskless machine to a macOS label clears an unsaved Host-only pick back to NAT,
+        // even when the Network page is not the page currently rendered.
+        for existing in [None, Some(boxcraft_engine::MachineId::new_v4())] {
+            let mut draft = Editor::new(existing, Definition { name: "New".into(), ..Definition::default() });
+            draft.expanded = false;
+            draft.open_on(Place::General);
+            draft.network = Network::HostOnly;
+            draft.guest = "macOS 27".into();
+            let seen = std::rc::Rc::new(std::cell::Cell::new(Network::HostOnly));
+            let recorded = std::rc::Rc::clone(&seen);
+            let mut fixture = Fixture::new(move |ui| {
+                let _ = draft.show(ui);
+                recorded.set(draft.network);
+            });
+            fixture.room(egui::vec2(960., 720.)).settle();
+            drop(fixture);
+            assert_eq!(seen.get(), Network::Nat);
+        }
     }
 
     #[test]

@@ -765,7 +765,8 @@ mod tests {
             }
         }
         // Another engine reads none of QEMU's settings, and the board's devices are not claimed for it.
-        assert_eq!(Runner::of(&machine(json!({"guest": "macOS 27"})).config), Runner::Native);
+        let expected_macos_runner = if cfg!(target_os = "linux") { Runner::Linux } else { Runner::Native };
+        assert_eq!(Runner::of(&machine(json!({"guest": "macOS 27"})).config), expected_macos_runner);
         for key in ["config.guest_agent", "config.disk_controller", "config.network_card", "config.balloon"] {
             assert_eq!(here(&arm, Runner::Native, key), Here::Unused, "{key}");
         }
