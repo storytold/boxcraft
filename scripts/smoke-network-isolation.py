@@ -35,14 +35,15 @@ from uuid import UUID
 
 os.environ["BOXCRAFT_CONFIG_DIR"] = ""
 
-GUEST_IP = socket.inet_aton("10.0.2.15")
-GW_IP = socket.inet_aton("10.0.2.2")
-DNS_IP = socket.inet_aton("10.0.2.3")
-EXT_IP = socket.inet_aton("198.51.100.1")  # RFC 5737 TEST-NET-2 (never touches real internet)
-GUEST_IP6 = socket.inet_pton(socket.AF_INET6, "fec0::15")
-GW_IP6 = socket.inet_pton(socket.AF_INET6, "fec0::2")
-DNS_IP6 = socket.inet_pton(socket.AF_INET6, "fec0::3")
-EXT_IP6 = socket.inet_pton(socket.AF_INET6, "2001:db8::1")  # RFC 3849 documentation prefix
+# QEMU SLIRP default user-net addresses (documented RFC/SLIRP fixture bytes, not host targets).
+GUEST_IP = bytes((10, 0, 2, 15))
+GW_IP = bytes((10, 0, 2, 2))
+DNS_IP = bytes((10, 0, 2, 3))
+EXT_IP = bytes((198, 51, 100, 1))  # RFC 5737 TEST-NET-2 (never touches real internet)
+GUEST_IP6 = struct.pack("!8H", 0xFEC0, 0, 0, 0, 0, 0, 0, 0x15)
+GW_IP6 = struct.pack("!8H", 0xFEC0, 0, 0, 0, 0, 0, 0, 0x2)
+DNS_IP6 = struct.pack("!8H", 0xFEC0, 0, 0, 0, 0, 0, 0, 0x3)
+EXT_IP6 = struct.pack("!8H", 0x2001, 0x0DB8, 0, 0, 0, 0, 0, 0x1)  # RFC 3849 documentation prefix
 SLIRP_GW_MAC = bytes.fromhex("52550a000202")
 BCAST_MAC = b"\xff" * 6
 
@@ -878,38 +879,51 @@ class Sentinel:
         while not self.stop_event.is_set():
             try:
                 data, addr = self.udp4.recvfrom(2048)
-                with self.lock:
-                    self.udp4_hits.append(data)
-                self.udp4.sendto(b"PONG4", addr)
-            except TimeoutError:
+            except (TimeoutError, ConnectionResetError, ConnectionAbortedError):
                 continue
             except OSError:
                 break
+            with self.lock:
+                self.udp4_hits.append(data)
+            try:
+                self.udp4.sendto(b"PONG4", addr)
+            except OSError:
+                continue
 
     def _serve_udp6(self) -> None:
         assert self.udp6 is not None
         while not self.stop_event.is_set():
             try:
                 data, addr = self.udp6.recvfrom(2048)
-                with self.lock:
-                    self.udp6_hits.append(data)
-                self.udp6.sendto(b"PONG6", addr)
-            except TimeoutError:
+            except (TimeoutError, ConnectionResetError, ConnectionAbortedError):
                 continue
             except OSError:
                 break
+            with self.lock:
+                self.udp6_hits.append(data)
+            try:
+                self.udp6.sendto(b"PONG6", addr)
+            except OSError:
+                continue
 
     def _serve_tcp4(self) -> None:
         while not self.stop_event.is_set():
             try:
                 conn, _ = self.tcp4.accept()
-                with self.lock:
-                    self.tcp4_hits += 1
-                conn.close()
-            except TimeoutError:
+            except (TimeoutError, ConnectionResetError, ConnectionAbortedError):
                 continue
             except OSError:
                 break
+            with self.lock:
+                self.tcp4_hits += 1
+            try:
+                conn.close()
+            except OSError:
+                continue
+
+    def assert_alive(self) -> None:
+        dead = [t.name for t in self.threads if not t.is_alive()]
+        assert not dead, f"Host sentinel listener thread(s) exited early: {dead}"
 
     def clear(self) -> None:
         with self.lock:
@@ -1054,22 +1068,36 @@ def main() -> None:
             write_guest_disk(work, qcow2, build_boot_image(ord(tag), probe_frames + extra_frames))
             return mid
 
-        # 1. NAT control check: prove the guest's outbound IPv4 UDP + TCP packets reach the host sentinel.
+        # 1. NAT control check: prove the guest's outbound IPv4 (and IPv6 when available) packets reach the host sentinel.
         sentinel.clear()
         nat_id = create_guest(lib1, "NAT Control", "nat", "N", [])
         started.append((lib1, nat_id))
         run_cli(cli, lib1, "start", nat_id)
         wait_serial(cli, lib1, nat_id, "ARP_GW")
+        nat_log = ""
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
-            udp4_n, tcp4_n, _ = sentinel.snapshot()
-            if udp4_n > 0 and tcp4_n > 0:
+            udp4_n, tcp4_n, udp6_n = sentinel.snapshot()
+            nat_log = read_serial(cli, lib1, nat_id)
+            v6_ready = sentinel.udp6 is None or udp6_n > 0
+            if udp4_n > 0 and tcp4_n > 0 and v6_ready and "DNS_RX" in nat_log:
                 break
             time.sleep(0.2)
-        udp4_n, tcp4_n, _ = sentinel.snapshot()
+        sentinel.assert_alive()
+        udp4_n, tcp4_n, udp6_n = sentinel.snapshot()
+        nat_log = read_serial(cli, lib1, nat_id)
         assert udp4_n > 0 and tcp4_n > 0, f"NAT control failed to reach host sentinel: {(udp4_n, tcp4_n)}"
+        nat_v6_verified = sentinel.udp6 is not None and udp6_n > 0
+        if sentinel.udp6 is not None:
+            assert nat_v6_verified, f"NAT control did not reach IPv6 host sentinel: udp6={udp6_n}, log={nat_log!r}"
+        nat_dns_verified = "DNS_RX" in nat_log
         stop_if_running(cli, lib1, nat_id)
-        print("1/3 NAT control verified: guest reached host-loopback UDP and TCP sentinels via 10.0.2.2.", flush=True)
+        nat_parts = ["IPv4 UDP/TCP"]
+        if nat_v6_verified:
+            nat_parts.append("IPv6 UDP")
+        if nat_dns_verified:
+            nat_parts.append("DNS")
+        print(f"1/3 NAT control verified: guest reached host-loopback sentinels ({', '.join(nat_parts)}).", flush=True)
 
         # 2. Host-only barrier check: outbound IPv4/IPv6/DNS blocked, inbound loopback hostfwd admitted.
         sentinel.clear()
@@ -1102,12 +1130,26 @@ def main() -> None:
         wait_serial(cli, lib1, ho_id, "FWD_SYN", timeout=10.0)
         # Keep listening across several guest transmit sweeps to ensure no outbound packet leaks.
         time.sleep(1.5)
+        sentinel.assert_alive()
         ho_log = read_serial(cli, lib1, ho_id)
         assert sentinel.snapshot() == (0, 0, 0), f"Host-only leaked traffic to host sentinel: {sentinel.snapshot()}"
         assert "DNS_RX" not in ho_log and "IP6_RX" not in ho_log, f"Host-only received unexpected DNS/IPv6 reply: {ho_log!r}"
         stop_if_running(cli, lib1, ho_id)
-        v6_note = "IPv4/IPv6/DNS" if sentinel.udp6 is not None else "IPv4/DNS (IPv6 loopback sentinel unavailable; guest IP6_RX empty)"
-        print(f"2/3 Host-only barrier verified: outbound {v6_note} blocked; loopback hostfwd reached guest.", flush=True)
+        blocked_parts = ["IPv4"]
+        if nat_v6_verified:
+            blocked_parts.append("IPv6")
+        if nat_dns_verified:
+            blocked_parts.append("DNS")
+        extra_notes = []
+        if not nat_v6_verified:
+            extra_notes.append("IPv6 loopback sentinel unavailable")
+        if not nat_dns_verified:
+            extra_notes.append("NAT saw no host DNS reply; guest DNS_RX remained empty")
+        suffix = f" ({'; '.join(extra_notes)})" if extra_notes else ""
+        print(
+            f"2/3 Host-only barrier verified: outbound {'/'.join(blocked_parts)} blocked{suffix}; loopback hostfwd reached guest.",
+            flush=True,
+        )
 
         # 3. Internal segment check:
         #    On Linux, two peers in lib1 exchange Ethernet frames, lib2 is isolated, saved port forwards stay
@@ -1154,6 +1196,7 @@ def main() -> None:
             rc = probe.connect_ex(("127.0.0.1", inactive_port))
             assert rc != 0, f"Internal guest unexpectedly opened saved forward port {inactive_port}"
 
+        sentinel.assert_alive()
         assert sentinel.snapshot() == (0, 0, 0), f"Internal leaked traffic to host sentinel: {sentinel.snapshot()}"
         for label, log_text in [("A", log_a), ("B", log_b), ("C", log_c)]:
             for forbidden in ("ARP_GW", "DNS_RX", "IP6_RX", "FWD_SYN"):

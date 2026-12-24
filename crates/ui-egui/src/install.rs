@@ -290,8 +290,12 @@ impl Review {
     /// The engine picker of a new disk, where this host has two engines: both are listed, one that
     /// cannot run this machine is off with its reason, and each says what it gives and lacks.
     fn engine_picker(&mut self, ui: &mut Ui, machine: &Machine) {
+        self.engine_picker_for(ui, machine, super::APPLE_MANAGED_HOST);
+    }
+
+    fn engine_picker_for(&mut self, ui: &mut Ui, machine: &Machine, apple_host: bool) {
         // shortcut: the Windows desktop still creates only Hyper-V disks, so it has nothing to pick.
-        if self.engines.len() < 2 || !super::APPLE_MANAGED_HOST {
+        if self.engines.len() < 2 || !apple_host {
             return;
         }
         let config = &machine.config;
@@ -328,12 +332,8 @@ impl Review {
             )
             .show(ui);
         }
-        if self.engine == Some(DiskEngine::Apple) && !matches!(config.network, Network::Disconnected | Network::Nat) {
-            Text::new(format!(
-                "This machine's network is set to {}, which Apple Virtualization does not provide. Choose NAT or Disconnected in Settings before starting it from this disk.",
-                config.network.label()
-            ))
-            .show(ui);
+        if let Some(warning) = apple_network_warning(self.engine, config.network) {
+            Text::new(warning).show(ui);
         }
     }
 
@@ -592,19 +592,11 @@ impl Review {
         if self.mode == Mode::Guided {
             caption(
                 ui,
-                match cfg.network {
-                    Network::Disconnected if recipe.is_some_and(|recipe| recipe.online.is_some()) => {
-                        "The installer powers off when finished. The next boot will be offline."
-                    }
-                    Network::Disconnected => {
-                        "The installer powers off when finished. The next boot will also be offline."
-                    }
-                    Network::Nat => "The installer powers off when finished. The next boot will use NAT networking.",
-                    mode if !super::editor::network_offered(mode, engine == Some(DiskEngine::Qemu)) => {
-                        "Before the next boot, choose another network mode in Settings."
-                    }
-                    _ => "The installer powers off when finished. The next boot will use the saved network mode.",
-                },
+                guided_network_caption(
+                    cfg.network,
+                    recipe.is_some_and(|recipe| recipe.online.is_some()),
+                    super::editor::network_offered(cfg.network, engine == Some(DiskEngine::Qemu)),
+                ),
             );
         }
         if !self.error.is_empty() {
@@ -637,6 +629,25 @@ impl Review {
 
 pub(super) fn field(ui: &mut Ui, label: &'static str, value: &mut String, hint: &'static str, secret: bool) {
     entry(ui, label, value, hint, secret, false);
+}
+
+fn apple_network_warning(engine: Option<DiskEngine>, network: Network) -> Option<String> {
+    (engine == Some(DiskEngine::Apple) && !matches!(network, Network::Disconnected | Network::Nat)).then(|| {
+        format!(
+            "This machine's network is set to {}, which Apple Virtualization does not provide. Choose NAT or Disconnected in Settings before starting it from this disk.",
+            network.label()
+        )
+    })
+}
+
+fn guided_network_caption(mode: Network, online: bool, offered: bool) -> &'static str {
+    match mode {
+        Network::Disconnected if online => "The installer powers off when finished. The next boot will be offline.",
+        Network::Disconnected => "The installer powers off when finished. The next boot will also be offline.",
+        Network::Nat => "The installer powers off when finished. The next boot will use NAT networking.",
+        _ if !offered => "Before the next boot, choose another network mode in Settings.",
+        _ => "The installer powers off when finished. The next boot will use the saved network mode.",
+    }
 }
 
 /// A field of a short form that Enter submits: true when Enter was pressed in it. With `focus` it takes the
@@ -847,19 +858,63 @@ mod tests {
         // Nothing can run it: nothing is picked and the engine decides, which then refuses with its reasons.
         let none = vec![offer(DiskEngine::Qemu, Err("no QEMU")), offer(DiskEngine::Apple, Err("native only"))];
         assert_eq!(Review::with_media(&machine, None, None, None, none).choice(), EngineChoice::Automatic);
+    }
 
-        if cfg!(target_os = "macos") {
-            let mut isolated = arm();
-            isolated.config.network = Network::HostOnly;
-            let both = vec![offer(DiskEngine::Qemu, Ok(Firmware::Uefi)), offer(DiskEngine::Apple, Ok(Firmware::Uefi))];
-            let mut review = Review::with_media(&isolated, Some("linux.iso".into()), None, None, both);
-            assert!(matches!(
-                review.submit_for(&isolated, None),
-                Ok(Request::Start { engine: EngineChoice::Qemu, .. })
-            ));
-            review.pick_engine(DiskEngine::Apple);
-            assert!(review.submit_for(&isolated, None).err().unwrap().contains("network mode"));
-        }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn apple_host_review_allows_host_only_on_qemu_and_refuses_it_on_apple() {
+        let mut isolated = arm();
+        isolated.config.network = Network::HostOnly;
+        let both = vec![offer(DiskEngine::Qemu, Ok(Firmware::Uefi)), offer(DiskEngine::Apple, Ok(Firmware::Uefi))];
+        let mut review = Review::with_media(&isolated, Some("linux.iso".into()), None, None, both);
+        assert!(matches!(review.submit_for(&isolated, None), Ok(Request::Start { engine: EngineChoice::Qemu, .. })));
+        review.pick_engine(DiskEngine::Apple);
+        assert!(review.submit_for(&isolated, None).err().unwrap().contains("network mode"));
+    }
+
+    #[test]
+    fn review_warns_about_apple_unsupported_network_and_submits_from_ui() {
+        use craft_ui::testing::Fixture;
+
+        assert!(apple_network_warning(Some(DiskEngine::Apple), Network::HostOnly).unwrap().contains("Host-only"));
+        assert!(apple_network_warning(Some(DiskEngine::Apple), Network::Nat).is_none());
+        assert!(apple_network_warning(Some(DiskEngine::Qemu), Network::HostOnly).is_none());
+        assert!(guided_network_caption(Network::HostOnly, false, false).contains("choose another network mode"));
+        assert!(guided_network_caption(Network::HostOnly, false, true).contains("saved network mode"));
+
+        let mut isolated = arm();
+        isolated.config.network = Network::HostOnly;
+        let both = vec![offer(DiskEngine::Qemu, Ok(Firmware::Uefi)), offer(DiskEngine::Apple, Ok(Firmware::Uefi))];
+        let mut review = Review::with_media(&isolated, Some("linux.iso".into()), None, None, both);
+        review.pick_engine(DiskEngine::Apple);
+        let dir = std::path::PathBuf::from("/tmp/lab.json");
+        let outcome = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let recorded = std::rc::Rc::clone(&outcome);
+        let mut fixture = Fixture::new(move |ui| {
+            review.engine_picker_for(ui, &isolated, true);
+            let response = review.show(ui, &isolated, &dir, None);
+            if !matches!(response, Response::None) {
+                *recorded.borrow_mut() = Some(matches!(response, Response::Run(_)));
+            }
+        });
+        fixture.room(egui::vec2(960., 760.)).settle();
+        let texts: Vec<String> = fixture.texts().iter().map(|run| run.text.clone()).collect();
+        assert!(
+            texts.iter().any(|text| text.contains("Apple Virtualization does not provide")),
+            "expected Apple network warning in {texts:?}"
+        );
+        let tree = fixture.tree();
+        let button_key = tree
+            .keys()
+            .into_iter()
+            .find(|key| tree.name_of(*key) == Some("Create disk and boot ISO"))
+            .expect("submit button");
+        let target = fixture.target(button_key).expect("submit target");
+        fixture.click(&target);
+        fixture.settle();
+        drop(fixture);
+        let expected = (!crate::APPLE_MANAGED_HOST).then_some(true);
+        assert_eq!(*outcome.borrow(), expected);
     }
 
     #[test]
