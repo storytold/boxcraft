@@ -24,7 +24,7 @@ craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f
 craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329" }
 craft-host = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329" }
 craft-i18n = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329" }
-craft-update = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329", features = ["ui"] }
+craft-update = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329" }
 craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329" }
 craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329" }
 craft-xtask = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329", features = ["layers"] }
@@ -46,6 +46,7 @@ craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "d5d340
 craft-web-host = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329" }
 craft-mcp = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329" }
 craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329" }
+craft-pcap = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329" }
 # Property tests only (dev-dependencies): a fixed seed, PROPTEST_CASES and no regression files.
 craft-testkit = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329", features = ["prop"] }
 

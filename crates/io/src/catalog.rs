@@ -4,9 +4,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, Read, Seek, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 #[path = "images.rs"]
@@ -17,6 +16,7 @@ mod direct_iso;
 pub use direct_iso::{download_iso, iso_filename};
 mod rate;
 mod refusal;
+mod resume;
 pub use rate::TransferRate;
 mod restore;
 pub use restore::{download_restore, restore_filename, restore_size};
@@ -63,6 +63,9 @@ pub fn virtio_win() -> &'static Image {
     &DRIVER_DISCS[0]
 }
 
+/// Why a download or a local image does not match its pin.
+const MISMATCH: &str = "Size or SHA-256 mismatch. Check the catalog version or choose a different directory.";
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type Progress<'a> = dyn FnMut(&'static str, u64, u64) -> bool + 'a;
 
@@ -93,7 +96,7 @@ pub(crate) fn transfer(
         target.write_all(&buf[..count])?;
     }
     if n != size || hex(&hash.finalize()) != digest {
-        return Err("Size or SHA-256 mismatch. Check the catalog version or choose a different directory.".into());
+        return Err(MISMATCH.into());
     }
     target.flush()?;
     Ok(())
@@ -106,13 +109,27 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 
 /// The suffix of a transfer that has not finished: a visible file beside its destination, so an interrupted
 /// download is recognisable and the next download of the same image replaces it instead of adding another.
+/// The download itself is kept by craft-update as `NAME.SIZE.part`, which the next download resumes.
 const PARTIAL_SUFFIX: &str = ".boxcraft-partial";
+/// The suffix of the empty file a download holds locked, so a second download of the same image is refused.
+const LOCK_SUFFIX: &str = ".boxcraft-lock";
 
 /// Open the file a transfer to `dir/name` writes until it is checked, emptied if an earlier, interrupted
 /// transfer left one. It is removed when dropped unless persisted. A second transfer of the same image
 /// is refused while the first runs.
 pub(crate) fn partial(dir: &Path, name: &str) -> Result<tempfile::NamedTempFile> {
-    let path = dir.join(format!("{name}{PARTIAL_SUFFIX}"));
+    let file = locked(dir.join(format!("{name}{PARTIAL_SUFFIX}")))?;
+    file.as_file().set_len(0)?;
+    Ok(file)
+}
+
+/// Hold `dir/NAME.boxcraft-lock` while the download of `name` runs. It is removed when dropped.
+fn claim(dir: &Path, name: &str) -> Result<tempfile::NamedTempFile> {
+    locked(dir.join(format!("{name}{LOCK_SUFFIX}")))
+}
+
+/// Open `path`, creating it, and lock it, or refuse when another transfer holds it.
+fn locked(path: PathBuf) -> Result<tempfile::NamedTempFile> {
     match path.symlink_metadata() {
         Ok(metadata) if !metadata.is_file() => {
             return Err(format!("{} is in the way of the download. Move it and try again.", path.display()).into());
@@ -133,7 +150,6 @@ pub(crate) fn partial(dir: &Path, name: &str) -> Result<tempfile::NamedTempFile>
         Err(fs::TryLockError::Error(err)) if err.kind() == io::ErrorKind::Unsupported => {}
         Err(fs::TryLockError::Error(err)) => return Err(err.into()),
     }
-    file.set_len(0)?;
     Ok(tempfile::NamedTempFile::from_parts(file, tempfile::TempPath::try_from_path(path)?))
 }
 
@@ -174,7 +190,7 @@ fn verify_file(image: &Image, path: &Path, progress: &mut Progress<'_>) -> Resul
         return Err("Destination must be a regular file".into());
     }
     if metadata.len() != image.iso_size {
-        return Err("Size or SHA-256 mismatch. Check the catalog version or choose a different directory.".into());
+        return Err(MISMATCH.into());
     }
     transfer(
         file.take(image.iso_size.saturating_add(1)),
@@ -187,6 +203,8 @@ fn verify_file(image: &Image, path: &Path, progress: &mut Progress<'_>) -> Resul
     Ok(true)
 }
 
+/// Download the catalog image `id` into `dir`, or keep the copy already there when it matches its pin. An
+/// interrupted download resumes where it stopped, in this run or the next.
 pub fn download(id: &str, dir: &Path, progress: &mut Progress<'_>) -> Result<PathBuf> {
     let image = image_for(id)?;
     let path = dir.join(image.filename);
@@ -194,39 +212,35 @@ pub fn download(id: &str, dir: &Path, progress: &mut Progress<'_>) -> Result<Pat
     if verify_file(image, &path, progress)? {
         return Ok(path);
     }
-    let config = ureq::Agent::config_builder()
-        .https_only(true)
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_recv_response(Some(Duration::from_secs(30)))
-        .timeout_global(Some(Duration::from_secs(4 * 3600)))
-        .build();
-    let response =
-        ureq::Agent::new_with_config(config).get(image.url).call().map_err(|err| refusal::explain(image.url, err))?;
-    if response.status() != 200 {
-        return Err("The server did not return a complete image".into());
-    }
+    fetch(image, dir, progress)
+}
+
+/// Fetch `image` into `dir` through craft-update's resumable downloader, then extract its ISO if it is zipped.
+fn fetch(image: &Image, dir: &Path, progress: &mut Progress<'_>) -> Result<PathBuf> {
+    let path = dir.join(image.filename);
     let zipped = image.url.ends_with(".zip");
     let download_name = if zipped { format!("{}.zip", image.filename) } else { image.filename.to_owned() };
-    let mut tmp = partial(dir, &download_name)?;
-    transfer(response.into_body().into_reader(), &mut tmp, image.download_size, image.sha256, "Downloading", progress)?;
-    if zipped {
-        // Read through the same handle: on Windows the lock keeps other handles out.
-        let mut archive = tmp.as_file().try_clone()?;
-        archive.seek(io::SeekFrom::Start(0))?;
-        let mut zip = craft_zip::SeekableArchive::open(
-            archive,
-            craft_zip::SeekableLimits { max_entries: 8, max_metadata_bytes: 65536, max_total_bytes: image.iso_size },
-        )?;
-        let entry = zip.open_entry(image.filename, image.iso_size)?.ok_or("Missing installation ISO")?;
-        let mut iso = partial(dir, image.filename)?;
-        transfer(entry, &mut iso, image.iso_size, image.iso_sha256, "Extracting verified ISO", progress)?;
-        tmp = iso;
+    let _claim = claim(dir, &download_name)?;
+    let fetched = dir.join(&download_name);
+    resume::download(image.url, &fetched, image.download_size, image.sha256, progress)?;
+    if !zipped {
+        return Ok(path);
     }
+    // The archive is only a carrier: it goes once its ISO is out, or the extraction fails.
+    let archive = tempfile::TempPath::try_from_path(&fetched)?;
+    let mut zip = craft_zip::SeekableArchive::open(
+        File::open(&archive)?,
+        craft_zip::SeekableLimits { max_entries: 8, max_metadata_bytes: 65536, max_total_bytes: image.iso_size },
+    )?;
+    let entry = zip.open_entry(image.filename, image.iso_size)?.ok_or("Missing installation ISO")?;
+    let mut iso = partial(dir, image.filename)?;
+    transfer(entry, &mut iso, image.iso_size, image.iso_sha256, "Extracting verified ISO", progress)?;
     if !progress("Saving", image.iso_size, image.iso_size) {
         return Err("Cancelled".into());
     }
-    tmp.as_file().sync_all()?;
-    tmp.persist_noclobber(&path)?;
+    iso.as_file().sync_all()?;
+    iso.persist_noclobber(&path)?;
+    drop(archive);
     Ok(path)
 }
 
@@ -330,6 +344,142 @@ mod tests {
         fs::write(folder.join("kept"), b"mine").unwrap();
         assert!(partial(dir.path(), "image.iso").is_err());
         assert_eq!(fs::read(folder.join("kept")).unwrap(), b"mine");
+    }
+
+    /// A server on this computer that hands each request to `answer` with its number and the first byte its
+    /// `Range` header asks for, and sends that byte, or None for no range, on the channel it returns.
+    fn serve(
+        answer: impl Fn(usize, Option<u64>, &mut std::net::TcpStream) + Send + 'static,
+    ) -> (String, std::sync::mpsc::Receiver<Option<u64>>) {
+        use std::io::BufRead;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/image.iso", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (n, stream) in listener.incoming().enumerate() {
+                let mut stream = stream.unwrap();
+                let mut request = io::BufReader::new(stream.try_clone().unwrap());
+                let mut range = None;
+                loop {
+                    let mut line = String::new();
+                    request.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    let line = line.to_ascii_lowercase();
+                    if let Some(bytes) = line.strip_prefix("range: bytes=") {
+                        range = bytes.split('-').next().and_then(|start| start.trim().parse::<u64>().ok());
+                    }
+                }
+                let _ = tx.send(range);
+                answer(n, range, &mut stream);
+            }
+        });
+        (url, rx)
+    }
+
+    fn served(url: String, content: &[u8], sha256: String) -> Image {
+        let size = content.len() as u64;
+        let sha256 = String::leak(sha256);
+        Image {
+            url: String::leak(url),
+            download_size: size,
+            sha256,
+            filename: "image.iso",
+            iso_size: size,
+            iso_sha256: sha256,
+            ..IMAGES[0]
+        }
+    }
+
+    fn content() -> Vec<u8> {
+        (0..300_000u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn left_in(dir: &Path) -> Vec<std::ffi::OsString> {
+        fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect()
+    }
+
+    #[test]
+    fn a_dropped_download_resumes_with_a_range_request_instead_of_starting_over() {
+        let content = content();
+        let len = content.len();
+        let cut = len / 3;
+        let body = content.clone();
+        let (url, ranges) = serve(move |_, range, stream| {
+            match range {
+                // The first answer promises the whole file and drops the connection a third of the way in.
+                None => {
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n").unwrap();
+                    stream.write_all(&body[..cut]).unwrap();
+                }
+                Some(start) => {
+                    let start = start as usize;
+                    write!(
+                        stream,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{len}\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        len - 1,
+                        len - start
+                    )
+                    .unwrap();
+                    stream.write_all(&body[start..]).unwrap();
+                }
+            }
+            stream.flush().unwrap();
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        });
+        let image = served(url, &content, hex(&Sha256::digest(&content)));
+        let dir = tempfile::tempdir().unwrap();
+        // A second download of the same image is refused while one runs, before it asks the server.
+        let running = claim(dir.path(), image.filename).unwrap();
+        assert!(fetch(&image, dir.path(), &mut |_, _, _| true).is_err());
+        assert!(ranges.try_recv().is_err(), "the refused download reached the server");
+        drop(running);
+        let mut phases = Vec::new();
+        let path = fetch(&image, dir.path(), &mut |phase, done, total| {
+            assert!(done <= total, "{done} of {total}");
+            phases.push(phase);
+            true
+        })
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), content);
+        assert_eq!(ranges.try_recv().unwrap(), None);
+        let resumed = ranges.try_recv().unwrap().expect("the second request asked for a range");
+        assert!(resumed > 0 && resumed <= cut as u64, "resumed at {resumed} after {cut} bytes");
+        assert!(ranges.try_recv().is_err(), "more requests than a resume needs");
+        assert!(phases.contains(&"Reconnecting"), "the wait to reconnect was not reported: {phases:?}");
+        assert_eq!(left_in(dir.path()), [std::ffi::OsString::from("image.iso")]);
+    }
+
+    #[test]
+    fn a_download_that_fails_its_pin_is_refused_and_leaves_nothing() {
+        let content = content();
+        let body = content.clone();
+        let (url, ranges) = serve(move |_, _, stream| {
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            stream.write_all(&body).unwrap();
+        });
+        let image = served(url, &content, hex(&Sha256::digest(b"something else")));
+        let dir = tempfile::tempdir().unwrap();
+        let err = fetch(&image, dir.path(), &mut |_, _, _| true).unwrap_err().to_string();
+        assert!(err.contains("SHA-256"), "{err}");
+        assert!(left_in(dir.path()).is_empty(), "left {:?}", left_in(dir.path()));
+        // Fetched again from the start, never spliced onto the bytes that failed.
+        assert!(ranges.try_iter().all(|range| range.is_none()));
+    }
+
+    #[test]
+    fn an_image_the_server_no_longer_has_is_explained() {
+        let (url, _) = serve(|_, _, stream| {
+            write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let content = content();
+        let image = served(url, &content, hex(&Sha256::digest(&content)));
+        let dir = tempfile::tempdir().unwrap();
+        let err = fetch(&image, dir.path(), &mut |_, _, _| true).unwrap_err().to_string();
+        assert!(err.contains("127.0.0.1") && err.contains("no longer has this image") && err.contains("404"), "{err}");
+        assert!(left_in(dir.path()).is_empty(), "left {:?}", left_in(dir.path()));
     }
 
     #[test]

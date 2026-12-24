@@ -667,8 +667,15 @@ fn image_section(id: &str) -> &'static str {
         | "debian" | "debian-arm" | "freebsd" | "freebsd-arm" | "freebsd-151" | "freebsd-151-arm" | "silverblue-45"
         | "silverblue-45-arm" | "tumbleweed" | "tumbleweed-arm" | "kde-nightly" | "freedos" | "alpine"
         | "alpine-arm" | "alpine-32" => "Popular installers",
-        "ubuntu" | "ubuntu-arm" | "ubuntu-server" | "ubuntu-server-arm" | "fedora" | "fedora-arm" | "silverblue"
-        | "silverblue-arm" => "Older releases",
+        "ubuntu"
+        | "ubuntu-arm"
+        | "ubuntu-server"
+        | "ubuntu-server-arm"
+        | "fedora"
+        | "fedora-arm"
+        | "silverblue"
+        | "silverblue-arm"
+        | "android-bliss-14-foss" => "Older releases",
         _ => "More current installers",
     }
 }

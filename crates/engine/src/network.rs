@@ -33,6 +33,44 @@ impl Manager {
         machine.forwards = forwards;
         self.commit(next)
     }
+
+    /// The frame count, times, bytes and most common protocols of one finished capture, never its
+    /// frames. The name must be one `captures` lists. A capture still being recorded, or one that is
+    /// damaged, gives the reason instead.
+    pub fn capture_summary(&self, id: MachineId, name: &str) -> Result<crate::CaptureSummary, String> {
+        let capture = self.captures(id)?.into_iter().find(|c| c.name == name).ok_or("No capture with this name")?;
+        if capture.recording {
+            return Err("This capture is still being recorded. Stop it to read its summary.".into());
+        }
+        boxcraft_io::capture::summarize(&self.captures_dir(id)?.join(&capture.name), crate::CAPTURE_LIMIT)
+    }
+
+    /// The captures of a machine, oldest first, each with its summary or the reason it has none.
+    pub fn summarized_captures(&self, id: MachineId) -> Result<Vec<SummarizedCapture>, String> {
+        Ok(self
+            .captures(id)?
+            .into_iter()
+            .map(|capture| {
+                let summary = self.capture_summary(id, &capture.name);
+                let (summary, summary_unavailable) = match summary {
+                    Ok(summary) => (Some(summary), None),
+                    Err(reason) => (None, Some(reason)),
+                };
+                SummarizedCapture { capture, summary, summary_unavailable }
+            })
+            .collect())
+    }
+}
+
+/// A capture as listed, with what `capture_summary` found in it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SummarizedCapture {
+    #[serde(flatten)]
+    pub capture: crate::TrafficCapture,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<crate::CaptureSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary_unavailable: Option<String>,
 }
 
 #[cfg(test)]
@@ -194,6 +232,8 @@ mod tests {
         assert!(manager.capture_traffic(id, true).is_err() && manager.capture_traffic(id, false).is_err());
         let outside = dir.path().join("lab.json");
         assert!(manager.delete_capture(id, outside.to_str().unwrap()).is_err() && outside.exists());
+        assert!(manager.capture_summary(id, outside.to_str().unwrap()).is_err());
+        assert!(manager.summarized_captures(id).is_err());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2, "only the library and its lock");
     }
 

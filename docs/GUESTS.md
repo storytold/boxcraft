@@ -124,6 +124,10 @@ Not tested on this host:
 - **Old kernels.** Debian 9 ends the machine with a framework error as soon as its kernel starts. The framework's sentence goes to the helper's error output. Read from the code and not seen: once a frame has been drawn, the desktop reports only that the console ended.
 - **Ready-made disk images.** Several systems ship only as a disk image. On a Mac with QEMU, `import-disk` now takes a VDI, VHD or sparse VMDK onto a QEMU disk, but a raw `.img` or a QCOW2 file is not accepted, and an Apple raw disk takes no import, so for those there is still no supported way to start one.
 
+## Android PC media on an Apple silicon Mac
+
+Checked on 2026-12-23 (macOS 27.4, QEMU software emulation): BoxCraft downloaded the [Bliss OS 14.10.3 FOSS ISO](CATALOG.md), verified the pinned SHA-256, recognised the x86-64 volume label, and proposed 2 CPUs, 4 GiB RAM, BIOS and standard VGA. A disposable live session with those settings displayed the ISO boot menu; keyboard input selected **VM and other options → No HW Acceleration**, after which the guest reached the graphical boot animation. It did not reach a usable Android home screen during the several-minute observation. On a separate manual installer start with an 8 GiB QCOW2 test disk, the image’s installer opened its partitioner and showed `/dev/sda` with 16,777,216 sectors (8 GiB); no partitions were written and the test disk was removed. The installer recommends at least 12 GiB of available guest space. This is **Partial**, not a completed Android installation or a verified desktop. Touch input, graphics acceleration, audio, networking, installed-system restart, and Arm64 Android guests are untested.
+
 ## Linux x86-64: unusual and old systems
 
 In this section *Works with settings* means a setting other than the profile's default was needed, and it is named in the Settings column. Mainstream Linux and FreeDOS LiveCD runs are in [host setup](HOSTS.md#linux).

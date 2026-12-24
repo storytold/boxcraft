@@ -107,6 +107,13 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             Effect::ReadOnly,
         ),
         tool(
+            "capture_summaries",
+            "Traffic capture summaries",
+            "List a Linux disk guest's traffic captures by file name and size, each finished one with its frame count, first and last frame time, bytes and most common protocols, or the reason it has none. The frames themselves, their addresses and their contents are never returned, and captures cannot be started, read or deleted here.",
+            machine(),
+            Effect::ReadOnly,
+        ),
+        tool(
             "explain_settings",
             "Explain settings",
             "List every setting of a machine with its label, current value, a short explanation, where a person changes it and whether only a Linux host reads it.",

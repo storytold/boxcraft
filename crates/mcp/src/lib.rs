@@ -240,6 +240,11 @@ impl LibraryTools {
                 let log = open()?.launch_log(id)?;
                 json!({"id":id, "lines":log.lines().collect::<Vec<_>>()})
             }
+            // Summaries only: no path, and no frame leaves the capture.
+            "capture_summaries" => {
+                let id = id()?;
+                json!({"id":id, "captures":open()?.summarized_captures(id)?})
+            }
             "explain_settings" => {
                 let id = id()?;
                 let settings: Vec<_> = boxcraft_engine::describe(open()?.get(id)?)

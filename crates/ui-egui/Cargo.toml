@@ -20,7 +20,7 @@ craft-behavior.workspace = true
 craft-keymap.workspace = true
 craft-theme.workspace = true
 craft-dialogs.workspace = true
-craft-update.workspace = true
+craft-update = { workspace = true, features = ["ui"] }
 craft-platform = { workspace = true, features = ["clipboard-system"] }
 eframe.workspace = true
 zeroize = "1.9"

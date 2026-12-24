@@ -19,8 +19,8 @@ pub(super) enum Page {
     Install(Review),
     /// The install of a macOS guest from Apple's restore image.
     InstallMacos(crate::macos::Review),
-    /// Recorded traffic files, and the one whose deletion awaits confirmation.
-    Captures(Result<Vec<boxcraft_engine::TrafficCapture>, String>, Option<String>),
+    /// Recorded traffic files, with their summaries.
+    Captures(Captures),
     Snapshots(Snapshots),
     Clone(String),
     Encryption(crate::encryption::Form),
@@ -513,7 +513,7 @@ impl Desktop {
             Some(Page::Shares(folders)) => folders.show(ui, m),
             Some(Page::Install(review)) => review.show(ui, m, self.manager.path(), self.manager.disk_engine(id)),
             Some(Page::InstallMacos(review)) => review.show(ui, m, &self.manager),
-            Some(Page::Captures(list, confirm)) => captures_view(ui, list, confirm, &m.config.name),
+            Some(Page::Captures(captures)) => captures.show(ui, &m.config.name),
             Some(Page::Snapshots(view)) => view.show(ui, m),
             Some(Page::Clone(name)) => clone_view(ui, name, m, &self.manager),
             Some(Page::Encryption(form)) => form.show(ui, m, &mut self.message),
@@ -559,7 +559,7 @@ impl Desktop {
                         Err(error) => error,
                     };
                 }
-                self.page = Some(Page::Captures(self.manager.captures(id), None));
+                self.page = Some(Page::Captures(Captures::open(&self.manager, id)));
             }
             Response::RevealCaptures => {
                 if let Ok(dir) = self.manager.captures_dir(id) {
@@ -1181,63 +1181,146 @@ fn log_view(ui: &mut Ui, log: &Result<String, String>, machine: &str, serial: Op
     result
 }
 
-fn captures_view(
-    ui: &mut Ui,
-    list: &Result<Vec<boxcraft_engine::TrafficCapture>, String>,
-    confirm: &mut Option<String>,
-    machine: &str,
-) -> Response {
-    heading(ui, &format!("Traffic captures   ·   {machine}"));
-    caption(
-        ui,
-        &format!(
-            "Network traffic recorded from this VM's console with Devices → Start traffic capture, as pcap files for Wireshark or tcpdump. A capture holds everything the guest sent and received, including passwords, cookies and personal data sent without encryption. Keep the files private and read them before you share one. Each stops at {} and a VM keeps up to 16. They stay in the VM's folder, move to Trash with it and are never copied into a clone or a support bundle.",
-            activity::bytes(boxcraft_engine::CAPTURE_LIMIT)
-        ),
-    );
-    ui.add_space(12.);
-    let mut result = Response::None;
-    ui.horizontal_wrapped(|ui| {
-        if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
-            result = Response::Back;
-        }
-        if action(ui, "Refresh", "refresh", Variant::SECONDARY) {
-            result = Response::Captures(None);
-        }
-        if list.as_ref().is_ok_and(|list| !list.is_empty()) && action(ui, "Show folder", "folder", Variant::SECONDARY) {
-            result = Response::RevealCaptures;
-        }
-    });
-    Divider::horizontal().show(ui);
-    match list {
-        Ok(list) if list.is_empty() => caption(ui, "No captures yet."),
-        Ok(list) => {
-            for capture in list {
-                ui.push_id(&capture.name, |ui| {
-                    ui.horizontal(|ui| {
-                        Text::new(capture.name.clone()).show(ui);
-                        caption(ui, &activity::bytes(capture.bytes));
-                        if capture.recording {
-                            Badge::new("Recording").show(ui);
-                        } else if confirm.as_ref() != Some(&capture.name) {
-                            if action(ui, "Delete…", "trash", Variant::GHOST) {
-                                *confirm = Some(capture.name.clone());
-                            }
-                        } else {
-                            if action(ui, "Delete for good", "trash", Variant::DANGER) {
-                                result = Response::Captures(confirm.take());
-                            }
-                            if action(ui, "Cancel", "x_circle", Variant::SECONDARY) {
-                                *confirm = None;
-                            }
-                        }
-                    })
-                });
-            }
-        }
-        Err(error) => problem(ui, error),
+/// Recorded traffic files, the one whose deletion awaits confirmation, and what each holds. The
+/// summaries are read off the frame loop, since a VM's captures can add up to gigabytes.
+pub(super) struct Captures {
+    list: Result<Vec<boxcraft_engine::TrafficCapture>, String>,
+    confirm: Option<String>,
+    summaries: HashMap<String, Result<boxcraft_engine::CaptureSummary, String>>,
+    reading: Option<Receiver<Result<Vec<boxcraft_engine::SummarizedCapture>, String>>>,
+}
+
+impl Captures {
+    pub(super) fn open(manager: &Manager, id: MachineId) -> Self {
+        let list = manager.captures(id);
+        let reading = list.as_ref().is_ok_and(|list| !list.is_empty()).then(|| {
+            let (sender, reading) = mpsc::channel();
+            let library = manager.path().to_owned();
+            std::thread::spawn(move || {
+                let summaries = Manager::open(Some(library))
+                    .map_err(|e| e.to_string())
+                    .and_then(|manager| manager.summarized_captures(id));
+                let _ = sender.send(summaries);
+            });
+            reading
+        });
+        Self { list, confirm: None, summaries: HashMap::new(), reading }
     }
-    result
+
+    fn receive(&mut self, ui: &Ui) {
+        let Some(reading) = &self.reading else { return };
+        match reading.try_recv() {
+            Ok(Ok(found)) => {
+                for entry in found {
+                    let summary = match (entry.summary, entry.summary_unavailable) {
+                        (Some(summary), _) => Ok(summary),
+                        (None, reason) => Err(reason.unwrap_or_default()),
+                    };
+                    self.summaries.insert(entry.capture.name, summary);
+                }
+                self.reading = None;
+            }
+            Ok(Err(error)) => {
+                if let Ok(list) = &self.list {
+                    for capture in list {
+                        self.summaries.insert(capture.name.clone(), Err(error.clone()));
+                    }
+                }
+                self.reading = None;
+            }
+            Err(TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)),
+            Err(TryRecvError::Disconnected) => self.reading = None,
+        }
+    }
+
+    fn show(&mut self, ui: &mut Ui, machine: &str) -> Response {
+        self.receive(ui);
+        let Self { list, confirm, summaries, reading } = self;
+        heading(ui, &format!("Traffic captures   ·   {machine}"));
+        caption(
+            ui,
+            &format!(
+                "Network traffic recorded from this VM's console with Devices → Start traffic capture, as pcap files for Wireshark or tcpdump. A capture holds everything the guest sent and received, including passwords, cookies and personal data sent without encryption. Keep the files private and read them before you share one. Each stops at {} and a VM keeps up to 16. They stay in the VM's folder, move to Trash with it and are never copied into a clone or a support bundle.",
+                activity::bytes(boxcraft_engine::CAPTURE_LIMIT)
+            ),
+        );
+        ui.add_space(12.);
+        let mut result = Response::None;
+        ui.horizontal_wrapped(|ui| {
+            if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
+                result = Response::Back;
+            }
+            if action(ui, "Refresh", "refresh", Variant::SECONDARY) {
+                result = Response::Captures(None);
+            }
+            if list.as_ref().is_ok_and(|list| !list.is_empty())
+                && action(ui, "Show folder", "folder", Variant::SECONDARY)
+            {
+                result = Response::RevealCaptures;
+            }
+        });
+        Divider::horizontal().show(ui);
+        match list {
+            Ok(list) if list.is_empty() => caption(ui, "No captures yet."),
+            Ok(list) => {
+                for capture in list {
+                    ui.push_id(&capture.name, |ui| {
+                        ui.horizontal(|ui| {
+                            Text::new(capture.name.clone()).show(ui);
+                            caption(ui, &activity::bytes(capture.bytes));
+                            if capture.recording {
+                                Badge::new("Recording").show(ui);
+                            } else if confirm.as_ref() != Some(&capture.name) {
+                                if action(ui, "Delete…", "trash", Variant::GHOST) {
+                                    *confirm = Some(capture.name.clone());
+                                }
+                            } else {
+                                if action(ui, "Delete for good", "trash", Variant::DANGER) {
+                                    result = Response::Captures(confirm.take());
+                                }
+                                if action(ui, "Cancel", "x_circle", Variant::SECONDARY) {
+                                    *confirm = None;
+                                }
+                            }
+                        });
+                        match summaries.get(&capture.name) {
+                            Some(Ok(summary)) => {
+                                caption(ui, &capture_summary(summary));
+                                if let Some(why) = &summary.incomplete {
+                                    caption(ui, why);
+                                }
+                            }
+                            Some(Err(reason)) => caption(ui, reason),
+                            None if reading.is_some() => caption(ui, "Reading the capture…"),
+                            None => {}
+                        }
+                    });
+                }
+            }
+            Err(error) => problem(ui, error),
+        }
+        result
+    }
+}
+
+/// One line on what a capture holds: frames, bytes on the wire, when, and the most common protocols.
+fn capture_summary(summary: &boxcraft_engine::CaptureSummary) -> String {
+    // RFC 3339 to the second, in UTC.
+    let time = |stamp: &Option<String>| {
+        stamp.as_deref().and_then(|s| s.get(..19)).map(|s| format!("{} UTC", s.replacen('T', " ", 1)))
+    };
+    let frames = if summary.frames == 1 { "1 frame".to_owned() } else { format!("{} frames", summary.frames) };
+    let mut parts = vec![frames, format!("{} on the wire", activity::bytes(summary.bytes))];
+    match (time(&summary.first_frame), time(&summary.last_frame)) {
+        (Some(first), Some(last)) if first == last => parts.push(first),
+        (Some(first), Some(last)) => parts.push(format!("{first} to {last}")),
+        _ => {}
+    }
+    if !summary.protocols.is_empty() {
+        let protocols: Vec<_> = summary.protocols.iter().map(|p| format!("{} {}", p.protocol, p.frames)).collect();
+        parts.push(protocols.join(", "));
+    }
+    parts.join("   ·   ")
 }
 
 fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manager) -> Response {

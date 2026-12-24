@@ -38,6 +38,7 @@ const GUEST_OS: &[&str] = &[
     "openSUSE Leap",
     "openSUSE Tumbleweed",
     "Linux",
+    "Android",
     "FreeBSD",
     "FreeDOS",
     "macOS",
@@ -543,6 +544,9 @@ impl Editor {
         }
         if self.firmware == old.firmware {
             self.firmware = next.firmware;
+        }
+        if self.display == old.display {
+            self.display = next.display;
         }
         // Only Windows 11 media suggests these two, and only when this host has both.
         if self.secure_boot == old.secure_boot {
@@ -1766,8 +1770,15 @@ impl Editor {
         // Only QEMU reads the processor settings. Hyper-V and Apple guests get the count alone.
         if super::PERSISTENT_HOST {
             self.processor(ui);
+        } else if super::APPLE_MANAGED_HOST && self.architecture.resolved() == Architecture::X86_64 {
+            self.cpu_model(ui, true);
         }
         checked_field(ui, "Memory (MiB)", &mut self.memory, "MiB", &mut self.problem, Field::Memory);
+    }
+
+    fn cpu_model(&mut self, ui: &mut Ui, emulated: bool) {
+        let label = if emulated { CpuModel::emulated_label } else { CpuModel::label };
+        choices(ui, "CPU model", &mut self.processor.model, CpuModel::ALL, label);
     }
 
     fn processor(&mut self, ui: &mut Ui) {
@@ -1777,7 +1788,7 @@ impl Editor {
             _ => "The sockets must divide the virtual CPUs evenly".into(),
         };
         readout(ui, "Cores per socket", &cores);
-        choices(ui, "CPU model", &mut self.processor.model, CpuModel::ALL, CpuModel::label);
+        self.cpu_model(ui, false);
         let host = &*super::NESTED;
         ui.horizontal_wrapped(|ui| {
             field_label(ui, "Nested virtualization");
@@ -2128,6 +2139,22 @@ mod tests {
         assert_eq!(config.cpus, 4);
         assert_eq!(config.memory_mib, 6144);
         assert_eq!(config.network, Network::HostOnly);
+    }
+
+    #[test]
+    fn a_media_display_suggestion_does_not_replace_a_manual_choice() {
+        use super::DisplayAdapter;
+        let mut editor = Editor::new(None, Definition::default());
+        let android = || {
+            let mut next = plan("Android", 2);
+            next.config.display = DisplayAdapter::Vga;
+            next
+        };
+        editor.suggest("android.iso".into(), android());
+        assert_eq!(editor.definition().unwrap().display, DisplayAdapter::Vga);
+        editor.display = DisplayAdapter::Virtio;
+        editor.suggest("other-android.iso".into(), android());
+        assert_eq!(editor.definition().unwrap().display, DisplayAdapter::Virtio);
     }
 
     #[test]

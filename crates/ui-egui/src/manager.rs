@@ -618,7 +618,7 @@ impl Desktop {
             }
             Command::Captures => {
                 if let Some(id) = selected {
-                    self.page = Some(drives::Page::Captures(self.manager.captures(id), None));
+                    self.page = Some(drives::Page::Captures(drives::Captures::open(&self.manager, id)));
                 }
             }
             Command::Pause | Command::Shutdown => {

@@ -113,7 +113,8 @@ engines. See [Status](#status) for host-specific capabilities and the remaining 
 - **From an ISO to a working machine.** Choose **Download ISO** to browse
   [verified installers and vendor links](docs/CATALOG.md), including the operating systems
   recommended by GNOME Boxes. BoxCraft checks the download against a pinned SHA-256 digest. An
-  interrupted download leaves a visible `.boxcraft-partial` file that the next try replaces. Already
+  interrupted download resumes where it stopped, and one left by an earlier run continues from its
+  visible `.part` file on the next try. Already
   have an installer? Choose **New → Choose ISO**. Review the suggested OS, architecture and
   resources, or open **Customize hardware**. Then choose how you want to start:
   - **Install OS → Guided setup** creates a new disk and installs the verified Ubuntu Server

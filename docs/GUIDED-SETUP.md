@@ -6,7 +6,7 @@
 
 ![An empty BoxCraft library on Linux offering New machine, Download an OS, Open appliance and Remote host](get-started.png)
 
-Choose **New → Choose ISO**, use [Download ISO](CATALOG.md) or run `boxcraft-cli plan FILE.iso`. A local probe reads up to 16 volume descriptor sectors starting at sector 16, using the [ECMA-119 volume identifier layout](https://wiki.osdev.org/ISO_9660). A recognizable label has priority over the filename. The planner returns the evidence source, tentative architecture, proposed name, guest OS, CPU, memory and disk settings. Known profiles include Ubuntu, Fedora, Debian, Windows 10 and 11, Windows Server, FreeBSD, OpenBSD, FreeDOS, MS-DOS and several other Linux distributions. Every image in the download catalog is recognized at least by the filename it is saved under. Values are starting points. They do not assert vendor minimums, media authenticity or bootability.
+Choose **New → Choose ISO**, use [Download ISO](CATALOG.md) or run `boxcraft-cli plan FILE.iso`. A local probe reads up to 16 volume descriptor sectors starting at sector 16, using the [ECMA-119 volume identifier layout](https://wiki.osdev.org/ISO_9660). A recognizable label has priority over the filename. The planner returns the evidence source, tentative architecture, proposed name, guest OS, CPU, memory and disk settings. Known profiles include Ubuntu, Fedora, Debian, Windows 10 and 11, Windows Server, FreeBSD, OpenBSD, FreeDOS, MS-DOS, Android PC media and several other Linux distributions. Every image in the download catalog is recognized at least by the filename it is saved under. Values are starting points. They do not assert vendor minimums, media authenticity or bootability.
 
 Recognized media gets a compact hardware summary with **Customize hardware**. Changing the installer updates fields that still match the previous defaults. A user can start from a blank form or defer choosing media. Unknown images stay on the manual path. See the [Debian comparison](REFERENCE-AUDIT.md#interoperability-findings).
 
@@ -19,6 +19,10 @@ For an existing powered-off machine, **Settings** lists its categories on the le
 ![The General page of Machine settings on Linux, scrolled to group, notes, favorite and the three clipboard permissions](settings-general.png)
 
 ![The Hardware tab of Machine settings on Linux with CPU sockets, CPU model, nested virtualization, memory, the memory balloon and the TPM option](settings-hardware.png)
+
+### Android PC images (manual setup)
+
+Android-x86 and Bliss OS PC installer names and volume labels suggest an Android guest. Use a bootable PC ISO, not phone firmware, a generic system image, or an Android SDK emulator image. Choose the media's actual architecture. The catalog includes an older, FOSS-only Bliss OS x86-64 ISO for evaluation, not a current security-update recommendation. Use **Manual install** with a QEMU disk, or try a live ISO without saving changes; there is no unattended recipe. On an Apple silicon Mac, x86 requires QEMU software emulation. The suggested PC profile uses standard VGA and BIOS unless the 64-bit disc reports UEFI-only boot. For Bliss OS, choose **VM and other options → No HW Acceleration** at the image’s boot menu; see [Bliss OS's virtual-machine guide](https://docs.blissos.org/installation/install-in-a-virtual-machine/). Hardware graphics acceleration, audio, guest tools, Google services and Arm64 Android guest boot are not qualified.
 
 ### Install Ubuntu Server unattended
 

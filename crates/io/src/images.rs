@@ -467,6 +467,17 @@ pub static IMAGES: &[Image] = &[
     },
     // Older releases
     Image {
+        id: "android-bliss-14-foss",
+        name: "Android (Bliss OS 14.10.3 FOSS)",
+        arch: Architecture::X86_64,
+        url: "https://downloads.sourceforge.net/project/blissos-x86/Official/BlissOS14/FOSS/Generic/Bliss-v14.10.3-x86_64-OFFICIAL-foss-20240911.iso",
+        download_size: 2009071616,
+        sha256: "a183444fe7742f9ad36bcc29c99ec88fed8ef628949562441aa6c48597e7d681",
+        filename: "Bliss-v14.10.3-x86_64-OFFICIAL-foss-20240911.iso",
+        iso_size: 2009071616,
+        iso_sha256: "a183444fe7742f9ad36bcc29c99ec88fed8ef628949562441aa6c48597e7d681",
+    },
+    Image {
         id: "ubuntu",
         name: "Ubuntu Desktop 24.04.5.1 LTS",
         arch: Architecture::X86_64,

@@ -131,6 +131,39 @@ fn every_catalog_image_is_recognised_under_its_own_name_and_openbsd_by_its_label
 }
 
 #[test]
+fn android_pc_images_keep_architecture_and_manual_install_guidance() {
+    let dir = tempfile::tempdir().unwrap();
+    for (filename, label, arch) in [
+        ("android-x86-9.0-r2.iso", "Android-x86", Architecture::X86),
+        ("android-x86_64-9.0-r2.iso", "Android-x86", Architecture::X86_64),
+        ("Bliss-v14.10.3-x86_64-OFFICIAL-foss-20240911.iso", "BlissOS", Architecture::X86_64),
+        ("android-arm64.iso", "Android", Architecture::Aarch64),
+    ] {
+        let path = dir.path().join(filename);
+        let mut image = vec![0; 18 * 2048];
+        let descriptor = &mut image[16 * 2048..];
+        descriptor[..7].copy_from_slice(b"\x01CD001\x01");
+        descriptor[40..40 + label.len()].copy_from_slice(label.as_bytes());
+        fs::write(&path, &image).unwrap();
+        let plan = plan_install(&path).unwrap();
+        assert_eq!(plan.config.guest, "Android");
+        assert_eq!(plan.config.architecture, arch);
+        assert!(!plan.config.tpm && plan.config.secure_boot.is_off());
+        if arch == Architecture::Aarch64 {
+            assert!(plan.guidance.contains("not been qualified"));
+        } else {
+            assert!(plan.guidance.contains("Install manually"));
+        }
+        assert_eq!(plan.config.firmware == Firmware::Bios, arch != Architecture::Aarch64);
+        if arch != Architecture::Aarch64 {
+            assert_eq!(plan.config.display, boxcraft_engine::DisplayAdapter::Vga);
+        }
+        plan.config.validate().unwrap();
+        assert_eq!(fs::read(path).unwrap(), image);
+    }
+}
+
+#[test]
 fn windows_arm_and_tiny11_keep_windows_installation_guidance() {
     let dir = tempfile::tempdir().unwrap();
     for (filename, architecture) in [

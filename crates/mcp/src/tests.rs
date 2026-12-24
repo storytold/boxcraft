@@ -333,6 +333,7 @@ fn single_machine_scope_filters_inventory_resources_and_every_access_path() {
         "list_snapshots",
         "screenshot",
         "machine_log",
+        "capture_summaries",
         "explain_settings",
         "guest_tools",
         "edit_machine",
@@ -571,7 +572,7 @@ fn a_read_only_session_reads_the_log_and_settings_and_changes_nothing() {
     let before = std::fs::read(dir.path().join("inventory.json")).unwrap();
     let mut server = Server::new(INFO, library(&dir, false, false));
     let list = server.handle(request("tools/list", json!({}))).unwrap().to_string();
-    for name in ["machine_log", "explain_settings", "guest_tools"] {
+    for name in ["machine_log", "capture_summaries", "explain_settings", "guest_tools"] {
         assert!(list.contains(name), "{name}");
     }
     assert!(data(&call(&mut server, "explain_settings", json!({"id":id})))["settings"].is_array());

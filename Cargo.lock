@@ -709,8 +709,10 @@ version = "0.1.0"
 dependencies = [
  "boxcraft-model",
  "craft-atomic",
+ "craft-pcap",
  "craft-tar",
  "craft-testkit",
+ "craft-update",
  "craft-xml",
  "craft-zip",
  "directories",
@@ -1530,6 +1532,16 @@ dependencies = [
  "craft-geom",
  "kurbo",
  "linesweeper",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-pcap"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=d5d340ef93f4f829ca51067c02301f8028a37329#d5d340ef93f4f829ca51067c02301f8028a37329"
+dependencies = [
+ "chrono",
+ "serde",
  "thiserror 2.0.21",
 ]
 

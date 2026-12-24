@@ -15,6 +15,9 @@ pub struct SetupPlan {
 
 fn profile(hint: &str) -> Option<(&'static str, u16, u32, u32)> {
     let hint = hint.to_ascii_lowercase().replace([' ', '-', '_'], "");
+    if ["android", "blissos", "blissv"].iter().any(|prefix| hint.starts_with(prefix)) {
+        return Some(("Android", 2, 4096, 20));
+    }
     if hint.contains("ubuntu") && hint.contains("server") {
         return Some(("Ubuntu Server", 2, 4096, 30));
     }
@@ -78,7 +81,20 @@ pub fn plan_install_with(path: &Path, new_machine: &Definition) -> Result<SetupP
     } else {
         (None, "Not recognised: fill in the details")
     };
-    let architecture = if matches!(preset, Some(("FreeDOS" | "MS-DOS", ..))) {
+    let architecture = if matches!(preset, Some(("Android", ..))) {
+        // Android-x86 is also the project name used by 64-bit images. Do not let
+        // that generic 32-bit hint in the volume label override an explicit 64-bit filename.
+        let label = volume.as_deref().and_then(architecture);
+        let file = architecture(&filename);
+        match (label, file) {
+            (Some("x86"), Some("x86_64"))
+                if volume.as_deref().is_some_and(|name| name.eq_ignore_ascii_case("Android-x86")) =>
+            {
+                file
+            }
+            _ => label.or(file),
+        }
+    } else if matches!(preset, Some(("FreeDOS" | "MS-DOS", ..))) {
         Some("x86")
     } else {
         volume.as_deref().and_then(architecture).or_else(|| architecture(&filename))
@@ -126,6 +142,12 @@ pub fn plan_install_with(path: &Path, new_machine: &Definition) -> Result<SetupP
             "Legacy PC with BIOS. Use bootable CD media for this session. Under QEMU the FreeDOS LiveCD warns of limited RAM drive space and packages it could not load at every memory size, so more memory does not help. It still reaches its shell and runs from the CD."
         }
         ("MS-DOS", _) => "Legacy PC with BIOS. Use bootable CD media for this session.",
+        ("Android", Some("x86" | "x86_64")) => {
+            "Use a bootable PC image with its own installer and QEMU. Install manually to a virtual disk, or try the live session. On an Arm host this needs x86 emulation. Use the image’s software-rendering boot option if needed (for Bliss OS, VM and other options → No HW Acceleration); graphics acceleration and Android guest integration are not assumed."
+        }
+        ("Android", _) => {
+            "Choose the architecture of your bootable PC image. Phone firmware, generic system images and Android SDK emulator images are not bootable PC ISOs. Android on Arm has not been qualified."
+        }
         ("Windows 11", Some("x86")) => {
             "This looks like 32-bit x86 media. Windows 11 requires a 64-bit installer, UEFI, Secure Boot and TPM 2.0."
         }
@@ -179,6 +201,8 @@ pub fn plan_install_with(path: &Path, new_machine: &Definition) -> Result<SetupP
         _ if guided_windows => Firmware::Bios,
         // No disk profile starts 32-bit x86 with UEFI, not even for 32-bit Windows 11 media.
         (_, Some("x86")) => Firmware::Bios,
+        ("Android", Some("x86_64")) if boot.is_some_and(|m| m.uefi && !m.bios) => Firmware::Uefi,
+        ("Android", Some("x86_64")) => Firmware::Bios,
         ("Windows 11", _) | (_, Some("aarch64")) => Firmware::Uefi,
         _ => Firmware::Auto,
     };
@@ -189,6 +213,11 @@ pub fn plan_install_with(path: &Path, new_machine: &Definition) -> Result<SetupP
         memory_mib,
         disk_gib,
         firmware,
+        display: if guest == "Android" && matches!(architecture, Some("x86" | "x86_64")) {
+            crate::DisplayAdapter::Vga
+        } else {
+            defaults.display
+        },
         secure_boot,
         tpm: !secure_boot.is_off() || arm_tpm,
         architecture: architecture.and_then(|a| a.parse().ok()).unwrap_or_default(),

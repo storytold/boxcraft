@@ -100,7 +100,7 @@ enum Command {
     /// Suggest editable hardware and guest settings from a local ISO.
     Plan { iso: PathBuf },
     /// Preview an OVF or the first descriptor of an OVA without extraction, or say what a .vbox or .vmx
-    /// machine or a standalone .vdi, .vhd or .vmdk disk holds. Nothing is copied, started or changed.
+    /// machine or a standalone .img, .raw, .vdi, .vhd or .vmdk disk holds. Nothing is copied, started or changed.
     Inspect { path: PathBuf },
     /// Import one local raw or stream-optimized VMDK appliance as a QEMU disk machine. Leaves it powered off
     /// and disconnected. `inspect` shows what the appliance declares and what an import does not carry.
@@ -122,7 +122,7 @@ enum Command {
         #[arg(long, required = true)]
         trust_source: bool,
     },
-    /// Copy a standalone VDI, VHD or sparse VMDK into a new QEMU disk machine. Leaves it powered off and disconnected.
+    /// Copy a standalone raw, VDI, VHD or sparse VMDK disk into a new powered-off, disconnected QEMU machine.
     ImportDisk {
         path: PathBuf,
         #[arg(long)]
@@ -529,6 +529,8 @@ enum Command {
     /// Files go to the captures folder inside the machine's private folder and stop at 256 MiB.
     /// They hold everything the guest sent and received, including passwords and personal data
     /// sent without encryption. Keep them private. Delete takes the file name that list prints.
+    /// Each finished capture is listed with its frame count, first and last frame time, bytes and
+    /// most common protocols, or the reason it has none.
     CaptureTraffic { id: MachineId, action: Traffic, name: Option<String> },
     /// Copy one host file of up to 64 MiB to a new path in a running disk guest.
     /// The guest must run qemu-guest-agent.
@@ -760,7 +762,7 @@ struct Options {
     /// Sockets the virtual CPUs are split across evenly, for QEMU guests on Linux. 1 is the default.
     #[arg(long)]
     sockets: Option<u16>,
-    /// CPU model for QEMU guests on Linux: host (passthrough, the default) or baseline (Nehalem).
+    /// CPU model for QEMU: host (default) or baseline (Nehalem). Under x86-64 emulation, host means QEMU's maximum.
     #[arg(long)]
     cpu_model: Option<boxcraft_engine::CpuModel>,
     /// true or false. Expose or hide the host's virtualization extension in a QEMU guest on Linux.
@@ -1165,7 +1167,9 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::ImportDisk { path, name, architecture, firmware, guest } => {
             let mut manager = open()?;
             let id = manager.import_standalone_disk(&path, name, architecture, firmware, guest)?;
-            imported(&manager, id, false)?
+            let mut result = imported(&manager, id, false)?;
+            result["capacity_note"] = json!("Managed disk capacity rounds up to whole GiB (machine.disk.gib).");
+            result
         }
 
         Command::ImportVirtualbox { path, name, architecture, fresh_snapshot_firmware, trust_source: true } => {
@@ -1650,16 +1654,15 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::CaptureTraffic { id, action, name } => {
             let manager = open()?;
-            let captures = match (action, name) {
-                (Traffic::Delete, Some(name)) => {
-                    manager.delete_capture(id, &name)?;
-                    manager.captures(id)?
-                }
+            match (action, name) {
+                (Traffic::Delete, Some(name)) => manager.delete_capture(id, &name)?,
                 (Traffic::Delete, None) => return Err("Enter the capture's file name".into()),
                 (_, Some(_)) => return Err("Only delete takes a file name".into()),
-                (Traffic::List, None) => manager.captures(id)?,
-                (action, None) => manager.capture_traffic(id, matches!(action, Traffic::Start))?,
-            };
+                (Traffic::List, None) => {}
+                (action, None) => drop(manager.capture_traffic(id, matches!(action, Traffic::Start))?),
+            }
+            // Each finished capture carries its summary, or the reason it has none.
+            let captures = manager.summarized_captures(id)?;
             json!({"id":id,"folder":manager.captures_dir(id)?,"limit_bytes":boxcraft_engine::CAPTURE_LIMIT,"captures":captures})
         }
         Command::SendFile { id, file, guest_path } => {

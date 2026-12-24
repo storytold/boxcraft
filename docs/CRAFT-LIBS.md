@@ -21,9 +21,10 @@ Use [storytold/craft-libs at the workspace revision](https://github.com/storytol
 | craft-mcp-server | [Local MCP](MCP.md) negotiation, bounded stdio, typed tool schemas, resources and PNG image results, following the DeckCraft and CADCraft server pattern |
 | craft-zip | Read the named ISO from the verified FreeDOS archive with an output size limit. Write the support bundle |
 | craft-png | Save a guest framebuffer as a full-resolution RGBA screenshot |
+| craft-pcap | Summarize a finished [traffic capture](CONSOLE.md) in `boxcraft-io`: frame count, first and last frame time, bytes on the wire and the most common protocols, for the desktop's Traffic captures page, `capture-traffic list` and the MCP `capture_summaries` tool. The file is read whole within the 256 MiB capture limit and the reader keeps its own frame and inventory caps. A file damaged before its end gives the reason, not counts; one cut at the size limit is counted without its cut last frame. No frame, address or name leaves the summary |
 | craft-xtask | Workspace metadata, layer checks and shared tooling conventions |
 | craft-design-lint | `cargo xtask widgets`: the suite's `clippy.toml` list of stock egui widgets, tooltips and raw colours, and the count of literal sizes, colour constants and style changes in the desktop, held at a baseline |
-| craft-update | Help → **Check for Updates…**: the release check against GitHub, its dialogs on a craft-ui dialog host, and the self-update helper. On request, and at start only when the preferences turn that on. It needs ureq 3.5, whose `_ring` feature 3.6 dropped, so the lockfile holds ureq there |
+| craft-update | Help → **Check for Updates…**: the release check against GitHub, its dialogs on a craft-ui dialog host, and the self-update helper. On request, and at start only when the preferences turn that on. Its resumable downloader (`Http::download`, without the `ui` feature) also fetches the pinned catalog images and the driver disc in `boxcraft-io` ([CATALOG.md](CATALOG.md)). It needs ureq 3.5, whose `_ring` feature 3.6 dropped, so the lockfile holds ureq there |
 | craft-platform | Showing a folder in the system file manager, and the host clipboard of the console |
 | craft-nightly | The `nightly-v1` build flavor: launch profile, profile root validation and the isolated nightly paths ([preferences](ARCHITECTURE.md#preferences)) |
 | craft-menu, craft-keymap | The macOS system menu bar. The manager's shortcuts are craft-keymap chords: Ctrl on Linux and Windows, Command on a Mac, where the menu items carry them |
@@ -42,7 +43,6 @@ These entries are candidates at the pin. Confirm each feature, direction, resour
 | VIEW | craft-frame, craft-gpu, craft-gpu-wgpu, craft-gpu-yuv | Convert a framebuffer with correct stride and color, update dirty regions and bound GPU memory |
 | VIEW, GUEST | craft-image-codecs, craft-jpeg, craft-webp | Encode a screenshot, decode the preview under limits and negotiate clipboard formats |
 | VIEW, DEV | craft-audio, craft-audio-dsp, craft-video, craft-media | Capture PCM, resample, encode Opus and VP8, and mux WebM. Exercise timestamp drift, backpressure, interrupted finalization and playback before considering other codecs. |
-| NET | craft-pcap | Inspect bounded PCAP and PCAPNG traces. Capture itself is QEMU's `filter-dump` on Linux, which writes classic pcap, so only an inspector would use it. |
 | REM, OPS | craft-http-url, craft-trace, craft-time, craft-csv | Validate endpoints, redact support traces, record timestamps and export measurements |
 | HOST, OPS | craft-testkit, craft-ui-test-kit | Exercise hostile inputs, keyboard workflows, screenshots, accessibility and platform-specific checks |
 

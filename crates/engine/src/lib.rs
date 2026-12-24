@@ -95,6 +95,7 @@ pub use boxcraft_host::{
 pub use boxcraft_host::{CAPTURE_LIMIT, TrafficCapture};
 pub use boxcraft_host::{Memory as HostMemory, cpu_count as host_cpu_count, memory as host_memory};
 pub use boxcraft_host::{PointerButton, PointerStep};
+pub use boxcraft_io::capture::{CaptureSummary, ProtocolCount};
 pub use boxcraft_io::catalog;
 pub use boxcraft_io::guided;
 pub use boxcraft_io::osinfo;
@@ -105,6 +106,7 @@ pub use boxcraft_model::{
     Machine, MachineId, Network, NetworkCard, Processor, SecureBoot, Serial, Sort, agent_by_default, balloon_floor_mib,
     time_label, utc_label,
 };
+pub use network::SummarizedCapture;
 
 /// A Unix time in this computer's time zone with its offset, for the desktop. Stored times, names
 /// and CLI output stay in UTC so they read the same on every host.
