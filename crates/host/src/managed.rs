@@ -2376,6 +2376,41 @@ pub fn preview(plan: &Boot<'_>) -> Result<Vec<String>, String> {
         .collect())
 }
 
+#[cfg(target_os = "linux")]
+fn managed_fs_policy(plan: &Boot<'_>, run: &Instance, cmd: &Command) -> Option<crate::sandbox::FsPolicy> {
+    let cfg = plan.config;
+    let uses_bridge_helper = cmd.get_args().any(|arg| arg.to_str().is_some_and(|text| text.starts_with("bridge,")));
+    let tap_bridged = run.network && plan.setup.is_none() && cfg.network == Network::Bridged && !uses_bridge_helper;
+    if !crate::sandbox::managed_fs_eligible(
+        uses_bridge_helper,
+        run.floppy,
+        !plan.devices.is_empty(),
+        cfg.sound && plan.setup.is_none(),
+        cfg.display.is_3d(),
+    ) {
+        return None;
+    }
+    let mut setup_files: Vec<&Path> = Vec::new();
+    if let Some(setup) = &plan.setup {
+        setup_files.extend(setup.seed);
+        setup_files.extend(setup.drivers);
+        setup_files.extend(setup.kernel);
+        setup_files.extend(setup.initrd);
+    }
+    let data_paths: Vec<&Path> = plan.data.iter().map(PathBuf::as_path).collect();
+    Some(crate::sandbox::FsPolicy::for_managed(
+        Path::new(cmd.get_program()),
+        plan.dir,
+        plan.image,
+        &data_paths,
+        plan.efi.map(|(code, vars)| (code.as_path(), vars.as_path())),
+        plan.optical,
+        if plan.setup.is_none() { plan.shares } else { &[] },
+        &setup_files,
+        tap_bridged,
+    ))
+}
+
 fn launch(
     plan: Boot<'_>,
     known: &[&Path],
@@ -2418,39 +2453,9 @@ fn launch(
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     crate::vnc_probe::require(cmd.get_program())?;
     #[cfg(target_os = "linux")]
-    let mut cmd = {
-        let uses_bridge_helper = cmd.get_args().any(|arg| arg.to_str().is_some_and(|text| text.starts_with("bridge,")));
-        let tap_bridged = run.network && plan.setup.is_none() && cfg.network == Network::Bridged && !uses_bridge_helper;
-        if crate::sandbox::managed_fs_eligible(
-            uses_bridge_helper,
-            run.floppy,
-            !plan.devices.is_empty(),
-            cfg.sound && plan.setup.is_none(),
-            cfg.display.is_3d(),
-        ) {
-            let mut setup_files: Vec<&Path> = Vec::new();
-            if let Some(setup) = &plan.setup {
-                setup_files.extend(setup.seed);
-                setup_files.extend(setup.drivers);
-                setup_files.extend(setup.kernel);
-                setup_files.extend(setup.initrd);
-            }
-            let data_paths: Vec<&Path> = plan.data.iter().map(PathBuf::as_path).collect();
-            let policy = crate::sandbox::FsPolicy::for_managed(
-                Path::new(cmd.get_program()),
-                plan.dir,
-                plan.image,
-                &data_paths,
-                plan.efi.map(|(code, vars)| (code.as_path(), vars.as_path())),
-                plan.optical,
-                if plan.setup.is_none() { plan.shares } else { &[] },
-                &setup_files,
-                tap_bridged,
-            );
-            crate::sandbox::wrap_command(cmd, &policy, Some(plan.dir))
-        } else {
-            cmd
-        }
+    let mut cmd = match managed_fs_policy(&plan, &run, &cmd) {
+        Some(policy) => crate::sandbox::wrap_command(cmd, &policy, Some(plan.dir))?,
+        None => cmd,
     };
     let _guard = register(&run)?;
     let serial_pipe = if run.guided { None } else { serial::prepare(plan.dir, serial_port(&plan))? };
@@ -2956,8 +2961,8 @@ pub(crate) fn headless(
     session_args(&mut cmd, &run);
     #[cfg(target_os = "linux")]
     if let Some(policy) = fs_policy {
-        cmd = crate::sandbox::wrap_command(cmd, policy, Some(dir));
-        cmd.stdin(Stdio::null());
+        cmd = crate::sandbox::wrap_command(cmd, policy, Some(dir))?;
+        cmd.stdin(Stdio::null()).stdout(Stdio::null());
     }
     #[cfg(not(target_os = "linux"))]
     let _ = fs_policy;
@@ -4268,4 +4273,77 @@ fn a_windows_guest_is_named_by_its_version_not_its_registry_name() {
     let linux = json!({"pretty-name":"Windows 10 lookalike","version-id":"11","id":"fedora"});
     assert_eq!(os_name(&linux, clean), "Windows 10 lookalike");
     assert_eq!(os_name(&json!({"name":"Alpine Linux","version":"3.25"}), clean), "Alpine Linux 3.25");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_fs_policy_covers_setup_shares_tap_and_opts_out_incompatible_modes() {
+    let dir = Path::new("/tmp/vm-dir");
+    let image = dir.join("disk.qcow2");
+    let extra = [PathBuf::from("/tmp/extra-data.qcow2")];
+    let efi = (PathBuf::from("/usr/share/OVMF/OVMF_CODE.fd"), dir.join("vars.fd"));
+    let shares = [
+        Share { tag: "ro".into(), path: "/srv/ro".into(), read_only: true },
+        Share { tag: "rw".into(), path: "/srv/rw".into(), read_only: false },
+    ];
+    let cfg = Definition { network: Network::Bridged, ..Default::default() };
+    let run = Instance {
+        dir: dir.to_path_buf(),
+        token: MachineId::nil(),
+        id: MachineId::nil(),
+        guided: false,
+        optical: true,
+        floppy: false,
+        network: true,
+        clipboard: Default::default(),
+        live: false,
+        disposable: false,
+        emulated: false,
+        balloon: false,
+    };
+    let plan = Boot {
+        id: MachineId::nil(),
+        config: &cfg,
+        dir,
+        image: &image,
+        data: &extra,
+        efi: Some(&efi),
+        optical: Some(Path::new("/srv/boot.iso")),
+        floppy: None,
+        installer: false,
+        disc_prompt: false,
+        forwards: &[],
+        shares: &shares,
+        devices: &Passthrough::default(),
+        setup: None,
+        key: None,
+    };
+    let mut tap_cmd = Command::new("/usr/bin/qemu-system-x86_64");
+    tap_cmd.args(["-netdev", "tap,id=nat0,ifname=tap0"]);
+    let tap_policy = managed_fs_policy(&plan, &run, &tap_cmd).unwrap();
+    assert!(tap_policy.devices.contains(&PathBuf::from("/dev/net/tun")));
+    assert!(tap_policy.read_only.contains(&PathBuf::from("/srv/ro")));
+    assert!(tap_policy.read_write.contains(&PathBuf::from("/srv/rw")));
+    assert!(tap_policy.read_write.contains(&PathBuf::from("/tmp/extra-data.qcow2")));
+
+    let mut helper_cmd = Command::new("/usr/bin/qemu-system-x86_64");
+    helper_cmd.args(["-netdev", "bridge,id=nat0,br=br0"]);
+    assert!(managed_fs_policy(&plan, &run, &helper_cmd).is_none());
+
+    let setup = Setup {
+        seed: Some(Path::new("/dev/shm/seed.iso")),
+        drivers: Some(Path::new("/var/tmp/drivers.iso")),
+        kernel: Some(Path::new("/var/tmp/vmlinuz")),
+        initrd: Some(Path::new("/var/tmp/initrd")),
+        append: "console=ttyS0",
+        online: false,
+        restarts: false,
+        tpm: false,
+    };
+    let mut setup_plan = plan;
+    setup_plan.setup = Some(setup);
+    let setup_policy = managed_fs_policy(&setup_plan, &run, &tap_cmd).unwrap();
+    assert!(setup_policy.read_only.contains(&PathBuf::from("/dev/shm/seed.iso")));
+    assert!(setup_policy.read_only.contains(&PathBuf::from("/var/tmp/vmlinuz")));
+    assert!(!setup_policy.read_only.contains(&PathBuf::from("/srv/ro")));
 }

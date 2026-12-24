@@ -20,6 +20,17 @@ use std::{
 #[cfg(windows)]
 use uds_windows::UnixStream;
 
+#[cfg(target_os = "linux")]
+fn apply_live_fs_policy(cmd: Command, dir: &Path, fs_policy: Option<crate::sandbox::FsPolicy>) -> io::Result<Command> {
+    match fs_policy {
+        Some(mut policy) => {
+            policy.allow_read_write(dir.to_path_buf());
+            crate::sandbox::wrap_command(cmd, &policy, Some(dir)).map_err(io::Error::other)
+        }
+        None => Ok(cmd),
+    }
+}
+
 pub(crate) fn launch(mut cmd: Command, fs_policy: Option<crate::sandbox::FsPolicy>) -> io::Result<LiveSession> {
     #[cfg(unix)]
     let dir = tempfile::Builder::new()
@@ -33,10 +44,7 @@ pub(crate) fn launch(mut cmd: Command, fs_policy: Option<crate::sandbox::FsPolic
     {
         cmd.args(["-S", "-qmp", "stdio", "-vnc"]).arg(format!("unix:{}", socket.display()));
         #[cfg(target_os = "linux")]
-        if let Some(mut policy) = fs_policy {
-            policy.allow_read_write(dir.path().to_path_buf());
-            cmd = crate::sandbox::wrap_command(cmd, &policy, Some(dir.path()));
-        }
+        let mut cmd = apply_live_fs_policy(cmd, dir.path(), fs_policy)?;
         #[cfg(not(target_os = "linux"))]
         let _ = fs_policy;
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
@@ -1024,4 +1032,20 @@ fn embedded_console_roundtrip() {
         thread::sleep(Duration::from_millis(25));
     }
     panic!("QEMU did not exit");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn apply_live_fs_policy_handles_none_and_adds_socket_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = apply_live_fs_policy(Command::new("/usr/bin/qemu-system-x86_64"), dir.path(), None).unwrap();
+    assert_eq!(plain.get_program(), std::ffi::OsStr::new("/usr/bin/qemu-system-x86_64"));
+    let policy = crate::sandbox::FsPolicy::for_live(
+        Path::new("/usr/bin/qemu-system-x86_64"),
+        None,
+        Path::new("/tmp/boot.iso"),
+        None,
+    );
+    let confined = apply_live_fs_policy(Command::new("/usr/bin/qemu-system-x86_64"), dir.path(), Some(policy)).unwrap();
+    assert_eq!(confined.get_program(), std::ffi::OsStr::new("/usr/bin/qemu-system-x86_64"));
 }
