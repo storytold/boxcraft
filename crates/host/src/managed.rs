@@ -1971,9 +1971,6 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     // The legacy PC has the IDE ports. A 64-bit guest that asks for IDE gets it with its own processor and pointer.
     let ide = cfg.legacy_pc();
     cmd.current_dir(plan.dir).args(["-no-user-config", "-nodefaults"]);
-    if let Some(sandbox) = crate::sandbox::args(cmd.get_program(), true, plan.devices.gpu.is_some()) {
-        cmd.args(sandbox);
-    }
     // Ahead of every device that takes a free slot, so its own slot is never taken.
     if cfg.rng {
         cmd.args(rng_args());
@@ -2125,6 +2122,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     if run.balloon {
         cmd.args(BALLOON);
     }
+    let mut uses_bridge_helper = false;
     if run.network {
         let netdev = match (plan.setup.is_some(), cfg.network) {
             (true, _) => nat(&[], false)?,
@@ -2134,6 +2132,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             (false, Network::Bridged) => bridged(cfg)?,
             (false, Network::Disconnected) => return Err("A disconnected guest has no network adapter".into()),
         };
+        uses_bridge_helper = netdev.starts_with("bridge,");
         let (model, _) = network_card(cfg);
         cmd.args(["-netdev", &netdev, "-device"])
             .arg(format!("{model},id=nic0,netdev=nat0,mac={}", super::live::mac(run.id)));
@@ -2142,6 +2141,13 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         }
     } else {
         cmd.args(["-nic", "none"]);
+    }
+    // `-sandbox on` sets PR_SET_NO_NEW_PRIVS, which prevents QEMU from running setuid
+    // `qemu-bridge-helper`; skip seccomp only for bridge-helper networking (TAP keeps it).
+    if !uses_bridge_helper
+        && let Some(sandbox) = crate::sandbox::args(cmd.get_program(), true, plan.devices.gpu.is_some())
+    {
+        cmd.args(sandbox);
     }
     if plan.setup.is_none() {
         cmd.args(serial::args(serial_port(plan)));
