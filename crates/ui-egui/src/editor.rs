@@ -269,8 +269,10 @@ pub struct Editor {
     /// The disk that exists belongs to QEMU: it can grow, and on a Mac shares no clipboard.
     pub qemu_disk: bool,
     /// QEMU runs this machine's disk on this computer, or would run the disk it gets, read when Settings
-    /// opens. Off Linux it decides the TPM.
+    /// opens. Off Linux it decides the TPM and the QEMU-only network modes.
     pub runs_on_qemu: bool,
+    /// For a diskless machine on a Mac, whether QEMU can create a disk for Arm64, x86-64 and 32-bit x86, probed once.
+    qemu_arch: [bool; 3],
     /// Why a start from this machine's disk has no serial port here, read when Settings opens. None where it has one.
     pub no_serial_port: Option<String>,
     /// Why this machine cannot have data disks here, read when Settings opens. None where it can.
@@ -397,6 +399,16 @@ impl Editor {
             running: false,
             qemu_disk: false,
             runs_on_qemu: false,
+            qemu_arch: if cfg!(target_os = "macos") {
+                [Architecture::Aarch64, Architecture::X86_64, Architecture::X86].map(|architecture| {
+                    let probe = Definition { architecture, ..Definition::default() };
+                    boxcraft_engine::disk_engines(&probe)
+                        .iter()
+                        .any(|offer| offer.engine == boxcraft_engine::DiskEngine::Qemu && offer.firmware.is_ok())
+                })
+            } else {
+                [false; 3]
+            },
             // A new machine's disk is made by the host's own engine off Linux, which has no serial port.
             no_serial_port: (!super::PERSISTENT_HOST).then(|| {
                 "A serial port is offered for QEMU disk guests on Linux x86-64 and on an Apple silicon Mac.".into()
@@ -1865,14 +1877,36 @@ impl Editor {
         }
     }
 
+    fn qemu_network_modes(&self) -> bool {
+        if self.guest.trim().starts_with(boxcraft_engine::MACOS) {
+            return false;
+        }
+        if self.fixed_disk {
+            return self.runs_on_qemu;
+        }
+        match self.architecture.resolved() {
+            Architecture::Aarch64 => self.qemu_arch[0],
+            Architecture::X86_64 => self.qemu_arch[1],
+            Architecture::X86 => self.qemu_arch[2],
+            Architecture::Native => false,
+        }
+    }
+
     fn network_choices(&mut self, ui: &mut Ui) {
+        let qemu_modes = self.qemu_network_modes();
+        if !self.fixed_disk
+            && !network_offered(self.network, qemu_modes)
+            && (self.id.is_none() || self.network != self.suggested.network)
+        {
+            self.network = Network::Nat;
+        }
         ui.horizontal_wrapped(|ui| {
             field_label(ui, "Network");
             for mode in Network::ALL {
                 if Button::new(mode.label())
                     .variant(if self.network == mode { Variant::PRIMARY } else { Variant::SECONDARY })
                     .selected(self.network == mode)
-                    .enabled(network_offered(mode))
+                    .enabled(network_offered(mode, qemu_modes))
                     .show(ui)
                     .clicked()
                 {
@@ -1881,8 +1915,18 @@ impl Editor {
             }
         });
         self.bridge_choices(ui);
-        if super::PERSISTENT_HOST {
+        if super::PERSISTENT_HOST || (cfg!(target_os = "macos") && qemu_modes) {
             caption(ui, network_note(self.network));
+            if cfg!(target_os = "macos") {
+                caption(ui, "The Internal private segment is offered on Linux x86-64 hosts.");
+            }
+        } else if cfg!(target_os = "macos") {
+            caption(
+                ui,
+                "Apple Virtualization disks offer Disconnected or NAT networking. Host-only is offered for QEMU disks, and the Internal private segment on Linux x86-64 hosts.",
+            );
+        }
+        if super::PERSISTENT_HOST {
             // Only where QEMU builds the adapter. Hidden while Disconnected, which has none.
             if matches!(self.network, Network::Nat | Network::HostOnly | Network::Internal | Network::Bridged) {
                 choices(ui, "Network card", &mut self.network_card, NetworkCard::ALL, NetworkCard::label);
@@ -1957,17 +2001,20 @@ impl Editor {
     }
 }
 
-/// Whether a disk guest on this host can start with the mode. Only QEMU on Linux goes beyond NAT, and
-/// Hyper-V also bridges. A Mac cannot bridge, and says why below the choices.
-pub(super) fn network_offered(mode: Network) -> bool {
+/// Whether a disk guest on this host can start with the mode. QEMU on Linux has Host-only and Internal,
+/// QEMU on a Mac has Host-only, and Hyper-V also bridges. A Mac cannot bridge, and says why below.
+pub(super) fn network_offered(mode: Network, runs_on_qemu: bool) -> bool {
     match mode {
         Network::Disconnected | Network::Nat => true,
-        Network::HostOnly | Network::Internal => super::PERSISTENT_HOST || !super::DISK_NETWORK_HOST,
+        Network::HostOnly => {
+            super::PERSISTENT_HOST || !super::DISK_NETWORK_HOST || (cfg!(target_os = "macos") && runs_on_qemu)
+        }
+        Network::Internal => super::PERSISTENT_HOST || !super::DISK_NETWORK_HOST,
         Network::Bridged => super::PERSISTENT_HOST || super::HYPERV_MANAGED_HOST || !super::DISK_NETWORK_HOST,
     }
 }
 
-/// What the selected mode gives a QEMU disk guest on Linux. Bridged stays disabled there.
+/// What the selected mode gives a QEMU disk guest. Bridged stays disabled on a Mac.
 fn network_note(mode: Network) -> &'static str {
     match mode {
         Network::Disconnected => "Disconnected: the guest has no network adapter.",
@@ -2138,14 +2185,76 @@ mod tests {
     #[test]
     fn only_network_modes_that_can_start_are_offered() {
         use super::network_offered;
-        assert!(network_offered(Network::Disconnected) && network_offered(Network::Nat));
-        let (linux, managed) = (crate::PERSISTENT_HOST, crate::DISK_NETWORK_HOST);
-        for mode in [Network::HostOnly, Network::Internal] {
-            // Hyper-V and Apple disks refuse these modes, so their hosts keep the buttons disabled.
-            assert_eq!(network_offered(mode), linux || !managed);
+        for runs_on_qemu in [false, true] {
+            assert!(network_offered(Network::Disconnected, runs_on_qemu));
+            assert!(network_offered(Network::Nat, runs_on_qemu));
+            let (linux, managed) = (crate::PERSISTENT_HOST, crate::DISK_NETWORK_HOST);
+            let mac_qemu = cfg!(target_os = "macos") && runs_on_qemu;
+            // Hyper-V and Apple disks refuse Host-only, while QEMU disks on Linux and on a Mac start it.
+            assert_eq!(network_offered(Network::HostOnly, runs_on_qemu), linux || !managed || mac_qemu);
+            assert_eq!(network_offered(Network::Internal, runs_on_qemu), linux || !managed);
+            // A Mac has disks of its own and cannot bridge them.
+            assert_eq!(
+                network_offered(Network::Bridged, runs_on_qemu),
+                linux || crate::HYPERV_MANAGED_HOST || !managed
+            );
         }
-        // A Mac has disks of its own and cannot bridge them.
-        assert_eq!(network_offered(Network::Bridged), linux || crate::HYPERV_MANAGED_HOST || !managed);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn mac_network_settings_enable_host_only_for_qemu_and_disable_it_for_apple_disks() {
+        use super::{Category, Place};
+        use craft_ui::testing::Fixture;
+        let check = |runs_on_qemu: bool, guest: &str| {
+            let config = Definition {
+                name: "Lab".into(),
+                guest: guest.into(),
+                architecture: boxcraft_engine::Architecture::Aarch64,
+                network: Network::Nat,
+                ..Definition::default()
+            };
+            let mut editor = Editor::new(Some(boxcraft_engine::MachineId::new_v4()), config);
+            editor.fixed_disk = true;
+            editor.runs_on_qemu = runs_on_qemu;
+            editor.open_on(Place::Network);
+            assert_eq!(editor.category, Category::Network);
+            let mut fixture = Fixture::new(move |ui| {
+                let _ = editor.show(ui);
+            });
+            fixture.room(egui::vec2(960., 720.)).settle();
+            let tree = fixture.tree();
+            let disabled = |label: &str| {
+                let key = tree.keys().into_iter().find(|key| tree.name_of(*key) == Some(label)).expect(label);
+                tree.is_disabled_key(key)
+            };
+            let texts: Vec<String> = fixture.texts().iter().map(|run| run.text.clone()).collect();
+            (disabled("Host-only"), disabled("Internal"), disabled("Bridged"), texts)
+        };
+        let (host_only, internal, bridged, qemu_texts) = check(true, "Debian");
+        assert!((!host_only, internal, bridged) == (true, true, true));
+        assert!(qemu_texts.iter().any(|text| text.starts_with("NAT:")), "{qemu_texts:?}");
+
+        let (host_only, internal, bridged, apple_texts) = check(false, "Debian");
+        assert!((host_only, internal, bridged) == (true, true, true));
+        assert!(apple_texts.iter().any(|text| text.contains("Host-only is offered for QEMU disks")), "{apple_texts:?}");
+
+        let (host_only, internal, ..) = check(true, "macOS 27");
+        assert!(host_only && internal);
+
+        // Switching a new machine to a macOS label clears an unsaved Host-only pick back to NAT.
+        let mut draft = Editor::new(None, Definition { name: "New".into(), ..Definition::default() });
+        draft.network = Network::HostOnly;
+        draft.guest = "macOS 27".into();
+        let seen = std::rc::Rc::new(std::cell::Cell::new(Network::HostOnly));
+        let recorded = std::rc::Rc::clone(&seen);
+        let mut fixture = Fixture::new(move |ui| {
+            let _ = draft.show(ui);
+            recorded.set(draft.network);
+        });
+        fixture.room(egui::vec2(960., 720.)).settle();
+        drop(fixture);
+        assert_eq!(seen.get(), Network::Nat);
     }
 
     #[test]

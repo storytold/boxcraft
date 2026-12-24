@@ -1651,6 +1651,7 @@ pub fn unsupported(cfg: &Definition) -> Vec<(&'static str, String)> {
         (cfg.remote_display.is_some() && !cfg!(target_os = "macos"), "remote_display", "The remote display"),
         // A Mac has the FIFO and the Unix socket the port writes to. QEMU for Windows has not been checked.
         (cfg.serial != Default::default() && !cfg!(target_os = "macos"), "serial", "A serial port"),
+        // QEMU's multicast socket binds the group address; XNU refuses sendto() from it with EADDRNOTAVAIL.
         (cfg.network == Network::Internal, "network", "The Internal network"),
         (cfg.network_delay_ms > 0, "network_delay_ms", "A network delay"),
     ];

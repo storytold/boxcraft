@@ -76,7 +76,7 @@ impl Runner {
             return Self::Linux;
         }
         #[cfg(qemu_host)]
-        if boxcraft_host::qemu_disk(config).is_ok() {
+        if !crate::is_macos(config) && boxcraft_host::qemu_disk(config).is_ok() {
             return Self::Qemu;
         }
         let _ = config;
@@ -765,6 +765,7 @@ mod tests {
             }
         }
         // Another engine reads none of QEMU's settings, and the board's devices are not claimed for it.
+        assert_eq!(Runner::of(&machine(json!({"guest": "macOS 27"})).config), Runner::Native);
         for key in ["config.guest_agent", "config.disk_controller", "config.network_card", "config.balloon"] {
             assert_eq!(here(&arm, Runner::Native, key), Here::Unused, "{key}");
         }
@@ -779,8 +780,9 @@ mod tests {
             let shared = machine(json!({"clipboard": {"to_guest": true, "to_host": false}}));
             let clipboard = if cfg!(target_os = "macos") { Here::Used } else { Here::Refused };
             assert_eq!(here(&shared, Runner::Qemu, "config.clipboard.to_host"), clipboard);
-            // NAT is read. Only the Internal network is missing.
+            // NAT and Host-only are read. Only the Internal network is missing.
             assert_eq!(here(&pc, Runner::Qemu, "config.network"), Here::Used);
+            assert_eq!(here(&machine(json!({"network": "host-only"})), Runner::Qemu, "config.network"), Here::Used);
             assert_eq!(here(&machine(json!({"network": "internal"})), Runner::Qemu, "config.network"), Here::Refused);
         }
         assert!(Here::Refused.note().is_some() && Here::Instead("x").note().is_some() && Here::Used.note().is_none());

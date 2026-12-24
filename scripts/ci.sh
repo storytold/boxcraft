@@ -41,6 +41,12 @@ if [[ -n "${GITHUB_ACTIONS:-}" && -c /dev/kvm ]]; then
 else
   python3 scripts/smoke-rest.py "$cli" --skip-no-kvm
 fi
+step 'Verify QEMU guest network-isolation barriers across NAT, Host-only and Internal'
+if [[ -n "${GITHUB_ACTIONS:-}" && -c /dev/kvm ]]; then
+  sg kvm -c "python3 scripts/smoke-network-isolation.py '$cli' --skip-no-kvm"
+else
+  python3 scripts/smoke-network-isolation.py "$cli" --skip-no-kvm
+fi
 step 'Read and control a fake pvesh node through a stand-in for ssh'
 python3 scripts/smoke-node.py "$cli"
 step 'Compare imported OVA and OVF disk contents'

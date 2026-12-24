@@ -340,7 +340,7 @@ Each edit replaces the entire list. Repeat `--rule` in one command to save up to
 
 ## Isolate a guest with Host-only or Internal
 
-Both modes are for Linux x86-64 disk guests and take effect at the next start.
+**Host-only** is offered for QEMU disk guests on Linux x86-64 and on an Apple silicon Mac (and via the CLI on Windows), and **Internal** on Linux x86-64. Both take effect at the next start; disks run by Apple's Virtualization framework or Hyper-V refuse both modes.
 
 ![The Network tab of Machine settings on Linux with Disconnected, NAT, Host-only and Internal, Bridged unavailable, and the packet hold field](settings-network.png)
 
