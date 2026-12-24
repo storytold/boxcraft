@@ -252,7 +252,7 @@ def build_boot_image(tag: int, frames: list[tuple[bool, bytes]]) -> bytes:
     IO_BASE = 0x6300  # u16
     MY_MAC = 0x6302  # 6 bytes
     GW_MAC = 0x6308  # 6 bytes
-    LOG_FLAGS = 0x630F  # u8 bitmask (bit0=ARP_GW, bit1=FWD_SYN, bit2=DNS_RX, bit3=IP6_RX)
+    LOG_FLAGS = 0x630F  # u8 bitmask (bit0=ARP_GW, bit1=FWD_SYN, bit2=DNS_RX, bit3=IP6_RX, bit4=TX_DONE)
     PEER_SEEN = 0x6310  # u8 last peer tag logged
     TX_BUF = 0x9A00
     RX_BUF0 = 0xA000
@@ -482,6 +482,23 @@ def build_boot_image(tag: int, frames: list[tuple[bool, bytes]]) -> bytes:
     s2.jmp("tx_next")
 
     s2.label("rx_sweep")
+    # Once the last configured frame has left the transmit ring, log TX_DONE one time.
+    s2.label("tx_drain")
+    s2.emit(0xF6, 0x06)
+    s2.u16(TX_RING + 3)
+    s2.emit(0x80)
+    s2.jnz("tx_drain")
+    s2.emit(0xF6, 0x06)
+    s2.u16(LOG_FLAGS)
+    s2.emit(0x10)
+    s2.jnz("rx_sweep_go")
+    s2.emit(0x80, 0x0E)
+    s2.u16(LOG_FLAGS)
+    s2.emit(0x10)
+    s2.emit(0xBE)
+    s2.addr16("msg_txdone")
+    s2.call("puts")
+    s2.label("rx_sweep_go")
     s2.emit(0xB9)
     s2.u16(4000)
     s2.label("rx_delay")
@@ -809,6 +826,8 @@ def build_boot_image(tag: int, frames: list[tuple[bool, bytes]]) -> bytes:
     s2.emit(b"DNS_RX\n\x00")
     s2.label("msg_ip6rx")
     s2.emit(b"IP6_RX\n\x00")
+    s2.label("msg_txdone")
+    s2.emit(b"TX_DONE\n\x00")
     s2.label("msg_peer")
     s2.emit(b"PEER:\x00")
 
@@ -1093,7 +1112,7 @@ def main() -> None:
         while time.monotonic() < deadline:
             udp4_n, tcp4_n, udp6_n = nat_sentinel.snapshot()
             nat_log = read_serial(cli, lib1, nat_id)
-            v6_ready = nat_sentinel.udp6 is None or udp6_n > 0
+            v6_ready = nat_sentinel.udp6 is None or (udp6_n > 0 and "IP6_RX" in nat_log)
             if udp4_n > 0 and tcp4_n > 0 and v6_ready and "DNS_RX" in nat_log:
                 break
             time.sleep(0.2)
@@ -1101,15 +1120,16 @@ def main() -> None:
         udp4_n, tcp4_n, udp6_n = nat_sentinel.snapshot()
         nat_log = read_serial(cli, lib1, nat_id)
         assert udp4_n > 0 and tcp4_n > 0, f"NAT control failed to reach host sentinel: {(udp4_n, tcp4_n)}"
-        nat_v6_verified = nat_sentinel.udp6 is not None and udp6_n > 0
+        nat_v6_verified = nat_sentinel.udp6 is not None and udp6_n > 0 and "IP6_RX" in nat_log
         if nat_sentinel.udp6 is not None:
-            assert nat_v6_verified, f"NAT control did not reach IPv6 host sentinel: udp6={udp6_n}, log={nat_log!r}"
+            assert udp6_n > 0, f"NAT control did not reach IPv6 host sentinel: udp6={udp6_n}, log={nat_log!r}"
+            assert "IP6_RX" in nat_log, f"NAT control guest saw no IPv6 reply (IP6_RX): log={nat_log!r}"
         nat_dns_verified = "DNS_RX" in nat_log
         stop_if_running(cli, lib1, nat_id)
         nat_sentinel.close()
         nat_parts = ["IPv4 UDP/TCP"]
         if nat_v6_verified:
-            nat_parts.append("IPv6 UDP")
+            nat_parts.append("IPv6 UDP and reply")
         if nat_dns_verified:
             nat_parts.append("DNS")
         print(f"1/3 NAT control verified: guest reached host-loopback sentinels ({', '.join(nat_parts)}).", flush=True)
@@ -1147,6 +1167,7 @@ def main() -> None:
         time.sleep(1.5)
         ho_sentinel.assert_alive()
         ho_log = read_serial(cli, lib1, ho_id)
+        assert "ARP_GW" in ho_log and "FWD_SYN" in ho_log, f"Host-only guest log lacks its positive markers: {ho_log!r}"
         assert ho_sentinel.snapshot() == (0, 0, 0), f"Host-only leaked traffic to host sentinel: {ho_sentinel.snapshot()}"
         assert "DNS_RX" not in ho_log and "IP6_RX" not in ho_log, f"Host-only received unexpected DNS/IPv6 reply: {ho_log!r}"
         stop_if_running(cli, lib1, ho_id)
@@ -1201,7 +1222,9 @@ def main() -> None:
 
         log_a = wait_serial(cli, lib1, int_a, "PEER:B", timeout=25.0)
         log_b = wait_serial(cli, lib1, int_b, "PEER:A", timeout=25.0)
-        log_c = wait_serial(cli, lib2, int_c, "RDY", timeout=20.0)
+        log_c = wait_serial(cli, lib2, int_c, "TX_DONE", timeout=20.0)
+        wait_serial(cli, lib1, int_a, "TX_DONE", timeout=20.0)
+        wait_serial(cli, lib1, int_b, "TX_DONE", timeout=20.0)
         time.sleep(1.5)
 
         # Refresh logs after settling window.
@@ -1214,6 +1237,10 @@ def main() -> None:
             rc = probe.connect_ex(("127.0.0.1", inactive_port))
             assert rc != 0, f"Internal guest unexpectedly opened saved forward port {inactive_port}"
 
+        for lib, mid in [(lib1, int_a), (lib1, int_b), (lib2, int_c)]:
+            assert run_cli(cli, lib, "status", mid)["state"] != "off", f"Internal guest {mid} stopped during the observation window"
+        for label, log_text in [("A", log_a), ("B", log_b), ("C", log_c)]:
+            assert "RDY" in log_text and "TX_DONE" in log_text, f"Internal guest {label} log lacks its markers: {log_text!r}"
         int_sentinel.assert_alive()
         assert int_sentinel.snapshot() == (0, 0, 0), f"Internal leaked traffic to host sentinel: {int_sentinel.snapshot()}"
         for label, log_text in [("A", log_a), ("B", log_b), ("C", log_c)]:
