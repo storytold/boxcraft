@@ -2046,6 +2046,9 @@ impl Editor {
         if !apple_host {
             return false;
         }
+        if self.fixed_disk {
+            return self.runs_on_qemu;
+        }
         self.qemu_network_modes_with(true, probe)
     }
 
@@ -2367,6 +2370,15 @@ mod tests {
         switched.runs_on_qemu = false;
         switched.guest = "Debian".into();
         assert!(switched.qemu_sound_offered_with(false, true, |_, _| true));
+
+        // Existing QEMU disk relabelled as macOS still runs in QEMU, so its sound stays editable.
+        let mut relabelled = Editor::new(
+            Some(MachineId::new_v4()),
+            Definition { name: "Lab".into(), guest: "macOS 27".into(), ..Default::default() },
+        );
+        relabelled.fixed_disk = true;
+        relabelled.runs_on_qemu = true;
+        assert!(relabelled.qemu_sound_offered_with(false, true, |_, _| panic!("should not probe")));
 
         assert!(
             matches!(sound_view(true, true, true, false, true), SoundView::Editable(note) if note.contains("CoreAudio"))
