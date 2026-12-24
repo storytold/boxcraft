@@ -67,12 +67,18 @@ fn header(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>) {
         if let Some(host) = &state.connected {
             let server_label = host.server.base_url();
             Text::new(server_label).role(TypeRole::Caption).show(ui);
-            if Button::new("Refresh").variant(Variant::GHOST).enabled(!state.busy).show(ui).clicked()
-                && let Some(req) = state.request_connect()
-            {
-                outgoing.push(req);
+            if Button::new("Refresh").variant(Variant::GHOST).enabled(!state.busy).show(ui).clicked() {
+                if let Some(release) = state.stop_live() {
+                    outgoing.push(release);
+                }
+                if let Some(req) = state.request_connect() {
+                    outgoing.push(req);
+                }
             }
             if Button::new("Disconnect").variant(Variant::GHOST).show(ui).clicked() {
+                if let Some(release) = state.stop_live() {
+                    outgoing.push(release);
+                }
                 state.disconnect();
             }
         } else if state.busy && Button::new("Cancel").variant(Variant::GHOST).show(ui).clicked() {
@@ -172,6 +178,7 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
     let mut start_live_req: Option<MachineId> = None;
     let mut stop_live_req = false;
     let mut arm_change: Option<bool> = None;
+    let mut submit_text = false;
     let mut queued_inputs: Vec<RemoteInput> = Vec::new();
 
     for machine in &host.machines {
@@ -244,6 +251,7 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
                         state.preview.as_mut().filter(|frame| frame.id == id),
                         interactive_console,
                         &mut arm_change,
+                        &mut submit_text,
                         &mut queued_inputs,
                     );
                 } else if let Some(frame) = state.preview.as_mut().filter(|frame| frame.id == id && is_selected) {
@@ -270,6 +278,9 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
     }
 
     if let Some(id) = check_id {
+        if let Some(release) = state.stop_live() {
+            outgoing.push(release);
+        }
         if let Some(host) = state.connected.as_mut() {
             host.selected = Some(id);
         }
@@ -277,14 +288,23 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
             outgoing.push(req);
         }
     } else if let Some((id, control)) = control_req {
+        if let Some(release) = state.stop_live() {
+            outgoing.push(release);
+        }
         if let Some(req) = state.request_control(id, control, now_secs) {
             outgoing.push(req);
         }
     } else if let Some(id) = preview_req {
+        if let Some(release) = state.stop_live() {
+            outgoing.push(release);
+        }
         if let Some(req) = state.request_preview(id, now_secs) {
             outgoing.push(req);
         }
     } else if let Some(id) = start_live_req {
+        if let Some(release) = state.stop_live() {
+            outgoing.push(release);
+        }
         if let Some(req) = state.start_live(id, now_secs) {
             outgoing.push(req);
         }
@@ -296,6 +316,9 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
         if let Some(armed) = arm_change
             && let Some(req) = state.set_input_armed(armed)
         {
+            outgoing.push(req);
+        }
+        if submit_text && let Some(req) = state.submit_type_buffer() {
             outgoing.push(req);
         }
         for input in queued_inputs {
@@ -312,6 +335,7 @@ fn live_console_section(
     preview: Option<&mut crate::state::PreviewFrame>,
     interactive_console: bool,
     arm_change: &mut Option<bool>,
+    submit_text: &mut bool,
     queued_inputs: &mut Vec<RemoteInput>,
 ) {
     let Some(live) = live else { return };
@@ -348,6 +372,7 @@ fn live_console_section(
         ui.add_space(4.0);
     }
 
+    let mut screen_id: Option<egui::Id> = None;
     if let Some(frame) = preview {
         let texture = frame.texture.get_or_insert_with(|| {
             ui.ctx().load_texture(
@@ -365,6 +390,7 @@ fn live_console_section(
                 .sense(egui::Sense::click())
                 .alt_text("Live guest console screen"),
         );
+        screen_id = Some(response.id);
         if live.input_armed && response.rect.width() > 0.0 && response.rect.height() > 0.0 {
             let map_pos = |pos: egui::Pos2| {
                 let nx = (pos.x - response.rect.left()) / response.rect.width();
@@ -374,14 +400,20 @@ fn live_console_section(
             if let Some(pos) = response.interact_pointer_pos()
                 && let Some((x, y)) = map_pos(pos)
             {
-                if response.double_clicked() {
-                    queued_inputs.push(RemoteInput::Click { x, y, button: RemotePointerButton::Left, count: 2 });
-                } else if response.clicked() {
-                    queued_inputs.push(RemoteInput::Click { x, y, button: RemotePointerButton::Left, count: 1 });
+                // Always send count=1 per physical click so two rapid clicks emit two guest presses
+                // instead of three (first click + double_clicked count=2).
+                let button = if response.clicked() {
+                    Some(RemotePointerButton::Left)
                 } else if response.middle_clicked() {
-                    queued_inputs.push(RemoteInput::Click { x, y, button: RemotePointerButton::Middle, count: 1 });
+                    Some(RemotePointerButton::Middle)
                 } else if response.secondary_clicked() {
-                    queued_inputs.push(RemoteInput::Click { x, y, button: RemotePointerButton::Right, count: 1 });
+                    Some(RemotePointerButton::Right)
+                } else {
+                    None
+                };
+                if let Some(button) = button {
+                    response.request_focus();
+                    queued_inputs.push(RemoteInput::Click { x, y, button, count: 1 });
                 }
             }
             if response.hovered()
@@ -389,10 +421,16 @@ fn live_console_section(
                 && let Some((x, y)) = map_pos(pos)
             {
                 let delta_y = ui.ctx().input(|input| input.smooth_scroll_delta.y);
-                let notches = (-delta_y / 40.0).round().clamp(-10.0, 10.0) as i8;
-                if notches != 0 {
-                    queued_inputs.push(RemoteInput::Scroll { x, y, notches });
+                if delta_y != 0.0 {
+                    live.scroll_accum += -delta_y;
+                    let notches = (live.scroll_accum / 40.0).trunc().clamp(-10.0, 10.0) as i8;
+                    if notches != 0 {
+                        live.scroll_accum -= f32::from(notches) * 40.0;
+                        queued_inputs.push(RemoteInput::Scroll { x, y, notches });
+                    }
                 }
+            } else {
+                live.scroll_accum = 0.0;
             }
         }
     } else {
@@ -435,12 +473,14 @@ fn live_console_section(
             .show(ui)
             .clicked();
         if (submitted || send_clicked) && !live.type_buffer.is_empty() {
-            let text = std::mem::take(&mut live.type_buffer);
-            queued_inputs.push(RemoteInput::TypeText { text });
+            *submit_text = true;
         }
 
-        // Capture direct keyboard input only while no browser text field owns focus.
-        if !ui.ctx().egui_wants_keyboard_input() {
+        // Capture direct keyboard input when either nothing or the guest screen itself owns focus,
+        // leaving browser form fields and buttons free to receive keyboard interaction normally.
+        let guest_owns_keyboard =
+            ui.ctx().memory(|memory| memory.focused().is_none_or(|focused| screen_id == Some(focused)));
+        if guest_owns_keyboard {
             let events = ui.ctx().input(|input| input.events.clone());
             for event in events {
                 match event {
@@ -599,7 +639,7 @@ mod tests {
         state.borrow_mut().apply(crate::state::Incoming::Preview {
             generation,
             id,
-            live: false,
+            live_session: None,
             now_secs: 101.2,
             result: Ok(boxcraft_remote::GuestPreview::from_rgba(id, 2, 2, &[255; 16]).unwrap()),
         });
@@ -618,6 +658,7 @@ mod tests {
             let mut s = state.borrow_mut();
             let mut report = sample_report(true, false);
             report.operations.preview = true;
+            report.operations.live_preview = true;
             report.operations.input = true;
             report.operations.interactive_console = true;
             s.connected = Some(ConnectedHost {
@@ -643,15 +684,15 @@ mod tests {
         fixture.click(&live_btn);
         fixture.settle();
         let initial = emitted.borrow_mut().drain(..).collect::<Vec<_>>();
-        let Some(Outgoing::Preview { generation, live: true, .. }) = initial.into_iter().next() else {
+        let Some(Outgoing::Preview { generation, live_session: Some(session), .. }) = initial.into_iter().next() else {
             panic!("expected live preview start");
         };
         state.borrow_mut().apply(crate::state::Incoming::Preview {
             generation,
             id,
-            live: true,
+            live_session: Some(session),
             now_secs: 101.0,
-            result: Ok(boxcraft_remote::GuestPreview::from_rgba(id, 4, 4, &[128; 64]).unwrap()),
+            result: Ok(boxcraft_remote::GuestPreview::from_rgba_if_changed(id, 4, 4, &[128; 64], Some(0)).unwrap()),
         });
         fixture.settle();
         assert!(fixture.by_label("Release keys").is_none(), "input controls stay hidden while disarmed");

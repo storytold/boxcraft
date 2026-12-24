@@ -233,13 +233,18 @@ def main():
             wait_state(rpc, "running")
 
             # Wait for the BIOS boot sector banner (blue background in top-left cell).
+            # Pass if_none_match=0 to opt into source dimensions and frame_hash metadata, and also
+            # verify legacy preview (without if_none_match) emits only the original 4 fields.
+            legacy, _ = rpc("preview", id=machine)
+            assert set(legacy.keys()) == {"id", "width", "height", "rgb_base64"}, legacy.keys()
             banner = None
             banner_wire = 0
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
-                frame, wire_len = rpc("preview", id=machine)
-                assert frame["unchanged"] is False
+                frame, wire_len = rpc("preview", id=machine, if_none_match=0)
+                assert frame.get("unchanged", False) is False
                 assert frame["source_width"] >= frame["width"] and frame["source_height"] >= frame["height"]
+                assert frame["frame_hash"] > 0
                 blue, _ = top_left_rgb(frame)
                 if blue[2] > blue[0] + 40 and blue[2] > blue[1] + 40:
                     banner, banner_wire = frame, wire_len
@@ -250,10 +255,10 @@ def main():
             # Deduplication: matching if_none_match skips resending unchanged pixel data.
             # Retry once in case a VGA text cursor blink landed between the two captures.
             dedup, dedup_wire = rpc("preview", id=machine, if_none_match=banner["frame_hash"])
-            if not dedup["unchanged"]:
+            if not dedup.get("unchanged", False):
                 banner, banner_wire = dedup, dedup_wire
                 dedup, dedup_wire = rpc("preview", id=machine, if_none_match=banner["frame_hash"])
-            assert dedup["unchanged"] is True and dedup["rgb_base64"] == "", {
+            assert dedup.get("unchanged", False) is True and dedup["rgb_base64"] == "", {
                 k: v for k, v in dedup.items() if k != "rgb_base64"
             }
             assert dedup["frame_hash"] == banner["frame_hash"]
@@ -283,7 +288,7 @@ def main():
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
                 frame, _ = rpc("preview", id=machine, if_none_match=banner["frame_hash"])
-                if not frame["unchanged"]:
+                if not frame.get("unchanged", False):
                     _, green = top_left_rgb(frame)
                     if green[1] > green[0] + 40 and green[1] > green[2] + 40:
                         changed = frame

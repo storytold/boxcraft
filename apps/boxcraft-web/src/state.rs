@@ -109,6 +109,7 @@ pub const MAX_BOOT_FRAME_RETRIES: u8 = 20;
 
 pub struct LiveConsole {
     pub id: MachineId,
+    pub session: u64,
     pub next_poll_at_secs: f64,
     pub in_flight: bool,
     pub boot_frame_retries: u8,
@@ -116,6 +117,7 @@ pub struct LiveConsole {
     pub input_armed: bool,
     pub input_in_flight: bool,
     pub pending_inputs: VecDeque<RemoteInput>,
+    pub scroll_accum: f32,
     pub type_buffer: String,
     pub last_input_error: Option<String>,
 }
@@ -138,7 +140,7 @@ pub enum Outgoing {
         token: Zeroizing<String>,
         id: MachineId,
         if_none_match: Option<u64>,
-        live: bool,
+        live_session: Option<u64>,
     },
     Input {
         generation: u64,
@@ -158,11 +160,35 @@ pub enum Outgoing {
 }
 
 pub enum Incoming {
-    Connected { generation: u64, server: ServerUrl, result: Result<(HostReport, Vec<Machine>), String> },
-    Status { generation: u64, id: MachineId, now_secs: f64, result: Result<MachineStatus, String> },
-    Preview { generation: u64, id: MachineId, live: bool, now_secs: f64, result: Result<GuestPreview, String> },
-    Input { generation: u64, id: MachineId, result: Result<(), String> },
-    Controlled { generation: u64, label: &'static str, target_name: String, result: Result<(), String> },
+    Connected {
+        generation: u64,
+        server: ServerUrl,
+        result: Result<(HostReport, Vec<Machine>), String>,
+    },
+    Status {
+        generation: u64,
+        id: MachineId,
+        now_secs: f64,
+        result: Result<MachineStatus, String>,
+    },
+    Preview {
+        generation: u64,
+        id: MachineId,
+        live_session: Option<u64>,
+        now_secs: f64,
+        result: Result<GuestPreview, String>,
+    },
+    Input {
+        generation: u64,
+        id: MachineId,
+        result: Result<(), String>,
+    },
+    Controlled {
+        generation: u64,
+        label: &'static str,
+        target_name: String,
+        result: Result<(), String>,
+    },
 }
 
 pub struct AppState {
@@ -171,6 +197,7 @@ pub struct AppState {
     pub connected: Option<ConnectedHost>,
     pub preview: Option<PreviewFrame>,
     pub live: Option<LiveConsole>,
+    pub live_seq: u64,
     pub was_focused: bool,
     pub busy: bool,
     pub generation: u64,
@@ -186,6 +213,7 @@ impl AppState {
             connected: None,
             preview: None,
             live: None,
+            live_seq: 0,
             was_focused: true,
             busy: false,
             generation: 0,
@@ -285,7 +313,7 @@ impl AppState {
             token: Zeroizing::new(self.token_input.trim().to_owned()),
             id,
             if_none_match: None,
-            live: false,
+            live_session: None,
         })
     }
 
@@ -302,13 +330,17 @@ impl AppState {
             return None;
         }
         let can_accept_input = state == Some("running");
+        let supports_conditional = host.report.operations.live_preview;
         host.selected = Some(id);
         let server = host.server.clone();
         self.error = None;
         self.notice = None;
         self.preview = None;
+        self.live_seq = self.live_seq.wrapping_add(1);
+        let session = self.live_seq;
         self.live = Some(LiveConsole {
             id,
+            session,
             next_poll_at_secs: now_secs,
             in_flight: true,
             boot_frame_retries: 0,
@@ -316,6 +348,7 @@ impl AppState {
             input_armed: false,
             input_in_flight: false,
             pending_inputs: VecDeque::new(),
+            scroll_accum: 0.0,
             type_buffer: String::new(),
             last_input_error: None,
         });
@@ -324,8 +357,8 @@ impl AppState {
             server,
             token: Zeroizing::new(self.token_input.trim().to_owned()),
             id,
-            if_none_match: None,
-            live: true,
+            if_none_match: supports_conditional.then_some(0),
+            live_session: Some(session),
         })
     }
 
@@ -429,6 +462,23 @@ impl AppState {
         })
     }
 
+    /// Queue the live console's `type_buffer`, clearing it only when validated and admitted.
+    pub fn submit_type_buffer(&mut self) -> Option<Outgoing> {
+        let text = self.live.as_ref()?.type_buffer.clone();
+        if text.is_empty() {
+            return None;
+        }
+        let prev_len = self.live.as_ref().map_or(0, |l| l.pending_inputs.len());
+        let was_in_flight = self.live.as_ref().is_some_and(|l| l.input_in_flight);
+        let out = self.queue_input(RemoteInput::TypeText { text });
+        let admitted =
+            out.is_some() || (was_in_flight && self.live.as_ref().is_some_and(|l| l.pending_inputs.len() > prev_len));
+        if admitted && let Some(live) = self.live.as_mut() {
+            live.type_buffer.clear();
+        }
+        out
+    }
+
     /// Poll the next live screen frame when the interval has elapsed and no frame request is in flight.
     pub fn tick_live(&mut self, now_secs: f64) -> Option<Outgoing> {
         if self.busy {
@@ -438,19 +488,24 @@ impl AppState {
         if !host.report.operations.preview {
             return None;
         }
+        let supports_conditional = host.report.operations.live_preview;
         let live = self.live.as_mut()?;
         if live.in_flight || now_secs < live.next_poll_at_secs {
             return None;
         }
         live.in_flight = true;
-        let if_none_match = self.preview.as_ref().filter(|frame| frame.id == live.id).map(|frame| frame.frame_hash);
+        let if_none_match = if supports_conditional {
+            Some(self.preview.as_ref().filter(|frame| frame.id == live.id).map_or(0, |frame| frame.frame_hash))
+        } else {
+            None
+        };
         Some(Outgoing::Preview {
             generation: self.generation,
             server: host.server.clone(),
             token: Zeroizing::new(self.token_input.trim().to_owned()),
             id: live.id,
             if_none_match,
-            live: true,
+            live_session: Some(live.session),
         })
     }
 
@@ -524,8 +579,8 @@ impl AppState {
                 }
                 None
             }
-            Incoming::Preview { id, live: true, now_secs, result, .. } => {
-                let valid = self.live.as_ref().is_some_and(|live| live.id == id)
+            Incoming::Preview { id, live_session: Some(session), now_secs, result, .. } => {
+                let valid = self.live.as_ref().is_some_and(|live| live.id == id && live.session == session)
                     && self
                         .connected
                         .as_ref()
@@ -535,10 +590,11 @@ impl AppState {
                 }
                 match result {
                     Ok(frame) if frame.id != id => {
-                        self.live = None;
+                        let release = self.stop_live();
                         self.preview = None;
                         self.error =
                             Some("Live console stopped: server returned a frame for a different machine.".into());
+                        return release;
                     }
                     Ok(frame) if frame.unchanged => {
                         if let Some(live) = self.live.as_mut() {
@@ -566,9 +622,10 @@ impl AppState {
                             }
                         }
                         Err(error) => {
-                            self.live = None;
+                            let release = self.stop_live();
                             self.preview = None;
                             self.error = Some(format!("Live console stopped: {error}"));
+                            return release;
                         }
                     },
                     Err(error)
@@ -586,13 +643,14 @@ impl AppState {
                         }
                     }
                     Err(error) => {
-                        self.live = None;
+                        let release = self.stop_live();
                         self.error = Some(format!("Live console stopped: {error}"));
+                        return release;
                     }
                 }
                 None
             }
-            Incoming::Preview { id, live: false, result, .. } => {
+            Incoming::Preview { id, live_session: None, result, .. } => {
                 self.busy = false;
                 match result.and_then(|frame| {
                     if frame.id != id {
@@ -963,18 +1021,24 @@ mod tests {
             panic!("expected preview");
         };
         let wrong = GuestPreview::from_rgba(MachineId::new_v4(), 1, 1, &[1, 2, 3, 255]).unwrap();
-        state.apply(Incoming::Preview { generation, id, live: false, now_secs: 101.5, result: Ok(wrong) });
+        state.apply(Incoming::Preview { generation, id, live_session: None, now_secs: 101.5, result: Ok(wrong) });
         assert!(state.preview.is_none());
         let Some(Outgoing::Preview { generation, .. }) = state.request_preview(id, 102.0) else {
             panic!("expected preview");
         };
         let frame = GuestPreview::from_rgba(id, 1, 1, &[1, 2, 3, 255]).unwrap();
-        state.apply(Incoming::Preview { generation, id, live: false, now_secs: 102.5, result: Ok(frame.clone()) });
+        state.apply(Incoming::Preview {
+            generation,
+            id,
+            live_session: None,
+            now_secs: 102.5,
+            result: Ok(frame.clone()),
+        });
         assert_eq!(state.preview.as_ref().unwrap().rgb, [1, 2, 3]);
         assert!(!state.public_status_json().to_string().contains(&frame.rgb_base64));
         state.disconnect();
         assert!(state.preview.is_none());
-        state.apply(Incoming::Preview { generation, id, live: false, now_secs: 103.0, result: Ok(frame) });
+        state.apply(Incoming::Preview { generation, id, live_session: None, now_secs: 103.0, result: Ok(frame) });
         assert!(state.preview.is_none());
     }
 
@@ -984,6 +1048,7 @@ mod tests {
         state.token_input = Zeroizing::new("0123456789abcdef0123456789abcdef".into());
         let (mut report, machines, id) = sample_host(false);
         report.operations.preview = true;
+        report.operations.live_preview = true;
         report.operations.input = true;
         report.operations.interactive_console = true;
         let disk = machines[0].disk.clone();
@@ -998,10 +1063,12 @@ mod tests {
             }),
         });
 
-        let Some(Outgoing::Preview { generation, if_none_match, live, .. }) = state.start_live(id, 101.0) else {
+        let Some(Outgoing::Preview { generation, if_none_match, live_session: Some(session), .. }) =
+            state.start_live(id, 101.0)
+        else {
             panic!("expected initial live frame");
         };
-        assert!(live && if_none_match.is_none());
+        assert_eq!(if_none_match, Some(0));
         assert!(!state.live.as_ref().unwrap().input_armed, "input must start disarmed");
         assert!(state.queue_input(RemoteInput::Key { key: "enter".into(), confirm: false }).is_none());
 
@@ -1009,17 +1076,33 @@ mod tests {
         state.apply(Incoming::Preview {
             generation,
             id,
-            live: true,
+            live_session: Some(session),
             now_secs: 101.05,
             result: Err("The guest has not drawn a picture yet.".into()),
         });
         assert!(state.live.is_some() && state.error.is_none());
         assert_eq!(state.live.as_ref().unwrap().boot_frame_retries, 1);
 
+        // Stale reply from a different live_session never stops the active live console.
+        state.apply(Incoming::Preview {
+            generation,
+            id,
+            live_session: Some(session.wrapping_sub(1)),
+            now_secs: 101.06,
+            result: Err("stale".into()),
+        });
+        assert!(state.live.is_some() && state.error.is_none());
+
         // Deliver first frame, then verify next poll passes frame_hash and handles unchanged replies.
-        let frame = GuestPreview::from_rgba(id, 1024, 768, &vec![42; 1024 * 768 * 4]).unwrap();
+        let frame = GuestPreview::from_rgba_if_changed(id, 1024, 768, &vec![42; 1024 * 768 * 4], Some(0)).unwrap();
         let hash = frame.frame_hash;
-        state.apply(Incoming::Preview { generation, id, live: true, now_secs: 101.1, result: Ok(frame) });
+        state.apply(Incoming::Preview {
+            generation,
+            id,
+            live_session: Some(session),
+            now_secs: 101.1,
+            result: Ok(frame),
+        });
         assert_eq!(state.preview.as_ref().unwrap().source_width, 1024);
         assert!(state.tick_live(101.2).is_none());
         let Some(Outgoing::Preview { if_none_match, .. }) = state.tick_live(101.4) else {
@@ -1029,20 +1112,31 @@ mod tests {
         let unchanged =
             GuestPreview::from_rgba_if_changed(id, 1024, 768, &vec![42; 1024 * 768 * 4], Some(hash)).unwrap();
         assert!(unchanged.unchanged);
-        state.apply(Incoming::Preview { generation, id, live: true, now_secs: 101.5, result: Ok(unchanged) });
+        state.apply(Incoming::Preview {
+            generation,
+            id,
+            live_session: Some(session),
+            now_secs: 101.5,
+            result: Ok(unchanged),
+        });
         assert!(state.preview.is_some());
 
-        // Arm input, send two inputs back-to-back, verify sequential queueing and blur key-up recovery.
+        // Arm input, verify invalid type_buffer is preserved, send two inputs, verify blur key-up recovery.
         assert!(state.set_input_armed(true).is_none());
         assert!(state.live.as_ref().unwrap().input_armed);
+        state.live.as_mut().unwrap().type_buffer = "a".repeat(300);
+        assert!(state.submit_type_buffer().is_none());
+        assert_eq!(state.live.as_ref().unwrap().type_buffer.len(), 300, "invalid text must not be cleared");
+        state.live.as_mut().unwrap().type_buffer = "ok".into();
         assert!(matches!(
-            state.queue_input(RemoteInput::Key { key: "f2".into(), confirm: false }),
-            Some(Outgoing::Input { input: RemoteInput::Key { .. }, .. })
+            state.submit_type_buffer(),
+            Some(Outgoing::Input { input: RemoteInput::TypeText { .. }, .. })
         ));
-        assert!(state.queue_input(RemoteInput::TypeText { text: "ok".into() }).is_none());
+        assert!(state.live.as_ref().unwrap().type_buffer.is_empty());
+        assert!(state.queue_input(RemoteInput::Key { key: "f2".into(), confirm: false }).is_none());
         assert_eq!(state.live.as_ref().unwrap().pending_inputs.len(), 1);
         let next = state.apply(Incoming::Input { generation, id, result: Ok(()) });
-        assert!(matches!(next, Some(Outgoing::Input { input: RemoteInput::TypeText { .. }, .. })));
+        assert!(matches!(next, Some(Outgoing::Input { input: RemoteInput::Key { .. }, .. })));
         assert!(state.apply(Incoming::Input { generation, id, result: Ok(()) }).is_none());
 
         // Window blur disarms input and emits ReleaseKeys.
@@ -1050,6 +1144,13 @@ mod tests {
         assert!(matches!(release, Some(Outgoing::Input { input: RemoteInput::ReleaseKeys, .. })));
         assert!(!state.live.as_ref().unwrap().input_armed);
         assert!(state.notice.as_deref().unwrap().contains("lost focus"));
+
+        // Older servers without `live_preview` never receive `if_none_match`.
+        state.connected.as_mut().unwrap().report.operations.live_preview = false;
+        let Some(Outgoing::Preview { if_none_match, .. }) = state.start_live(id, 102.0) else {
+            panic!("expected legacy-compatible live poll");
+        };
+        assert_eq!(if_none_match, None);
 
         // Key mapper covers named keys, ctrl/alt chords, skips plain text, and never auto-sends Ctrl+Alt+Del.
         assert_eq!(egui_key_to_guest_key(egui::Key::F2, egui::Modifiers::NONE).as_deref(), Some("f2"));

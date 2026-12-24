@@ -98,8 +98,9 @@ boxcraft-server web --library /path/to/lab.json --token-file /private/path/token
 
 Open the returned loopback URL, or use an HTTPS endpoint with the explicitly
 configured browser origin and a TLS reverse proxy. Read the token from the
-private file; it is not printed by the server. Omit `--allow-power` for
-read-only inventory and status. The separate `--allow-preview` grant enables
+private file; it is not printed by the server. Omit both `--allow-power` and
+`--allow-input` for read-only inventory and status (keeping `--allow-preview`
+optional for view-only screen access). The separate `--allow-preview` grant enables
 bounded guest screen frames (at most 640 × 360) with `if_none_match` hash
 deduplication so unchanged frames return a small reply without resending pixel
 data; omit it to keep guest pixels private even if power control is enabled.

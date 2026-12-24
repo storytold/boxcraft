@@ -136,7 +136,7 @@ fn spawn_request(ctx: egui::Context, inbox: Rc<RefCell<VecDeque<Incoming>>>, out
                 .await;
                 Incoming::Status { generation, id, now_secs, result }
             }
-            Outgoing::Preview { generation, server, token, id, if_none_match, live } => {
+            Outgoing::Preview { generation, server, token, id, if_none_match, live_session } => {
                 let result = async {
                     let value = rpc_call(&server, &token, Operation::Preview { id, if_none_match }).await?;
                     serde_json::from_value::<boxcraft_remote::GuestPreview>(value)
@@ -144,7 +144,7 @@ fn spawn_request(ctx: egui::Context, inbox: Rc<RefCell<VecDeque<Incoming>>>, out
                 }
                 .await;
                 let now_secs = js_sys::Date::now() / 1000.0;
-                Incoming::Preview { generation, id, live, now_secs, result }
+                Incoming::Preview { generation, id, live_session, now_secs, result }
             }
             Outgoing::Input { generation, server, token, id, input } => {
                 let result = async {
@@ -188,6 +188,8 @@ async fn rpc_call(server: &ServerUrl, token: &str, operation: Operation) -> Resu
     init.set_mode(web_sys::RequestMode::Cors);
     init.set_headers(&headers);
     init.set_body(&wasm_bindgen::JsValue::from_str(&body));
+    let signal = web_sys::AbortSignal::timeout_with_u32(15_000);
+    init.set_signal(Some(&signal));
 
     let request = web_sys::Request::new_with_str_and_init(&server.rpc_url(), &init)
         .map_err(|e| format!("Could not construct request: {e:?}"))?;

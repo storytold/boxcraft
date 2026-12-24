@@ -496,6 +496,7 @@ pub fn execute(
                     "start_from_disk": start_from_disk,
                     "power": power_enabled,
                     "preview": preview_enabled,
+                    "live_preview": preview_enabled,
                     "input": input_enabled,
                     "interactive_console": interactive_console,
                 },
@@ -655,6 +656,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(preview["operations"]["preview"], supported);
+        assert_eq!(preview["operations"]["live_preview"], supported);
         assert_eq!(preview["operations"]["power"], false);
         assert_eq!(preview["operations"]["input"], false);
         assert_eq!(preview["operations"]["interactive_console"], false);

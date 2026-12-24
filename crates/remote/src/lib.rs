@@ -39,11 +39,13 @@ pub fn validate_remote_key(key: &str) -> Result<(), &'static str> {
 }
 
 /// Validate bounded ASCII text typed into a remote guest in one RPC request.
+/// Matches the host keyboard converters: `\r\n` is accepted as Enter, while standalone `\r` is refused.
 pub fn validate_remote_text(text: &str) -> Result<(), &'static str> {
-    if text.is_empty() || text.chars().count() > MAX_REMOTE_TEXT_LEN {
+    let normalized = text.replace("\r\n", "\n");
+    if normalized.is_empty() || normalized.chars().count() > MAX_REMOTE_TEXT_LEN {
         return Err("Remote text must be between 1 and 256 characters.");
     }
-    if !text.chars().all(|c| (' '..='~').contains(&c) || matches!(c, '\n' | '\r' | '\t')) {
+    if !normalized.chars().all(|c| (' '..='~').contains(&c) || matches!(c, '\n' | '\t')) {
         return Err("Remote text must contain only US-keyboard ASCII characters, tabs, or line breaks.");
     }
     Ok(())
@@ -177,6 +179,10 @@ pub struct MachineStatus {
 pub const PREVIEW_WIDTH: usize = 640;
 pub const PREVIEW_HEIGHT: usize = 360;
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GuestPreview {
@@ -187,9 +193,9 @@ pub struct GuestPreview {
     pub source_width: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_height: Option<usize>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub frame_hash: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unchanged: bool,
     pub rgb_base64: String,
 }
@@ -206,7 +212,8 @@ fn fnv1a_frame_hash(source_width: usize, source_height: usize, width: usize, hei
         mix(&mut hash, &(dim as u64).to_le_bytes());
     }
     mix(&mut hash, rgb);
-    hash
+    // Reserve 0 as the sentinel meaning "no previous frame hash / legacy reply".
+    hash.max(1)
 }
 
 /// Map normalized `[0.0, 1.0]` coordinates on a displayed guest preview into source guest display
@@ -227,6 +234,11 @@ impl GuestPreview {
         Self::from_rgba_if_changed(id, width, height, rgba, None)
     }
 
+    /// Encode a bounded guest frame. When `if_none_match` is `None`, emits only the legacy 4-field
+    /// wire representation (`id`, `width`, `height`, `rgb_base64`) so older `deny_unknown_fields`
+    /// clients continue to decode replies cleanly. Pass `Some(0)` on the first live frame and
+    /// `Some(previous_frame_hash)` on subsequent polls to opt into `source_width`/`source_height`,
+    /// `frame_hash`, and `unchanged` deduplication.
     pub fn from_rgba_if_changed(
         id: MachineId,
         width: usize,
@@ -256,8 +268,20 @@ impl GuestPreview {
                 rgb.extend_from_slice(&rgba[start..start + 3]);
             }
         }
+        let Some(expected) = if_none_match else {
+            return Ok(Self {
+                id,
+                width: w,
+                height: h,
+                source_width: None,
+                source_height: None,
+                frame_hash: 0,
+                unchanged: false,
+                rgb_base64: STANDARD.encode(rgb),
+            });
+        };
         let frame_hash = fnv1a_frame_hash(width, height, w, h, &rgb);
-        let unchanged = if_none_match == Some(frame_hash);
+        let unchanged = expected != 0 && expected == frame_hash;
         let rgb_base64 = if unchanged { String::new() } else { STANDARD.encode(rgb) };
         Ok(Self {
             id,
@@ -367,6 +391,8 @@ pub struct Capabilities {
     pub power: bool,
     #[serde(default)]
     pub preview: bool,
+    #[serde(default)]
+    pub live_preview: bool,
     #[serde(default)]
     pub input: bool,
     #[serde(default)]
@@ -499,9 +525,17 @@ mod tests {
         let id = MachineId::new_v4();
         let good = GuestPreview::from_rgba(id, 2, 1, &[1, 2, 3, 255, 7, 8, 9, 255]).unwrap();
         assert_eq!(good.rgb().unwrap(), [1, 2, 3, 7, 8, 9]);
-        let larger = GuestPreview::from_rgba(id, 1920, 1080, &vec![9; 1920 * 1080 * 4]).unwrap();
+        let legacy_json = serde_json::to_value(&good).unwrap();
+        let legacy_keys: std::collections::BTreeSet<_> = legacy_json.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(
+            legacy_keys,
+            ["id", "width", "height", "rgb_base64"].into_iter().map(str::to_owned).collect(),
+            "legacy preview reply must contain only the original 4 fields"
+        );
+        let larger = GuestPreview::from_rgba_if_changed(id, 1920, 1080, &vec![9; 1920 * 1080 * 4], Some(0)).unwrap();
         assert_eq!((larger.width, larger.height), (640, 360));
         assert_eq!((larger.source_width, larger.source_height), (Some(1920), Some(1080)));
+        assert_ne!(larger.frame_hash, 0);
         assert!(!larger.unchanged);
         let unchanged =
             GuestPreview::from_rgba_if_changed(id, 1920, 1080, &vec![9; 1920 * 1080 * 4], Some(larger.frame_hash))
@@ -554,6 +588,8 @@ mod tests {
         assert!(validate_remote_key(&"a".repeat(MAX_REMOTE_KEY_LEN + 1)).is_err());
 
         assert!(validate_remote_text("ls -la\n").is_ok());
+        assert!(validate_remote_text("a\r\nb").is_ok());
+        assert!(validate_remote_text("a\rb").is_err());
         assert!(validate_remote_text("").is_err());
         assert!(validate_remote_text("caf\u{e9}").is_err());
         assert!(validate_remote_text(&"x".repeat(MAX_REMOTE_TEXT_LEN + 1)).is_err());

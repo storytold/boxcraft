@@ -112,6 +112,9 @@ pub fn send_key(dir: &std::path::Path, key: &crate::GuestKey) -> Result<(), Stri
     ask(dir, &key_lines(key)).map(drop)
 }
 
+/// Release modifier keys on a detached Apple Virtualization guest after focus loss or disconnect.
+/// Note: every `vz::pointer` gesture already ends with all buttons released, and the helper has no
+/// button-release command that avoids warping the cursor, so recovery sends modifier key-ups only.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub fn release_input(dir: &std::path::Path) -> Result<(), String> {
     if paused(dir)? {
