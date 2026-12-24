@@ -1242,11 +1242,7 @@ impl Desktop {
                 } else if self.manager.is_suspended(active.id) {
                     drives::SUSPENDED.into()
                 } else if active.session.disposable() {
-                    if self.manager.finish_disposable(active.id) {
-                        "Disposable session ended. Disk, UEFI and TPM changes were discarded.".into()
-                    } else {
-                        "Disposable session ended. Its temporary files could not be deleted yet. The machine's disks are unchanged, and the next start deletes them.".into()
-                    }
+                    disposable_end_message(self.manager.finish_disposable(active.id)).into()
                 } else if active.session.has_disk() {
                     "Machine powered off. Changes are saved on the virtual disk.".into()
                 } else {
@@ -1505,6 +1501,20 @@ struct RemoveWhenOff {
 
 /// How long a disk to be trashed may stay held after its guest has stopped before the removal is given up.
 const RELEASE_WAIT: Duration = Duration::from_secs(30);
+
+fn disposable_end_message(cleaned: bool) -> &'static str {
+    if cleaned {
+        "Disposable session ended. Disk, UEFI and TPM changes were discarded."
+    } else {
+        "Disposable session ended. Its temporary files could not be deleted yet. The machine's disks are unchanged, and the next start deletes them."
+    }
+}
+
+#[test]
+fn disposable_end_message_distinguishes_confirmed_cleanup_from_leftovers() {
+    assert!(disposable_end_message(true).contains("discarded"));
+    assert!(disposable_end_message(false).contains("could not be deleted yet"));
+}
 
 fn action(ui: &mut Ui, text: &'static str, icon: &'static str, variant: Variant) -> bool {
     Button::new(text).icon(IconId::new(icon)).variant(variant).show(ui).clicked()

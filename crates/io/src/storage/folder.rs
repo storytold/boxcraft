@@ -108,7 +108,7 @@ pub(super) fn ours(engine: Engine, name: &str, kind: Kind, efi: bool) -> bool {
                             )
                 }
                 Folder => {
-                    matches!(name, "tpm" | "disposable-tpm" | "captures" | "snapshot-meta")
+                    matches!(name, "tpm" | "disposable-tpm" | "disposable-staging" | "captures" | "snapshot-meta")
                         || efi && name == "snapshot-vars"
                 }
                 Socket => {

@@ -186,12 +186,17 @@ def main() -> None:
         # Deleting the library under a QEMU that still runs would leave nothing to stop it with.
         stopped = ident is None or not library.is_file()
         if not stopped:
-            run("power", ident, "off", "--confirm", check=False)
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline and not stopped:
-                status = run("status", ident, check=False)
-                stopped = status.returncode == 0 and json.loads(status.stdout)["state"] in ("off", "interrupted")
-                time.sleep(0.2)
+            try:
+                run("power", ident, "off", "--confirm", check=False)
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline and not stopped:
+                    status = run("status", ident, check=False)
+                    if status.returncode == 0:
+                        stopped = json.loads(status.stdout).get("state") in ("off", "interrupted")
+                    if not stopped:
+                        time.sleep(0.2)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                stopped = False
         if stopped:
             shutil.rmtree(work, ignore_errors=True)
         else:

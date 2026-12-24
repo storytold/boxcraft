@@ -410,17 +410,22 @@ pub fn free_bytes(folder: &Path) -> Option<u64> {
 pub const DISPOSABLE_SYSTEM: &str = "disposable-system.qcow2";
 pub const DISPOSABLE_VARS: &str = "disposable-vars.fd";
 pub const DISPOSABLE_TPM: &str = "disposable-tpm";
+pub const DISPOSABLE_STAGING: &str = "disposable-staging";
 
 pub fn disposable_data_name(index: usize) -> String {
     format!("disposable-data-{index}.qcow2")
 }
 
-/// Whether a machine folder still holds a file of a disposable run. Reads names only.
+/// Whether a machine folder still holds a file of a disposable run (or cannot be inspected to confirm absence).
 pub fn disposable_left(dir: &Path) -> bool {
-    [DISPOSABLE_SYSTEM.to_owned(), DISPOSABLE_VARS.to_owned(), DISPOSABLE_TPM.to_owned()]
+    [DISPOSABLE_SYSTEM.to_owned(), DISPOSABLE_VARS.to_owned(), DISPOSABLE_TPM.to_owned(), DISPOSABLE_STAGING.to_owned()]
         .into_iter()
         .chain((0..3).map(disposable_data_name))
-        .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
+        .any(|name| match std::fs::symlink_metadata(dir.join(name)) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        })
 }
 
 /// Private per-run disk and UEFI variable overlays for a disposable QEMU disk boot.
@@ -2066,6 +2071,32 @@ mod platform {
         tx::purge_snapshot_meta(dir, name)
     }
 
+    fn remove_private_dir(path: &Path, label: &str) -> Result<bool, Error> {
+        match fs::symlink_metadata(path) {
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_dir() || !os::owned(&md) {
+                    return Err(Error::Disk(format!("Unexpected {label} directory at {}.", path.display())));
+                }
+                for entry in fs::read_dir(path)? {
+                    let entry = entry?;
+                    let child = entry.path();
+                    let child_md = fs::symlink_metadata(&child)?;
+                    if child_md.file_type().is_symlink() || !child_md.is_file() || !os::owned(&child_md) {
+                        return Err(Error::Disk(format!(
+                            "Unexpected entry inside {label} directory at {}.",
+                            child.display()
+                        )));
+                    }
+                    fs::remove_file(&child)?;
+                }
+                fs::remove_dir(path)?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     fn remove_disposable_files(dir: &Path) -> Result<bool, Error> {
         let mut removed = false;
         let mut files = vec![dir.join(super::DISPOSABLE_SYSTEM), dir.join(super::DISPOSABLE_VARS)];
@@ -2088,30 +2119,8 @@ mod platform {
                 Err(e) => return Err(e.into()),
             }
         }
-        let tpm = dir.join(super::DISPOSABLE_TPM);
-        match fs::symlink_metadata(&tpm) {
-            Ok(md) => {
-                if md.file_type().is_symlink() || !md.is_dir() || !os::owned(&md) {
-                    return Err(Error::Disk(format!("Unexpected disposable TPM directory at {}.", tpm.display())));
-                }
-                for entry in fs::read_dir(&tpm)? {
-                    let entry = entry?;
-                    let path = entry.path();
-                    let child_md = fs::symlink_metadata(&path)?;
-                    if child_md.file_type().is_symlink() || !child_md.is_file() || !os::owned(&child_md) {
-                        return Err(Error::Disk(format!(
-                            "Unexpected entry inside disposable TPM directory at {}.",
-                            path.display()
-                        )));
-                    }
-                    fs::remove_file(&path)?;
-                }
-                fs::remove_dir(&tpm)?;
-                removed = true;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+        removed |= remove_private_dir(&dir.join(super::DISPOSABLE_TPM), "disposable TPM")?;
+        removed |= remove_private_dir(&dir.join(super::DISPOSABLE_STAGING), "disposable staging")?;
         if removed {
             os::sync_dir(dir)?;
         }
@@ -2121,11 +2130,19 @@ mod platform {
     /// Remove any leftover disposable overlays once no QEMU process holds the disposable system
     /// image's write lock. If a disposable guest is still running, `qemu-img info` (without `-U`)
     /// fails with `IN_USE` so offline disk operations never modify the base disk underneath it.
+    /// An incomplete or truncated owned overlay left by an interrupted creation is still cleaned up.
     pub fn clean_disposable(dir: &Path) -> Result<bool, Error> {
         let system = dir.join(super::DISPOSABLE_SYSTEM);
         if system.try_exists()? {
             private_file(&system)?;
-            command(&["info", "--output=json", "-f", "qcow2"], &system)?;
+            match command(&["info", "--output=json", "-f", "qcow2"], &system) {
+                Ok(_) => {}
+                Err(Error::Disk(msg)) if msg == IN_USE || msg.starts_with("Cannot start qemu-img") => {
+                    return Err(Error::Disk(msg));
+                }
+                Err(Error::Disk(_)) => {}
+                Err(other) => return Err(other),
+            }
         }
         remove_disposable_files(dir)
     }
@@ -2135,30 +2152,37 @@ mod platform {
     pub fn prepare_disposable(lease: &DiskLease) -> Result<super::DisposableOverlays, Error> {
         if lease.encrypted {
             return Err(Error::Disk(
-                "Disposable disk runs are not available for encrypted disks. Clone the machine or remove disk encryption first."
-                    .into(),
+                "Disposable disk runs are not available for encrypted disks. Remove the disk encryption first.".into(),
             ));
         }
         clean_disposable(&lease.dir)?;
         free_space(&lease.dir, GIB)?;
         let result = (|| -> Result<super::DisposableOverlays, Error> {
-            let create_overlay = |path: &Path, gib: u32| -> Result<(), Error> {
+            let staging = lease.dir.join(super::DISPOSABLE_STAGING);
+            os::create_dir(&staging)?;
+            let create_overlay = |name: &str, gib: u32| -> Result<PathBuf, Error> {
+                let staged = staging.join(name);
                 run(boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg)
                     .args(["create", "-q", "-f", "qcow2"])
-                    .arg(path)
+                    .arg(&staged)
                     .arg(format!("{gib}G")))?;
-                private_file(path)?;
-                os::restrict(path)?;
-                Ok(())
+                let file = private_file(&staged)?;
+                os::restrict(&staged)?;
+                file.sync_all()?;
+                drop(file);
+                let final_path = lease.dir.join(name);
+                // Hard-linking refuses any existing file or symlink at the destination without following links.
+                fs::hard_link(&staged, &final_path)?;
+                fs::remove_file(&staged)?;
+                Ok(final_path)
             };
-            let system = lease.dir.join(super::DISPOSABLE_SYSTEM);
-            create_overlay(&system, lease.disk.gib)?;
+            let system = create_overlay(super::DISPOSABLE_SYSTEM, lease.disk.gib)?;
             let mut data = Vec::with_capacity(lease.data_disks.len());
             for (index, extra) in lease.data_disks.iter().enumerate() {
-                let overlay = lease.dir.join(super::disposable_data_name(index));
-                create_overlay(&overlay, extra.gib)?;
+                let overlay = create_overlay(&super::disposable_data_name(index), extra.gib)?;
                 data.push(overlay);
             }
+            fs::remove_dir(&staging)?;
             let efi = match &lease.efi {
                 Some((code, vars)) => {
                     let disp_vars = lease.dir.join(super::DISPOSABLE_VARS);
@@ -3402,6 +3426,83 @@ mod tests {
         drop(first);
         let second = super::hold_for_removal(&path, id).unwrap();
         assert_eq!(second.dir, dir);
+    }
+
+    #[cfg(qcow_store)]
+    #[test]
+    fn disposable_overlays_prepare_clean_and_recover_from_incomplete_images() {
+        use super::{add_data_disk, allocate, clean_disposable, lease, prepare_disposable};
+        use boxcraft_model::DataDisk;
+        if boxcraft_model::tools::find(boxcraft_model::tools::Tool::QemuImg).is_none() {
+            eprintln!("qemu-img is not installed; disk-tool fixture unavailable");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lab.json");
+        let (before, after, id) = fixture(&path);
+        allocate(&path, &before, &after, id).unwrap();
+        let mut with_data = after.clone();
+        with_data.machines[0].data_disks.push(DataDisk { id: super::MachineId::new_v4(), gib: 1 });
+        add_data_disk(&path, &after, &with_data, id).unwrap();
+
+        let mut leased = lease(&path, &with_data.machines[0]).unwrap();
+        // Attach synthetic UEFI vars and TPM state to exercise full overlay preparation and cleanup.
+        let vars = leased.dir.join("vars.fd");
+        std::fs::write(&vars, vec![0xA5u8; 64]).unwrap();
+        super::os::restrict(&vars).unwrap();
+        leased.efi = Some((temp.path().join("OVMF_CODE.fd"), vars));
+        let tpm_dir = leased.dir.join("tpm");
+        super::os::create_dir(&tpm_dir).unwrap();
+        let tpm_file = tpm_dir.join("swtpm-00.permall");
+        std::fs::write(&tpm_file, b"tpm-state").unwrap();
+        super::os::restrict(&tpm_file).unwrap();
+
+        // Encrypted disks refuse disposable mode without suggesting cloning.
+        leased.encrypted = true;
+        let enc_err = prepare_disposable(&leased).err().unwrap().to_string();
+        assert!(enc_err.contains("Remove the disk encryption first") && !enc_err.contains("Clone"), "{enc_err}");
+        leased.encrypted = false;
+
+        let overlays = prepare_disposable(&leased).unwrap();
+        assert!(overlays.image.is_file() && overlays.data.len() == 1 && overlays.data[0].is_file());
+        assert!(overlays.efi.as_ref().is_some_and(|(_, disp_vars)| disp_vars.is_file()));
+        assert!(leased.dir.join(super::DISPOSABLE_TPM).join("swtpm-00.permall").is_file());
+        assert!(!leased.dir.join(super::DISPOSABLE_STAGING).exists());
+        assert!(super::disposable_left(&leased.dir));
+
+        // Cleanup removes all disposable artifacts cleanly.
+        assert!(clean_disposable(&leased.dir).unwrap());
+        assert!(!super::disposable_left(&leased.dir));
+        assert!(!clean_disposable(&leased.dir).unwrap());
+
+        // An empty/truncated owned overlay (simulated crash) is still removed instead of deadlocking the machine.
+        let broken = leased.dir.join(super::DISPOSABLE_SYSTEM);
+        std::fs::write(&broken, b"not-qcow2").unwrap();
+        super::os::restrict(&broken).unwrap();
+        assert!(super::disposable_left(&leased.dir));
+        assert!(clean_disposable(&leased.dir).unwrap());
+        assert!(!broken.exists());
+
+        // Unexpected symlinks at disposable paths are refused rather than unlinked or followed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let target = temp.path().join("outside");
+            std::fs::write(&target, b"keep").unwrap();
+            let link = leased.dir.join(super::DISPOSABLE_VARS);
+            symlink(&target, &link).unwrap();
+            assert!(clean_disposable(&leased.dir).is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+            std::fs::remove_file(&link).unwrap();
+
+            // Unsearchable directory must never report disposable files as confirmed absent.
+            let locked = temp.path().join("unsearchable");
+            std::fs::create_dir(&locked).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let reported = super::disposable_left(&locked);
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(reported, "unreadable directory must not be reported as clean");
+        }
     }
 
     #[test]

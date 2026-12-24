@@ -478,6 +478,37 @@ fn inspect_reports_a_standalone_raw_disk_without_creating_a_library() {
     }
 }
 
+#[test]
+fn start_disposable_refuses_installer_and_diskless_machines() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("lab.json");
+    let created = boxcraft().args(["--library", library.to_str().unwrap(), "create", "Disp"]).output().unwrap();
+    assert!(created.status.success());
+    let id = serde_json::from_slice::<Value>(&created.stdout).unwrap()["id"].as_str().unwrap().to_owned();
+    let iso = dir.path().join("disc.iso");
+    std::fs::write(&iso, b"iso").unwrap();
+
+    let combo = boxcraft()
+        .args([
+            "--library",
+            library.to_str().unwrap(),
+            "start",
+            &id,
+            "--disposable",
+            "--installer",
+            iso.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!combo.status.success());
+    assert!(String::from_utf8_lossy(&combo.stderr).contains("installer"));
+
+    let no_disk =
+        boxcraft().args(["--library", library.to_str().unwrap(), "start", &id, "--disposable"]).output().unwrap();
+    assert!(!no_disk.status.success());
+    assert!(String::from_utf8_lossy(&no_disk.stderr).contains("No disk"));
+}
+
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
 mod vbox_snapshots;
 

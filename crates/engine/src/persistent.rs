@@ -427,10 +427,10 @@ mod qemu {
         /// Discard what a disposable QEMU disk session left once its QEMU has stopped. True when nothing
         /// of one is left in the machine folder.
         pub fn finish_disposable(&self, id: MachineId) -> bool {
-            if self.native_disk(id) {
+            if self.native_disk(id) || self.get(id).is_ok_and(|m| m.disk.is_none()) {
                 return true;
             }
-            let Ok(dir) = self.disk_dir(id) else { return true };
+            let Ok(dir) = self.disk_dir(id) else { return false };
             if !storage::disposable_left(&dir) {
                 return true;
             }
@@ -439,7 +439,23 @@ mod qemu {
             }
             // Taking the disk's lease discards a stopped run's files. A start holds that lease while it
             // prepares its own, so the files of a start under way are never taken from under it.
-            drop(self.lease(id));
+            // Right after a killed QEMU closes its monitor socket, the kernel can still be releasing its
+            // image file lock for a few milliseconds, so retry briefly before giving up.
+            for attempt in 0..5 {
+                match self.lease(id) {
+                    Ok(lease) => {
+                        drop(lease);
+                        break;
+                    }
+                    Err(err) if attempt < 4 && err.contains("in use") => {
+                        if Instance::load(&dir, id).is_ok_and(|run| run.running()) {
+                            return false;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
             let gone = !storage::disposable_left(&dir);
             if gone {
                 managed::log::record(&dir, &[], "Disposable session overlays discarded.");
@@ -1630,4 +1646,76 @@ impl Manager {
             session
         })
     }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn disposable_lifecycle_refusals_and_cleanup_work_without_running_qemu() {
+    use crate::{Definition, Firmware};
+    use boxcraft_io::storage;
+    use std::os::unix::fs::PermissionsExt;
+
+    if boxcraft_model::tools::find(boxcraft_model::tools::Tool::QemuImg).is_none() {
+        eprintln!("qemu-img is not installed; disk-tool fixture unavailable");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+    let id = manager
+        .create(Definition { name: "Lab".into(), disk_gib: 1, firmware: Firmware::Bios, ..Default::default() })
+        .unwrap();
+
+    // Without a disk, disposable start refuses and finish_disposable confirms nothing is left.
+    assert!(!manager.is_disposable(id));
+    assert!(manager.finish_disposable(id));
+    assert!(manager.start_foreground_disposable(id, &Passthrough::default()).err().unwrap().contains("No disk"));
+
+    // Allocate a QEMU disk and test offline cleanup, state probing, and media validation refusals.
+    manager.allocate_disk(id).unwrap();
+    let folder = manager.disk_dir(id).unwrap();
+
+    // Missing saved optical or floppy refuses before creating overlays.
+    let iso = dir.path().join("missing.iso");
+    std::fs::write(&iso, vec![0u8; 64 * 1024]).unwrap();
+    manager.set_optical(id, Some(&iso)).unwrap();
+    std::fs::remove_file(&iso).unwrap();
+    assert!(manager.start_disposable(id, &Passthrough::default()).err().unwrap().contains("saved disc"));
+    manager.set_optical(id, None).unwrap();
+
+    let floppy = dir.path().join("floppy.img");
+    std::fs::write(&floppy, vec![0u8; 1440 * 1024]).unwrap();
+    manager.set_floppy(id, Some((&floppy, false))).unwrap();
+    std::fs::remove_file(&floppy).unwrap();
+    assert!(manager.start_disposable(id, &Passthrough::default()).err().unwrap().contains("saved floppy"));
+    manager.set_floppy(id, None).unwrap();
+
+    // A failing disposable launch cleans up its freshly prepared overlays immediately.
+    let mut bad_cfg = manager.get(id).unwrap().config.clone();
+    bad_cfg.network = crate::Network::Bridged;
+    bad_cfg.bridge = "boxcraft-missing-bridge0".into();
+    manager.update(id, bad_cfg).unwrap();
+    let launch_err = manager.start_disposable(id, &Passthrough::default()).err().unwrap();
+    assert!(!launch_err.is_empty());
+    assert!(!storage::disposable_left(&folder), "failed disposable start must discard its overlays");
+
+    // Leftover disposable overlays are cleaned by finish_disposable and by machine_state("off").
+    let leftover = folder.join(storage::DISPOSABLE_SYSTEM);
+    std::fs::write(&leftover, b"leftover").unwrap();
+    std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(manager.machine_state(id).unwrap(), "off");
+    assert!(!leftover.exists());
+
+    // A permission-broken folder makes disk_dir fail, so finish_disposable reports false (not discarded).
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ok_while_broken = manager.finish_disposable(id);
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!ok_while_broken);
+
+    // Removing the machine cleans stopped disposable leftovers without conflicting with its own removal hold.
+    std::fs::write(&leftover, b"leftover-before-remove").unwrap();
+    std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let kept = manager.remove(id).unwrap();
+    assert!(kept.is_some());
+    assert!(!leftover.exists(), "Manager::remove must discard stopped disposable overlays");
 }

@@ -1526,6 +1526,15 @@ pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
     begin(plan, None, None)
 }
 
+fn disposable_notice(shares: &[Share]) -> &'static str {
+    // A share the guest may write to is the one thing a disposable session still changes on this computer.
+    if shares.iter().any(|share| !share.read_only) {
+        "Disposable session: changes to the disks, the UEFI variables and the TPM are discarded when the guest stops. Shared folders the guest may write to still change on this computer."
+    } else {
+        "Disposable session: changes to the disks, the UEFI variables and the TPM are discarded when the guest stops."
+    }
+}
+
 /// Start a QEMU disk guest against temporary per-run overlays (`plan.image`, `plan.data`, `plan.efi`)
 /// backed read-only by `backing_image` and `backing_data`.
 pub fn start_disposable<'a>(
@@ -1533,12 +1542,7 @@ pub fn start_disposable<'a>(
     backing_image: &'a Path,
     backing_data: &'a [PathBuf],
 ) -> Result<LiveSession, String> {
-    // A share the guest may write to is the one thing a disposable session still changes on this computer.
-    let notice = if plan.shares.iter().any(|share| !share.read_only) {
-        "Disposable session: changes to the disks, the UEFI variables and the TPM are discarded when the guest stops. Shared folders the guest may write to still change on this computer."
-    } else {
-        "Disposable session: changes to the disks, the UEFI variables and the TPM are discarded when the guest stops."
-    };
+    let notice = disposable_notice(plan.shares);
     let mut session = begin(plan, None, Some((backing_image, backing_data)))?;
     session.notice = Some(notice);
     Ok(session)
@@ -3586,6 +3590,71 @@ fn virtio_and_nvme_disks_and_the_random_number_generator_keep_their_pci_slots() 
 }
 
 // The definitions here take this computer's architecture and check the PC's devices.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn disposable_command_wires_read_only_backing_nodes_and_notice() {
+    assert!(!disposable_notice(&[]).contains("Shared folders"));
+    assert!(
+        !disposable_notice(&[Share { tag: "docs".into(), path: "/tmp".into(), read_only: true }])
+            .contains("Shared folders")
+    );
+    assert!(
+        disposable_notice(&[Share { tag: "docs".into(), path: "/tmp".into(), read_only: false }])
+            .contains("Shared folders")
+    );
+
+    let cfg = Definition { name: "Disp".into(), architecture: Architecture::X86_64, ..Default::default() };
+    let dir = Path::new("/tmp/vm");
+    let overlay_sys = Path::new("/tmp/vm/disposable-system.qcow2");
+    let base_sys = Path::new("/tmp/vm/disk.qcow2");
+    let overlay_data = [PathBuf::from("/tmp/vm/disposable-data-0.qcow2")];
+    let base_data = [PathBuf::from("/tmp/vm/data-0.qcow2")];
+    let devices = Passthrough::default();
+    let run = Instance {
+        dir: dir.into(),
+        token: MachineId::nil(),
+        id: MachineId::nil(),
+        guided: false,
+        optical: false,
+        floppy: false,
+        network: false,
+        clipboard: Default::default(),
+        live: false,
+        disposable: true,
+        emulated: false,
+        balloon: false,
+    };
+    let plan = Boot {
+        id: MachineId::new_v4(),
+        config: &cfg,
+        dir,
+        image: overlay_sys,
+        key: None,
+        data: &overlay_data,
+        forwards: &[],
+        shares: &[],
+        efi: None,
+        devices: &devices,
+        optical: None,
+        installer: false,
+        disc_prompt: false,
+        floppy: None,
+        setup: None,
+    };
+    let cmd = command_with_backing(&plan, &run, Some((base_sys, &base_data))).unwrap();
+    let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    let blockdevs: Vec<&String> = args.windows(2).filter(|pair| pair[0] == "-blockdev").map(|pair| &pair[1]).collect();
+    assert!(blockdevs.iter().any(|b| b.contains("\"node-name\":\"system\"")
+        && b.contains("\"read-only\":true")
+        && b.contains("disk.qcow2")));
+    assert!(blockdevs.iter().any(|b| b.contains("\"node-name\":\"data0\"")
+        && b.contains("\"read-only\":true")
+        && b.contains("data-0.qcow2")));
+
+    let err = command_with_backing(&plan, &run, Some((base_sys, &[]))).unwrap_err();
+    assert!(err.contains("do not match"), "{err}");
+}
+
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards_ports() {
