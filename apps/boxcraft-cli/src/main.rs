@@ -1065,6 +1065,15 @@ fn serial_socket_response(id: MachineId, socket: &Path, listening: bool, macos: 
     response
 }
 
+fn start_boot_label(disposable: bool, resumed: bool, installer: bool) -> &'static str {
+    match (disposable, resumed, installer) {
+        (true, ..) => "disposable",
+        (false, true, _) => "saved state",
+        (false, false, true) => "installer",
+        (false, false, false) => "disk",
+    }
+}
+
 fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
     // Read only: nothing is created. What is wrong with the file goes to stderr, as every diagnostic does.
     let (preferred, notes, _) = boxcraft_engine::PreferenceStore::read();
@@ -1396,12 +1405,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                      `boxcraft-cli power {id} shutdown` or `boxcraft-cli power {id} off --confirm`."
                 );
             }
-            let boot = match (disposable, resumed, &installer) {
-                (true, ..) => "disposable",
-                (false, true, _) => "saved state",
-                (false, false, Some(_)) => "installer",
-                (false, false, None) => "disk",
-            };
+            let boot = start_boot_label(disposable, resumed, installer.is_some());
             let mut result = json!({"id":id,"state":manager.machine_state(id)?,"boot":boot});
             if disposable {
                 result["disposable"] = json!(true);
@@ -2180,6 +2184,15 @@ fn macos_download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_boot_label_names_every_mode() {
+        assert_eq!(start_boot_label(true, false, false), "disposable");
+        assert_eq!(start_boot_label(true, true, true), "disposable");
+        assert_eq!(start_boot_label(false, true, false), "saved state");
+        assert_eq!(start_boot_label(false, false, true), "installer");
+        assert_eq!(start_boot_label(false, false, false), "disk");
+    }
 
     #[test]
     fn mac_serial_socket_reports_relative_connection_only_when_absolute_path_is_too_long() {

@@ -507,6 +507,12 @@ fn start_disposable_refuses_installer_and_diskless_machines() {
         boxcraft().args(["--library", library.to_str().unwrap(), "start", &id, "--disposable"]).output().unwrap();
     assert!(!no_disk.status.success());
     assert!(String::from_utf8_lossy(&no_disk.stderr).contains("No disk"));
+
+    let status = boxcraft().args(["--library", library.to_str().unwrap(), "status", &id]).output().unwrap();
+    assert!(status.status.success());
+    let parsed: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(parsed["state"], "off");
+    assert!(parsed.get("disposable").is_none());
 }
 
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]

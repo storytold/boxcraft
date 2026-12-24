@@ -3495,6 +3495,19 @@ mod tests {
             assert_eq!(std::fs::read(&target).unwrap(), b"keep");
             std::fs::remove_file(&link).unwrap();
 
+            // Unexpected entries at or inside disposable-tpm and disposable-staging are refused.
+            let tpm_link = leased.dir.join(super::DISPOSABLE_TPM);
+            symlink(&target, &tpm_link).unwrap();
+            assert!(clean_disposable(&leased.dir).is_err());
+            std::fs::remove_file(&tpm_link).unwrap();
+
+            super::os::create_dir(&tpm_link).unwrap();
+            let nested = tpm_link.join("nested-link");
+            symlink(&target, &nested).unwrap();
+            assert!(clean_disposable(&leased.dir).is_err());
+            std::fs::remove_file(&nested).unwrap();
+            std::fs::remove_dir(&tpm_link).unwrap();
+
             // Unsearchable directory must never report disposable files as confirmed absent.
             let locked = temp.path().join("unsearchable");
             std::fs::create_dir(&locked).unwrap();

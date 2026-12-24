@@ -785,26 +785,7 @@ mod qemu {
         /// Start a QEMU disk guest against temporary per-run disk, UEFI variable and TPM overlays
         /// that are discarded when the session stops.
         pub fn start_disposable(&self, id: MachineId, devices: &Passthrough) -> Result<LiveSession, String> {
-            match self.disk_engine(id) {
-                Some(crate::DiskEngine::Apple) => {
-                    return Err(
-                        "Disposable disk runs are offered only for QEMU disks. Apple's Virtualization framework runs this machine's disk."
-                            .into(),
-                    );
-                }
-                Some(crate::DiskEngine::HyperV) => {
-                    return Err(
-                        "Disposable disk runs are offered only for QEMU disks. Hyper-V runs this machine's disk."
-                            .into(),
-                    );
-                }
-                Some(crate::DiskEngine::Qemu) => {}
-                None => return Err("No disk attached".into()),
-            }
-            // QEMU for Windows locks no image, and a disposable run there has not been checked.
-            if cfg!(target_os = "windows") {
-                return Err("A disposable run of a QEMU disk guest needs a Linux or macOS host so far.".into());
-            }
+            super::disposable_engine_check(self.disk_engine(id), cfg!(target_os = "windows"))?;
             if self.is_running(id) {
                 return Err("This machine is running. Reconnect to it instead.".into());
             }
@@ -1648,6 +1629,24 @@ impl Manager {
     }
 }
 
+#[cfg(qemu_host)]
+fn disposable_engine_check(engine: Option<crate::DiskEngine>, windows: bool) -> Result<(), String> {
+    match engine {
+        Some(crate::DiskEngine::Apple) => Err(
+            "Disposable disk runs are offered only for QEMU disks. Apple's Virtualization framework runs this machine's disk."
+                .into(),
+        ),
+        Some(crate::DiskEngine::HyperV) => {
+            Err("Disposable disk runs are offered only for QEMU disks. Hyper-V runs this machine's disk.".into())
+        }
+        Some(crate::DiskEngine::Qemu) if windows => {
+            Err("A disposable run of a QEMU disk guest needs a Linux or macOS host so far.".into())
+        }
+        Some(crate::DiskEngine::Qemu) => Ok(()),
+        None => Err("No disk attached".into()),
+    }
+}
+
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn disposable_lifecycle_refusals_and_cleanup_work_without_running_qemu() {
@@ -1670,10 +1669,57 @@ fn disposable_lifecycle_refusals_and_cleanup_work_without_running_qemu() {
     assert!(!manager.is_disposable(id));
     assert!(manager.finish_disposable(id));
     assert!(manager.start_foreground_disposable(id, &Passthrough::default()).err().unwrap().contains("No disk"));
+    assert!(manager.start_desktop_disposable(id, &Passthrough::default()).err().unwrap().contains("No disk"));
+    assert!(disposable_engine_check(Some(crate::DiskEngine::Apple), false).unwrap_err().contains("Apple"));
+    assert!(disposable_engine_check(Some(crate::DiskEngine::HyperV), false).unwrap_err().contains("Hyper-V"));
+    assert!(disposable_engine_check(Some(crate::DiskEngine::Qemu), true).unwrap_err().contains("Linux or macOS"));
+    assert_eq!(disposable_engine_check(Some(crate::DiskEngine::Qemu), false), Ok(()));
+    assert!(disposable_engine_check(None, false).unwrap_err().contains("No disk"));
 
     // Allocate a QEMU disk and test offline cleanup, state probing, and media validation refusals.
     manager.allocate_disk(id).unwrap();
     let folder = manager.disk_dir(id).unwrap();
+
+    // Holding the disk's lock exercises finish_disposable's busy-lease retry and leaves the file alone.
+    let leftover = folder.join(storage::DISPOSABLE_SYSTEM);
+    std::fs::write(&leftover, b"busy").unwrap();
+    std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let held = storage::hold_for_removal(&dir.path().join("lab.json"), id).unwrap();
+    assert!(!manager.finish_disposable(id));
+    assert!(leftover.exists());
+    drop(held);
+    assert!(manager.finish_disposable(id));
+    assert!(!leftover.exists());
+
+    // A stopped runtime.json causes machine_state to enter the stopped-instance cleanup path.
+    std::fs::write(&leftover, b"after-stop").unwrap();
+    std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let dead_runtime = serde_json::json!({
+        "token": MachineId::new_v4(),
+        "id": id,
+        "guided": false,
+        "optical": false,
+        "floppy": false,
+        "network": false,
+        "live": false,
+        "disposable": true,
+        "emulated": false,
+        "balloon": false
+    });
+    std::fs::write(folder.join("runtime.json"), dead_runtime.to_string()).unwrap();
+    let dead_state = manager.machine_state(id).unwrap();
+    assert!(matches!(dead_state.as_str(), "off" | "interrupted"), "{dead_state}");
+    assert!(!leftover.exists());
+    let _ = std::fs::remove_file(folder.join("runtime.json"));
+
+    // A suspended state pair refuses disposable start before creating overlays.
+    let saved_state = folder.join("suspend.state");
+    let saved_meta = folder.join("suspend.json");
+    std::fs::write(&saved_state, b"state").unwrap();
+    std::fs::write(&saved_meta, b"{}").unwrap();
+    assert!(manager.start_disposable(id, &Passthrough::default()).err().unwrap().contains("suspended"));
+    std::fs::remove_file(&saved_state).unwrap();
+    std::fs::remove_file(&saved_meta).unwrap();
 
     // Missing saved optical or floppy refuses before creating overlays.
     let iso = dir.path().join("missing.iso");
