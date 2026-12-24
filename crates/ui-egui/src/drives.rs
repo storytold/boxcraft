@@ -3,6 +3,7 @@ use super::*;
 use crate::install::{Account, Review};
 use boxcraft_engine::{LiveSession, Machine, SnapshotAction, SnapshotRow, SnapshotTree};
 use craft_behavior::{DisplayOrder, ItemSource, Selection};
+use craft_ui::choice::Checkbox;
 use craft_ui::contract::ShowCollection as _;
 use craft_ui::list::{List, ListRow};
 use std::sync::{
@@ -22,7 +23,10 @@ pub(super) enum Page {
     /// Recorded traffic files, with their summaries.
     Captures(Captures),
     Snapshots(Snapshots),
-    Clone(String),
+    Clone {
+        name: String,
+        with_snapshots: bool,
+    },
     Encryption(crate::encryption::Form),
     Log(Result<String, String>),
     /// What the guest wrote to its serial port. Reached from the troubleshooting log.
@@ -36,7 +40,10 @@ pub(super) enum Request {
     /// Create an empty disk for the engine picked on the review page.
     Allocate(boxcraft_engine::EngineChoice),
     Recover,
-    Clone(String),
+    Clone {
+        name: String,
+        with_snapshots: bool,
+    },
     Start {
         installer: Option<PathBuf>,
         devices: Passthrough,
@@ -148,7 +155,10 @@ impl Job {
                 "Rewriting and verifying the virtual disk. Large disks may take a few minutes."
             }
             Request::Recover => "Checking the disk before recovery…",
-            Request::Clone(_) => "Copying the virtual disk. Large disks may take a few minutes.",
+            Request::Clone { with_snapshots: true, .. } => {
+                "Copying the virtual disks and offline snapshot history. Large disks may take a few minutes."
+            }
+            Request::Clone { .. } => "Copying the virtual disk. Large disks may take a few minutes.",
             Request::Start { .. } | Request::Unlock { .. } => "Starting the machine…",
             Request::StartDisposable { .. } => "Starting a disposable session…",
             Request::StartBackground { .. } => "Starting the machine in the background…",
@@ -267,7 +277,14 @@ fn run(
                 })
             }),
         Request::Recover => manager.recover_disk(id).map(|_| Outcome::Recovered),
-        Request::Clone(name) => manager.clone_machine(id, name).map(Outcome::Cloned),
+        Request::Clone { name, with_snapshots } => {
+            let mode = if with_snapshots {
+                boxcraft_engine::CloneMode::FullHistory
+            } else {
+                boxcraft_engine::CloneMode::CurrentState
+            };
+            manager.clone_machine_with_mode(id, name, mode).map(Outcome::Cloned)
+        }
         Request::Start { installer, devices, engine } => {
             if expected.disk.is_none() {
                 let iso = installer.as_ref().ok_or("Select installer media first.")?;
@@ -550,7 +567,7 @@ impl Desktop {
             Some(Page::InstallMacos(review)) => review.show(ui, m, &self.manager),
             Some(Page::Captures(captures)) => captures.show(ui, &m.config.name),
             Some(Page::Snapshots(view)) => view.show(ui, m),
-            Some(Page::Clone(name)) => clone_view(ui, name, m, &self.manager),
+            Some(Page::Clone { name, with_snapshots }) => clone_view(ui, name, with_snapshots, m, &self.manager),
             Some(Page::Encryption(form)) => form.show(ui, m, &mut self.message),
             Some(Page::Log(log)) => {
                 log_view(ui, log, &m.config.name, Some(m.config.serial == boxcraft_engine::Serial::Log))
@@ -1375,11 +1392,32 @@ fn capture_summary(summary: &boxcraft_engine::CaptureSummary) -> String {
     parts.join("   ·   ")
 }
 
-fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manager) -> Response {
+fn clone_view(
+    ui: &mut Ui,
+    name: &mut String,
+    with_snapshots: &mut bool,
+    source: &Machine,
+    manager: &Manager,
+) -> Response {
+    clone_view_with_engine(ui, name, with_snapshots, source, manager, manager.disk_engine(source.id))
+}
+
+fn clone_view_with_engine(
+    ui: &mut Ui,
+    name: &mut String,
+    with_snapshots: &mut bool,
+    source: &Machine,
+    manager: &Manager,
+    engine: Option<boxcraft_engine::DiskEngine>,
+) -> Response {
+    let qemu_disk = engine == Some(boxcraft_engine::DiskEngine::Qemu);
+    if !qemu_disk {
+        *with_snapshots = false;
+    }
     heading(ui, &format!("Clone   ·   {}", source.config.name));
     caption(
         ui,
-        "Copy the current disk and machine settings. Snapshots and port forwarding rules stay with the original.",
+        "Copy the virtual disks and machine settings into an independent machine. Port forwarding rules, shared folders and TPM state stay with the original.",
     );
     ui.add_space(12.);
     section(ui, "Name of copy");
@@ -1392,18 +1430,38 @@ fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manage
     });
     ui.add_space(12.);
     section(ui, "Full clone");
+    let extra = match source.data_disks.len() {
+        0 => String::new(),
+        1 => format!(" + 1 data disk ({} GiB)", source.data_disks[0].gib),
+        n => {
+            let total: u32 = source.data_disks.iter().map(|d| d.gib).sum();
+            format!(" + {n} data disks ({total} GiB total)")
+        }
+    };
     Text::new(format!(
-        "{} GiB {}   ·   {} MiB memory   ·   {} {}",
+        "{} GiB {}{extra}   ·   {} MiB memory   ·   {} {}",
         source.config.disk_gib,
-        super::disk_format(manager.disk_engine(source.id)),
+        super::disk_format(engine),
         source.config.memory_mib,
         source.config.cpus,
         super::virtual_cpus(source.config.cpus)
     ))
     .show(ui);
+    if qemu_disk {
+        ui.add_space(craft_ui::runtime::env::Env::of(ui).tokens.space.gap.inline);
+        Checkbox::new(Bind::bound(with_snapshots)).label("Include offline snapshot history").show(ui);
+        caption(
+            ui,
+            if *with_snapshots {
+                "Copies all attached QCOW2 disks together with their offline checkpoints, snapshot tree, saved UEFI variables and snapshot metadata. Live-memory snapshots are refused."
+            } else {
+                "Copies only the current state of the system and attached data disks; snapshot history stays with the original."
+            },
+        );
+    }
     caption(
         ui,
-        "The copy receives a new machine ID. Guest accounts, passwords and hostnames are copied with the disk.",
+        "The copy receives a new machine ID and fresh disk IDs. Guest accounts, passwords and hostnames are copied with the disk.",
     );
     let suggestion = name.trim();
     let duplicate = manager.machines().iter().any(|m| m.config.name.to_lowercase() == suggestion.to_lowercase());
@@ -1420,7 +1478,10 @@ fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manage
             .show(ui)
             .clicked()
         {
-            result = Response::Run(Request::Clone(suggestion.to_owned()));
+            result = Response::Run(Request::Clone {
+                name: suggestion.to_owned(),
+                with_snapshots: qemu_disk && *with_snapshots,
+            });
         }
         if super::cancel(ui) {
             result = Response::Back;
@@ -1451,5 +1512,94 @@ fn what_a_disk_offers_follows_its_engine_and_not_the_host() {
     assert!(!snapshots_supported(&none, Some(DiskEngine::Qemu)));
     assert!(
         clone_supported(Some(DiskEngine::Qemu)) && !clone_supported(Some(DiskEngine::Apple)) && !clone_supported(None)
+    );
+}
+
+#[test]
+fn clone_page_shows_data_disks_and_toggles_snapshot_history_for_qemu_disks() {
+    use boxcraft_engine::{Architecture, DataDisk, Definition, Disk, DiskEngine, Firmware};
+    use craft_ui::testing::Fixture;
+    use std::{cell::RefCell, rc::Rc};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let library = tmp.path().join("lab.json");
+    let mut manager = Manager::open(Some(library)).unwrap();
+    let id = manager.create(Definition { name: "Origin".into(), disk_gib: 8, ..Default::default() }).unwrap();
+    let mut source = manager.get(id).unwrap().clone();
+    source.disk =
+        Some(Disk { id: MachineId::new_v4(), gib: 8, firmware: Firmware::Bios, architecture: Architecture::X86_64 });
+    source.data_disks.push(DataDisk { id: MachineId::new_v4(), gib: 12 });
+
+    let name = Rc::new(RefCell::new("Origin copy".to_owned()));
+    let with_snapshots = Rc::new(RefCell::new(false));
+    let response = Rc::new(RefCell::new(Response::None));
+    let (name_c, snaps_c, resp_c) = (Rc::clone(&name), Rc::clone(&with_snapshots), Rc::clone(&response));
+    let source_q = source.clone();
+    let mut fixture = Fixture::new(move |ui| {
+        let r = clone_view_with_engine(
+            ui,
+            &mut name_c.borrow_mut(),
+            &mut snaps_c.borrow_mut(),
+            &source_q,
+            &manager,
+            Some(DiskEngine::Qemu),
+        );
+        if !matches!(r, Response::None) {
+            *resp_c.borrow_mut() = r;
+        }
+    });
+    fixture.room(egui::vec2(720., 540.)).settle();
+    let texts: Vec<String> = fixture.texts().iter().map(|run| run.text.clone()).collect();
+    assert!(texts.iter().any(|t| t.contains("1 data disk (12 GiB)")), "{texts:?}");
+    let tree = fixture.tree();
+    let checkbox = tree
+        .keys()
+        .into_iter()
+        .find(|key| tree.name_of(*key) == Some("Include offline snapshot history"))
+        .expect("snapshot history checkbox for QEMU disk");
+    let target = fixture.target(checkbox).unwrap();
+    fixture.click(&target);
+    fixture.settle();
+    assert!(*with_snapshots.borrow());
+    let submit = fixture
+        .tree()
+        .keys()
+        .into_iter()
+        .find(|key| fixture.tree().name_of(*key) == Some("Create full clone"))
+        .expect("Create full clone button");
+    let target = fixture.target(submit).unwrap();
+    fixture.click(&target);
+    fixture.settle();
+    assert!(matches!(
+        &*response.borrow(),
+        Response::Run(Request::Clone { name, with_snapshots: true }) if name == "Origin copy"
+    ));
+
+    // Non-QEMU disks (Hyper-V) do not offer offline snapshot history cloning and reset the flag.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let mut hv_manager = Manager::open(Some(tmp2.path().join("hv.json"))).unwrap();
+    let hv_id = hv_manager.create(Definition { name: "HV".into(), disk_gib: 8, ..Default::default() }).unwrap();
+    let hv_source = hv_manager.get(hv_id).unwrap().clone();
+    let hv_name = Rc::new(RefCell::new("HV copy".to_owned()));
+    let hv_snaps = Rc::new(RefCell::new(true));
+    let (hv_n, hv_s) = (Rc::clone(&hv_name), Rc::clone(&hv_snaps));
+    let mut hv_fixture = Fixture::new(move |ui| {
+        let _ = clone_view_with_engine(
+            ui,
+            &mut hv_n.borrow_mut(),
+            &mut hv_s.borrow_mut(),
+            &hv_source,
+            &hv_manager,
+            Some(DiskEngine::HyperV),
+        );
+    });
+    hv_fixture.room(egui::vec2(720., 540.)).settle();
+    assert!(!*hv_snaps.borrow());
+    assert!(
+        hv_fixture
+            .tree()
+            .keys()
+            .into_iter()
+            .all(|key| hv_fixture.tree().name_of(key) != Some("Include offline snapshot history"))
     );
 }

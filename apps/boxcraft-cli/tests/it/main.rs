@@ -529,6 +529,8 @@ fn start_disposable_refuses_installer_and_diskless_machines() {
 }
 
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
+mod clone_history;
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
 mod vbox_snapshots;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

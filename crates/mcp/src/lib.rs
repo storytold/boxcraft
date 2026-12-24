@@ -467,8 +467,14 @@ impl LibraryTools {
             }
             "clone_machine" => {
                 let id = id()?;
+                let name = args["name"].as_str().ok_or("Missing name")?.to_owned();
+                let mode = if args["with_snapshots"] == true {
+                    boxcraft_engine::CloneMode::FullHistory
+                } else {
+                    boxcraft_engine::CloneMode::CurrentState
+                };
                 let mut manager = open()?;
-                let copy = manager.clone_machine(id, args["name"].as_str().ok_or("Missing name")?.to_owned())?;
+                let copy = manager.clone_machine_with_mode(id, name, mode)?;
                 json!(manager.get(copy)?)
             }
             "resize_disk" => {

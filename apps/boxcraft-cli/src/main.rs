@@ -446,8 +446,15 @@ enum Command {
         #[arg(long)]
         discard: bool,
     },
-    /// Make an independent, powered-off copy of a disk guest without snapshot history.
-    Clone { id: MachineId, name: String },
+    /// Make an independent, powered-off copy of a disk guest (including attached data disks).
+    /// Pass --with-snapshots on a QEMU disk to copy offline snapshot history, tree and UEFI variables.
+    Clone {
+        id: MachineId,
+        name: String,
+        /// Copy offline QCOW2 snapshots, snapshot tree, saved UEFI variables and snapshot metadata.
+        #[arg(long)]
+        with_snapshots: bool,
+    },
     /// Export a stopped QEMU disk as VDI, VHD or VMDK, selected by the filename extension. The result
     /// lists what the file holds and what it leaves out.
     ExportDisk {
@@ -1666,9 +1673,14 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let export = open()?.export_appliance(id, &destination, mode, options)?;
             json!({"appliance": export.path, "format": export.format, "carried": export.carried, "not_carried": export.not_carried})
         }
-        Command::Clone { id, name } => {
+        Command::Clone { id, name, with_snapshots } => {
             let mut manager = open()?;
-            let copy = manager.clone_machine(id, name)?;
+            let mode = if with_snapshots {
+                boxcraft_engine::CloneMode::FullHistory
+            } else {
+                boxcraft_engine::CloneMode::CurrentState
+            };
+            let copy = manager.clone_machine_with_mode(id, name, mode)?;
             json!(manager.get(copy)?)
         }
         Command::Capture { id, file } => {

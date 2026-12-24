@@ -706,7 +706,7 @@ impl Desktop {
                     && let Ok(m) = self.manager.get(id)
                 {
                     let prefix: String = m.config.name.chars().take(75).collect();
-                    self.page = Some(drives::Page::Clone(format!("{prefix} copy")));
+                    self.page = Some(drives::Page::Clone { name: format!("{prefix} copy"), with_snapshots: false });
                 }
             }
             Command::Encryption => {
