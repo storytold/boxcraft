@@ -3,7 +3,9 @@
 use super::Error;
 use super::raw::MAX_DISK;
 use boxcraft_model::MachineId;
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::{Arc, Mutex};
 
 const HEADER: usize = 456;
 const MAP_CAP: u64 = 4 * 1024 * 1024;
@@ -12,6 +14,113 @@ const ZERO: u32 = u32::MAX - 1;
 const BAD: Error = Error::Appliance("Malformed or unsupported VDI 1.1 disk");
 const LINKED: Error = Error::Appliance("Only standalone dynamic or fixed VDI disks without snapshots are supported");
 
+struct ParentMeta {
+    id: MachineId,
+    modification: [u8; 16],
+    block: u64,
+    capacity: u64,
+}
+
+struct ParsedLayer {
+    map: Vec<u32>,
+    block: u64,
+    start: u64,
+    capacity: u64,
+    id: MachineId,
+    modification: [u8; 16],
+}
+
+fn parse_layer(
+    mut file: impl Read + Seek,
+    length: u64,
+    parent: Option<&ParentMeta>,
+    budget: Option<&mut usize>,
+) -> Result<ParsedLayer, Error> {
+    let mut h = [0; HEADER];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut h)?;
+    let n = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().unwrap());
+    let w = |i| u64::from(n(i));
+    if n(64) != 0xbeda_107f || n(68) != 0x0001_0001 || w(72) < (HEADER - 72) as u64 {
+        return Err(BAD);
+    }
+    let fixed = match (n(76), parent) {
+        (1, None) => false,
+        (2, None) => true,
+        (4, Some(parent)) => {
+            if MachineId::from_bytes_le(h[424..440].try_into().unwrap()) != parent.id
+                || h[440..456] != parent.modification
+            {
+                return Err(Error::Appliance("VDI parent UUID or modification UUID does not match"));
+            }
+            false
+        }
+        _ => return Err(LINKED),
+    };
+    if parent.is_none() && h[424..456].iter().any(|&v| v != 0) {
+        return Err(LINKED);
+    }
+    let (table, start, block, count, allocated) = (w(340), w(344), w(376), w(384), w(388));
+    let capacity = u64::from_le_bytes(h[368..376].try_into().unwrap());
+    if n(80) != 0
+        || n(360) != 512
+        || n(380) != 0
+        || !(512..=16 * 1024 * 1024).contains(&block)
+        || !block.is_power_of_two()
+        || capacity == 0
+        || capacity > MAX_DISK
+        || !capacity.is_multiple_of(512)
+        || capacity.div_ceil(block) != count
+        // (These two only refuse early: the map below names each stored block exactly once.)
+        || allocated > count
+        || (fixed && allocated != count)
+        || count * 4 > MAP_CAP
+        || table < 72 + w(72)
+        || start < table + count * 4
+        || start + allocated * block > length
+    {
+        return Err(BAD);
+    }
+    if parent.is_some_and(|p| p.block != block || p.capacity != capacity) {
+        return Err(Error::Appliance("VDI differencing disk geometry does not match its parent"));
+    }
+    let map_bytes = (count as usize).saturating_mul(4);
+    if let Some(remaining) = budget {
+        if map_bytes > *remaining {
+            return Err(Error::Appliance("The snapshot chain exceeds the metadata budget"));
+        }
+        *remaining -= map_bytes;
+    }
+    let mut map = Vec::with_capacity(count as usize);
+    let mut used = vec![false; allocated as usize];
+    file.seek(SeekFrom::Start(table))?;
+    let mut reader = io::BufReader::new(&mut file);
+    for _ in 0..count {
+        let mut entry = [0; 4];
+        reader.read_exact(&mut entry)?;
+        let index = u32::from_le_bytes(entry);
+        if fixed || !matches!(index, FREE | ZERO) {
+            let seen = used.get_mut(index as usize).ok_or(BAD)?;
+            if *seen {
+                return Err(BAD);
+            }
+            *seen = true;
+        }
+        map.push(index);
+    }
+    if used.contains(&false) {
+        return Err(BAD);
+    }
+    Ok(ParsedLayer {
+        map,
+        block,
+        start,
+        capacity,
+        id: MachineId::from_bytes_le(h[392..408].try_into().unwrap()),
+        modification: h[408..424].try_into().unwrap(),
+    })
+}
+
 pub(crate) struct Decoder<R> {
     file: R,
     map: Vec<u32>,
@@ -19,108 +128,24 @@ pub(crate) struct Decoder<R> {
     start: u64,
     capacity: u64,
     position: u64,
-    id: MachineId,
-    modification: [u8; 16],
-    parent: Option<Box<Self>>,
 }
 
 impl<R: Read + Seek> Decoder<R> {
-    pub(crate) fn open(file: R, length: u64) -> Result<Self, Error> {
-        Self::layer(file, length, None)
-    }
-
-    pub(crate) fn open_chain(file: R, length: u64, id: MachineId, parent: Option<Self>) -> Result<Self, Error> {
-        let decoder = Self::layer(file, length, parent.map(Box::new))?;
-        if decoder.id != id || decoder.modification == [0; 16] {
-            return Err(Error::Appliance("VDI UUID or modification UUID does not match the media registry"));
-        }
-        Ok(decoder)
-    }
-
-    fn layer(mut file: R, length: u64, parent: Option<Box<Self>>) -> Result<Self, Error> {
-        let mut h = [0; HEADER];
-        file.seek(SeekFrom::Start(0))?;
-        file.read_exact(&mut h)?;
-        let n = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().unwrap());
-        let w = |i| u64::from(n(i));
-        if n(64) != 0xbeda_107f || n(68) != 0x0001_0001 || w(72) < (HEADER - 72) as u64 {
-            return Err(BAD);
-        }
-        let fixed = match (n(76), parent.as_ref()) {
-            (1, None) => false,
-            (2, None) => true,
-            (4, Some(parent)) => {
-                if MachineId::from_bytes_le(h[424..440].try_into().unwrap()) != parent.id
-                    || h[440..456] != parent.modification
-                {
-                    return Err(Error::Appliance("VDI parent UUID or modification UUID does not match"));
-                }
-                false
-            }
-            _ => return Err(LINKED),
-        };
-        if parent.is_none() && h[424..456].iter().any(|&v| v != 0) {
-            return Err(LINKED);
-        }
-        let (table, start, block, count, allocated) = (w(340), w(344), w(376), w(384), w(388));
-        let capacity = u64::from_le_bytes(h[368..376].try_into().unwrap());
-        if n(80) != 0
-            || n(360) != 512
-            || n(380) != 0
-            || !(512..=16 * 1024 * 1024).contains(&block)
-            || !block.is_power_of_two()
-            || capacity == 0
-            || capacity > MAX_DISK
-            || !capacity.is_multiple_of(512)
-            || capacity.div_ceil(block) != count
-            // (These two only refuse early: the map below names each stored block exactly once.)
-            || allocated > count
-            || (fixed && allocated != count)
-            || count * 4 > MAP_CAP
-            || table < 72 + w(72)
-            || start < table + count * 4
-            || start + allocated * block > length
-        {
-            return Err(BAD);
-        }
-        if parent.as_ref().is_some_and(|p| p.block != block || p.capacity != capacity) {
-            return Err(Error::Appliance("VDI differencing disk geometry does not match its parent"));
-        }
-        let mut map = Vec::with_capacity(count as usize);
-        let mut used = vec![false; allocated as usize];
-        file.seek(SeekFrom::Start(table))?;
-        let mut reader = io::BufReader::new(&mut file);
-        for _ in 0..count {
-            let mut entry = [0; 4];
-            reader.read_exact(&mut entry)?;
-            let index = u32::from_le_bytes(entry);
-            if fixed || !matches!(index, FREE | ZERO) {
-                let seen = used.get_mut(index as usize).ok_or(BAD)?;
-                if *seen {
-                    return Err(BAD);
-                }
-                *seen = true;
-            }
-            map.push(index);
-        }
-        if used.contains(&false) {
-            return Err(BAD);
-        }
+    pub(crate) fn open(mut file: R, length: u64) -> Result<Self, Error> {
+        let parsed = parse_layer(&mut file, length, None, None)?;
         Ok(Self {
             file,
-            map,
-            block,
-            start,
-            capacity,
+            map: parsed.map,
+            block: parsed.block,
+            start: parsed.start,
+            capacity: parsed.capacity,
             position: 0,
-            id: MachineId::from_bytes_le(h[392..408].try_into().unwrap()),
-            modification: h[408..424].try_into().unwrap(),
-            parent,
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn map_bytes(&self) -> usize {
-        self.map.len() * 4 + self.parent.as_ref().map_or(0, |p| p.map_bytes())
+        self.map.len() * 4
     }
 
     pub(crate) fn virtual_size(&self) -> u64 {
@@ -136,19 +161,109 @@ impl<R: Read + Seek> Read for Decoder<R> {
             return Ok(0);
         }
         let index = self.map[(self.position / self.block) as usize];
+        if index == FREE || index == ZERO {
+            dst[..count].fill(0);
+        } else {
+            self.file.seek(SeekFrom::Start(self.start + u64::from(index) * self.block + offset))?;
+            self.file.read_exact(&mut dst[..count])?;
+        }
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+/// One parsed VDI medium shared across every checkpoint chain that references it, keeping one
+/// opened file descriptor and one parsed block map per unique VDI file.
+pub(crate) struct SharedLayer {
+    file: Arc<File>,
+    io: Mutex<()>,
+    map: Vec<u32>,
+    block: u64,
+    start: u64,
+    capacity: u64,
+    id: MachineId,
+    modification: [u8; 16],
+    parent: Option<Arc<Self>>,
+}
+
+impl SharedLayer {
+    pub(crate) fn open_chain(
+        file: Arc<File>,
+        length: u64,
+        id: MachineId,
+        parent: Option<Arc<Self>>,
+        remaining_budget: &mut usize,
+    ) -> Result<Arc<Self>, Error> {
+        let parent_meta = parent.as_ref().map(|p| ParentMeta {
+            id: p.id,
+            modification: p.modification,
+            block: p.block,
+            capacity: p.capacity,
+        });
+        let parsed = parse_layer(&*file, length, parent_meta.as_ref(), Some(remaining_budget))?;
+        if parsed.id != id || parsed.modification == [0; 16] {
+            return Err(Error::Appliance("VDI UUID or modification UUID does not match the media registry"));
+        }
+        Ok(Arc::new(Self {
+            file,
+            io: Mutex::new(()),
+            map: parsed.map,
+            block: parsed.block,
+            start: parsed.start,
+            capacity: parsed.capacity,
+            id: parsed.id,
+            modification: parsed.modification,
+            parent,
+        }))
+    }
+
+    pub(crate) fn virtual_size(&self) -> u64 {
+        self.capacity
+    }
+
+    fn read_at(&self, position: u64, dst: &mut [u8]) -> io::Result<usize> {
+        let offset = position % self.block;
+        let count = (dst.len() as u64).min(self.capacity - position).min(self.block - offset) as usize;
+        if count == 0 {
+            return Ok(0);
+        }
+        let index = self.map[(position / self.block) as usize];
         if index == FREE {
-            if let Some(parent) = &mut self.parent {
-                parent.position = self.position;
-                parent.read_exact(&mut dst[..count])?;
+            if let Some(parent) = &self.parent {
+                parent.read_at(position, &mut dst[..count])?;
             } else {
                 dst[..count].fill(0);
             }
         } else if index == ZERO {
             dst[..count].fill(0);
         } else {
-            self.file.seek(SeekFrom::Start(self.start + u64::from(index) * self.block + offset))?;
-            self.file.read_exact(&mut dst[..count])?;
+            let _guard = self.io.lock().unwrap_or_else(|e| e.into_inner());
+            let mut handle: &File = &self.file;
+            handle.seek(SeekFrom::Start(self.start + u64::from(index) * self.block + offset))?;
+            handle.read_exact(&mut dst[..count])?;
         }
+        Ok(count)
+    }
+}
+
+pub(crate) struct ChainDecoder {
+    head: Arc<SharedLayer>,
+    position: u64,
+}
+
+impl ChainDecoder {
+    pub(crate) fn new(head: Arc<SharedLayer>) -> Self {
+        Self { head, position: 0 }
+    }
+
+    pub(crate) fn virtual_size(&self) -> u64 {
+        self.head.virtual_size()
+    }
+}
+
+impl Read for ChainDecoder {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        let count = self.head.read_at(self.position, dst)?;
         self.position += count as u64;
         Ok(count)
     }
@@ -313,14 +428,37 @@ mod tests {
         difference[408..424].copy_from_slice(&MachineId::new_v4().to_bytes_le());
         difference[424..440].copy_from_slice(&root.to_bytes_le());
         difference[440..456].copy_from_slice(&revision.to_bytes_le());
-        let parent = || Decoder::open_chain(Cursor::new(&base), base.len() as u64, root, None).unwrap();
-        let mut decoder =
-            Decoder::open_chain(Cursor::new(&difference), difference.len() as u64, child, Some(parent())).unwrap();
+        let write_temp = |bytes: &[u8]| {
+            use std::io::Write;
+            let mut f = tempfile::tempfile().unwrap();
+            f.write_all(bytes).unwrap();
+            Arc::new(f)
+        };
+        let mut budget = 1024usize;
+        let parent = SharedLayer::open_chain(write_temp(&base), base.len() as u64, root, None, &mut budget).unwrap();
+        let child_layer = SharedLayer::open_chain(
+            write_temp(&difference),
+            difference.len() as u64,
+            child,
+            Some(Arc::clone(&parent)),
+            &mut budget,
+        )
+        .unwrap();
+        let mut decoder = ChainDecoder::new(child_layer);
         let mut out = Vec::new();
         decoder.read_to_end(&mut out).unwrap();
         assert_eq!(out, [1, 0, 1].into_iter().flat_map(|v| [v; 512]).collect::<Vec<_>>());
         difference[440] ^= 1;
-        assert!(Decoder::open_chain(Cursor::new(&difference), difference.len() as u64, child, Some(parent())).is_err());
+        assert!(
+            SharedLayer::open_chain(
+                write_temp(&difference),
+                difference.len() as u64,
+                child,
+                Some(parent),
+                &mut budget,
+            )
+            .is_err()
+        );
         assert!(Decoder::open(Cursor::new(&difference), difference.len() as u64).is_err());
     }
 
@@ -505,23 +643,43 @@ mod tests {
         };
         let difference = || Image { words: vec![(76, 4)], ..Image::default() };
         let base = layer(&Image::default(), [root, revision], None);
-        let chain =
-            |data: &[u8], id, parent| Decoder::open_chain(Cursor::new(data.to_vec()), data.len() as u64, id, parent);
-        let parent = || Some(chain(&base, root, None).unwrap());
+        let write_temp = |bytes: &[u8]| {
+            use std::io::Write;
+            let mut f = tempfile::tempfile().unwrap();
+            f.write_all(bytes).unwrap();
+            Arc::new(f)
+        };
+        let chain = |data: &[u8], id, parent, budget: &mut usize| {
+            SharedLayer::open_chain(write_temp(data), data.len() as u64, id, parent, budget)
+        };
+        let mut budget = 1024usize;
+        let parent = chain(&base, root, None, &mut budget).unwrap();
+        assert_eq!(budget, 1024 - 12);
         let good = layer(&difference(), [child, change], Some([root, revision]));
-        // Both maps are held: the layer's and its parent's.
-        assert_eq!(chain(&good, child, parent()).unwrap().map_bytes(), 24);
+        let child_layer = chain(&good, child, Some(Arc::clone(&parent)), &mut budget).unwrap();
+        assert_eq!(budget, 1024 - 24);
+        // Tight budget rejects before allocating the layer's block map.
+        let mut tiny = 8usize;
+        assert_eq!(refusal(chain(&base, root, None, &mut tiny)), "The snapshot chain exceeds the metadata budget");
+        assert_eq!(tiny, 8);
+        // Shared parent and child decoders read exact sectors through shared handles.
+        let mut base_bytes = Vec::new();
+        ChainDecoder::new(Arc::clone(&parent)).read_to_end(&mut base_bytes).unwrap();
+        let mut child_bytes = Vec::new();
+        ChainDecoder::new(child_layer).read_to_end(&mut child_bytes).unwrap();
+        assert_eq!(base_bytes.len(), 1536);
+        assert_eq!(child_bytes.len(), 1536);
 
         let registry = "VDI UUID or modification UUID does not match the media registry";
-        assert_eq!(refusal(chain(&base, child, None)), registry);
+        assert_eq!(refusal(chain(&base, child, None, &mut budget)), registry);
         let mut unset = base.clone();
         unset[408..424].fill(0);
-        assert_eq!(refusal(chain(&unset, root, None)), registry);
+        assert_eq!(refusal(chain(&unset, root, None, &mut budget)), registry);
 
         let link = "VDI parent UUID or modification UUID does not match";
         for (what, named) in [("UUID", [child, revision]), ("modification UUID", [root, change])] {
             let data = layer(&difference(), [child, change], Some(named));
-            assert_eq!(refusal(chain(&data, child, parent())), link, "{what}");
+            assert_eq!(refusal(chain(&data, child, Some(Arc::clone(&parent)), &mut budget)), link, "{what}");
         }
 
         let geometry = "VDI differencing disk geometry does not match its parent";
@@ -530,10 +688,10 @@ mod tests {
             ("disk size", Image { capacity: 1024, map: vec![FREE, 0], ..difference() }),
         ] {
             let data = layer(&image, [child, change], Some([root, revision]));
-            assert_eq!(refusal(chain(&data, child, parent())), geometry, "{what}");
+            assert_eq!(refusal(chain(&data, child, Some(Arc::clone(&parent)), &mut budget)), geometry, "{what}");
         }
         // A standalone disk is no layer over a parent.
-        assert_eq!(refusal(chain(&base, root, parent())), NOT_STANDALONE);
+        assert_eq!(refusal(chain(&base, root, Some(Arc::clone(&parent)), &mut budget)), NOT_STANDALONE);
     }
 
     #[test]

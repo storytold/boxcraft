@@ -68,7 +68,7 @@ pub(crate) fn read(input: impl Read) -> Result<Machine, Error> {
     input.take((MAX_DESCRIPTOR + 1) as u64).read_to_end(&mut bytes)?;
     let mut options = Options::canonical(&NS).strict().with_limits(Limits {
         max_input: MAX_DESCRIPTOR,
-        max_depth: 48,
+        max_depth: 2 * SNAPSHOT_LIMIT + 16,
         max_nodes: 40_000,
         max_elements: 20_000,
         max_attrs: 128,
@@ -613,6 +613,54 @@ mod tests {
             &format!(r#"</StorageController><StorageController name="IDE"><AttachedDevice type="HardDisk" port="0" device="0"><Image uuid="{D_CUR}"/></AttachedDevice>"#),
         );
         assert!(read(split_ctrl.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn linear_snapshot_history_reaches_the_thirty_two_checkpoint_limit() {
+        let make_chain = |count: usize| -> String {
+            let uuid = |prefix: u8, idx: usize| format!("{{00000000-0000-0000-00{prefix:02x}-{idx:012x}}}");
+            let mut media = String::new();
+            for i in 0..=count {
+                let loc = if i == 0 { "disk.vdi".to_owned() } else { format!("Snapshots/d{i}.vdi") };
+                media.push_str(&format!(r#"<HardDisk uuid="{}" location="{loc}" format="VDI">"#, uuid(1, i + 1)));
+            }
+            for _ in 0..=count {
+                media.push_str("</HardDisk>");
+            }
+            let attach = |disk_id: String| {
+                format!(
+                    r#"<StorageControllers><StorageController name="SATA"><AttachedDevice type="HardDisk" port="0" device="0"><Image uuid="{disk_id}"/></AttachedDevice></StorageController></StorageControllers>"#
+                )
+            };
+            let mut snaps = String::new();
+            for i in 0..count {
+                let name = format!("S{}", i + 1);
+                snaps.push_str(&format!(
+                    r#"<Snapshot name="{name}" uuid="{}"><Hardware><CPU count="1"/><Memory RAMSize="512"/></Hardware>{}"#,
+                    uuid(2, i + 1),
+                    attach(uuid(1, i + 1)),
+                ));
+                if i + 1 < count {
+                    snaps.push_str("<Snapshots>");
+                }
+            }
+            for i in (0..count).rev() {
+                if i + 1 < count {
+                    snaps.push_str("</Snapshots>");
+                }
+                snaps.push_str("</Snapshot>");
+            }
+            format!(
+                r#"<VirtualBox xmlns="http://www.virtualbox.org/" version="1.20-linux"><Machine name="Deep" currentSnapshot="{}"><MediaRegistry><HardDisks>{media}</HardDisks></MediaRegistry><Platform architecture="x86"><CPU count="1"/></Platform><Hardware><Memory RAMSize="512"/></Hardware>{}{snaps}</Machine></VirtualBox>"#,
+                uuid(2, count),
+                attach(uuid(1, count + 1)),
+            )
+        };
+        let max_valid = read(make_chain(SNAPSHOT_LIMIT).as_bytes()).unwrap();
+        let plan = max_valid.snapshots.unwrap();
+        assert_eq!(plan.snapshots.len(), SNAPSHOT_LIMIT);
+        assert_eq!(plan.current_parent, format!("S{SNAPSHOT_LIMIT}"));
+        assert!(read(make_chain(SNAPSHOT_LIMIT + 1).as_bytes()).is_err());
     }
 }
 

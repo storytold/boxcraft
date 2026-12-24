@@ -351,13 +351,13 @@ pub struct RawAppliance {
     /// What an OVF descriptor says about the machine. Empty for a disk or another product's settings file.
     pub declared: crate::appliance::Declared,
     #[cfg(qcow_store)]
-    file: std::fs::File,
+    file: std::sync::Arc<std::fs::File>,
     #[cfg(qcow_store)]
     decoder: Option<Box<dyn std::io::Read + Send>>,
     #[cfg(qcow_store)]
     source_stamp: os::FileStamp,
     #[cfg(qcow_store)]
-    source_checks: Vec<(std::fs::File, os::FileStamp)>,
+    source_checks: Vec<(std::sync::Arc<std::fs::File>, os::FileStamp)>,
     #[cfg(qcow_store)]
     snapshots: Option<SnapshotImport>,
 }
@@ -980,12 +980,13 @@ mod platform {
                     read_owned(file.as_ref())
                 }
             };
-            // Open each source once. Every reconstructed state uses the same opened file
-            // and original stamp, so renames/replacements cannot mix different revisions.
-            let mut opened: std::collections::HashMap<MachineId, (File, os::FileStamp)> =
+            // Open each source once and share its Arc<File> and parsed VDI layer across every
+            // checkpoint chain, keeping open descriptors linear in the number of unique media.
+            let descriptor = std::sync::Arc::new(descriptor);
+            let mut opened: std::collections::HashMap<MachineId, (std::sync::Arc<File>, os::FileStamp)> =
                 std::collections::HashMap::new();
             for medium in &plan.media {
-                let file = open(&medium.file)?;
+                let file = std::sync::Arc::new(open(&medium.file)?);
                 let before = stamp(&file)?;
                 if opened.values().any(|(_, existing)| before.same_file(existing)) {
                     return Err(Error::Appliance(
@@ -994,22 +995,32 @@ mod platform {
                 }
                 opened.insert(medium.id, (file, before));
             }
-            let mut map_bytes = 0usize;
+            let mut layers: std::collections::HashMap<MachineId, std::sync::Arc<crate::appliance::vdi::SharedLayer>> =
+                std::collections::HashMap::new();
+            let mut remaining_map_bytes = 64 * 1024 * 1024usize;
             let mut disks = Vec::with_capacity(plan.current.len());
             for (slot_idx, current_id) in plan.current.iter().copied().enumerate() {
-                let (mut current, size) = read_vdi_chain(&plan.media, current_id, &opened)?;
-                map_bytes += size;
-                if map_bytes > 64 * 1024 * 1024 {
-                    return Err(Error::Appliance("The snapshot chain exceeds the metadata budget"));
-                }
+                let mut slot_checks: std::collections::HashSet<MachineId> = std::collections::HashSet::new();
+                let mut current = read_vdi_chain(
+                    &plan.media,
+                    current_id,
+                    &opened,
+                    &mut layers,
+                    &mut remaining_map_bytes,
+                    &mut slot_checks,
+                )?;
                 let mut states = Vec::with_capacity(plan.snapshots.len());
                 for state in &plan.snapshots {
-                    let (raw, size) = read_vdi_chain(&plan.media, state.media[slot_idx], &opened)?;
-                    map_bytes += size;
-                    if map_bytes > 64 * 1024 * 1024 || raw.bytes != current.bytes {
-                        return Err(Error::Appliance(
-                            "Snapshot disk geometries differ or the snapshot chain exceeds the metadata budget",
-                        ));
+                    let raw = read_vdi_chain(
+                        &plan.media,
+                        state.media[slot_idx],
+                        &opened,
+                        &mut layers,
+                        &mut remaining_map_bytes,
+                        &mut slot_checks,
+                    )?;
+                    if raw.bytes != current.bytes {
+                        return Err(Error::Appliance("Snapshot disk geometries differ"));
                     }
                     states.push(super::SnapshotDisk {
                         name: state.name.clone(),
@@ -1018,7 +1029,12 @@ mod platform {
                         resources: (slot_idx == 0).then_some((state.cpus, state.memory_mib)),
                     });
                 }
-                current.source_checks.push((descriptor.try_clone()?, source.clone()));
+                for id in slot_checks {
+                    if let Some((file, before)) = opened.get(&id) {
+                        current.source_checks.push((std::sync::Arc::clone(file), before.clone()));
+                    }
+                }
+                current.source_checks.push((std::sync::Arc::clone(&descriptor), source.clone()));
                 current.snapshots = Some(super::SnapshotImport {
                     fresh_firmware: false,
                     states,
@@ -1091,48 +1107,58 @@ mod platform {
     fn read_vdi_chain(
         media: &[crate::appliance::vbox::Medium],
         mut id: MachineId,
-        opened: &std::collections::HashMap<MachineId, (File, os::FileStamp)>,
-    ) -> Result<(RawAppliance, usize), Error> {
+        opened: &std::collections::HashMap<MachineId, (std::sync::Arc<File>, os::FileStamp)>,
+        layers: &mut std::collections::HashMap<MachineId, std::sync::Arc<crate::appliance::vdi::SharedLayer>>,
+        remaining_budget: &mut usize,
+        seen: &mut std::collections::HashSet<MachineId>,
+    ) -> Result<RawAppliance, Error> {
+        let leaf_id = id;
         let mut chain = Vec::new();
         loop {
             let medium = media.iter().find(|m| m.id == id).ok_or(Error::Appliance("Missing VDI parent"))?;
             chain.push(medium);
+            seen.insert(medium.id);
             match medium.parent {
                 Some(parent) => id = parent,
                 None => break,
             }
         }
-        let mut decoder = None;
-        let mut checks = Vec::new();
+        let mut parent_layer = None;
         for medium in chain.into_iter().rev() {
-            let (original, before) = opened.get(&medium.id).ok_or(Error::Appliance("Missing VDI source"))?;
-            let file = original.try_clone()?;
-            if *before != stamp(&file)? {
+            if let Some(existing) = layers.get(&medium.id) {
+                parent_layer = Some(std::sync::Arc::clone(existing));
+                continue;
+            }
+            let (file, before) = opened.get(&medium.id).ok_or(Error::Appliance("Missing VDI source"))?;
+            if *before != stamp(file)? {
                 return Err(Error::Appliance("VDI chain changed during import"));
             }
-            decoder =
-                Some(crate::appliance::vdi::Decoder::open_chain(file.try_clone()?, before.length, medium.id, decoder)?);
-            if *before != stamp(&file)? {
+            let layer = crate::appliance::vdi::SharedLayer::open_chain(
+                std::sync::Arc::clone(file),
+                before.length,
+                medium.id,
+                parent_layer,
+                remaining_budget,
+            )?;
+            if *before != stamp(file)? {
                 return Err(Error::Appliance("VDI chain changed during import"));
             }
-            checks.push((file, before.clone()));
+            layers.insert(medium.id, std::sync::Arc::clone(&layer));
+            parent_layer = Some(layer);
         }
-        let decoder = decoder.ok_or(Error::Appliance("Empty VDI chain"))?;
-        let size = decoder.map_bytes();
-        let (file, source_stamp) = checks.pop().ok_or(Error::Appliance("Empty VDI chain"))?;
-        Ok((
-            RawAppliance {
-                name: "Imported virtual disk".into(),
-                bytes: decoder.virtual_size(),
-                declared: Default::default(),
-                file,
-                decoder: Some(Box::new(decoder)),
-                source_stamp,
-                source_checks: checks,
-                snapshots: None,
-            },
-            size,
-        ))
+        let head = parent_layer.ok_or(Error::Appliance("Empty VDI chain"))?;
+        let decoder = crate::appliance::vdi::ChainDecoder::new(head);
+        let (file, source_stamp) = opened.get(&leaf_id).ok_or(Error::Appliance("Missing VDI source"))?;
+        Ok(RawAppliance {
+            name: "Imported virtual disk".into(),
+            bytes: decoder.virtual_size(),
+            declared: Default::default(),
+            file: std::sync::Arc::clone(file),
+            decoder: Some(Box::new(decoder)),
+            source_stamp: source_stamp.clone(),
+            source_checks: Vec::new(),
+            snapshots: None,
+        })
     }
 
     fn read_standalone(path: &Path, mut file: File) -> Result<RawAppliance, Error> {
@@ -1153,7 +1179,7 @@ mod platform {
                 name: "Imported raw disk".into(),
                 bytes,
                 declared: Default::default(),
-                file,
+                file: std::sync::Arc::new(file),
                 decoder: None,
                 source_stamp,
                 source_checks: Vec::new(),
@@ -1178,7 +1204,7 @@ mod platform {
             name: "Imported virtual disk".into(),
             bytes,
             declared: Default::default(),
-            file,
+            file: std::sync::Arc::new(file),
             decoder: Some(decoder),
             source_stamp,
             source_checks: Vec::new(),
@@ -1220,7 +1246,7 @@ mod platform {
             name: desc.name,
             bytes,
             declared: desc.declared,
-            file,
+            file: std::sync::Arc::new(file),
             decoder,
             source_stamp,
             source_checks: Vec::new(),
@@ -1361,7 +1387,8 @@ mod platform {
             let mut buffered = std::io::BufReader::with_capacity(1024 * 1024, decoder);
             std::io::copy(&mut buffered, raw.as_file_mut())?
         } else {
-            std::io::copy(&mut (&mut source.file).take(source.bytes), raw.as_file_mut())?
+            let file: &File = &source.file;
+            std::io::copy(&mut file.take(source.bytes), raw.as_file_mut())?
         };
         if copied != source.bytes || before != stamp(&source.file)? || !source_is_unchanged(source)? {
             return Err(Error::Disk("Appliance changed during import; no machine was registered".into()));
