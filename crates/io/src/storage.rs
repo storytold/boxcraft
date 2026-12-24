@@ -1212,6 +1212,7 @@ mod platform {
     enum SharedSnapshotLayer {
         Vdi(std::sync::Arc<crate::appliance::vdi::SharedLayer>),
         Vhd(std::sync::Arc<crate::appliance::vhd::SharedLayer>),
+        Vmdk(std::sync::Arc<crate::appliance::vmdk::SharedLayer>),
     }
 
     fn read_snapshot_chain(
@@ -1277,6 +1278,24 @@ mod platform {
                         remaining_budget,
                     )?)
                 }
+                (MediumFormat::Vmdk, None) => {
+                    SharedSnapshotLayer::Vmdk(crate::appliance::vmdk::SharedLayer::open_chain(
+                        std::sync::Arc::clone(file),
+                        before.length,
+                        medium.id,
+                        None,
+                        remaining_budget,
+                    )?)
+                }
+                (MediumFormat::Vmdk, Some(SharedSnapshotLayer::Vmdk(parent))) => {
+                    SharedSnapshotLayer::Vmdk(crate::appliance::vmdk::SharedLayer::open_chain(
+                        std::sync::Arc::clone(file),
+                        before.length,
+                        medium.id,
+                        Some(parent),
+                        remaining_budget,
+                    )?)
+                }
                 _ => {
                     return Err(Error::Appliance("VirtualBox snapshot chain mixes incompatible disk formats"));
                 }
@@ -1295,6 +1314,10 @@ mod platform {
             }
             SharedSnapshotLayer::Vhd(head) => {
                 let decoder = crate::appliance::vhd::ChainDecoder::new(head);
+                (decoder.virtual_size(), Box::new(decoder))
+            }
+            SharedSnapshotLayer::Vmdk(head) => {
+                let decoder = crate::appliance::vmdk::ChainDecoder::new(head);
                 (decoder.virtual_size(), Box::new(decoder))
             }
         };

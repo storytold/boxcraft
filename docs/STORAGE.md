@@ -621,25 +621,26 @@ The import preserves the name, CPU count, RAM and supported BIOS/EFI firmware. F
 ### Import cold VirtualBox disk snapshots
 
 A powered-off x86 BIOS or UEFI machine, or Arm64 UEFI machine, with up to four
-matching local VDI or VHD disks on one controller and up to 32 cold snapshots
-can be imported through the same `import-virtualbox` command or the desktop
-import review. Keep the entire source tree, including the snapshots in the
-adjacent `Snapshots/` folder. BoxCraft checks VDI parent/revision UUIDs and VHD
-unique/parent UUIDs without opening parent locator paths, reconstructs each disk
-state and compares its sectors with the new QCOW2, and retains snapshot names,
-branching parents, each checkpoint's historical CPU and RAM, and the working
-disks' current state. Use BoxCraft's normal snapshot manager to restore, rename,
-delete or create checkpoints. Names must meet BoxCraft's snapshot naming rules.
-The source remains untouched. Copying every disk state can require substantial
-time and storage; test the imported guest before removing the source.
+matching local VDI, VHD or monolithic-sparse VMDK disks on one controller and up
+to 32 cold snapshots can be imported through the same `import-virtualbox` command
+or the desktop import review. Keep the entire source tree, including the snapshots
+in the adjacent `Snapshots/` folder. BoxCraft checks VDI parent/revision UUIDs,
+VHD unique/parent UUIDs and VMDK image/parent UUIDs plus CID/parentCID linkage
+without opening parent locator paths or `parentFileNameHint` values, reconstructs
+each disk state and compares its sectors with the new QCOW2, and retains snapshot
+names, branching parents, each checkpoint's historical CPU and RAM, and the
+working disks' current state. Use BoxCraft's normal snapshot manager to restore,
+rename, delete or create checkpoints. Names must meet BoxCraft's snapshot naming
+rules. The source remains untouched. Copying every disk state can require
+substantial time and storage; test the imported guest before removing the source.
 
 These are disk checkpoints, not saved execution states. Restoring an imported
 checkpoint restores its disks together with that checkpoint's recorded CPU count
 and RAM, while other devices follow the imported machine's current settings;
 checkpoints that change firmware, platform or attached disk slots are refused.
-Snapshot timestamps are import times. Saved RAM, encrypted media and
-differencing VMDK chains are not imported as snapshots yet. An unsupported
-snapshot tree is refused, rather than silently flattened.
+Snapshot timestamps are import times. Saved RAM, encrypted media and split,
+flat or stream-optimized VMDK chains are not imported as snapshots. An
+unsupported snapshot tree is refused, rather than silently flattened.
 
 For UEFI, explicitly accept **Import disk checkpoints with fresh firmware variables** in
 the desktop review, or pass `--fresh-snapshot-firmware` to the CLI. BoxCraft does not
