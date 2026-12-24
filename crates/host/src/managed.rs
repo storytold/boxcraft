@@ -1369,9 +1369,8 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
     // cannot give is refused here as `create` and `edit` refuse it. A manual installer start is told apart
     // by `unavailable_here`, which has the plan.
     if !cfg!(target_os = "linux") {
-        // Windows has no free memory check yet.
+        crate::memory_free(cfg, crate::memory().available_mib)?;
         if cfg!(target_os = "macos") {
-            crate::memory_free(cfg, crate::memory().available_mib)?;
             preflight_coreaudio(guided, cfg, |tool| {
                 tools::command(tool)
                     .args(["-audiodev", "help"])

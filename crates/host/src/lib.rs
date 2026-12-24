@@ -123,6 +123,9 @@ pub struct Host {
     /// Why guests use `backend` rather than QEMU, on a host where QEMU is the first choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
+    /// This computer's memory in MiB, when the OS reports it.
+    #[serde(skip_serializing_if = "Memory::is_empty")]
+    pub memory: Memory,
 }
 
 /// Which QEMU is in use and where it came from.
@@ -227,6 +230,7 @@ impl Host {
             qemu,
             qemu_vnc,
             fallback,
+            memory: memory(),
         }
     }
 }
@@ -266,10 +270,18 @@ fn cpus_within(cpus: u16, host: Option<usize>) -> Result<(), String> {
 
 /// This computer's memory in MiB: all of it, and what the OS says programs can still be given without
 /// swapping. A figure the OS does not report is absent.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Memory {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub total_mib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub available_mib: Option<u64>,
+}
+
+impl Memory {
+    pub fn is_empty(&self) -> bool {
+        self.total_mib.is_none() && self.available_mib.is_none()
+    }
 }
 
 /// One reading, taken now.
@@ -290,7 +302,7 @@ pub fn memory() -> Memory {
     }
 }
 
-#[cfg(any(target_os = "linux", all(test, qemu_host)))]
+#[cfg(any(target_os = "linux", test))]
 fn meminfo(text: &str) -> Memory {
     let mib = |name: &str| {
         let rest = text.lines().find_map(|line| line.strip_prefix(name))?;
@@ -324,7 +336,6 @@ fn memory_within(memory_mib: u32, total: Option<u64>) -> Result<(), String> {
 
 /// Refuse a guest larger than the memory the host says it can hand out without swapping, unless the
 /// machine allows it. An unknown figure refuses nothing.
-#[cfg(qemu_host)]
 pub(crate) fn memory_free(config: &boxcraft_model::Definition, available: Option<u64>) -> Result<(), String> {
     match available {
         Some(available) if !config.overcommit && u64::from(config.memory_mib) > available => Err(format!(
@@ -365,6 +376,21 @@ fn memory_is_bound_by_what_the_host_has_when_it_is_known() {
         assert_eq!(memory_exists(&config(total)), Ok(()));
         assert!(memory_exists(&config(total + 1)).unwrap_err().contains(&format!("has {total} MiB")));
     }
+    assert!(Memory::default().is_empty());
+    let populated = Memory { total_mib: Some(16384), available_mib: Some(8192) };
+    assert!(!populated.is_empty());
+    let encoded = serde_json::to_value(populated).unwrap();
+    assert_eq!(encoded, serde_json::json!({"total_mib": 16384, "available_mib": 8192}));
+    let probed = Host::probe();
+    if let (Some(total), Some(available)) = (probed.memory.total_mib, probed.memory.available_mib) {
+        assert!(available <= total, "{:?}", probed.memory);
+    }
+    let guest = |memory_mib, overcommit| boxcraft_model::Definition { memory_mib, overcommit, ..Default::default() };
+    assert_eq!(memory_free(&guest(4096, false), Some(4096)), Ok(()));
+    let over = memory_free(&guest(4097, false), Some(4096)).unwrap_err();
+    assert!(over.contains("4097 MiB") && over.contains("4096 MiB available") && over.contains("--overcommit true"));
+    assert_eq!(memory_free(&guest(4097, true), Some(4096)), Ok(()));
+    assert_eq!(memory_free(&guest(4097, false), None), Ok(()));
 }
 
 /// One pcap file in a machine's captures folder. Its contents are whatever the guest sent and received.

@@ -391,11 +391,21 @@ fn boot(config: &Definition, iso: &Path, devices: &Passthrough, embedded: bool) 
     launch(config, &iso, firmware, devices, embedded)
 }
 fn checked(config: &Definition, iso: &Path, devices: &Passthrough) -> Result<(std::path::PathBuf, Firmware), String> {
+    checked_with_available(config, iso, devices, crate::memory().available_mib)
+}
+
+fn checked_with_available(
+    config: &Definition,
+    iso: &Path,
+    devices: &Passthrough,
+    available_mib: Option<u64>,
+) -> Result<(std::path::PathBuf, Firmware), String> {
     config.validate().map_err(|e| e.to_string())?;
     crate::cpus_fit(config)?;
     crate::memory_exists(config)?;
     crate::no_secure_boot(config)?;
     let firmware = compatibility(config)?;
+    crate::memory_free(config, available_mib)?;
     let iso = iso.canonicalize().map_err(|e| format!("Cannot locate ISO ({e})"))?;
     if !iso.is_file() || !iso.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("iso")) {
         return Err("Choose a regular .iso file".into());
@@ -507,6 +517,7 @@ pub fn boot_hyperv_disk(
     crate::cpus_fit(config)?;
     crate::memory_exists(config)?;
     let firmware = compatibility(config)?;
+    crate::memory_free(config, crate::memory().available_mib)?;
     // Hyper-V gives a UEFI disk guest the saved TPM and Secure Boot. Anything it cannot do is refused here.
     let security = crate::hyperv_security::plan(config, firmware)?;
     let local = |path: &Path| {
@@ -1127,6 +1138,21 @@ fn firmware_and_architecture_match_the_linux_guest() {
     assert_eq!(compatibility(&config), Ok(Firmware::Uefi));
     config.architecture = Architecture::Aarch64;
     assert!(compatibility(&config).is_err());
+}
+
+#[cfg(any(target_os = "macos", all(any(target_os = "linux", target_os = "windows"), target_arch = "x86_64")))]
+#[test]
+fn live_iso_checks_free_host_memory_unless_overcommit_is_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("live.iso");
+    std::fs::write(&iso, "").unwrap();
+    let arch = Architecture::Native.resolved();
+    let mut config = Definition { name: "Live".into(), architecture: arch, memory_mib: 512, ..Default::default() };
+    let refused = checked_with_available(&config, &iso, &Passthrough::default(), Some(256)).unwrap_err();
+    assert!(refused.contains("512 MiB") && refused.contains("256 MiB available"), "{refused}");
+    assert!(checked_with_available(&config, &iso, &Passthrough::default(), Some(512)).is_ok());
+    config.overcommit = true;
+    assert!(checked_with_available(&config, &iso, &Passthrough::default(), Some(256)).is_ok());
 }
 
 #[cfg(qemu_host)]

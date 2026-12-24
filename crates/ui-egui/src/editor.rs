@@ -1193,19 +1193,19 @@ impl Editor {
 
     fn system_page(&mut self, ui: &mut Ui) {
         self.hardware(ui);
-        // A disk boot on Linux or a Mac has the host memory check. Only a QEMU disk boot on Linux has
+        // Every host checks free memory before starting a guest. Only a QEMU disk boot on Linux has
         // the balloon, and only QEMU reads the clock.
         if !super::PERSISTENT_HOST {
-            let offered = if cfg!(target_os = "macos") {
-                ui.add_space(super::gaps(ui).section);
-                super::section(ui, "Memory management");
-                self.overcommit(ui);
-                "Sockets, the CPU model, nested virtualization, the memory balloon and the hardware clock"
-            } else {
-                "Sockets, the CPU model, nested virtualization, the memory balloon, starting without enough free memory and the hardware clock"
-            };
             ui.add_space(super::gaps(ui).section);
-            caption(ui, &format!("{offered} are offered for QEMU disk guests on Linux x86-64. {ELSEWHERE}"));
+            super::section(ui, "Memory management");
+            self.overcommit(ui);
+            ui.add_space(super::gaps(ui).section);
+            caption(
+                ui,
+                &format!(
+                    "Sockets, the CPU model, nested virtualization, the memory balloon and the hardware clock are offered for QEMU disk guests on Linux x86-64. {ELSEWHERE}"
+                ),
+            );
             return;
         }
         ui.add_space(14.);
@@ -2837,5 +2837,24 @@ mod tests {
         // Advertise only the firmware the current configuration does not use.
         editor.iso_boot_modes = Some((firmware != Firmware::Bios, firmware != Firmware::Uefi));
         assert!(editor.boot_offer(&Status::NativeReady, false).unwrap_err().contains(firmware.label()));
+    }
+
+    #[test]
+    fn system_settings_offer_free_memory_override_on_every_host() {
+        use super::{MachineId, Place};
+        use craft_ui::testing::Fixture;
+
+        let mut editor =
+            Editor::new(Some(MachineId::new_v4()), Definition { name: "Lab".into(), ..Default::default() });
+        editor.open_on(Place::System);
+        let mut fixture = Fixture::new(move |ui| {
+            let _ = editor.show(ui);
+        });
+        fixture.room(egui::vec2(960., 720.)).settle();
+        assert!(
+            fixture.texts().iter().any(|run| run.text.contains("Allow starting without enough free host memory")),
+            "{:?}",
+            fixture.texts()
+        );
     }
 }

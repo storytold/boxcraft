@@ -173,8 +173,8 @@ fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
         "config.processor.model" => !model,
         "config.processor.nested" => !nested,
         "config.processor.sockets" => !sockets,
-        // The desktop starts marked machines, and checks free memory before a start, on Linux only.
-        "config.autostart" | "config.overcommit" => true,
+        // The desktop starts marked machines on Linux only.
+        "config.autostart" => true,
         "data_disks" => machine.data_disks.is_empty(),
         _ => false,
     };
@@ -498,7 +498,7 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             allowed(c.overcommit),
             "Whether the machine may start when this computer has less free memory than the guest is given.",
             System,
-            true,
+            false,
         ),
         row(
             "config.tpm",
@@ -776,7 +776,9 @@ mod tests {
             assert!(matches!(disk(&old), Here::Instead(_)));
             assert!(matches!(here(&arm, runner, "config.network_card"), Here::Instead(_)));
             assert_eq!(here(&pc, runner, "config.network_card"), Here::Used);
-            for key in ["config.guest_agent", "config.clock", "config.display", "forwards", "config.name"] {
+            for key in
+                ["config.guest_agent", "config.clock", "config.display", "config.overcommit", "forwards", "config.name"]
+            {
                 assert_eq!(here(&arm, runner, key), Here::Used, "{key}");
             }
         }
@@ -800,6 +802,7 @@ mod tests {
             assert_eq!(here(&arm, Runner::Native, key), Here::Unused, "{key}");
         }
         assert_eq!(here(&arm, Runner::Native, "config.name"), Here::Used);
+        assert_eq!(here(&arm, Runner::Native, "config.overcommit"), Here::Used);
         // Host-only is read by QEMU on every host where QEMU runs disks.
         assert_eq!(here(&machine(json!({"network": "host-only"})), Runner::Qemu, "config.network"), Here::Used);
         // What only Linux gives a QEMU guest so far: unused while off, and in the way of a start while on.
