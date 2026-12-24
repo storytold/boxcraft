@@ -16,10 +16,17 @@ pub(crate) struct Machine {
     pub snapshots: Option<ColdSnapshots>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MediumFormat {
+    Vdi,
+    Vhd,
+}
+
 pub(crate) struct Medium {
     pub id: MachineId,
     pub parent: Option<MachineId>,
     pub file: String,
+    pub format: MediumFormat,
 }
 
 pub(crate) struct Snapshot {
@@ -43,7 +50,7 @@ pub(crate) struct ColdSnapshots {
 const MAX_DISKS: usize = 4;
 const SNAPSHOT_LIMIT: usize = 32;
 const SNAPSHOT_DISK: Error = Error::Appliance(
-    "Snapshot import requires a powered-off VM with matching local VDI disks and cold disk-only checkpoints",
+    "Snapshot import requires a powered-off VM with matching local VDI or VHD disks and cold disk-only checkpoints",
 );
 
 fn optional<'a>(node: &'a El, name: &'static str) -> Result<Option<&'a El>, Error> {
@@ -222,7 +229,7 @@ pub(crate) fn read(input: impl Read) -> Result<Machine, Error> {
 
 fn snapshot_media(
     node: &El,
-    parent: Option<MachineId>,
+    parent: Option<(MachineId, MediumFormat)>,
     tree_count: &mut usize,
     out: &mut Vec<Medium>,
 ) -> Result<(), Error> {
@@ -231,8 +238,15 @@ fn snapshot_media(
         || node.children("vbox:Property").next().is_some()
         || node.attr("type").is_some_and(|kind| kind != "Normal")
         || node.attr("autoReset").is_some_and(|value| value != "false")
-        || !node.attr("format").is_some_and(|kind| kind.eq_ignore_ascii_case("VDI"))
     {
+        return Err(SNAPSHOT_DISK);
+    }
+    let format = match node.attr("format") {
+        Some(kind) if kind.eq_ignore_ascii_case("VDI") => MediumFormat::Vdi,
+        Some(kind) if kind.eq_ignore_ascii_case("VHD") => MediumFormat::Vhd,
+        _ => return Err(SNAPSHOT_DISK),
+    };
+    if parent.is_some_and(|(_, parent_format)| parent_format != format) {
         return Err(SNAPSHOT_DISK);
     }
     let file = node.attr("location").ok_or(INVALID)?;
@@ -242,7 +256,11 @@ fn snapshot_media(
         file
     };
     basename(leaf).map_err(|_| SNAPSHOT_DISK)?;
-    if !leaf.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("vdi")) {
+    let expected_ext = match format {
+        MediumFormat::Vdi => "vdi",
+        MediumFormat::Vhd => "vhd",
+    };
+    if !leaf.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(expected_ext)) {
         return Err(SNAPSHOT_DISK);
     }
     let path = if leaf == file { file.to_owned() } else { format!("Snapshots/{leaf}") };
@@ -251,9 +269,9 @@ fn snapshot_media(
         return Err(INVALID);
     }
     *tree_count += 1;
-    out.push(Medium { id, parent, file: path });
+    out.push(Medium { id, parent: parent.map(|(pid, _)| pid), file: path, format });
     for child in node.children("vbox:HardDisk") {
-        snapshot_media(child, Some(id), tree_count, out)?;
+        snapshot_media(child, Some((id, format)), tree_count, out)?;
     }
     Ok(())
 }
@@ -661,6 +679,40 @@ mod tests {
         assert_eq!(plan.snapshots.len(), SNAPSHOT_LIMIT);
         assert_eq!(plan.current_parent, format!("S{SNAPSHOT_LIMIT}"));
         assert!(read(make_chain(SNAPSHOT_LIMIT + 1).as_bytes()).is_err());
+    }
+
+    #[test]
+    fn cold_vhd_and_mixed_slot_snapshot_trees_are_accepted_while_mixed_chain_formats_are_refused() {
+        const S_BASE: &str = "{00000000-0000-0000-0000-000000000401}";
+        const S_CUR: &str = "{00000000-0000-0000-0000-000000000402}";
+        const D_BASE: &str = "{00000000-0000-0000-0000-000000000403}";
+        const D_CUR: &str = "{00000000-0000-0000-0000-000000000404}";
+        const SNAP: &str = "{00000000-0000-0000-0000-000000000405}";
+        let attach = |sys, data| {
+            format!(
+                r#"<StorageControllers><StorageController name="SATA"><AttachedDevice type="HardDisk" port="0" device="0"><Image uuid="{sys}"/></AttachedDevice><AttachedDevice type="HardDisk" port="1" device="0"><Image uuid="{data}"/></AttachedDevice></StorageController></StorageControllers>"#
+            )
+        };
+        let xml = format!(
+            r#"<VirtualBox xmlns="http://www.virtualbox.org/" version="1.20-linux"><Machine name="VHD Tree" currentSnapshot="{SNAP}"><MediaRegistry><HardDisks><HardDisk uuid="{S_BASE}" location="sys.vhd" format="VHD"><HardDisk uuid="{S_CUR}" location="Snapshots/sys-cur.vhd" format="VHD"/></HardDisk><HardDisk uuid="{D_BASE}" location="data.vdi" format="VDI"><HardDisk uuid="{D_CUR}" location="Snapshots/data-cur.vdi" format="VDI"/></HardDisk></HardDisks></MediaRegistry><Platform architecture="x86"><CPU count="2"/></Platform><Hardware><Memory RAMSize="1024"/></Hardware>{}<Snapshot name="Root" uuid="{SNAP}"><Hardware><CPU count="2"/><Memory RAMSize="1024"/></Hardware>{}</Snapshot></Machine></VirtualBox>"#,
+            attach(S_CUR, D_CUR),
+            attach(S_BASE, D_BASE),
+        );
+        let parsed = read(xml.as_bytes()).unwrap();
+        let plan = parsed.snapshots.unwrap();
+        let fmt = |id: &str| plan.media.iter().find(|m| m.id == id.parse::<MachineId>().unwrap()).unwrap().format;
+        assert_eq!(fmt(S_BASE), MediumFormat::Vhd);
+        assert_eq!(fmt(S_CUR), MediumFormat::Vhd);
+        assert_eq!(fmt(D_BASE), MediumFormat::Vdi);
+        assert_eq!(fmt(D_CUR), MediumFormat::Vdi);
+        // Mixing VHD parent with VDI child (or mismatched extension/format) must be refused.
+        let mixed_chain = xml.replace(
+            r#"location="Snapshots/sys-cur.vhd" format="VHD""#,
+            r#"location="Snapshots/sys-cur.vdi" format="VDI""#,
+        );
+        assert!(read(mixed_chain.as_bytes()).is_err());
+        let bad_ext = xml.replace(r#"location="Snapshots/sys-cur.vhd""#, r#"location="Snapshots/sys-cur.vdi""#);
+        assert!(read(bad_ext.as_bytes()).is_err());
     }
 }
 

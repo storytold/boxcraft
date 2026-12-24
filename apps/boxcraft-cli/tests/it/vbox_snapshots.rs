@@ -369,6 +369,267 @@ fn multi_disk_branched_cold_import_restores_every_disk_branch_and_historical_har
     assert_eq!(fs::read_to_string(path).unwrap(), xml);
 }
 
+fn vhd_checksum(bytes: &[u8], skip: usize) -> u32 {
+    !bytes[..skip].iter().chain(&bytes[skip + 4..]).map(|&b| u32::from(b)).sum::<u32>()
+}
+
+fn vhd_footer(kind: u32, size: u64, data_offset: u64, uid: [u8; 16]) -> [u8; 512] {
+    let mut footer = [0; 512];
+    footer[..8].copy_from_slice(b"conectix");
+    footer[8..12].copy_from_slice(&2_u32.to_be_bytes());
+    footer[12..16].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+    footer[16..24].copy_from_slice(&data_offset.to_be_bytes());
+    footer[40..48].copy_from_slice(&size.to_be_bytes());
+    footer[48..56].copy_from_slice(&size.to_be_bytes());
+    footer[60..64].copy_from_slice(&kind.to_be_bytes());
+    footer[68..84].copy_from_slice(&uid);
+    let sum = vhd_checksum(&footer, 64);
+    footer[64..68].copy_from_slice(&sum.to_be_bytes());
+    footer
+}
+
+fn vhd_fixed(sectors: &[u8], uid: [u8; 16]) -> Vec<u8> {
+    let size = (sectors.len() * 512) as u64;
+    let mut bytes: Vec<u8> = sectors.iter().flat_map(|&b| [b; 512]).collect();
+    bytes.extend_from_slice(&vhd_footer(2, size, u64::MAX, uid));
+    bytes
+}
+
+fn vhd_sparse(
+    size: u64,
+    block: usize,
+    uid: [u8; 16],
+    parent_uid: Option<[u8; 16]>,
+    blocks: &[Option<Vec<Option<u8>>>],
+) -> Vec<u8> {
+    let kind = if parent_uid.is_some() { 4 } else { 3 };
+    let footer = vhd_footer(kind, size, 512, uid);
+    let count = blocks.len();
+    let bat_bytes = (count * 4).next_multiple_of(512);
+    let mut bytes = vec![0; 512 + 1024 + bat_bytes];
+    bytes[..512].copy_from_slice(&footer);
+    let h = &mut bytes[512..1536];
+    h[..8].copy_from_slice(b"cxsparse");
+    h[8..16].copy_from_slice(&u64::MAX.to_be_bytes());
+    h[16..24].copy_from_slice(&1536_u64.to_be_bytes());
+    h[24..28].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+    h[28..32].copy_from_slice(&(count as u32).to_be_bytes());
+    h[32..36].copy_from_slice(&(block as u32).to_be_bytes());
+    if let Some(parent) = parent_uid {
+        h[40..56].copy_from_slice(&parent);
+        // Non-empty Parent Unicode Name and locator entries must never be opened or followed.
+        h[64..74].copy_from_slice(&[0, b'/', 0, b'b', 0, b'a', 0, b'd', 0, b'!']);
+        h[576..580].copy_from_slice(b"W2ru");
+        h[580..584].copy_from_slice(&512_u32.to_be_bytes());
+        h[584..588].copy_from_slice(&16_u32.to_be_bytes());
+        h[592..600].copy_from_slice(&1536_u64.to_be_bytes());
+    }
+    let sum = vhd_checksum(h, 36);
+    h[36..40].copy_from_slice(&sum.to_be_bytes());
+    let bitmap_bytes = (block / 512).div_ceil(8).next_multiple_of(512);
+    let mut table = vec![u32::MAX; count];
+    for (idx, entry) in blocks.iter().enumerate() {
+        let Some(sectors) = entry else { continue };
+        table[idx] = (bytes.len() / 512) as u32;
+        let mut stored = vec![0; bitmap_bytes + block];
+        let (bitmap, payload) = stored.split_at_mut(bitmap_bytes);
+        for (s, val) in sectors.iter().enumerate() {
+            let dst = &mut payload[s * 512..(s + 1) * 512];
+            match val {
+                Some(byte) => {
+                    bitmap[s / 8] |= 0x80 >> (s % 8);
+                    dst.fill(*byte);
+                }
+                None => dst.fill(0xee),
+            }
+        }
+        bytes.extend_from_slice(&stored);
+    }
+    for (idx, entry) in table.iter().enumerate() {
+        bytes[1536 + idx * 4..1540 + idx * 4].copy_from_slice(&entry.to_be_bytes());
+    }
+    bytes.extend_from_slice(&footer);
+    bytes
+}
+
+fn uuid_bytes_be(id: &str) -> [u8; 16] {
+    let hex: String = id.chars().filter(|c| *c != '-').collect();
+    let mut bytes = [0; 16];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+    }
+    bytes
+}
+
+#[test]
+fn multi_disk_branched_vhd_cold_import_restores_every_disk_branch_and_ignores_locators() {
+    let required = cfg!(target_os = "linux") && std::env::var_os("CI").is_some();
+    if !std::process::Command::new("qemu-img").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        assert!(!required, "Linux CI must install qemu-utils");
+        eprintln!("qemu-img is not installed; VHD multi-disk checkpoint fixture unavailable");
+        return;
+    }
+
+    const S_ROOT: &str = "10000000-0000-0000-0000-000000000101";
+    const S_A: &str = "10000000-0000-0000-0000-000000000102";
+    const S_B: &str = "10000000-0000-0000-0000-000000000103";
+    const S_CUR: &str = "10000000-0000-0000-0000-000000000104";
+
+    const D_ROOT: &str = "20000000-0000-0000-0000-000000000201";
+    const D_A: &str = "20000000-0000-0000-0000-000000000202";
+    const D_B: &str = "20000000-0000-0000-0000-000000000203";
+    const D_CUR: &str = "20000000-0000-0000-0000-000000000204";
+
+    const SNAP_ROOT: &str = "30000000-0000-0000-0000-000000000301";
+    const SNAP_A: &str = "30000000-0000-0000-0000-000000000302";
+    const SNAP_B: &str = "30000000-0000-0000-0000-000000000303";
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let path = dir.join("vhd-multi.vbox");
+    let library = dir.join("lab.json");
+    fs::create_dir(dir.join("Snapshots")).unwrap();
+
+    // System disk: Fixed VHD base (big-endian UUID) + 1024-byte-block differencing children.
+    // Data disk: Dynamic VHD base (mixed-endian UUID, 1024-byte blocks) + 512-byte-block differencing children.
+    let files = [
+        ("sys.vhd", vhd_fixed(&[1, 2, 3, 4], uuid_bytes_be(S_ROOT))),
+        (
+            "Snapshots/sys-a.vhd",
+            vhd_sparse(
+                2048,
+                1024,
+                uuid_bytes_be(S_A),
+                Some(uuid_bytes_be(S_ROOT)),
+                &[Some(vec![None, Some(0)]), Some(vec![Some(13), None])],
+            ),
+        ),
+        (
+            "Snapshots/sys-b.vhd",
+            vhd_sparse(
+                2048,
+                1024,
+                uuid_bytes_be(S_B),
+                Some(uuid_bytes_be(S_ROOT)),
+                &[None, Some(vec![Some(23), Some(24)])],
+            ),
+        ),
+        (
+            "Snapshots/sys-cur.vhd",
+            vhd_sparse(2048, 1024, uuid_bytes_be(S_CUR), Some(uuid_bytes_be(S_B)), &[Some(vec![Some(31), None]), None]),
+        ),
+        (
+            "data.vhd",
+            vhd_sparse(
+                2048,
+                1024,
+                uuid_bytes(D_ROOT),
+                None,
+                &[Some(vec![Some(10), None]), Some(vec![Some(30), Some(40)])],
+            ),
+        ),
+        (
+            "Snapshots/data-a.vhd",
+            vhd_sparse(
+                2048,
+                512,
+                uuid_bytes(D_A),
+                Some(uuid_bytes(D_ROOT)),
+                &[None, Some(vec![Some(20)]), None, Some(vec![Some(0)])],
+            ),
+        ),
+        (
+            "Snapshots/data-b.vhd",
+            vhd_sparse(2048, 512, uuid_bytes(D_B), Some(uuid_bytes(D_ROOT)), &[None, None, Some(vec![Some(50)]), None]),
+        ),
+        (
+            "Snapshots/data-cur.vhd",
+            vhd_sparse(2048, 512, uuid_bytes(D_CUR), Some(uuid_bytes(D_B)), &[None, None, None, Some(vec![Some(60)])]),
+        ),
+    ];
+    for (name, bytes) in &files {
+        fs::write(dir.join(name), bytes).unwrap();
+    }
+
+    let attach = |sys, data| {
+        format!(
+            r#"<StorageControllers><StorageController name="SATA"><AttachedDevice type="HardDisk" port="0" device="0"><Image uuid="{{{sys}}}"/></AttachedDevice><AttachedDevice type="HardDisk" port="1" device="0"><Image uuid="{{{data}}}"/></AttachedDevice></StorageController></StorageControllers>"#
+        )
+    };
+    let hw = |cpus, ram| {
+        format!(
+            r#"<Platform architecture="x86"><CPU count="{cpus}"/></Platform><Hardware><Memory RAMSize="{ram}"/></Hardware>"#
+        )
+    };
+    let xml = format!(
+        r#"<VirtualBox xmlns="http://www.virtualbox.org/" version="1.20-linux"><Machine name="VHD Multi" currentSnapshot="{{{SNAP_B}}}"><MediaRegistry><HardDisks><HardDisk uuid="{{{S_ROOT}}}" location="sys.vhd" format="VHD"><HardDisk uuid="{{{S_A}}}" location="Snapshots/sys-a.vhd" format="VHD"/><HardDisk uuid="{{{S_B}}}" location="Snapshots/sys-b.vhd" format="VHD"><HardDisk uuid="{{{S_CUR}}}" location="Snapshots/sys-cur.vhd" format="VHD"/></HardDisk></HardDisk><HardDisk uuid="{{{D_ROOT}}}" location="data.vhd" format="VHD"><HardDisk uuid="{{{D_A}}}" location="Snapshots/data-a.vhd" format="VHD"/><HardDisk uuid="{{{D_B}}}" location="Snapshots/data-b.vhd" format="VHD"><HardDisk uuid="{{{D_CUR}}}" location="Snapshots/data-cur.vhd" format="VHD"/></HardDisk></HardDisk></HardDisks></MediaRegistry>{}{}<Snapshot name="Root" uuid="{{{SNAP_ROOT}}}">{}{}<Snapshots><Snapshot name="BranchA" uuid="{{{SNAP_A}}}">{}{}</Snapshot><Snapshot name="BranchB" uuid="{{{SNAP_B}}}">{}{}</Snapshot></Snapshots></Snapshot></Machine></VirtualBox>"#,
+        hw(2, 1024),
+        attach(S_CUR, D_CUR),
+        hw(1, 512),
+        attach(S_ROOT, D_ROOT),
+        hw(2, 768),
+        attach(S_A, D_A),
+        hw(4, 2048),
+        attach(S_B, D_B),
+    );
+    fs::write(&path, &xml).unwrap();
+    let cli = |args: &[&str]| boxcraft().arg("--library").arg(&library).args(args).output().unwrap();
+
+    let inspected = check(cli(&["inspect", path.to_str().unwrap()]));
+    assert_eq!(inspected["disk_bytes"], 2048);
+    assert_eq!(inspected["data_disk_bytes"], serde_json::json!([2048]));
+    assert_eq!(inspected["snapshot_names"], serde_json::json!(["Root", "BranchA", "BranchB"]));
+
+    let imported =
+        check(cli(&["import-virtualbox", path.to_str().unwrap(), "--architecture", "x86_64", "--trust-source"]));
+    let id = imported["id"].as_str().unwrap();
+    let data_id = imported["machine"]["data_disks"][0]["id"].as_str().unwrap();
+    let folder = dir.join("lab.json.machines").join(id);
+    let sys_image = folder.join("disk.qcow2");
+    let data_image = folder.join(format!("data-{data_id}.qcow2"));
+
+    let verify_image = |image: &Path, state: [u8; 4]| {
+        let expected = dir.join("expected.raw");
+        fs::write(&expected, state.into_iter().flat_map(|n| [n; 512]).collect::<Vec<_>>()).unwrap();
+        let output = std::process::Command::new("qemu-img")
+            .args(["compare", "-q", "-f", "raw", "-F", "qcow2"])
+            .arg(&expected)
+            .arg(image)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}: {}", image.display(), String::from_utf8_lossy(&output.stderr));
+    };
+    let verify_both = |sys_state: [u8; 4], data_state: [u8; 4]| {
+        verify_image(&sys_image, sys_state);
+        verify_image(&data_image, data_state);
+    };
+    let machine_hw = || {
+        let list = check(cli(&["list"]));
+        let entry = list.as_array().unwrap().iter().find(|m| m["id"] == id).unwrap();
+        (entry["config"]["cpus"].as_u64().unwrap(), entry["config"]["memory_mib"].as_u64().unwrap())
+    };
+
+    verify_both([31, 2, 23, 24], [10, 0, 50, 60]);
+    assert_eq!(machine_hw(), (2, 1024));
+
+    check(cli(&["snapshot", id, "restore", "Root", "--confirm"]));
+    verify_both([1, 2, 3, 4], [10, 0, 30, 40]);
+    assert_eq!(machine_hw(), (1, 512));
+
+    check(cli(&["snapshot", id, "restore", "BranchA", "--confirm"]));
+    verify_both([1, 0, 13, 4], [10, 20, 30, 0]);
+    assert_eq!(machine_hw(), (2, 768));
+
+    check(cli(&["snapshot", id, "restore", "BranchB", "--confirm"]));
+    verify_both([1, 2, 23, 24], [10, 0, 50, 40]);
+    assert_eq!(machine_hw(), (4, 2048));
+
+    for (name, bytes) in files {
+        assert_eq!(fs::read(dir.join(name)).unwrap(), bytes);
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), xml);
+}
+
 fn restrict(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();

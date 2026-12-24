@@ -1034,13 +1034,13 @@ mod platform {
                 }
                 opened.insert(medium.id, (file, before));
             }
-            let mut layers: std::collections::HashMap<MachineId, std::sync::Arc<crate::appliance::vdi::SharedLayer>> =
+            let mut layers: std::collections::HashMap<MachineId, SharedSnapshotLayer> =
                 std::collections::HashMap::new();
             let mut remaining_map_bytes = 64 * 1024 * 1024usize;
             let mut disks = Vec::with_capacity(plan.current.len());
             for (slot_idx, current_id) in plan.current.iter().copied().enumerate() {
                 let mut slot_checks: std::collections::HashSet<MachineId> = std::collections::HashSet::new();
-                let mut current = read_vdi_chain(
+                let mut current = read_snapshot_chain(
                     &plan.media,
                     current_id,
                     &opened,
@@ -1050,7 +1050,7 @@ mod platform {
                 )?;
                 let mut states = Vec::with_capacity(plan.snapshots.len());
                 for state in &plan.snapshots {
-                    let raw = read_vdi_chain(
+                    let raw = read_snapshot_chain(
                         &plan.media,
                         state.media[slot_idx],
                         &opened,
@@ -1080,7 +1080,7 @@ mod platform {
                     current_parent: plan.current_parent.clone(),
                 });
                 if !source_is_unchanged(&current)? {
-                    return Err(Error::Appliance("VDI chain changed during import"));
+                    return Err(Error::Appliance("VirtualBox disk chain changed during import"));
                 }
                 disks.push(current);
             }
@@ -1143,18 +1143,25 @@ mod platform {
         read_standalone(path, source_file(path)?)
     }
 
-    fn read_vdi_chain(
+    #[derive(Clone)]
+    enum SharedSnapshotLayer {
+        Vdi(std::sync::Arc<crate::appliance::vdi::SharedLayer>),
+        Vhd(std::sync::Arc<crate::appliance::vhd::SharedLayer>),
+    }
+
+    fn read_snapshot_chain(
         media: &[crate::appliance::vbox::Medium],
         mut id: MachineId,
         opened: &std::collections::HashMap<MachineId, (std::sync::Arc<File>, os::FileStamp)>,
-        layers: &mut std::collections::HashMap<MachineId, std::sync::Arc<crate::appliance::vdi::SharedLayer>>,
+        layers: &mut std::collections::HashMap<MachineId, SharedSnapshotLayer>,
         remaining_budget: &mut usize,
         seen: &mut std::collections::HashSet<MachineId>,
     ) -> Result<RawAppliance, Error> {
+        use crate::appliance::vbox::MediumFormat;
         let leaf_id = id;
         let mut chain = Vec::new();
         loop {
-            let medium = media.iter().find(|m| m.id == id).ok_or(Error::Appliance("Missing VDI parent"))?;
+            let medium = media.iter().find(|m| m.id == id).ok_or(Error::Appliance("Missing VirtualBox disk parent"))?;
             chain.push(medium);
             seen.insert(medium.id);
             match medium.parent {
@@ -1162,38 +1169,77 @@ mod platform {
                 None => break,
             }
         }
-        let mut parent_layer = None;
+        let mut parent_layer: Option<SharedSnapshotLayer> = None;
         for medium in chain.into_iter().rev() {
             if let Some(existing) = layers.get(&medium.id) {
-                parent_layer = Some(std::sync::Arc::clone(existing));
+                parent_layer = Some(existing.clone());
                 continue;
             }
-            let (file, before) = opened.get(&medium.id).ok_or(Error::Appliance("Missing VDI source"))?;
+            let (file, before) = opened.get(&medium.id).ok_or(Error::Appliance("Missing VirtualBox disk source"))?;
             if *before != stamp(file)? {
-                return Err(Error::Appliance("VDI chain changed during import"));
+                return Err(Error::Appliance("VirtualBox disk chain changed during import"));
             }
-            let layer = crate::appliance::vdi::SharedLayer::open_chain(
-                std::sync::Arc::clone(file),
-                before.length,
-                medium.id,
-                parent_layer,
-                remaining_budget,
-            )?;
+            let layer = match (medium.format, parent_layer) {
+                (MediumFormat::Vdi, None) => SharedSnapshotLayer::Vdi(crate::appliance::vdi::SharedLayer::open_chain(
+                    std::sync::Arc::clone(file),
+                    before.length,
+                    medium.id,
+                    None,
+                    remaining_budget,
+                )?),
+                (MediumFormat::Vdi, Some(SharedSnapshotLayer::Vdi(parent))) => {
+                    SharedSnapshotLayer::Vdi(crate::appliance::vdi::SharedLayer::open_chain(
+                        std::sync::Arc::clone(file),
+                        before.length,
+                        medium.id,
+                        Some(parent),
+                        remaining_budget,
+                    )?)
+                }
+                (MediumFormat::Vhd, None) => SharedSnapshotLayer::Vhd(crate::appliance::vhd::SharedLayer::open_chain(
+                    std::sync::Arc::clone(file),
+                    before.length,
+                    medium.id,
+                    None,
+                    remaining_budget,
+                )?),
+                (MediumFormat::Vhd, Some(SharedSnapshotLayer::Vhd(parent))) => {
+                    SharedSnapshotLayer::Vhd(crate::appliance::vhd::SharedLayer::open_chain(
+                        std::sync::Arc::clone(file),
+                        before.length,
+                        medium.id,
+                        Some(parent),
+                        remaining_budget,
+                    )?)
+                }
+                _ => {
+                    return Err(Error::Appliance("VirtualBox snapshot chain mixes incompatible disk formats"));
+                }
+            };
             if *before != stamp(file)? {
-                return Err(Error::Appliance("VDI chain changed during import"));
+                return Err(Error::Appliance("VirtualBox disk chain changed during import"));
             }
-            layers.insert(medium.id, std::sync::Arc::clone(&layer));
+            layers.insert(medium.id, layer.clone());
             parent_layer = Some(layer);
         }
-        let head = parent_layer.ok_or(Error::Appliance("Empty VDI chain"))?;
-        let decoder = crate::appliance::vdi::ChainDecoder::new(head);
-        let (file, source_stamp) = opened.get(&leaf_id).ok_or(Error::Appliance("Missing VDI source"))?;
+        let head = parent_layer.ok_or(Error::Appliance("Empty VirtualBox disk chain"))?;
+        let (bytes, decoder): (u64, Box<dyn std::io::Read + Send>) = match head {
+            SharedSnapshotLayer::Vdi(head) => {
+                let decoder = crate::appliance::vdi::ChainDecoder::new(head);
+                (decoder.virtual_size(), Box::new(decoder))
+            }
+            SharedSnapshotLayer::Vhd(head) => {
+                let decoder = crate::appliance::vhd::ChainDecoder::new(head);
+                (decoder.virtual_size(), Box::new(decoder))
+            }
+        };
+        let (file, source_stamp) = opened.get(&leaf_id).ok_or(Error::Appliance("Missing VirtualBox disk source"))?;
         Ok(RawAppliance {
             name: "Imported virtual disk".into(),
-            bytes: decoder.virtual_size(),
+            bytes,
             declared: Default::default(),
             file: std::sync::Arc::clone(file),
-            decoder: Some(Box::new(decoder)),
+            decoder: Some(decoder),
             source_stamp: source_stamp.clone(),
             source_checks: Vec::new(),
             snapshots: None,
