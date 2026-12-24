@@ -29,6 +29,7 @@ pub struct Config {
     pub library: Option<PathBuf>,
     pub allow_power: bool,
     pub allow_preview: bool,
+    pub allow_input: bool,
     pub allow_origins: Vec<String>,
     pub static_dir: Option<PathBuf>,
 }
@@ -72,8 +73,7 @@ impl Response {
 
 struct Server {
     library: Option<PathBuf>,
-    allow_power: bool,
-    allow_preview: bool,
+    permissions: boxcraft_provider::Permissions,
     token: Zeroizing<String>,
     loopback_only: bool,
     port: u16,
@@ -93,8 +93,9 @@ pub fn serve(config: Config) -> Result<(), Failure> {
             "listening": format!("http://{addr}"),
             "rpc": format!("http://{addr}{RPC_PATH}"),
             "static_ui": server.static_dir.is_some(),
-            "allow_power": server.allow_power,
-            "allow_preview": server.allow_preview,
+            "allow_power": server.permissions.power,
+            "allow_preview": server.permissions.preview,
+            "allow_input": server.permissions.input,
         })
     );
     server.run(listener);
@@ -140,8 +141,11 @@ fn prepare(config: Config) -> Result<(Server, TcpListener), Failure> {
     let port = listener.local_addr()?.port();
     let server = Server {
         library: config.library,
-        allow_power: config.allow_power,
-        allow_preview: config.allow_preview,
+        permissions: boxcraft_provider::Permissions {
+            power: config.allow_power,
+            preview: config.allow_preview,
+            input: config.allow_input,
+        },
         token,
         loopback_only: config.listen.ip().is_loopback(),
         port,
@@ -486,8 +490,7 @@ impl Server {
         let result = boxcraft_provider::execute(
             req.command,
             self.library.clone(),
-            self.allow_power,
-            self.allow_preview,
+            self.permissions,
             boxcraft_provider::Lifetime::Persistent,
         )
         .map_err(|error| error.to_string());
@@ -550,12 +553,13 @@ mod tests {
         allow_origins: Vec<String>,
         with_static: bool,
     ) -> (u16, TempDir, boxcraft_engine::MachineId) {
-        start_test_server_with_preview(allow_power, false, allow_origins, with_static)
+        start_test_server_with_grants(allow_power, false, false, allow_origins, with_static)
     }
 
-    fn start_test_server_with_preview(
+    fn start_test_server_with_grants(
         allow_power: bool,
         allow_preview: bool,
+        allow_input: bool,
         allow_origins: Vec<String>,
         with_static: bool,
     ) -> (u16, TempDir, boxcraft_engine::MachineId) {
@@ -585,6 +589,7 @@ mod tests {
             library: Some(library),
             allow_power,
             allow_preview,
+            allow_input,
             allow_origins,
             static_dir,
         })
@@ -614,6 +619,7 @@ mod tests {
             library: None,
             allow_power: false,
             allow_preview: false,
+            allow_input: false,
             allow_origins: Vec::new(),
             static_dir: None,
         });
@@ -720,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn guest_preview_has_an_independent_grant_and_rejects_unknown_machines() {
+    fn guest_preview_and_input_have_independent_grants_and_reject_unknown_machines() {
         let request = |port, op| {
             let body = serde_json::to_string(&Request::new(op)).unwrap();
             let (status, _, response) = exchange(
@@ -734,13 +740,53 @@ mod tests {
             serde_json::from_str::<Reply>(&response).unwrap().result
         };
         let (port, _dir, id) = start_test_server(true, Vec::new(), false);
-        assert_eq!(request(port, Operation::Host {}).unwrap()["operations"]["preview"], false);
-        assert!(request(port, Operation::Preview { id }).unwrap_err().contains("not enabled"));
-        let (port, _dir, _) = start_test_server_with_preview(false, true, Vec::new(), false);
+        let host = request(port, Operation::Host {}).unwrap();
+        assert_eq!(host["operations"]["preview"], false);
+        assert_eq!(host["operations"]["input"], false);
+        assert_eq!(host["operations"]["interactive_console"], false);
+        assert!(request(port, Operation::Preview { id, if_none_match: None }).unwrap_err().contains("not enabled"));
+        assert!(
+            request(port, Operation::Key { id, key: "enter".into(), confirm: false })
+                .unwrap_err()
+                .contains("not enabled")
+        );
+
+        let (port, _dir, preview_id) = start_test_server_with_grants(false, true, false, Vec::new(), false);
         let host = request(port, Operation::Host {}).unwrap();
         assert_eq!(host["operations"]["preview"], host["operations"]["managed_state"]);
         assert_eq!(host["operations"]["power"], false);
-        assert!(request(port, Operation::Preview { id }).is_err());
+        assert_eq!(host["operations"]["input"], false);
+        assert_eq!(host["operations"]["interactive_console"], false);
+        assert!(request(port, Operation::Preview { id, if_none_match: None }).is_err());
+        assert!(
+            request(port, Operation::Key { id: preview_id, key: "enter".into(), confirm: false })
+                .unwrap_err()
+                .contains("not enabled")
+        );
+
+        let (port, _dir, input_id) = start_test_server_with_grants(false, false, true, Vec::new(), false);
+        let host = request(port, Operation::Host {}).unwrap();
+        assert_eq!(host["operations"]["preview"], false);
+        assert_eq!(host["operations"]["input"], host["operations"]["managed_state"]);
+        assert_eq!(host["operations"]["interactive_console"], false);
+        assert!(
+            request(port, Operation::Preview { id: input_id, if_none_match: None })
+                .unwrap_err()
+                .contains("not enabled")
+        );
+
+        let (port, _dir, console_id) = start_test_server_with_grants(false, true, true, Vec::new(), false);
+        let host = request(port, Operation::Host {}).unwrap();
+        assert_eq!(host["operations"]["interactive_console"], host["operations"]["managed_state"]);
+        assert_eq!(host["operations"]["power"], false);
+        if host["operations"]["managed_state"] == true {
+            assert!(
+                request(port, Operation::Key { id: console_id, key: "ctrl+alt+delete".into(), confirm: false })
+                    .unwrap_err()
+                    .contains("confirm")
+            );
+            assert!(request(port, Operation::ReleaseKeys { id: boxcraft_engine::MachineId::new_v4() }).is_err());
+        }
     }
 
     #[test]
@@ -903,6 +949,7 @@ mod tests {
             library: None,
             allow_power: false,
             allow_preview: false,
+            allow_input: false,
             allow_origins: vec!["https://web.example.com/with-path".into()],
             static_dir: None,
         });
@@ -917,6 +964,7 @@ mod tests {
             library: None,
             allow_power: false,
             allow_preview: false,
+            allow_input: false,
             allow_origins: Vec::new(),
             static_dir: Some(empty_dir),
         });
@@ -929,6 +977,7 @@ mod tests {
             library: None,
             allow_power: false,
             allow_preview: false,
+            allow_input: false,
             allow_origins: Vec::new(),
             static_dir: Some(short_path),
         });
@@ -946,6 +995,7 @@ mod tests {
             library: None,
             allow_power: false,
             allow_preview: false,
+            allow_input: false,
             allow_origins: Vec::new(),
             static_dir: Some(web_dir),
         });

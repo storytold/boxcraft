@@ -1,8 +1,8 @@
 //! Bounded, one-request protocol behind OS-owned SSH authentication.
-use boxcraft_engine::{Control, Host, Machine, MachineId, Manager, Passthrough, Status};
+use boxcraft_engine::{Control, GuestKey, Host, Machine, MachineId, Manager, Passthrough, PointerButton, Status};
 pub use boxcraft_remote::{
     BackendStatus, Capabilities, GuestPreview, HostReport, MAX_REPLY, MAX_REQUEST, MachineStatus, Operation,
-    PROTOCOL_VERSION, Power, RemoteControl, Reply, Request, ServerHost,
+    PROTOCOL_VERSION, Power, RemoteControl, RemotePointerButton, Reply, Request, ServerHost,
 };
 use craft_jsonrpc::{LineError, read_line};
 use serde::Serialize;
@@ -430,7 +430,12 @@ fn exchange(
         if req.version != VERSION {
             return Err("Unsupported provider protocol version".into());
         }
-        execute(req.command, library, allow_power, false, Lifetime::SingleRequest)
+        execute(
+            req.command,
+            library,
+            Permissions { power: allow_power, preview: false, input: false },
+            Lifetime::SingleRequest,
+        )
     })();
     let mut reply = Reply { version: VERSION, result: result.map_err(|err| err.to_string()) };
     if serde_json::to_vec(&reply)?.len() >= MAX_REPLY {
@@ -449,6 +454,14 @@ pub enum Lifetime {
     Persistent,
 }
 
+/// Independently scoped server grants for remote operations. All grants default to off.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Permissions {
+    pub power: bool,
+    pub preview: bool,
+    pub input: bool,
+}
+
 fn managed_provider(os: &str, arch: &str) -> bool {
     matches!((os, arch), ("linux", "x86_64") | ("macos", "aarch64") | ("windows", "x86_64"))
 }
@@ -460,14 +473,15 @@ fn provider_power(os: &str, arch: &str, lifetime: Lifetime, allow: bool) -> bool
 pub fn execute(
     operation: Operation,
     library: Option<PathBuf>,
-    allow_power: bool,
-    allow_preview: bool,
+    permissions: Permissions,
     lifetime: Lifetime,
 ) -> Result<Value, Error> {
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     let managed_state = managed_provider(os, arch);
-    let power_enabled = provider_power(os, arch, lifetime, allow_power);
-    let preview_enabled = managed_state && allow_preview && lifetime == Lifetime::Persistent;
+    let power_enabled = provider_power(os, arch, lifetime, permissions.power);
+    let preview_enabled = managed_state && permissions.preview && lifetime == Lifetime::Persistent;
+    let input_enabled = managed_state && permissions.input && lifetime == Lifetime::Persistent;
+    let interactive_console = preview_enabled && input_enabled;
     match operation {
         Operation::Host {} => {
             let host = Host::probe();
@@ -476,8 +490,14 @@ pub fn execute(
             Ok(json!({
                 "host": host,
                 "operations": {
-                    "list": true, "status": true, "managed_state": managed_state,
-                    "start_from_disk": start_from_disk, "power": power_enabled, "preview": preview_enabled, "interactive_console": false
+                    "list": true,
+                    "status": true,
+                    "managed_state": managed_state,
+                    "start_from_disk": start_from_disk,
+                    "power": power_enabled,
+                    "preview": preview_enabled,
+                    "input": input_enabled,
+                    "interactive_console": interactive_console,
                 },
             }))
         }
@@ -488,14 +508,63 @@ pub fn execute(
             let state = if managed_state { Some(manager.machine_state(id)?) } else { None };
             Ok(json!({"id": id, "state": state, "install": manager.install_state(id), "disk": machine.disk }))
         }
-        Operation::Preview { id } => {
+        Operation::Preview { id, if_none_match } => {
             if !preview_enabled {
                 return Err("Remote preview is not enabled on this server or supported by its host backend.".into());
             }
             let manager = Manager::open(library)?;
             manager.get(id)?;
             let frame = manager.capture(id)?;
-            Ok(json!(GuestPreview::from_rgba(id, frame.width, frame.height, &frame.pixels)?))
+            Ok(json!(GuestPreview::from_rgba_if_changed(id, frame.width, frame.height, &frame.pixels, if_none_match)?))
+        }
+        Operation::Key { .. }
+        | Operation::TypeText { .. }
+        | Operation::Click { .. }
+        | Operation::Scroll { .. }
+        | Operation::ReleaseKeys { .. }
+            if !input_enabled =>
+        {
+            Err("Remote guest input is not enabled on this server or supported by its host backend.".into())
+        }
+        Operation::Key { id, key, confirm } => {
+            boxcraft_remote::validate_remote_key(&key)?;
+            let guest_key: GuestKey = key.parse()?;
+            let manager = Manager::open(library)?;
+            manager.get(id)?;
+            manager.send_key(id, &guest_key, confirm)?;
+            Ok(json!({"id": id, "key": guest_key.name()}))
+        }
+        Operation::TypeText { id, text } => {
+            boxcraft_remote::validate_remote_text(&text)?;
+            let manager = Manager::open(library)?;
+            manager.get(id)?;
+            let typed = manager.type_text(id, &text)?;
+            Ok(json!({"id": id, "typed": typed}))
+        }
+        Operation::Click { id, x, y, button, count } => {
+            boxcraft_remote::validate_remote_click(count)?;
+            let button = match button {
+                RemotePointerButton::Left => PointerButton::Left,
+                RemotePointerButton::Middle => PointerButton::Middle,
+                RemotePointerButton::Right => PointerButton::Right,
+            };
+            let manager = Manager::open(library)?;
+            manager.get(id)?;
+            manager.click(id, x, y, button, count)?;
+            Ok(json!({"id": id, "x": x, "y": y, "count": count}))
+        }
+        Operation::Scroll { id, x, y, notches } => {
+            boxcraft_remote::validate_remote_scroll(notches)?;
+            let manager = Manager::open(library)?;
+            manager.get(id)?;
+            manager.scroll(id, x, y, i32::from(notches))?;
+            Ok(json!({"id": id, "x": x, "y": y, "notches": notches}))
+        }
+        Operation::ReleaseKeys { id } => {
+            let manager = Manager::open(library)?;
+            manager.get(id)?;
+            manager.release_input(id)?;
+            Ok(json!({"id": id, "released": true}))
         }
         Operation::Start { .. } | Operation::Power { .. } if !power_enabled => {
             Err("Remote power is not enabled on this server or supported by its host backend.".into())
@@ -566,14 +635,119 @@ mod tests {
         let granted = operation(use_library(), true, Operation::Host {}).unwrap();
         let expected = provider_power(std::env::consts::OS, std::env::consts::ARCH, Lifetime::SingleRequest, true);
         assert_eq!(granted["operations"]["power"], expected);
-        let persistent = execute(Operation::Host {}, use_library(), true, false, Lifetime::Persistent).unwrap();
+        let persistent = execute(
+            Operation::Host {},
+            use_library(),
+            Permissions { power: true, preview: false, input: false },
+            Lifetime::Persistent,
+        )
+        .unwrap();
         let supported = managed_provider(std::env::consts::OS, std::env::consts::ARCH);
         assert_eq!(persistent["operations"]["power"], supported);
         assert_eq!(persistent["operations"]["preview"], false);
-        let preview = execute(Operation::Host {}, use_library(), false, true, Lifetime::Persistent).unwrap();
+        assert_eq!(persistent["operations"]["input"], false);
+        assert_eq!(persistent["operations"]["interactive_console"], false);
+        let preview = execute(
+            Operation::Host {},
+            use_library(),
+            Permissions { power: false, preview: true, input: false },
+            Lifetime::Persistent,
+        )
+        .unwrap();
         assert_eq!(preview["operations"]["preview"], supported);
         assert_eq!(preview["operations"]["power"], false);
-        assert!(execute(Operation::Preview { id }, use_library(), true, false, Lifetime::Persistent).is_err());
+        assert_eq!(preview["operations"]["input"], false);
+        assert_eq!(preview["operations"]["interactive_console"], false);
+        assert!(
+            execute(
+                Operation::Preview { id, if_none_match: None },
+                use_library(),
+                Permissions { power: true, preview: false, input: true },
+                Lifetime::Persistent,
+            )
+            .is_err()
+        );
+        // Input grant is independent of preview and power, and interactive_console needs both preview and input.
+        let input_only = execute(
+            Operation::Host {},
+            use_library(),
+            Permissions { power: false, preview: false, input: true },
+            Lifetime::Persistent,
+        )
+        .unwrap();
+        assert_eq!(input_only["operations"]["input"], supported);
+        assert_eq!(input_only["operations"]["preview"], false);
+        assert_eq!(input_only["operations"]["interactive_console"], false);
+        let console = execute(
+            Operation::Host {},
+            use_library(),
+            Permissions { power: false, preview: true, input: true },
+            Lifetime::Persistent,
+        )
+        .unwrap();
+        assert_eq!(console["operations"]["interactive_console"], supported);
+        assert_eq!(console["operations"]["power"], false);
+        for op in [
+            Operation::Key { id, key: "enter".into(), confirm: false },
+            Operation::TypeText { id, text: "hi".into() },
+            Operation::Click { id, x: 1, y: 1, button: RemotePointerButton::Left, count: 1 },
+            Operation::Scroll { id, x: 1, y: 1, notches: 1 },
+            Operation::ReleaseKeys { id },
+        ] {
+            assert!(
+                execute(
+                    op,
+                    use_library(),
+                    Permissions { power: true, preview: true, input: false },
+                    Lifetime::Persistent,
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("not enabled")
+            );
+        }
+        // Invalid input bounds and unconfirmed Ctrl+Alt+Delete fail before touching a running guest.
+        if supported {
+            let input_perms = Permissions { power: false, preview: false, input: true };
+            assert!(
+                execute(
+                    Operation::Key { id, key: "ctrl+alt+delete".into(), confirm: false },
+                    use_library(),
+                    input_perms,
+                    Lifetime::Persistent,
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("confirm")
+            );
+            assert!(
+                execute(
+                    Operation::TypeText { id, text: "a".repeat(300) },
+                    use_library(),
+                    input_perms,
+                    Lifetime::Persistent,
+                )
+                .is_err()
+            );
+            assert!(
+                execute(
+                    Operation::Click { id, x: 0, y: 0, button: RemotePointerButton::Left, count: 0 },
+                    use_library(),
+                    input_perms,
+                    Lifetime::Persistent,
+                )
+                .is_err()
+            );
+            assert!(
+                execute(
+                    Operation::Scroll { id, x: 0, y: 0, notches: 0 },
+                    use_library(),
+                    input_perms,
+                    Lifetime::Persistent,
+                )
+                .is_err()
+            );
+        }
         let ready = matches!(persistent["host"]["status"]["state"].as_str(), Some("available" | "native_ready"));
         assert_eq!(persistent["operations"]["start_from_disk"], supported && ready);
         assert!(operation(use_library(), false, Operation::Status { id: MachineId::new_v4() }).is_err());

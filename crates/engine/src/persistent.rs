@@ -489,6 +489,15 @@ mod qemu {
             }
             self.instance(id)?.send_key(key)
         }
+        /// Release modifier keys and pointer buttons on a running background guest so a disconnect
+        /// or focus loss cannot leave held input stuck.
+        pub fn release_input(&self, id: MachineId) -> Result<(), String> {
+            #[cfg(target_os = "macos")]
+            if let Some(dir) = self.apple_guest(id) {
+                return boxcraft_host::vz::release_input(&dir);
+            }
+            self.instance(id)?.release_input()
+        }
         /// Type text into a running background guest as key presses on a US keyboard. Nothing is typed
         /// when the text holds a character that keyboard lacks. Returns how many characters went out.
         pub fn type_text(&self, id: MachineId, text: &str) -> Result<usize, String> {
@@ -1166,6 +1175,9 @@ mod unsupported {
             all(target_os = "windows", target_arch = "x86_64")
         )))]
         pub fn control(&self, _: MachineId, _: super::Control) -> Result<(), String> {
+            unavailable()
+        }
+        pub fn release_input(&self, _: MachineId) -> Result<(), String> {
             unavailable()
         }
         pub fn type_text(&self, _: MachineId, _: &str) -> Result<usize, String> {

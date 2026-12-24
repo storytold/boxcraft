@@ -350,6 +350,30 @@ fn type_keys(stream: &mut Monitor, keys: &[(&str, bool)], gap: Duration) -> Resu
     Ok(keys.len())
 }
 
+/// QMP `input-send-event` payload releasing all modifier keys and pointer buttons so a remote
+/// disconnect or focus loss cannot leave held input stuck in the guest.
+fn release_input_events() -> Value {
+    let mut events: Vec<Value> = ["ctrl", "ctrl_r", "alt", "alt_r", "shift", "shift_r", "meta_l", "meta_r"]
+        .into_iter()
+        .map(|code| json!({"type":"key","data":{"down":false,"key":{"type":"qcode","data":code}}}))
+        .collect();
+    for button in ["left", "middle", "right"] {
+        events.push(json!({"type":"btn","data":{"down":false,"button":button}}));
+    }
+    json!({"execute":"input-send-event","arguments":{"events":events}})
+}
+
+#[test]
+fn release_input_events_release_every_modifier_and_pointer_button() {
+    let command = release_input_events();
+    assert_eq!(command["execute"], "input-send-event");
+    let events = command["arguments"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 11);
+    assert!(events.iter().all(|event| event["data"]["down"] == false));
+    assert_eq!(events.iter().filter(|event| event["type"] == "key").count(), 8);
+    assert_eq!(events.iter().filter(|event| event["type"] == "btn").count(), 3);
+}
+
 #[test]
 fn each_typed_character_is_pressed_and_released_in_one_command_and_a_failure_says_how_far_it_got() {
     let pair = || {
@@ -582,6 +606,17 @@ impl Instance {
         let keys: Vec<_> = key.codes().iter().map(|code| json!({"type":"qcode","data":code})).collect();
         execute(&mut stream, json!({"execute":"send-key","arguments":{"keys":keys,"hold-time":60}}))
             .map_err(channel)?;
+        Ok(())
+    }
+    /// Release all modifier keys and pointer buttons on a running guest so focus loss or disconnect
+    /// cannot leave input held down.
+    pub fn release_input(&self) -> Result<(), String> {
+        let _guard = lock(&self.dir, "command.lock")?;
+        let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
+        if request(&mut stream, "query-status").map_err(channel)?["status"] != "running" {
+            return Err("Guest input requires a running VM".into());
+        }
+        execute(&mut stream, release_input_events()).map_err(channel)?;
         Ok(())
     }
     /// Type `text` on a US keyboard, one key after another. Returns how many characters went out.

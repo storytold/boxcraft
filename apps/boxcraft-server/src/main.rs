@@ -38,9 +38,12 @@ enum Command {
         /// Allow supported disk start and power operations. Defaults to read-only.
         #[arg(long)]
         allow_power: bool,
-        /// Allow authenticated clients to read still guest screen previews. Off by default, separate from power.
+        /// Allow authenticated clients to read guest screen frames. Off by default, separate from power and input.
         #[arg(long)]
         allow_preview: bool,
+        /// Allow authenticated clients to send keyboard and pointer input to running guests. Off by default, separate from power and preview.
+        #[arg(long)]
+        allow_input: bool,
         /// Exact browser Origin URL allowed via CORS (repeatable, e.g. https://boxcraft.example.com).
         #[arg(long = "allow-origin")]
         allow_origins: Vec<String>,
@@ -61,6 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             library,
             allow_power,
             allow_preview,
+            allow_input,
             allow_origins,
             static_dir,
         }) => web::serve(web::Config {
@@ -70,6 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             library,
             allow_power,
             allow_preview,
+            allow_input,
             allow_origins,
             static_dir,
         }),
@@ -94,13 +99,25 @@ mod tests {
             "--allow-origin",
             "https://web.example.com",
             "--allow-power",
+            "--allow-preview",
+            "--allow-input",
         ])
         .unwrap();
         match web.command {
-            Some(Command::Web { listen, allow_remote_bind, allow_power, allow_origins, .. }) => {
+            Some(Command::Web {
+                listen,
+                allow_remote_bind,
+                allow_power,
+                allow_preview,
+                allow_input,
+                allow_origins,
+                ..
+            }) => {
                 assert_eq!(listen.to_string(), "127.0.0.1:8698");
                 assert!(!allow_remote_bind);
                 assert!(allow_power);
+                assert!(allow_preview);
+                assert!(allow_input);
                 assert_eq!(allow_origins, vec!["https://web.example.com"]);
             }
             None => panic!("expected web subcommand"),

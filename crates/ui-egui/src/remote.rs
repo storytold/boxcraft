@@ -672,9 +672,7 @@ mod tests {
                 },
                 operations: boxcraft_provider::Capabilities {
                     managed_state: true,
-                    start_from_disk: false,
-                    power: false,
-                    preview: false,
+                    ..boxcraft_provider::Capabilities::default()
                 },
             },
             machines: vec![def(id), def(second)],

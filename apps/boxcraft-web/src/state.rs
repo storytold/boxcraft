@@ -5,14 +5,20 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 use boxcraft_model::{Machine, MachineId};
 use boxcraft_remote::{
-    BackendStatus, GuestPreview, HostReport, MachineStatus, Operation, PROTOCOL_VERSION, RemoteControl, Reply, Request,
-    ServerUrl, available_controls,
+    BackendStatus, GuestPreview, HostReport, MachineStatus, Operation, PROTOCOL_VERSION, RemoteControl,
+    RemotePointerButton, Reply, Request, ServerUrl, available_controls, map_display_point, validate_remote_click,
+    validate_remote_key, validate_remote_scroll, validate_remote_text,
 };
 use serde_json::Value;
+use std::collections::VecDeque;
 use zeroize::Zeroizing;
 
 /// Status older than 15 seconds cannot authorize a remote power or start command.
 pub const STATUS_MAX_AGE_SECS: f64 = 15.0;
+/// Bounded polling interval for live guest screen updates when no frame request is in flight.
+pub const LIVE_POLL_INTERVAL_SECS: f64 = 0.25;
+/// Maximum queued input operations waiting for the server while a live console is armed.
+pub const MAX_INPUT_QUEUE: usize = 16;
 
 pub struct CheckedStatus {
     pub status: MachineStatus,
@@ -54,8 +60,64 @@ pub struct PreviewFrame {
     pub id: MachineId,
     pub width: usize,
     pub height: usize,
+    pub source_width: usize,
+    pub source_height: usize,
+    pub frame_hash: u64,
     pub rgb: Vec<u8>,
     pub texture: Option<egui::TextureHandle>,
+}
+
+impl PreviewFrame {
+    pub fn map_point(&self, norm_x: f32, norm_y: f32) -> Option<(u16, u16)> {
+        map_display_point(norm_x, norm_y, self.source_width, self.source_height)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteInput {
+    Key { key: String, confirm: bool },
+    TypeText { text: String },
+    Click { x: u16, y: u16, button: RemotePointerButton, count: u8 },
+    Scroll { x: u16, y: u16, notches: i8 },
+    ReleaseKeys,
+}
+
+impl RemoteInput {
+    pub fn into_operation(self, id: MachineId) -> Operation {
+        match self {
+            Self::Key { key, confirm } => Operation::Key { id, key, confirm },
+            Self::TypeText { text } => Operation::TypeText { id, text },
+            Self::Click { x, y, button, count } => Operation::Click { id, x, y, button, count },
+            Self::Scroll { x, y, notches } => Operation::Scroll { id, x, y, notches },
+            Self::ReleaseKeys => Operation::ReleaseKeys { id },
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Key { key, .. } => validate_remote_key(key),
+            Self::TypeText { text } => validate_remote_text(text),
+            Self::Click { count, .. } => validate_remote_click(*count),
+            Self::Scroll { notches, .. } => validate_remote_scroll(*notches),
+            Self::ReleaseKeys => Ok(()),
+        }
+    }
+}
+
+/// Maximum consecutive boot-wait retries while a freshly started guest has not drawn its first frame yet.
+pub const MAX_BOOT_FRAME_RETRIES: u8 = 20;
+
+pub struct LiveConsole {
+    pub id: MachineId,
+    pub next_poll_at_secs: f64,
+    pub in_flight: bool,
+    pub boot_frame_retries: u8,
+    pub can_accept_input: bool,
+    pub input_armed: bool,
+    pub input_in_flight: bool,
+    pub pending_inputs: VecDeque<RemoteInput>,
+    pub type_buffer: String,
+    pub last_input_error: Option<String>,
 }
 
 pub enum Outgoing {
@@ -75,6 +137,15 @@ pub enum Outgoing {
         server: ServerUrl,
         token: Zeroizing<String>,
         id: MachineId,
+        if_none_match: Option<u64>,
+        live: bool,
+    },
+    Input {
+        generation: u64,
+        server: ServerUrl,
+        token: Zeroizing<String>,
+        id: MachineId,
+        input: RemoteInput,
     },
     Control {
         generation: u64,
@@ -89,7 +160,8 @@ pub enum Outgoing {
 pub enum Incoming {
     Connected { generation: u64, server: ServerUrl, result: Result<(HostReport, Vec<Machine>), String> },
     Status { generation: u64, id: MachineId, now_secs: f64, result: Result<MachineStatus, String> },
-    Preview { generation: u64, id: MachineId, result: Result<GuestPreview, String> },
+    Preview { generation: u64, id: MachineId, live: bool, now_secs: f64, result: Result<GuestPreview, String> },
+    Input { generation: u64, id: MachineId, result: Result<(), String> },
     Controlled { generation: u64, label: &'static str, target_name: String, result: Result<(), String> },
 }
 
@@ -98,6 +170,8 @@ pub struct AppState {
     pub token_input: Zeroizing<String>,
     pub connected: Option<ConnectedHost>,
     pub preview: Option<PreviewFrame>,
+    pub live: Option<LiveConsole>,
+    pub was_focused: bool,
     pub busy: bool,
     pub generation: u64,
     pub error: Option<String>,
@@ -111,6 +185,8 @@ impl AppState {
             token_input: Zeroizing::new(String::new()),
             connected: None,
             preview: None,
+            live: None,
+            was_focused: true,
             busy: false,
             generation: 0,
             error: None,
@@ -122,6 +198,7 @@ impl AppState {
         self.generation = self.generation.wrapping_add(1);
         self.connected = None;
         self.preview = None;
+        self.live = None;
         self.token_input = Zeroizing::new(String::new());
         self.busy = false;
         self.error = None;
@@ -160,6 +237,7 @@ impl AppState {
         }
         self.generation = self.generation.wrapping_add(1);
         self.preview = None;
+        self.live = None;
         self.busy = true;
         Some(Outgoing::Connect { generation: self.generation, server, token: Zeroizing::new(token.to_owned()) })
     }
@@ -171,6 +249,7 @@ impl AppState {
         let host = self.connected.as_mut()?;
         host.checked = None;
         self.preview = None;
+        self.live = None;
         self.error = None;
         self.notice = None;
         self.busy = true;
@@ -198,12 +277,180 @@ impl AppState {
         self.error = None;
         self.notice = None;
         self.preview = None;
+        self.live = None;
         self.busy = true;
         Some(Outgoing::Preview {
             generation: self.generation,
             server: host.server.clone(),
             token: Zeroizing::new(self.token_input.trim().to_owned()),
             id,
+            if_none_match: None,
+            live: false,
+        })
+    }
+
+    /// Start bounded live frame streaming for a running or paused machine. Guest input remains off
+    /// until explicitly armed by the user.
+    pub fn start_live(&mut self, id: MachineId, now_secs: f64) -> Option<Outgoing> {
+        if self.busy {
+            return None;
+        }
+        let host = self.connected.as_mut()?;
+        let state = host.fresh_status(id, now_secs).and_then(|status| status.state.as_deref());
+        if !host.report.operations.preview || !matches!(state, Some("running" | "paused")) {
+            self.error = Some("Check current machine status and enable remote previews on the server first.".into());
+            return None;
+        }
+        let can_accept_input = state == Some("running");
+        host.selected = Some(id);
+        let server = host.server.clone();
+        self.error = None;
+        self.notice = None;
+        self.preview = None;
+        self.live = Some(LiveConsole {
+            id,
+            next_poll_at_secs: now_secs,
+            in_flight: true,
+            boot_frame_retries: 0,
+            can_accept_input,
+            input_armed: false,
+            input_in_flight: false,
+            pending_inputs: VecDeque::new(),
+            type_buffer: String::new(),
+            last_input_error: None,
+        });
+        Some(Outgoing::Preview {
+            generation: self.generation,
+            server,
+            token: Zeroizing::new(self.token_input.trim().to_owned()),
+            id,
+            if_none_match: None,
+            live: true,
+        })
+    }
+
+    /// Stop live frame streaming and emit a modifier/button release if guest input had been armed.
+    pub fn stop_live(&mut self) -> Option<Outgoing> {
+        let live = self.live.take()?;
+        let host = self.connected.as_ref()?;
+        if (live.input_armed || live.input_in_flight) && host.report.operations.input {
+            Some(Outgoing::Input {
+                generation: self.generation,
+                server: host.server.clone(),
+                token: Zeroizing::new(self.token_input.trim().to_owned()),
+                id: live.id,
+                input: RemoteInput::ReleaseKeys,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Explicitly arm or disarm guest input for the active live console. Disarming clears any queued
+    /// input and schedules a key/button release on the guest.
+    pub fn set_input_armed(&mut self, armed: bool) -> Option<Outgoing> {
+        let host = self.connected.as_ref()?;
+        if !host.report.operations.interactive_console {
+            return None;
+        }
+        let server = host.server.clone();
+        let live = self.live.as_mut()?;
+        if armed {
+            if !live.can_accept_input {
+                live.last_input_error =
+                    Some("Guest input requires a running machine. Resume and check status first.".into());
+                return None;
+            }
+            live.input_armed = true;
+            live.last_input_error = None;
+            return None;
+        }
+        if !live.input_armed {
+            return None;
+        }
+        live.input_armed = false;
+        live.pending_inputs.clear();
+        if live.input_in_flight {
+            live.pending_inputs.push_back(RemoteInput::ReleaseKeys);
+            None
+        } else {
+            live.input_in_flight = true;
+            Some(Outgoing::Input {
+                generation: self.generation,
+                server,
+                token: Zeroizing::new(self.token_input.trim().to_owned()),
+                id: live.id,
+                input: RemoteInput::ReleaseKeys,
+            })
+        }
+    }
+
+    /// Disarm guest input and release held modifiers whenever the browser window loses focus.
+    pub fn on_window_focus_lost(&mut self) -> Option<Outgoing> {
+        if !self.live.as_ref().is_some_and(|live| live.input_armed) {
+            return None;
+        }
+        self.notice = Some("Guest input paused because the browser window lost focus.".into());
+        self.set_input_armed(false)
+    }
+
+    /// Queue one bounded input event for the active live console.
+    pub fn queue_input(&mut self, input: RemoteInput) -> Option<Outgoing> {
+        let host = self.connected.as_ref()?;
+        if !host.report.operations.input {
+            return None;
+        }
+        let server = host.server.clone();
+        let live = self.live.as_mut()?;
+        let is_release = matches!(input, RemoteInput::ReleaseKeys);
+        if !is_release && !live.input_armed {
+            return None;
+        }
+        if let Err(error) = input.validate() {
+            live.last_input_error = Some(error.into());
+            return None;
+        }
+        if live.input_in_flight {
+            if live.pending_inputs.len() >= MAX_INPUT_QUEUE {
+                live.last_input_error = Some("Input queue is full; waiting for the server.".into());
+                return None;
+            }
+            live.pending_inputs.push_back(input);
+            return None;
+        }
+        live.input_in_flight = true;
+        live.last_input_error = None;
+        Some(Outgoing::Input {
+            generation: self.generation,
+            server,
+            token: Zeroizing::new(self.token_input.trim().to_owned()),
+            id: live.id,
+            input,
+        })
+    }
+
+    /// Poll the next live screen frame when the interval has elapsed and no frame request is in flight.
+    pub fn tick_live(&mut self, now_secs: f64) -> Option<Outgoing> {
+        if self.busy {
+            return None;
+        }
+        let host = self.connected.as_ref()?;
+        if !host.report.operations.preview {
+            return None;
+        }
+        let live = self.live.as_mut()?;
+        if live.in_flight || now_secs < live.next_poll_at_secs {
+            return None;
+        }
+        live.in_flight = true;
+        let if_none_match = self.preview.as_ref().filter(|frame| frame.id == live.id).map(|frame| frame.frame_hash);
+        Some(Outgoing::Preview {
+            generation: self.generation,
+            server: host.server.clone(),
+            token: Zeroizing::new(self.token_input.trim().to_owned()),
+            id: live.id,
+            if_none_match,
+            live: true,
         })
     }
 
@@ -221,6 +468,7 @@ impl AppState {
         // Invalidate cached status immediately so a lost reply can never enable a duplicate mutation.
         host.checked = None;
         self.preview = None;
+        self.live = None;
         self.error = None;
         self.notice = None;
         self.busy = true;
@@ -234,72 +482,186 @@ impl AppState {
         })
     }
 
-    pub fn apply(&mut self, event: Incoming) {
+    pub fn apply(&mut self, event: Incoming) -> Option<Outgoing> {
         let event_gen = match &event {
             Incoming::Connected { generation, .. }
             | Incoming::Status { generation, .. }
             | Incoming::Preview { generation, .. }
+            | Incoming::Input { generation, .. }
             | Incoming::Controlled { generation, .. } => *generation,
         };
         if event_gen != self.generation {
-            return;
+            return None;
         }
-        self.busy = false;
         match event {
-            Incoming::Connected { server, result, .. } => match result {
-                Ok((report, machines)) => {
-                    let selected = machines.first().map(|m| m.id);
-                    self.connected = Some(ConnectedHost { server, report, machines, selected, checked: None });
-                    self.error = None;
-                    self.notice = None;
-                }
-                Err(error) => {
-                    self.connected = None;
-                    self.error = Some(error);
-                }
-            },
-            Incoming::Status { id, now_secs, result, .. } => match result {
-                Ok(status) => {
-                    if status.id != id {
-                        self.error = Some("Server returned status for a different machine.".into());
-                    } else if let Some(host) = &mut self.connected {
-                        host.checked = Some(CheckedStatus { status, checked_at_secs: now_secs });
+            Incoming::Connected { server, result, .. } => {
+                self.busy = false;
+                match result {
+                    Ok((report, machines)) => {
+                        let selected = machines.first().map(|m| m.id);
+                        self.connected = Some(ConnectedHost { server, report, machines, selected, checked: None });
+                        self.error = None;
+                        self.notice = None;
+                    }
+                    Err(error) => {
+                        self.connected = None;
+                        self.error = Some(error);
                     }
                 }
-                Err(error) => self.error = Some(format!("Status check failed: {error}")),
-            },
-            Incoming::Preview { id, result, .. } => match result.and_then(|frame| {
-                if frame.id != id {
-                    return Err("Server returned a preview for a different machine.".into());
+                None
+            }
+            Incoming::Status { id, now_secs, result, .. } => {
+                self.busy = false;
+                match result {
+                    Ok(status) => {
+                        if status.id != id {
+                            self.error = Some("Server returned status for a different machine.".into());
+                        } else if let Some(host) = &mut self.connected {
+                            host.checked = Some(CheckedStatus { status, checked_at_secs: now_secs });
+                        }
+                    }
+                    Err(error) => self.error = Some(format!("Status check failed: {error}")),
                 }
-                let rgb = frame.rgb()?;
-                Ok(PreviewFrame { id, width: frame.width, height: frame.height, rgb, texture: None })
-            }) {
-                Ok(frame)
-                    if self
+                None
+            }
+            Incoming::Preview { id, live: true, now_secs, result, .. } => {
+                let valid = self.live.as_ref().is_some_and(|live| live.id == id)
+                    && self
                         .connected
                         .as_ref()
-                        .is_some_and(|host| host.selected == Some(id) && host.report.operations.preview) =>
-                {
-                    self.preview = Some(frame);
-                    self.notice = Some("Guest preview received.".into());
+                        .is_some_and(|host| host.selected == Some(id) && host.report.operations.preview);
+                if !valid {
+                    return None;
                 }
-                Ok(_) => self.preview = None,
-                Err(error) => {
-                    self.preview = None;
-                    self.error = Some(format!("Guest preview failed: {error}"));
+                match result {
+                    Ok(frame) if frame.id != id => {
+                        self.live = None;
+                        self.preview = None;
+                        self.error =
+                            Some("Live console stopped: server returned a frame for a different machine.".into());
+                    }
+                    Ok(frame) if frame.unchanged => {
+                        if let Some(live) = self.live.as_mut() {
+                            live.in_flight = false;
+                            live.boot_frame_retries = 0;
+                            live.next_poll_at_secs = now_secs + LIVE_POLL_INTERVAL_SECS;
+                        }
+                    }
+                    Ok(frame) => match frame.rgb() {
+                        Ok(rgb) => {
+                            self.preview = Some(PreviewFrame {
+                                id,
+                                width: frame.width,
+                                height: frame.height,
+                                source_width: frame.source_width.unwrap_or(frame.width),
+                                source_height: frame.source_height.unwrap_or(frame.height),
+                                frame_hash: frame.frame_hash,
+                                rgb,
+                                texture: None,
+                            });
+                            if let Some(live) = self.live.as_mut() {
+                                live.in_flight = false;
+                                live.boot_frame_retries = 0;
+                                live.next_poll_at_secs = now_secs + LIVE_POLL_INTERVAL_SECS;
+                            }
+                        }
+                        Err(error) => {
+                            self.live = None;
+                            self.preview = None;
+                            self.error = Some(format!("Live console stopped: {error}"));
+                        }
+                    },
+                    Err(error)
+                        if self.preview.is_none()
+                            && error.contains("not drawn a picture yet")
+                            && self
+                                .live
+                                .as_ref()
+                                .is_some_and(|live| live.boot_frame_retries < MAX_BOOT_FRAME_RETRIES) =>
+                    {
+                        if let Some(live) = self.live.as_mut() {
+                            live.in_flight = false;
+                            live.boot_frame_retries = live.boot_frame_retries.saturating_add(1);
+                            live.next_poll_at_secs = now_secs + LIVE_POLL_INTERVAL_SECS;
+                        }
+                    }
+                    Err(error) => {
+                        self.live = None;
+                        self.error = Some(format!("Live console stopped: {error}"));
+                    }
                 }
-            },
-            Incoming::Controlled { label, target_name, result, .. } => match result {
-                Ok(()) => {
-                    self.notice = Some(format!("{label} requested for {target_name}. Check status to confirm."));
+                None
+            }
+            Incoming::Preview { id, live: false, result, .. } => {
+                self.busy = false;
+                match result.and_then(|frame| {
+                    if frame.id != id {
+                        return Err("Server returned a preview for a different machine.".into());
+                    }
+                    let rgb = frame.rgb()?;
+                    Ok(PreviewFrame {
+                        id,
+                        width: frame.width,
+                        height: frame.height,
+                        source_width: frame.source_width.unwrap_or(frame.width),
+                        source_height: frame.source_height.unwrap_or(frame.height),
+                        frame_hash: frame.frame_hash,
+                        rgb,
+                        texture: None,
+                    })
+                }) {
+                    Ok(frame)
+                        if self
+                            .connected
+                            .as_ref()
+                            .is_some_and(|host| host.selected == Some(id) && host.report.operations.preview) =>
+                    {
+                        self.preview = Some(frame);
+                        self.notice = Some("Guest preview received.".into());
+                    }
+                    Ok(_) => self.preview = None,
+                    Err(error) => {
+                        self.preview = None;
+                        self.error = Some(format!("Guest preview failed: {error}"));
+                    }
                 }
-                Err(error) => {
-                    self.error = Some(format!(
-                        "{label} was not confirmed for {target_name}: {error}. Check status before trying again."
-                    ));
+                None
+            }
+            Incoming::Input { id, result, .. } => {
+                let server = self.connected.as_ref().map(|host| host.server.clone())?;
+                let live = self.live.as_mut().filter(|live| live.id == id)?;
+                live.input_in_flight = false;
+                match result {
+                    Ok(()) => live.last_input_error = None,
+                    Err(error) => live.last_input_error = Some(format!("Guest input failed: {error}")),
                 }
-            },
+                if let Some(next) = live.pending_inputs.pop_front() {
+                    live.input_in_flight = true;
+                    Some(Outgoing::Input {
+                        generation: self.generation,
+                        server,
+                        token: Zeroizing::new(self.token_input.trim().to_owned()),
+                        id,
+                        input: next,
+                    })
+                } else {
+                    None
+                }
+            }
+            Incoming::Controlled { label, target_name, result, .. } => {
+                self.busy = false;
+                match result {
+                    Ok(()) => {
+                        self.notice = Some(format!("{label} requested for {target_name}. Check status to confirm."));
+                    }
+                    Err(error) => {
+                        self.error = Some(format!(
+                            "{label} was not confirmed for {target_name}: {error}. Check status before trying again."
+                        ));
+                    }
+                }
+                None
+            }
         }
     }
 
@@ -316,15 +678,131 @@ impl AppState {
                     "backend": host.report.host.backend,
                 },
                 "machine_count": host.machines.len(),
+                "live_console": self.live.is_some(),
+                "input_armed": self.live.as_ref().is_some_and(|live| live.input_armed),
                 "busy": self.busy,
             }),
             None => serde_json::json!({
                 "mode": "remote-web",
                 "connected": false,
+                "live_console": false,
+                "input_armed": false,
                 "busy": self.busy,
             }),
         }
     }
+}
+
+/// Map an `egui::Key` and modifiers to the BoxCraft guest key grammar.
+///
+/// Plain printable characters without `Ctrl` or `Alt` return `None` because `egui::Event::Text`
+/// carries them through `TypeText` without duplicating keystrokes. `Ctrl+Alt+Delete` also returns
+/// `None` so browser keyboard capture never triggers an unconfirmed guest reset.
+pub fn egui_key_to_guest_key(key: egui::Key, modifiers: egui::Modifiers) -> Option<String> {
+    use egui::Key;
+    if modifiers.mac_cmd {
+        return None;
+    }
+    if modifiers.ctrl && modifiers.alt && key == Key::Delete {
+        return None;
+    }
+    let special = match key {
+        Key::Enter => Some("enter"),
+        Key::Escape => Some("esc"),
+        Key::Tab => Some("tab"),
+        Key::Backspace => Some("backspace"),
+        Key::Delete => Some("delete"),
+        Key::Insert => Some("insert"),
+        Key::Home => Some("home"),
+        Key::End => Some("end"),
+        Key::PageUp => Some("page-up"),
+        Key::PageDown => Some("page-down"),
+        Key::ArrowUp => Some("up"),
+        Key::ArrowDown => Some("down"),
+        Key::ArrowLeft => Some("left"),
+        Key::ArrowRight => Some("right"),
+        Key::F1 => Some("f1"),
+        Key::F2 => Some("f2"),
+        Key::F3 => Some("f3"),
+        Key::F4 => Some("f4"),
+        Key::F5 => Some("f5"),
+        Key::F6 => Some("f6"),
+        Key::F7 => Some("f7"),
+        Key::F8 => Some("f8"),
+        Key::F9 => Some("f9"),
+        Key::F10 => Some("f10"),
+        Key::F11 => Some("f11"),
+        Key::F12 => Some("f12"),
+        _ => None,
+    };
+    let chord_char = if modifiers.ctrl || modifiers.alt {
+        match key {
+            Key::Space => Some("space"),
+            Key::A => Some("a"),
+            Key::B => Some("b"),
+            Key::C => Some("c"),
+            Key::D => Some("d"),
+            Key::E => Some("e"),
+            Key::F => Some("f"),
+            Key::G => Some("g"),
+            Key::H => Some("h"),
+            Key::I => Some("i"),
+            Key::J => Some("j"),
+            Key::K => Some("k"),
+            Key::L => Some("l"),
+            Key::M => Some("m"),
+            Key::N => Some("n"),
+            Key::O => Some("o"),
+            Key::P => Some("p"),
+            Key::Q => Some("q"),
+            Key::R => Some("r"),
+            Key::S => Some("s"),
+            Key::T => Some("t"),
+            Key::U => Some("u"),
+            Key::V => Some("v"),
+            Key::W => Some("w"),
+            Key::X => Some("x"),
+            Key::Y => Some("y"),
+            Key::Z => Some("z"),
+            Key::Num0 => Some("0"),
+            Key::Num1 => Some("1"),
+            Key::Num2 => Some("2"),
+            Key::Num3 => Some("3"),
+            Key::Num4 => Some("4"),
+            Key::Num5 => Some("5"),
+            Key::Num6 => Some("6"),
+            Key::Num7 => Some("7"),
+            Key::Num8 => Some("8"),
+            Key::Num9 => Some("9"),
+            Key::Minus => Some("-"),
+            Key::Equals => Some("="),
+            Key::OpenBracket => Some("["),
+            Key::CloseBracket => Some("]"),
+            Key::Backslash => Some("\\"),
+            Key::Semicolon => Some(";"),
+            Key::Quote => Some("'"),
+            Key::Comma => Some(","),
+            Key::Period => Some("."),
+            Key::Slash => Some("/"),
+            Key::Backtick => Some("`"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let name = special.or(chord_char)?;
+    let mut parts = Vec::with_capacity(4);
+    if modifiers.ctrl {
+        parts.push("ctrl");
+    }
+    if modifiers.alt {
+        parts.push("alt");
+    }
+    if modifiers.shift {
+        parts.push("shift");
+    }
+    parts.push(name);
+    Some(parts.join("+"))
 }
 
 pub fn decode_reply(bytes: &[u8]) -> Result<Value, String> {
@@ -367,7 +845,7 @@ mod tests {
                 backend: "KVM".into(),
                 status: BackendStatus::Available,
             },
-            operations: Capabilities { managed_state: true, start_from_disk: power, power, preview: false },
+            operations: Capabilities { managed_state: true, start_from_disk: power, power, ..Capabilities::default() },
         };
         let machine = Machine {
             id,
@@ -485,19 +963,103 @@ mod tests {
             panic!("expected preview");
         };
         let wrong = GuestPreview::from_rgba(MachineId::new_v4(), 1, 1, &[1, 2, 3, 255]).unwrap();
-        state.apply(Incoming::Preview { generation, id, result: Ok(wrong) });
+        state.apply(Incoming::Preview { generation, id, live: false, now_secs: 101.5, result: Ok(wrong) });
         assert!(state.preview.is_none());
         let Some(Outgoing::Preview { generation, .. }) = state.request_preview(id, 102.0) else {
             panic!("expected preview");
         };
         let frame = GuestPreview::from_rgba(id, 1, 1, &[1, 2, 3, 255]).unwrap();
-        state.apply(Incoming::Preview { generation, id, result: Ok(frame.clone()) });
+        state.apply(Incoming::Preview { generation, id, live: false, now_secs: 102.5, result: Ok(frame.clone()) });
         assert_eq!(state.preview.as_ref().unwrap().rgb, [1, 2, 3]);
         assert!(!state.public_status_json().to_string().contains(&frame.rgb_base64));
         state.disconnect();
         assert!(state.preview.is_none());
-        state.apply(Incoming::Preview { generation, id, result: Ok(frame) });
+        state.apply(Incoming::Preview { generation, id, live: false, now_secs: 103.0, result: Ok(frame) });
         assert!(state.preview.is_none());
+    }
+
+    #[test]
+    fn live_console_polls_deduplicated_frames_gates_input_and_releases_keys_on_blur() {
+        let mut state = AppState::new("https://vm-host.example.com".into());
+        state.token_input = Zeroizing::new("0123456789abcdef0123456789abcdef".into());
+        let (mut report, machines, id) = sample_host(false);
+        report.operations.preview = true;
+        report.operations.input = true;
+        report.operations.interactive_console = true;
+        let disk = machines[0].disk.clone();
+        state.connected = Some(ConnectedHost {
+            server: ServerUrl::parse("https://vm-host.example.com").unwrap(),
+            report,
+            machines,
+            selected: Some(id),
+            checked: Some(CheckedStatus {
+                status: MachineStatus { id, state: Some("running".into()), disk },
+                checked_at_secs: 100.0,
+            }),
+        });
+
+        let Some(Outgoing::Preview { generation, if_none_match, live, .. }) = state.start_live(id, 101.0) else {
+            panic!("expected initial live frame");
+        };
+        assert!(live && if_none_match.is_none());
+        assert!(!state.live.as_ref().unwrap().input_armed, "input must start disarmed");
+        assert!(state.queue_input(RemoteInput::Key { key: "enter".into(), confirm: false }).is_none());
+
+        // A freshly started Apple VM may not have rendered its first frame yet; stay in live mode and retry.
+        state.apply(Incoming::Preview {
+            generation,
+            id,
+            live: true,
+            now_secs: 101.05,
+            result: Err("The guest has not drawn a picture yet.".into()),
+        });
+        assert!(state.live.is_some() && state.error.is_none());
+        assert_eq!(state.live.as_ref().unwrap().boot_frame_retries, 1);
+
+        // Deliver first frame, then verify next poll passes frame_hash and handles unchanged replies.
+        let frame = GuestPreview::from_rgba(id, 1024, 768, &vec![42; 1024 * 768 * 4]).unwrap();
+        let hash = frame.frame_hash;
+        state.apply(Incoming::Preview { generation, id, live: true, now_secs: 101.1, result: Ok(frame) });
+        assert_eq!(state.preview.as_ref().unwrap().source_width, 1024);
+        assert!(state.tick_live(101.2).is_none());
+        let Some(Outgoing::Preview { if_none_match, .. }) = state.tick_live(101.4) else {
+            panic!("expected deduplicated poll");
+        };
+        assert_eq!(if_none_match, Some(hash));
+        let unchanged =
+            GuestPreview::from_rgba_if_changed(id, 1024, 768, &vec![42; 1024 * 768 * 4], Some(hash)).unwrap();
+        assert!(unchanged.unchanged);
+        state.apply(Incoming::Preview { generation, id, live: true, now_secs: 101.5, result: Ok(unchanged) });
+        assert!(state.preview.is_some());
+
+        // Arm input, send two inputs back-to-back, verify sequential queueing and blur key-up recovery.
+        assert!(state.set_input_armed(true).is_none());
+        assert!(state.live.as_ref().unwrap().input_armed);
+        assert!(matches!(
+            state.queue_input(RemoteInput::Key { key: "f2".into(), confirm: false }),
+            Some(Outgoing::Input { input: RemoteInput::Key { .. }, .. })
+        ));
+        assert!(state.queue_input(RemoteInput::TypeText { text: "ok".into() }).is_none());
+        assert_eq!(state.live.as_ref().unwrap().pending_inputs.len(), 1);
+        let next = state.apply(Incoming::Input { generation, id, result: Ok(()) });
+        assert!(matches!(next, Some(Outgoing::Input { input: RemoteInput::TypeText { .. }, .. })));
+        assert!(state.apply(Incoming::Input { generation, id, result: Ok(()) }).is_none());
+
+        // Window blur disarms input and emits ReleaseKeys.
+        let release = state.on_window_focus_lost();
+        assert!(matches!(release, Some(Outgoing::Input { input: RemoteInput::ReleaseKeys, .. })));
+        assert!(!state.live.as_ref().unwrap().input_armed);
+        assert!(state.notice.as_deref().unwrap().contains("lost focus"));
+
+        // Key mapper covers named keys, ctrl/alt chords, skips plain text, and never auto-sends Ctrl+Alt+Del.
+        assert_eq!(egui_key_to_guest_key(egui::Key::F2, egui::Modifiers::NONE).as_deref(), Some("f2"));
+        assert_eq!(egui_key_to_guest_key(egui::Key::C, egui::Modifiers::CTRL).as_deref(), Some("ctrl+c"));
+        assert_eq!(
+            egui_key_to_guest_key(egui::Key::Backspace, egui::Modifiers::CTRL | egui::Modifiers::ALT).as_deref(),
+            Some("ctrl+alt+backspace")
+        );
+        assert_eq!(egui_key_to_guest_key(egui::Key::A, egui::Modifiers::NONE), None);
+        assert_eq!(egui_key_to_guest_key(egui::Key::Delete, egui::Modifiers::CTRL | egui::Modifiers::ALT), None);
     }
 
     #[test]

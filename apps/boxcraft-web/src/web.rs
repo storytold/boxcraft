@@ -91,15 +91,17 @@ impl ShellApp for WebApp {
         FrameInput::new(Default::default())
     }
 
-    fn logic(&mut self, _ctx: &egui::Context) {
+    fn logic(&mut self, ctx: &egui::Context) {
         while let Some(event) = self.inbox.borrow_mut().pop_front() {
-            self.state.apply(event);
+            if let Some(outgoing) = self.state.apply(event) {
+                spawn_request(ctx.clone(), self.inbox.clone(), outgoing);
+            }
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui) {
         let now_secs = js_sys::Date::now() / 1000.0;
-        if let Some(outgoing) = crate::ui::show(ui, &mut self.state, now_secs) {
+        for outgoing in crate::ui::show(ui, &mut self.state, now_secs) {
             spawn_request(ui.ctx().clone(), self.inbox.clone(), outgoing);
         }
         *self.status_snapshot.borrow_mut() = self.state.public_status_json();
@@ -134,14 +136,26 @@ fn spawn_request(ctx: egui::Context, inbox: Rc<RefCell<VecDeque<Incoming>>>, out
                 .await;
                 Incoming::Status { generation, id, now_secs, result }
             }
-            Outgoing::Preview { generation, server, token, id } => {
+            Outgoing::Preview { generation, server, token, id, if_none_match, live } => {
                 let result = async {
-                    let value = rpc_call(&server, &token, Operation::Preview { id }).await?;
+                    let value = rpc_call(&server, &token, Operation::Preview { id, if_none_match }).await?;
                     serde_json::from_value::<boxcraft_remote::GuestPreview>(value)
                         .map_err(|error| format!("Invalid guest preview: {error}"))
                 }
                 .await;
-                Incoming::Preview { generation, id, result }
+                let now_secs = js_sys::Date::now() / 1000.0;
+                Incoming::Preview { generation, id, live, now_secs, result }
+            }
+            Outgoing::Input { generation, server, token, id, input } => {
+                let result = async {
+                    let val = rpc_call(&server, &token, input.into_operation(id)).await?;
+                    if val.get("id") != Some(&json!(id)) {
+                        return Err("Server acknowledged a different machine.".into());
+                    }
+                    Ok(())
+                }
+                .await;
+                Incoming::Input { generation, id, result }
             }
             Outgoing::Control { generation, server, token, id, target_name, control } => {
                 let label = control.label();

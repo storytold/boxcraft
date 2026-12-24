@@ -1,10 +1,12 @@
 //! `craft-ui` interface for the remote-server-only BoxCraft browser client.
-use crate::state::{AppState, ConnectedHost, Outgoing, describe_backend};
+use crate::state::{AppState, ConnectedHost, Outgoing, RemoteInput, describe_backend, egui_key_to_guest_key};
 use boxcraft_model::MachineId;
+use boxcraft_remote::RemotePointerButton;
 use craft_behavior::IconId;
 use craft_theme::variant::Tone;
 use craft_theme::{TypeRole, Variant};
 use craft_ui::buttons::Button;
+use craft_ui::choice::Checkbox;
 use craft_ui::contract::{Bind, Props as _, Show as _, Sizing};
 use craft_ui::display::{Badge, Divider, Icon, Text};
 use craft_ui::notices::Notice;
@@ -12,8 +14,17 @@ use craft_ui::text::{SelectableText, TextField};
 use egui::{ScrollArea, Ui};
 use std::time::Duration;
 
-pub fn show(ui: &mut Ui, state: &mut AppState, now_secs: f64) -> Option<Outgoing> {
-    let mut outgoing = None;
+pub fn show(ui: &mut Ui, state: &mut AppState, now_secs: f64) -> Vec<Outgoing> {
+    let mut outgoing = Vec::new();
+    let focused = ui.ctx().input(|input| input.focused);
+    if state.was_focused
+        && !focused
+        && let Some(release) = state.on_window_focus_lost()
+    {
+        outgoing.push(release);
+    }
+    state.was_focused = focused;
+
     ScrollArea::vertical().show(ui, |ui| {
         egui::Frame::NONE.inner_margin(20).show(ui, |ui| {
             ui.set_max_width(ui.available_width().min(820.0));
@@ -36,10 +47,17 @@ pub fn show(ui: &mut Ui, state: &mut AppState, now_secs: f64) -> Option<Outgoing
             }
         });
     });
+
+    if let Some(poll) = state.tick_live(now_secs) {
+        outgoing.push(poll);
+    }
+    if state.live.is_some() {
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
     outgoing
 }
 
-fn header(ui: &mut Ui, state: &mut AppState, outgoing: &mut Option<Outgoing>) {
+fn header(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>) {
     ui.horizontal_wrapped(|ui| {
         Text::new("BoxCraft Web").role(TypeRole::Display).show(ui);
         Badge::new("Remote only").show(ui);
@@ -49,8 +67,10 @@ fn header(ui: &mut Ui, state: &mut AppState, outgoing: &mut Option<Outgoing>) {
         if let Some(host) = &state.connected {
             let server_label = host.server.base_url();
             Text::new(server_label).role(TypeRole::Caption).show(ui);
-            if Button::new("Refresh").variant(Variant::GHOST).enabled(!state.busy).show(ui).clicked() {
-                *outgoing = state.request_connect();
+            if Button::new("Refresh").variant(Variant::GHOST).enabled(!state.busy).show(ui).clicked()
+                && let Some(req) = state.request_connect()
+            {
+                outgoing.push(req);
             }
             if Button::new("Disconnect").variant(Variant::GHOST).show(ui).clicked() {
                 state.disconnect();
@@ -61,7 +81,7 @@ fn header(ui: &mut Ui, state: &mut AppState, outgoing: &mut Option<Outgoing>) {
     });
 }
 
-fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Option<Outgoing>) {
+fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>) {
     Text::new("Connect to a remote BoxCraft server").role(TypeRole::Title).show(ui);
     ui.add_space(4.0);
     Text::new(
@@ -100,8 +120,10 @@ fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Option<Outgoin
         .inner;
     ui.add_space(12.0);
     let clicked = Button::new("Connect").variant(Variant::PRIMARY).enabled(!busy).show(ui).clicked();
-    if clicked || url_submit || token_submit {
-        *outgoing = state.request_connect();
+    if (clicked || url_submit || token_submit)
+        && let Some(req) = state.request_connect()
+    {
+        outgoing.push(req);
     }
 
     ui.add_space(18.0);
@@ -126,11 +148,12 @@ fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Option<Outgoin
     .show(ui);
 }
 
-fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &mut Option<Outgoing>) {
+fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &mut Vec<Outgoing>) {
     let busy = state.busy;
     let Some(host) = state.connected.as_mut() else {
         return;
     };
+    let interactive_console = host.report.operations.interactive_console;
     host_summary(ui, host);
     ui.add_space(14.0);
     Divider::horizontal().show(ui);
@@ -146,10 +169,15 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
     let mut check_id: Option<MachineId> = None;
     let mut control_req: Option<(MachineId, boxcraft_remote::RemoteControl)> = None;
     let mut preview_req: Option<MachineId> = None;
+    let mut start_live_req: Option<MachineId> = None;
+    let mut stop_live_req = false;
+    let mut arm_change: Option<bool> = None;
+    let mut queued_inputs: Vec<RemoteInput> = Vec::new();
 
     for machine in &host.machines {
         let id = machine.id;
         let is_selected = host.selected == Some(id);
+        let is_live = state.live.as_ref().is_some_and(|live| live.id == id);
         ui.push_id(id, |ui| {
             egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -159,6 +187,9 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
                     }
                     if machine.disk.is_some() {
                         Badge::new("Disk attached").show(ui);
+                    }
+                    if is_live {
+                        Badge::new("Live console").show(ui);
                     }
                 });
                 Text::new(format!(
@@ -174,24 +205,30 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
                     ui.ctx().request_repaint_after(Duration::from_secs_f64(remaining.max(0.05)));
                     let state_label = status.state.as_deref().unwrap_or("unknown");
                     Text::new(format!("Reported state: {state_label}")).show(ui);
-                } else if is_selected && host.checked.as_ref().is_some_and(|c| c.status.id == id) {
+                } else if is_selected && host.checked.as_ref().is_some_and(|c| c.status.id == id) && !is_live {
                     Text::new("Status expired (older than 15 s). Check status again before sending controls.")
                         .role(TypeRole::Caption)
                         .show(ui);
                 }
 
                 ui.add_space(4.0);
+                let fresh_viewable = host
+                    .fresh_status(id, now_secs)
+                    .is_some_and(|status| matches!(status.state.as_deref(), Some("running" | "paused")));
                 ui.horizontal_wrapped(|ui| {
                     if Button::new("Check status").variant(Variant::SECONDARY).enabled(!busy).show(ui).clicked() {
                         check_id = Some(id);
                     }
-                    if host.report.operations.preview
-                        && host
-                            .fresh_status(id, now_secs)
-                            .is_some_and(|status| matches!(status.state.as_deref(), Some("running" | "paused")))
-                        && Button::new("Guest preview").variant(Variant::SECONDARY).enabled(!busy).show(ui).clicked()
-                    {
-                        preview_req = Some(id);
+                    if host.report.operations.preview && fresh_viewable && !is_live {
+                        if Button::new("Guest preview").variant(Variant::SECONDARY).enabled(!busy).show(ui).clicked() {
+                            preview_req = Some(id);
+                        }
+                        if Button::new("Live console").variant(Variant::SECONDARY).enabled(!busy).show(ui).clicked() {
+                            start_live_req = Some(id);
+                        }
+                    }
+                    if is_live && Button::new("Stop live console").variant(Variant::SECONDARY).show(ui).clicked() {
+                        stop_live_req = true;
                     }
                     for &control in host.controls_for(id, now_secs) {
                         if Button::new(control.label()).variant(Variant::PRIMARY).enabled(!busy).show(ui).clicked() {
@@ -199,7 +236,17 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
                         }
                     }
                 });
-                if let Some(frame) = state.preview.as_mut().filter(|frame| frame.id == id && is_selected) {
+
+                if is_live {
+                    live_console_section(
+                        ui,
+                        state.live.as_mut(),
+                        state.preview.as_mut().filter(|frame| frame.id == id),
+                        interactive_console,
+                        &mut arm_change,
+                        &mut queued_inputs,
+                    );
+                } else if let Some(frame) = state.preview.as_mut().filter(|frame| frame.id == id && is_selected) {
                     Text::new("Guest screen preview").role(TypeRole::Title).show(ui);
                     Text::new("Still image; read-only. Choose Guest preview to refresh.")
                         .role(TypeRole::Caption)
@@ -226,11 +273,189 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
         if let Some(host) = state.connected.as_mut() {
             host.selected = Some(id);
         }
-        *outgoing = state.request_status(id);
+        if let Some(req) = state.request_status(id) {
+            outgoing.push(req);
+        }
     } else if let Some((id, control)) = control_req {
-        *outgoing = state.request_control(id, control, now_secs);
+        if let Some(req) = state.request_control(id, control, now_secs) {
+            outgoing.push(req);
+        }
     } else if let Some(id) = preview_req {
-        *outgoing = state.request_preview(id, now_secs);
+        if let Some(req) = state.request_preview(id, now_secs) {
+            outgoing.push(req);
+        }
+    } else if let Some(id) = start_live_req {
+        if let Some(req) = state.start_live(id, now_secs) {
+            outgoing.push(req);
+        }
+    } else if stop_live_req {
+        if let Some(req) = state.stop_live() {
+            outgoing.push(req);
+        }
+    } else {
+        if let Some(armed) = arm_change
+            && let Some(req) = state.set_input_armed(armed)
+        {
+            outgoing.push(req);
+        }
+        for input in queued_inputs {
+            if let Some(req) = state.queue_input(input) {
+                outgoing.push(req);
+            }
+        }
+    }
+}
+
+fn live_console_section(
+    ui: &mut Ui,
+    live: Option<&mut crate::state::LiveConsole>,
+    preview: Option<&mut crate::state::PreviewFrame>,
+    interactive_console: bool,
+    arm_change: &mut Option<bool>,
+    queued_inputs: &mut Vec<RemoteInput>,
+) {
+    let Some(live) = live else { return };
+    ui.add_space(6.0);
+    Text::new("Live guest console").role(TypeRole::Title).show(ui);
+    if interactive_console {
+        let mut armed = live.input_armed;
+        Checkbox::new(Bind::bound(&mut armed))
+            .label("Allow guest keyboard and pointer input")
+            .enabled(live.can_accept_input)
+            .show(ui);
+        if armed != live.input_armed {
+            *arm_change = Some(armed);
+        }
+        if live.input_armed {
+            Text::new("Guest input is armed. Click the screen to click the guest, type keys when no field is focused, or turn this off to release held keys.")
+                .role(TypeRole::Caption)
+                .show(ui);
+        } else {
+            Text::new(
+                "View-only until you enable guest input above. Frame updates pause automatically if the guest stops.",
+            )
+            .role(TypeRole::Caption)
+            .show(ui);
+        }
+    } else {
+        Text::new("Live view-only stream. Start boxcraft-server web with --allow-input to enable guest keyboard and pointer input.")
+            .role(TypeRole::Caption)
+            .show(ui);
+    }
+
+    if let Some(error) = &live.last_input_error {
+        Notice::new(Tone::Bad, error.clone()).show(ui);
+        ui.add_space(4.0);
+    }
+
+    if let Some(frame) = preview {
+        let texture = frame.texture.get_or_insert_with(|| {
+            ui.ctx().load_texture(
+                "boxcraft-guest-live",
+                egui::ColorImage::from_rgb([frame.width, frame.height], &frame.rgb),
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        let max_w = ui.available_width().clamp(1.0, 780.0);
+        let scale = (max_w / frame.width as f32).min(440.0 / frame.height as f32).min(1.5);
+        let width = (frame.width as f32 * scale).max(1.0);
+        let height = (frame.height as f32 * scale).max(1.0);
+        let response = ui.add(
+            egui::Image::new((texture.id(), egui::vec2(width, height)))
+                .sense(egui::Sense::click())
+                .alt_text("Live guest console screen"),
+        );
+        if live.input_armed && response.rect.width() > 0.0 && response.rect.height() > 0.0 {
+            let map_pos = |pos: egui::Pos2| {
+                let nx = (pos.x - response.rect.left()) / response.rect.width();
+                let ny = (pos.y - response.rect.top()) / response.rect.height();
+                frame.map_point(nx, ny)
+            };
+            if let Some(pos) = response.interact_pointer_pos()
+                && let Some((x, y)) = map_pos(pos)
+            {
+                if response.double_clicked() {
+                    queued_inputs.push(RemoteInput::Click { x, y, button: RemotePointerButton::Left, count: 2 });
+                } else if response.clicked() {
+                    queued_inputs.push(RemoteInput::Click { x, y, button: RemotePointerButton::Left, count: 1 });
+                } else if response.middle_clicked() {
+                    queued_inputs.push(RemoteInput::Click { x, y, button: RemotePointerButton::Middle, count: 1 });
+                } else if response.secondary_clicked() {
+                    queued_inputs.push(RemoteInput::Click { x, y, button: RemotePointerButton::Right, count: 1 });
+                }
+            }
+            if response.hovered()
+                && let Some(pos) = ui.ctx().input(|input| input.pointer.hover_pos())
+                && let Some((x, y)) = map_pos(pos)
+            {
+                let delta_y = ui.ctx().input(|input| input.smooth_scroll_delta.y);
+                let notches = (-delta_y / 40.0).round().clamp(-10.0, 10.0) as i8;
+                if notches != 0 {
+                    queued_inputs.push(RemoteInput::Scroll { x, y, notches });
+                }
+            }
+        }
+    } else {
+        Text::new("Waiting for first guest frame…").role(TypeRole::Caption).show(ui);
+    }
+
+    if interactive_console && live.input_armed {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            for (label, key) in [
+                ("Esc", "esc"),
+                ("Enter", "enter"),
+                ("Tab", "tab"),
+                ("F2", "f2"),
+                ("Ctrl+Alt+Backspace", "ctrl+alt+backspace"),
+            ] {
+                if Button::new(label).variant(Variant::SECONDARY).show(ui).clicked() {
+                    queued_inputs.push(RemoteInput::Key { key: key.into(), confirm: false });
+                }
+            }
+            if Button::new("Release keys").variant(Variant::GHOST).show(ui).clicked() {
+                queued_inputs.push(RemoteInput::ReleaseKeys);
+            }
+        });
+        ui.add_space(6.0);
+        let submitted = ui
+            .allocate_ui(egui::vec2(ui.available_width(), 30.0), |ui| {
+                TextField::new("Type ASCII text into guest", Bind::bound(&mut live.type_buffer))
+                    .id_salt("remote_type_text")
+                    .placeholder("Type text and press Enter or Send text")
+                    .sizing(Sizing::Fill)
+                    .submits()
+                    .show(ui)
+                    .submitted
+            })
+            .inner;
+        let send_clicked = Button::new("Send text")
+            .variant(Variant::SECONDARY)
+            .enabled(!live.type_buffer.is_empty())
+            .show(ui)
+            .clicked();
+        if (submitted || send_clicked) && !live.type_buffer.is_empty() {
+            let text = std::mem::take(&mut live.type_buffer);
+            queued_inputs.push(RemoteInput::TypeText { text });
+        }
+
+        // Capture direct keyboard input only while no browser text field owns focus.
+        if !ui.ctx().egui_wants_keyboard_input() {
+            let events = ui.ctx().input(|input| input.events.clone());
+            for event in events {
+                match event {
+                    egui::Event::Text(text) if !text.is_empty() => {
+                        queued_inputs.push(RemoteInput::TypeText { text });
+                    }
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                        if let Some(guest_key) = egui_key_to_guest_key(key, modifiers) {
+                            queued_inputs.push(RemoteInput::Key { key: guest_key, confirm: false });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -245,7 +470,15 @@ fn host_summary(ui: &mut Ui, host: &ConnectedHost) {
     ui.horizontal_wrapped(|ui| {
         Badge::new(if ops.managed_state { "Managed state" } else { "Definitions only" }).show(ui);
         Badge::new(if ops.power { "Power enabled" } else { "Read-only" }).show(ui);
-        Badge::new(if ops.preview { "Still preview enabled" } else { "Preview disabled" }).show(ui);
+        Badge::new(if ops.preview { "Preview enabled" } else { "Preview disabled" }).show(ui);
+        Badge::new(if ops.interactive_console {
+            "Interactive console enabled"
+        } else if ops.input {
+            "Input enabled (no preview)"
+        } else {
+            "Input disabled"
+        })
+        .show(ui);
     });
 }
 
@@ -286,7 +519,7 @@ mod tests {
                 backend: "KVM".into(),
                 status: BackendStatus::Available,
             },
-            operations: Capabilities { managed_state, start_from_disk: power, power, preview: false },
+            operations: Capabilities { managed_state, start_from_disk: power, power, ..Capabilities::default() },
         }
     }
 
@@ -304,7 +537,7 @@ mod tests {
         let emitted_ref = Rc::clone(&emitted);
         let mut fixture = craft_ui::testing::Fixture::new(move |ui| {
             let mut s = state_ref.borrow_mut();
-            if let Some(out) = show(ui, &mut s, 10.0) {
+            if let Some(out) = show(ui, &mut s, 10.0).into_iter().next() {
                 *emitted_ref.borrow_mut() = Some(out);
             }
         });
@@ -351,7 +584,7 @@ mod tests {
         let state_ref = Rc::clone(&state);
         let emitted_ref = Rc::clone(&emitted);
         let mut fixture = craft_ui::testing::Fixture::new(move |ui| {
-            if let Some(out) = show(ui, &mut state_ref.borrow_mut(), 101.0) {
+            if let Some(out) = show(ui, &mut state_ref.borrow_mut(), 101.0).into_iter().next() {
                 *emitted_ref.borrow_mut() = Some(out);
             }
         });
@@ -366,11 +599,84 @@ mod tests {
         state.borrow_mut().apply(crate::state::Incoming::Preview {
             generation,
             id,
+            live: false,
+            now_secs: 101.2,
             result: Ok(boxcraft_remote::GuestPreview::from_rgba(id, 2, 2, &[255; 16]).unwrap()),
         });
         fixture.settle();
         assert!(fixture.by_label("Still image; read-only. Choose Guest preview to refresh.").is_some());
         assert!(state.borrow().preview.as_ref().unwrap().texture.is_some());
+    }
+
+    #[test]
+    fn live_console_ui_arms_input_explicitly_and_sends_quick_keys_and_release() {
+        let machine = sample_machine("Live VM", "Debian", true);
+        let id = machine.id;
+        let disk = machine.disk.clone();
+        let state = Rc::new(RefCell::new(AppState::new("https://vm-host.example.com".into())));
+        {
+            let mut s = state.borrow_mut();
+            let mut report = sample_report(true, false);
+            report.operations.preview = true;
+            report.operations.input = true;
+            report.operations.interactive_console = true;
+            s.connected = Some(ConnectedHost {
+                server: ServerUrl::parse("https://vm-host.example.com").unwrap(),
+                report,
+                machines: vec![machine],
+                selected: Some(id),
+                checked: Some(CheckedStatus {
+                    status: MachineStatus { id, state: Some("running".into()), disk },
+                    checked_at_secs: 100.0,
+                }),
+            });
+        }
+        let emitted: Rc<RefCell<Vec<Outgoing>>> = Rc::new(RefCell::new(Vec::new()));
+        let state_ref = Rc::clone(&state);
+        let emitted_ref = Rc::clone(&emitted);
+        let mut fixture = craft_ui::testing::Fixture::new(move |ui| {
+            emitted_ref.borrow_mut().extend(show(ui, &mut state_ref.borrow_mut(), 101.0));
+        });
+        fixture.window(egui::vec2(960., 760.));
+        fixture.settle();
+        let live_btn = fixture.by_label("Live console").expect("Live console button");
+        fixture.click(&live_btn);
+        fixture.settle();
+        let initial = emitted.borrow_mut().drain(..).collect::<Vec<_>>();
+        let Some(Outgoing::Preview { generation, live: true, .. }) = initial.into_iter().next() else {
+            panic!("expected live preview start");
+        };
+        state.borrow_mut().apply(crate::state::Incoming::Preview {
+            generation,
+            id,
+            live: true,
+            now_secs: 101.0,
+            result: Ok(boxcraft_remote::GuestPreview::from_rgba(id, 4, 4, &[128; 64]).unwrap()),
+        });
+        fixture.settle();
+        assert!(fixture.by_label("Release keys").is_none(), "input controls stay hidden while disarmed");
+
+        let arm = fixture.by_label("Allow guest keyboard and pointer input").expect("arm checkbox");
+        fixture.click(&arm);
+        fixture.settle();
+        assert!(state.borrow().live.as_ref().unwrap().input_armed);
+
+        let f2 = fixture.by_label("F2").expect("F2 quick key");
+        fixture.click(&f2);
+        fixture.settle();
+        let sent = emitted.borrow_mut().drain(..).collect::<Vec<_>>();
+        assert!(sent.iter().any(|out| matches!(
+            out,
+            Outgoing::Input { input: RemoteInput::Key { key, confirm: false }, .. } if key == "f2"
+        )));
+
+        state.borrow_mut().apply(crate::state::Incoming::Input { generation, id, result: Ok(()) });
+        let stop = fixture.by_label("Stop live console").expect("Stop live console button");
+        fixture.click(&stop);
+        fixture.settle();
+        let stopped = emitted.borrow_mut().drain(..).collect::<Vec<_>>();
+        assert!(stopped.iter().any(|out| matches!(out, Outgoing::Input { input: RemoteInput::ReleaseKeys, .. })));
+        assert!(state.borrow().live.is_none());
     }
 
     #[test]
@@ -392,7 +698,7 @@ mod tests {
         let emitted_ref = Rc::clone(&emitted);
         let mut fixture = craft_ui::testing::Fixture::new(move |ui| {
             let mut s = state_ref.borrow_mut();
-            if let Some(out) = show(ui, &mut s, 20.0) {
+            if let Some(out) = show(ui, &mut s, 20.0).into_iter().next() {
                 *emitted_ref.borrow_mut() = Some(out);
             }
         });
@@ -440,7 +746,7 @@ mod tests {
         let mut fixture = craft_ui::testing::Fixture::new(move |ui| {
             let mut s = state_ref.borrow_mut();
             let t = *now_ref.borrow();
-            if let Some(out) = show(ui, &mut s, t) {
+            if let Some(out) = show(ui, &mut s, t).into_iter().next() {
                 *emitted_ref.borrow_mut() = Some(out);
             }
         });

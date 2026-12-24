@@ -112,6 +112,14 @@ pub fn send_key(dir: &std::path::Path, key: &crate::GuestKey) -> Result<(), Stri
     ask(dir, &key_lines(key)).map(drop)
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn release_input(dir: &std::path::Path) -> Result<(), String> {
+    if paused(dir)? {
+        return Err("Guest input requires a running VM".into());
+    }
+    ask(dir, &release_key_lines()).map(drop)
+}
+
 /// Replay a pointer gesture in a detached guest: a click, a drag or the wheel.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub fn pointer(dir: &std::path::Path, steps: &[crate::PointerStep]) -> Result<(), String> {
@@ -163,6 +171,16 @@ fn key_lines(key: &crate::GuestKey) -> String {
     let codes = key.codes().iter().filter_map(|code| crate::keys::mac_code(code));
     let down = codes.clone().map(|code| format!("key {code} 1\n"));
     down.chain(codes.rev().map(|code| format!("key {code} 0\n"))).collect()
+}
+
+/// Release modifier keys on a detached Apple Virtualization guest after focus loss or disconnect.
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+fn release_key_lines() -> String {
+    [0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe9, 0xffea, 0xffeb]
+        .into_iter()
+        .filter_map(crate::keys::mac_key)
+        .map(|code| format!("key {code} 0\n"))
+        .collect()
 }
 
 /// Why a command carrying a payload has no line here, when it has
@@ -282,6 +300,9 @@ fn a_named_key_is_pressed_in_order_and_released_in_reverse() {
         key_lines(&"ctrl-alt-del".parse().unwrap()),
         "key 59 1\nkey 58 1\nkey 117 1\nkey 117 0\nkey 58 0\nkey 59 0\n"
     );
+    let released = release_key_lines();
+    assert_eq!(released.lines().count(), 7);
+    assert!(released.lines().all(|line| line.starts_with("key ") && line.ends_with(" 0")));
 }
 
 #[test]

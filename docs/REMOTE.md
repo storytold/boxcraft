@@ -93,13 +93,25 @@ BoxCraft server:
 
 ```sh
 boxcraft-server web --library /path/to/lab.json --token-file /private/path/token \
-  --static-dir /path/to/built-boxcraft-web --allow-power --allow-preview
+  --static-dir /path/to/built-boxcraft-web --allow-power --allow-preview --allow-input
 ```
 
 Open the returned loopback URL, or use an HTTPS endpoint with the explicitly
 configured browser origin and a TLS reverse proxy. Read the token from the
 private file; it is not printed by the server. Omit `--allow-power` for
-read-only inventory and status. The separate `--allow-preview` grant enables still guest screen images; omit it to keep guest pixels private even if power control is enabled. Guest preview requires a recent running or paused status and returns a bounded, read-only still (at most 640 × 360), never keyboard input or clipboard. The browser keeps the current image in memory and clears it when changing status, connection or guest power. Nothing is recorded or sent to another service.
+read-only inventory and status. The separate `--allow-preview` grant enables
+bounded guest screen frames (at most 640 × 360) with `if_none_match` hash
+deduplication so unchanged frames return a small reply without resending pixel
+data; omit it to keep guest pixels private even if power control is enabled.
+The separate `--allow-input` grant enables bounded keyboard (`key`, `type_text`),
+pointer (`click`, `scroll`), and modifier/button recovery (`release_keys`)
+operations for running guests; `interactive_console` is reported true only when
+both `--allow-preview` and `--allow-input` are enabled. `ctrl+alt+delete` still
+requires explicit confirmation. In `boxcraft-web`, **Live console** streams
+bounded deduplicated frames view-only by default; **Allow guest keyboard and
+pointer input** must be opted in per session, clears automatically on browser
+focus loss, stop, power control or disconnect, and sends `release_keys` to
+prevent stuck modifiers. Nothing is recorded or sent to another service.
 
 The persistent HTTP server can also start and control supported Windows x64
 guests. Unlike an independent SSH request, it stays alive while a Windows
@@ -107,11 +119,17 @@ QEMU guest and its disk lease belong to it. Keep that server running until
 its guests have shut down; terminating it can interrupt its QEMU guests.
 The web client can connect to a supported host independent of the client
 operating system or architecture, and displays only the capabilities the
-server reports. Interactive console streaming and guest input remain separate,
-not yet offered. On Apple silicon, a real QEMU guest returned a nonuniform
-576 × 360 RGB preview through the authenticated HTTP grant; the wire reply
-was 829,556 bytes and its lifecycle remained running until cleanup. Other host architectures report the limitations of their
-native engine rather than pretending to start machines.
+server reports. Remote audio, video codec encoding and clipboard sync remain
+unimplemented. On Linux x86-64 with KVM (`scripts/smoke-remote-console.py`),
+authenticated HTTP sessions verified independent `--allow-preview` and
+`--allow-input` refusals, bounded frame capture with `if_none_match`
+deduplication, real `f2` key delivery changing the live guest framebuffer,
+in-bounds pointer click/scroll, out-of-bounds coordinate refusal,
+unconfirmed `ctrl+alt+delete` refusal, and `release_keys` recovery. On Apple
+silicon, a real QEMU guest returned a nonuniform 576 × 360 RGB preview through
+the authenticated HTTP grant; the wire reply was 829,556 bytes and its
+lifecycle remained running until cleanup. Other host architectures report the
+limitations of their native engine rather than pretending to start machines.
 
 On Apple silicon the authenticated HTTP endpoint was exercised with an installed
 Debian Arm64 QEMU guest: start, independent provider status, pause, resume and

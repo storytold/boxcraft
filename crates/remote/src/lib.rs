@@ -16,6 +16,56 @@ pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_REQUEST: usize = 4096;
 pub const MAX_REPLY: usize = 1024 * 1024;
 pub const RPC_PATH: &str = "/api/v1/rpc";
+pub const MAX_REMOTE_KEY_LEN: usize = 64;
+pub const MAX_REMOTE_TEXT_LEN: usize = 256;
+pub const MAX_REMOTE_CLICK_COUNT: u8 = 3;
+pub const MAX_REMOTE_SCROLL_NOTCHES: i8 = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[serde(rename_all = "snake_case")]
+pub enum RemotePointerButton {
+    Left,
+    Middle,
+    Right,
+}
+
+/// Validate a remote key specification before handing it to the host engine.
+pub fn validate_remote_key(key: &str) -> Result<(), &'static str> {
+    if key.is_empty() || key.len() > MAX_REMOTE_KEY_LEN || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err("Remote key must be 1 to 64 printable ASCII characters with no whitespace.");
+    }
+    Ok(())
+}
+
+/// Validate bounded ASCII text typed into a remote guest in one RPC request.
+pub fn validate_remote_text(text: &str) -> Result<(), &'static str> {
+    if text.is_empty() || text.chars().count() > MAX_REMOTE_TEXT_LEN {
+        return Err("Remote text must be between 1 and 256 characters.");
+    }
+    if !text.chars().all(|c| (' '..='~').contains(&c) || matches!(c, '\n' | '\r' | '\t')) {
+        return Err("Remote text must contain only US-keyboard ASCII characters, tabs, or line breaks.");
+    }
+    Ok(())
+}
+
+/// Validate a remote pointer click repeat count.
+pub const fn validate_remote_click(count: u8) -> Result<(), &'static str> {
+    if count >= 1 && count <= MAX_REMOTE_CLICK_COUNT {
+        Ok(())
+    } else {
+        Err("Remote click count must be between 1 and 3.")
+    }
+}
+
+/// Validate a remote pointer scroll notch delta.
+pub const fn validate_remote_scroll(notches: i8) -> Result<(), &'static str> {
+    if notches != 0 && notches >= -MAX_REMOTE_SCROLL_NOTCHES && notches <= MAX_REMOTE_SCROLL_NOTCHES {
+        Ok(())
+    } else {
+        Err("Remote scroll notches must be between -10 and 10 and non-zero.")
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
@@ -54,8 +104,35 @@ pub enum Operation {
     List {},
     /// Read persistent state for a saved machine.
     Status { id: MachineId },
-    /// Read a bounded still image from a running guest. Requires a separate server grant.
-    Preview { id: MachineId },
+    /// Read a bounded screen frame from a running guest. Requires a separate server grant.
+    Preview {
+        id: MachineId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "clap", arg(long))]
+        if_none_match: Option<u64>,
+    },
+    /// Press a named key or modifier combination on a running guest. Requires --allow-input.
+    Key {
+        id: MachineId,
+        key: String,
+        #[serde(default)]
+        #[cfg_attr(feature = "clap", arg(long))]
+        confirm: bool,
+    },
+    /// Type bounded US-keyboard ASCII text into a running guest. Requires --allow-input.
+    TypeText { id: MachineId, text: String },
+    /// Click at source guest framebuffer pixel coordinates. Requires --allow-input.
+    Click { id: MachineId, x: u16, y: u16, button: RemotePointerButton, count: u8 },
+    /// Scroll the pointer wheel at source guest framebuffer coordinates. Requires --allow-input.
+    Scroll {
+        id: MachineId,
+        x: u16,
+        y: u16,
+        #[cfg_attr(feature = "clap", arg(allow_hyphen_values = true))]
+        notches: i8,
+    },
+    /// Release all modifier keys and pointer buttons on a running guest. Requires --allow-input.
+    ReleaseKeys { id: MachineId },
     /// Start from an existing server-side disk. Requires server approval.
     Start { id: MachineId },
     /// Send power control. Off and reset require confirmation.
@@ -94,9 +171,9 @@ pub struct MachineStatus {
     pub disk: Option<Disk>,
 }
 
-/// A read-only still preview fits within one existing bounded RPC reply,
-/// even for an incompressible framebuffer. No input coordinates or guest data
-/// other than the requested visible pixels are part of this operation.
+/// A bounded screen frame fits within one existing bounded RPC reply,
+/// even for an incompressible framebuffer. Callers may pass `if_none_match`
+/// with the previous `frame_hash` to skip resending unchanged pixel data.
 pub const PREVIEW_WIDTH: usize = 640;
 pub const PREVIEW_HEIGHT: usize = 360;
 
@@ -106,11 +183,57 @@ pub struct GuestPreview {
     pub id: MachineId,
     pub width: usize,
     pub height: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_width: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_height: Option<usize>,
+    #[serde(default)]
+    pub frame_hash: u64,
+    #[serde(default)]
+    pub unchanged: bool,
     pub rgb_base64: String,
+}
+
+fn fnv1a_frame_hash(source_width: usize, source_height: usize, width: usize, height: usize, rgb: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |hash: &mut u64, bytes: &[u8]| {
+        for &byte in bytes {
+            *hash ^= u64::from(byte);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for dim in [source_width, source_height, width, height] {
+        mix(&mut hash, &(dim as u64).to_le_bytes());
+    }
+    mix(&mut hash, rgb);
+    hash
+}
+
+/// Map normalized `[0.0, 1.0]` coordinates on a displayed guest preview into source guest display
+/// pixel coordinates `(x, y)`.
+pub fn map_display_point(norm_x: f32, norm_y: f32, width: usize, height: usize) -> Option<(u16, u16)> {
+    if !norm_x.is_finite() || !norm_y.is_finite() || width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return None;
+    }
+    let max_x = width - 1;
+    let max_y = height - 1;
+    let x = ((norm_x.clamp(0.0, 1.0) * max_x as f32).round() as usize).min(max_x);
+    let y = ((norm_y.clamp(0.0, 1.0) * max_y as f32).round() as usize).min(max_y);
+    Some((u16::try_from(x).ok()?, u16::try_from(y).ok()?))
 }
 
 impl GuestPreview {
     pub fn from_rgba(id: MachineId, width: usize, height: usize, rgba: &[u8]) -> Result<Self, String> {
+        Self::from_rgba_if_changed(id, width, height, rgba, None)
+    }
+
+    pub fn from_rgba_if_changed(
+        id: MachineId,
+        width: usize,
+        height: usize,
+        rgba: &[u8],
+        if_none_match: Option<u64>,
+    ) -> Result<Self, String> {
         if width == 0
             || height == 0
             || width > 16384
@@ -133,12 +256,32 @@ impl GuestPreview {
                 rgb.extend_from_slice(&rgba[start..start + 3]);
             }
         }
-        Ok(Self { id, width: w, height: h, rgb_base64: STANDARD.encode(rgb) })
+        let frame_hash = fnv1a_frame_hash(width, height, w, h, &rgb);
+        let unchanged = if_none_match == Some(frame_hash);
+        let rgb_base64 = if unchanged { String::new() } else { STANDARD.encode(rgb) };
+        Ok(Self {
+            id,
+            width: w,
+            height: h,
+            source_width: Some(width),
+            source_height: Some(height),
+            frame_hash,
+            unchanged,
+            rgb_base64,
+        })
     }
 
     pub fn rgb(&self) -> Result<Vec<u8>, String> {
         if !(1..=PREVIEW_WIDTH).contains(&self.width) || !(1..=PREVIEW_HEIGHT).contains(&self.height) {
             return Err("Guest preview dimensions exceed the bound.".into());
+        }
+        if self.source_width.is_some_and(|w| !(1..=16384).contains(&w))
+            || self.source_height.is_some_and(|h| !(1..=16384).contains(&h))
+        {
+            return Err("Guest source framebuffer dimensions exceed the bound.".into());
+        }
+        if self.unchanged {
+            return Err("Guest preview carried no pixels because the frame was unchanged.".into());
         }
         let len = self.width * self.height * 3;
         if self.rgb_base64.len() != len.div_ceil(3) * 4 {
@@ -149,6 +292,16 @@ impl GuestPreview {
             return Err("Invalid guest preview sample length.".into());
         }
         Ok(rgb)
+    }
+
+    /// Map normalized widget coordinates `[0.0, 1.0]` into the guest's source display pixel space.
+    pub fn map_point(&self, norm_x: f32, norm_y: f32) -> Option<(u16, u16)> {
+        map_display_point(
+            norm_x,
+            norm_y,
+            self.source_width.unwrap_or(self.width),
+            self.source_height.unwrap_or(self.height),
+        )
     }
 }
 
@@ -207,13 +360,17 @@ pub enum BackendStatus {
     Unsupported,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub managed_state: bool,
     pub start_from_disk: bool,
     pub power: bool,
     #[serde(default)]
     pub preview: bool,
+    #[serde(default)]
+    pub input: bool,
+    #[serde(default)]
+    pub interactive_console: bool,
 }
 
 /// Validated `http://` or `https://` base URL for a `boxcraft-server web` endpoint or browser origin.
@@ -344,6 +501,18 @@ mod tests {
         assert_eq!(good.rgb().unwrap(), [1, 2, 3, 7, 8, 9]);
         let larger = GuestPreview::from_rgba(id, 1920, 1080, &vec![9; 1920 * 1080 * 4]).unwrap();
         assert_eq!((larger.width, larger.height), (640, 360));
+        assert_eq!((larger.source_width, larger.source_height), (Some(1920), Some(1080)));
+        assert!(!larger.unchanged);
+        let unchanged =
+            GuestPreview::from_rgba_if_changed(id, 1920, 1080, &vec![9; 1920 * 1080 * 4], Some(larger.frame_hash))
+                .unwrap();
+        assert!(unchanged.unchanged);
+        assert!(unchanged.rgb_base64.is_empty());
+        assert_eq!(unchanged.frame_hash, larger.frame_hash);
+        assert!(unchanged.rgb().is_err());
+        assert_eq!(larger.map_point(0.0, 0.0), Some((0, 0)));
+        assert_eq!(larger.map_point(1.0, 1.0), Some((1919, 1079)));
+        assert_eq!(larger.map_point(f32::NAN, 0.5), None);
         let reply = Reply { version: PROTOCOL_VERSION, result: Ok(serde_json::to_value(&larger).unwrap()) };
         assert!(serde_json::to_vec(&reply).unwrap().len() < MAX_REPLY);
         assert!(GuestPreview::from_rgba(id, usize::MAX, 2, &[0; 4]).is_err());
@@ -353,6 +522,52 @@ mod tests {
         bad.width = 2;
         bad.rgb_base64.push('A');
         assert!(bad.rgb().is_err());
+    }
+
+    #[test]
+    fn remote_input_operations_round_trip_and_enforce_bounds() {
+        let id = MachineId::new_v4();
+        // Legacy preview JSON without `if_none_match` continues to parse cleanly.
+        let legacy: Request =
+            serde_json::from_str(&format!(r#"{{"version":1,"command":{{"operation":"preview","id":"{id}"}}}}"#))
+                .unwrap();
+        assert_eq!(legacy, Request::new(Operation::Preview { id, if_none_match: None }));
+
+        for op in [
+            Operation::Preview { id, if_none_match: Some(42) },
+            Operation::Key { id, key: "ctrl+alt+backspace".into(), confirm: false },
+            Operation::TypeText { id, text: "hello\n".into() },
+            Operation::Click { id, x: 100, y: 200, button: RemotePointerButton::Left, count: 2 },
+            Operation::Scroll { id, x: 100, y: 200, notches: -3 },
+            Operation::ReleaseKeys { id },
+        ] {
+            let req = Request::new(op);
+            let encoded = serde_json::to_vec(&req).unwrap();
+            assert!(encoded.len() < MAX_REQUEST);
+            let decoded: Request = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(decoded, req);
+        }
+
+        assert!(validate_remote_key("f2").is_ok());
+        assert!(validate_remote_key("").is_err());
+        assert!(validate_remote_key("a b").is_err());
+        assert!(validate_remote_key(&"a".repeat(MAX_REMOTE_KEY_LEN + 1)).is_err());
+
+        assert!(validate_remote_text("ls -la\n").is_ok());
+        assert!(validate_remote_text("").is_err());
+        assert!(validate_remote_text("caf\u{e9}").is_err());
+        assert!(validate_remote_text(&"x".repeat(MAX_REMOTE_TEXT_LEN + 1)).is_err());
+
+        assert!(validate_remote_click(1).is_ok());
+        assert!(validate_remote_click(3).is_ok());
+        assert!(validate_remote_click(0).is_err());
+        assert!(validate_remote_click(4).is_err());
+
+        assert!(validate_remote_scroll(-10).is_ok());
+        assert!(validate_remote_scroll(10).is_ok());
+        assert!(validate_remote_scroll(0).is_err());
+        assert!(validate_remote_scroll(11).is_err());
+        assert!(validate_remote_scroll(-11).is_err());
     }
 
     #[test]
@@ -439,10 +654,10 @@ mod tests {
 
     #[test]
     fn controls_respect_capabilities_and_state() {
-        let ro = Capabilities { managed_state: true, start_from_disk: false, power: false, preview: false };
+        let ro = Capabilities { managed_state: true, ..Capabilities::default() };
         assert!(available_controls(&ro, Some("running"), true).is_empty());
 
-        let rw = Capabilities { managed_state: true, start_from_disk: true, power: true, preview: false };
+        let rw = Capabilities { managed_state: true, start_from_disk: true, power: true, ..Capabilities::default() };
         assert_eq!(available_controls(&rw, Some("off"), true), &[RemoteControl::Start]);
         assert_eq!(available_controls(&rw, Some("suspended"), true), &[RemoteControl::Start]);
         assert!(available_controls(&rw, Some("off"), false).is_empty());
