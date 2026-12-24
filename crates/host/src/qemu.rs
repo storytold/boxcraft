@@ -20,7 +20,7 @@ use std::{
 #[cfg(windows)]
 use uds_windows::UnixStream;
 
-pub(crate) fn launch(mut cmd: Command) -> io::Result<LiveSession> {
+pub(crate) fn launch(mut cmd: Command, fs_policy: Option<crate::sandbox::FsPolicy>) -> io::Result<LiveSession> {
     #[cfg(unix)]
     let dir = tempfile::Builder::new()
         .prefix("boxcraft-")
@@ -31,12 +31,15 @@ pub(crate) fn launch(mut cmd: Command) -> io::Result<LiveSession> {
     let socket = dir.path().join("screen");
     #[cfg(unix)]
     {
-        let mut child = cmd
-            .args(["-S", "-qmp", "stdio", "-vnc"])
-            .arg(format!("unix:{}", socket.display()))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
+        cmd.args(["-S", "-qmp", "stdio", "-vnc"]).arg(format!("unix:{}", socket.display()));
+        #[cfg(target_os = "linux")]
+        if let Some(mut policy) = fs_policy {
+            policy.allow_read_write(dir.path().to_path_buf());
+            cmd = crate::sandbox::wrap_command(cmd, &policy, Some(dir.path()));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = fs_policy;
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let input = child.stdin.take().expect("piped");
         let output = child.stdout.take().expect("piped");
         let console = attach(input, output, move || connect(&socket), None, dir, None, Clipboard::default());
@@ -45,6 +48,7 @@ pub(crate) fn launch(mut cmd: Command) -> io::Result<LiveSession> {
     // QEMU for Windows misreads QMP from a pipe, so its monitor is a second socket in the same private folder.
     #[cfg(windows)]
     {
+        let _ = fs_policy;
         let monitor = dir.path().join("monitor");
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, crate::windows::CREATE_NO_WINDOW);
         let mut child = cmd

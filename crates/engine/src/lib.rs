@@ -55,6 +55,7 @@ pub use terminal::SerialTerminal;
 mod wait;
 pub use wait::{DisplayWait, DisplayWaited, MAX_DISPLAY_QUIET, MAX_DISPLAY_WAIT, default_display_threshold};
 pub mod third_party;
+pub use boxcraft_host::init_sandbox_trampoline;
 pub use boxcraft_io::storage::{
     CloneMode, DeletedFolder, DiskLease, Engine as DiskEngine, SnapshotAction, is_automatic as is_automatic_snapshot,
 };

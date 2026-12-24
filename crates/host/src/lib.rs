@@ -38,6 +38,7 @@ pub use live::{boot_with_devices, compatibility};
 pub use macos::{AppleGuest, MacAccount, RestoreImage};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use macos::{install_macos, restore_image};
+pub use sandbox::init_trampoline as init_sandbox_trampoline;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 #[path = "native.rs"]
 mod platform;
@@ -138,6 +139,9 @@ pub struct Qemu {
     /// On Linux, whether this QEMU binary supports `-sandbox` seccomp filtering.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seccomp_sandbox: Option<bool>,
+    /// On Linux, whether this kernel supports Landlock filesystem confinement for QEMU guests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub landlock_sandbox: Option<bool>,
 }
 
 impl Qemu {
@@ -155,8 +159,12 @@ impl Qemu {
             .output()
             .map(|out| version_line(&String::from_utf8_lossy(&out.stdout)))
             .unwrap_or_else(|e| format!("could not run ({e})"));
-        let seccomp_sandbox = cfg!(target_os = "linux").then(|| sandbox::probe(&found.path));
-        Some(Self { path: found.path, version, origin: found.origin, seccomp_sandbox })
+        #[cfg(target_os = "linux")]
+        let (seccomp_sandbox, landlock_sandbox) =
+            (Some(sandbox::probe(&found.path)), Some(sandbox::landlock_available()));
+        #[cfg(not(target_os = "linux"))]
+        let (seccomp_sandbox, landlock_sandbox) = (None, None);
+        Some(Self { path: found.path, version, origin: found.origin, seccomp_sandbox, landlock_sandbox })
     }
 
     /// "11.1.4, bundled" for display.

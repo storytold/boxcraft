@@ -78,7 +78,7 @@ pub fn find_qemu_for(config: &Definition) -> Result<PathBuf, String> {
 /// A live ISO under QEMU in BoxCraft's own console, for the desktop: emulated x86, or Arm64 on the hypervisor.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn console(config: &Definition, iso: &Path) -> Result<LiveSession, String> {
-    let mut session = crate::console::qemu::launch(prepare(config, iso, &find_qemu_for(config)?, true)?)
+    let mut session = crate::console::qemu::launch(prepare(config, iso, &find_qemu_for(config)?, true)?, None)
         .map_err(|error| format!("Cannot start QEMU ({error})"))?;
     session.emulated = emulates(config);
     session.hypervisor = !session.emulated;

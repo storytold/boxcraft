@@ -2129,6 +2129,7 @@ fn node_power(
 }
 
 fn main() -> std::process::ExitCode {
+    boxcraft_engine::init_sandbox_trampoline();
     // The command match in `run` is one large stack frame in a debug build. It overflows the
     // 1 MiB main-thread stack on Windows, so every command crashed there. Run on a roomier thread.
     match std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(execute) {

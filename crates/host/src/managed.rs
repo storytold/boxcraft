@@ -2417,6 +2417,41 @@ fn launch(
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     crate::vnc_probe::require(cmd.get_program())?;
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let uses_bridge_helper = cmd.get_args().any(|arg| arg.to_str().is_some_and(|text| text.starts_with("bridge,")));
+        let tap_bridged = run.network && plan.setup.is_none() && cfg.network == Network::Bridged && !uses_bridge_helper;
+        if crate::sandbox::managed_fs_eligible(
+            uses_bridge_helper,
+            run.floppy,
+            !plan.devices.is_empty(),
+            cfg.sound && plan.setup.is_none(),
+            cfg.display.is_3d(),
+        ) {
+            let mut setup_files: Vec<&Path> = Vec::new();
+            if let Some(setup) = &plan.setup {
+                setup_files.extend(setup.seed);
+                setup_files.extend(setup.drivers);
+                setup_files.extend(setup.kernel);
+                setup_files.extend(setup.initrd);
+            }
+            let data_paths: Vec<&Path> = plan.data.iter().map(PathBuf::as_path).collect();
+            let policy = crate::sandbox::FsPolicy::for_managed(
+                Path::new(cmd.get_program()),
+                plan.dir,
+                plan.image,
+                &data_paths,
+                plan.efi.map(|(code, vars)| (code.as_path(), vars.as_path())),
+                plan.optical,
+                if plan.setup.is_none() { plan.shares } else { &[] },
+                &setup_files,
+                tap_bridged,
+            );
+            crate::sandbox::wrap_command(cmd, &policy, Some(plan.dir))
+        } else {
+            cmd
+        }
+    };
     let _guard = register(&run)?;
     let serial_pipe = if run.guided { None } else { serial::prepare(plan.dir, serial_port(&plan))? };
     if wants_tpm(&plan) {
@@ -2894,7 +2929,13 @@ fn session_args(cmd: &mut Command, run: &Instance) {
 /// Run a disposable guest as a child of this process, with no window and no console attached here.
 /// It ends with the caller's terminal session, unlike a detached disk guest. `cmd` holds the
 /// machine and media; `dir` is a private folder for this machine's live session.
-pub(crate) fn headless(mut cmd: Command, dir: &Path, id: MachineId, emulated: bool) -> Result<LiveSession, String> {
+pub(crate) fn headless(
+    mut cmd: Command,
+    dir: &Path,
+    id: MachineId,
+    emulated: bool,
+    fs_policy: Option<&crate::sandbox::FsPolicy>,
+) -> Result<LiveSession, String> {
     if Instance::load(dir, id).is_ok_and(|run| run.running()) {
         return Err("This machine already has a live session. Reconnect to its console or power it off.".into());
     }
@@ -2913,6 +2954,13 @@ pub(crate) fn headless(mut cmd: Command, dir: &Path, id: MachineId, emulated: bo
         balloon: false,
     };
     session_args(&mut cmd, &run);
+    #[cfg(target_os = "linux")]
+    if let Some(policy) = fs_policy {
+        cmd = crate::sandbox::wrap_command(cmd, policy, Some(dir));
+        cmd.stdin(Stdio::null());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = fs_policy;
     let _guard = register(&run)?;
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, crate::windows::CREATE_NO_WINDOW);

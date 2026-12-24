@@ -694,6 +694,7 @@ dependencies = [
  "chrono",
  "flate2",
  "kvm-ioctls",
+ "landlock",
  "loom",
  "serde",
  "serde_json",
@@ -3862,6 +3863,17 @@ dependencies = [
  "kvm-bindings",
  "libc",
  "vmm-sys-util",
+]
+
+[[package]]
+name = "landlock"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03795bb5dba9d001e861618f7301289e3ad0bb146d0a8192ff5fd8b06d069087"
+dependencies = [
+ "enumflags2",
+ "libc",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

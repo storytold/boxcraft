@@ -563,3 +563,114 @@ fn host_reports_the_selected_qemu_vnc_support_without_starting_a_guest() {
         assert!(!launch.exists(), "host started the fake guest");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn landlock_trampoline_confines_filesystem_access_and_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let allowed = dir.path().join("vm-dir");
+    let secret_dir = dir.path().join("sibling-secret");
+    let ro_file = dir.path().join("readonly.iso");
+    std::fs::create_dir(&allowed).unwrap();
+    std::fs::create_dir(&secret_dir).unwrap();
+    let secret = secret_dir.join("key.txt");
+    std::fs::write(&secret, "top-secret").unwrap();
+    std::fs::write(&ro_file, "public-iso").unwrap();
+
+    // Missing separator or invalid policy must fail closed without executing any target binary.
+    let bad_sep = boxcraft()
+        .env("BOXCRAFT_LANDLOCK_POLICY", "{}")
+        .args(["__boxcraft-landlock-exec", "/bin/true"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_sep.status.code(), Some(126));
+
+    let bad_json = boxcraft()
+        .env("BOXCRAFT_LANDLOCK_POLICY", "not-json")
+        .args(["__boxcraft-landlock-exec", "--", "/bin/true"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_json.status.code(), Some(126));
+
+    let missing_prog =
+        boxcraft().env("BOXCRAFT_LANDLOCK_POLICY", "{}").args(["__boxcraft-landlock-exec", "--"]).output().unwrap();
+    assert_eq!(missing_prog.status.code(), Some(126));
+
+    // Only assert kernel enforcement when the running kernel enables Landlock LSM.
+    let host_out = boxcraft().arg("host").output().unwrap();
+    assert!(host_out.status.success());
+    let host: Value = serde_json::from_slice(&host_out.stdout).unwrap();
+    if host["qemu"]["landlock_sandbox"] != Value::Bool(true) {
+        return;
+    }
+
+    let missing_required = serde_json::json!({
+        "read_exec": ["/usr", "/lib", "/lib64", "/bin"],
+        "system_read_only": ["/etc"],
+        "read_only": [dir.path().join("does-not-exist.iso")],
+        "read_write": [allowed],
+        "devices": ["/dev/null"]
+    });
+    let bad_req = boxcraft()
+        .env("BOXCRAFT_LANDLOCK_POLICY", missing_required.to_string())
+        .args(["__boxcraft-landlock-exec", "--", "/bin/true"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_req.status.code(), Some(126));
+
+    let policy = serde_json::json!({
+        "read_exec": ["/usr", "/lib", "/lib64", "/lib32", "/bin", "/sbin"],
+        "system_read_only": ["/etc", "/proc", "/sys"],
+        "read_only": [ro_file],
+        "read_write": [allowed],
+        "devices": ["/dev/null", "/dev/zero", "/dev/urandom"]
+    });
+    let policy_str = policy.to_string();
+
+    // Allowed read-only file succeeds, allowed read-write dir creates & reads, and policy env is stripped.
+    let script = format!(
+        "set -e; test -z \"$BOXCRAFT_LANDLOCK_POLICY\"; cat '{}'; echo ok > '{}/ok.txt'; cat '{}/ok.txt'",
+        ro_file.display(),
+        allowed.display(),
+        allowed.display()
+    );
+    let ok = boxcraft()
+        .env("BOXCRAFT_LANDLOCK_POLICY", &policy_str)
+        .args(["__boxcraft-landlock-exec", "--", "/bin/sh", "-c", &script])
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    let stdout = String::from_utf8_lossy(&ok.stdout);
+    assert!(stdout.contains("public-iso") && stdout.contains("ok"), "{stdout}");
+
+    // Writing to the read-only ISO is refused by the kernel.
+    let write_ro = boxcraft()
+        .env("BOXCRAFT_LANDLOCK_POLICY", &policy_str)
+        .args(["__boxcraft-landlock-exec", "--", "/bin/sh", "-c", &format!("echo x >> '{}'", ro_file.display())])
+        .output()
+        .unwrap();
+    assert!(!write_ro.status.success());
+
+    // Reading or writing outside allowed directories (sibling secret) is refused by the kernel.
+    let read_secret = boxcraft()
+        .env("BOXCRAFT_LANDLOCK_POLICY", &policy_str)
+        .args(["__boxcraft-landlock-exec", "--", "/bin/sh", "-c", &format!("cat '{}'", secret.display())])
+        .output()
+        .unwrap();
+    assert!(!read_secret.status.success());
+    assert!(!String::from_utf8_lossy(&read_secret.stdout).contains("top-secret"));
+
+    let write_secret = boxcraft()
+        .env("BOXCRAFT_LANDLOCK_POLICY", &policy_str)
+        .args([
+            "__boxcraft-landlock-exec",
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!("echo pwn > '{}/pwn.txt'", secret_dir.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(!write_secret.status.success());
+    assert!(!secret_dir.join("pwn.txt").exists());
+}

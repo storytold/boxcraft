@@ -54,6 +54,7 @@ enum Command {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    boxcraft_engine::init_sandbox_trampoline();
     let args = Args::parse();
     match args.command {
         None => boxcraft_provider::serve(args.library, args.allow_power),

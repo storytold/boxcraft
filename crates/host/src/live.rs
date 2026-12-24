@@ -439,9 +439,26 @@ pub fn boot_headless(
             prepare(config, &iso, firmware, devices)?
         }
     };
+    #[cfg(target_os = "linux")]
+    let fs_policy = if devices.is_empty() && !config.display.is_3d() {
+        let iso_path = iso.canonicalize().unwrap_or_else(|_| iso.to_path_buf());
+        let efi = (config.firmware == Firmware::Uefi)
+            .then(|| boxcraft_model::firmware::pick(boxcraft_model::SecureBoot::Off).ok())
+            .flatten();
+        Some(crate::sandbox::FsPolicy::for_live(
+            Path::new(cmd.get_program()),
+            Some(dir),
+            &iso_path,
+            efi.as_ref().map(|pair| (pair.code.as_path(), pair.vars.as_path())),
+        ))
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let fs_policy: Option<crate::sandbox::FsPolicy> = None;
     // An Arm64 guest under QEMU on a Mac runs on the hypervisor and is not emulated.
     let emulated = emulator.is_some() && config.architecture.resolved() != Architecture::Aarch64;
-    let mut session = super::managed::headless(cmd, dir, id, emulated)?;
+    let mut session = super::managed::headless(cmd, dir, id, emulated, fs_policy.as_ref())?;
     session.hypervisor = emulator.is_some() && !emulated;
     Ok(session)
 }
@@ -459,7 +476,7 @@ fn launch(
     // Windows on Arm has no QEMU path yet, so `compatibility` refuses its live boots before this point.
     #[cfg(all(target_os = "windows", qemu_host))]
     if embedded && super::windows::ready().is_ok() {
-        return super::console::qemu::launch(prepare(config, iso, firmware, _devices)?)
+        return super::console::qemu::launch(prepare(config, iso, firmware, _devices)?, None)
             .map_err(|e| format!("Cannot start QEMU ({e})"));
     }
     let path = iso.to_str().ok_or("Expected a Unicode image path")?;
@@ -890,8 +907,21 @@ fn launch(
         // QEMU never gets a window of its own. A client without one uses `boot_headless`.
         return Err("A live guest on Linux needs a BoxCraft console or a session folder".into());
     }
-    super::console::qemu::launch(prepare(config, iso, firmware, devices)?)
-        .map_err(|e| format!("Cannot start embedded QEMU ({e})"))
+    let cmd = prepare(config, iso, firmware, devices)?;
+    let fs_policy = if devices.is_empty() && !config.display.is_3d() {
+        let efi = (firmware == Firmware::Uefi)
+            .then(|| boxcraft_model::firmware::pick(boxcraft_model::SecureBoot::Off).ok())
+            .flatten();
+        Some(crate::sandbox::FsPolicy::for_live(
+            Path::new(cmd.get_program()),
+            None,
+            iso,
+            efi.as_ref().map(|pair| (pair.code.as_path(), pair.vars.as_path())),
+        ))
+    } else {
+        None
+    };
+    super::console::qemu::launch(cmd, fs_policy).map_err(|e| format!("Cannot start embedded QEMU ({e})"))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

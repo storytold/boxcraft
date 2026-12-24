@@ -1,13 +1,38 @@
-//! Unprivileged Linux QEMU seccomp process confinement (`-sandbox`), probed from the emulator.
+//! Unprivileged Linux QEMU process confinement:
+//! - Seccomp system-call filtering (`-sandbox`), probed from the emulator binary.
+//! - Kernel Landlock filesystem confinement applied via an unprivileged self-re-exec trampoline
+//!   before `execve(qemu)`, keeping QEMU confined to system libraries, its own VM folder,
+//!   explicitly attached read-only media/firmware, saved shares, and required device nodes
+//!   without any `unsafe` code in BoxCraft.
 //!
-//! Never assumes seccomp support from the OS or `--help` text alone (QEMU prints `-sandbox` in
-//! `--help` even when built without libseccomp): each QEMU executable is probed once with a
-//! zero-guest `-machine none -sandbox ... -qmp stdio` check keyed by canonical path, file size,
-//! and modification time. Non-Linux hosts, QEMU builds without libseccomp, and bridged guests that
-//! must execute setuid `qemu-bridge-helper` omit `-sandbox` instead of failing to launch.
+//! Never assumes seccomp or Landlock support from the OS alone: each QEMU binary is probed for
+//! `-sandbox` support once (keyed by canonical path, size, and mtime) and the kernel is probed for
+//! Landlock support via `landlock_create_ruleset`. Non-Linux hosts and configurations that need
+//! setuid helpers, runtime floppy hot-swapping, passthrough, audio sockets, or 3D driver access
+//! omit incompatible confinement layers honestly instead of breaking valid guests.
 
 use std::ffi::OsStr;
 use std::path::Path;
+#[cfg(any(test, target_os = "linux"))]
+use std::path::PathBuf;
+#[cfg(any(test, target_os = "linux"))]
+use std::process::Command;
+
+#[cfg(any(test, target_os = "linux"))]
+use boxcraft_model::Share;
+#[cfg(any(test, target_os = "linux"))]
+use serde::{Deserialize, Serialize};
+
+/// Internal argument + environment sentinel for the unprivileged Landlock exec trampoline.
+#[cfg(any(test, target_os = "linux"))]
+const TRAMPOLINE_ARG: &str = "__boxcraft-landlock-exec";
+#[cfg(any(test, target_os = "linux"))]
+const TRAMPOLINE_ENV: &str = "BOXCRAFT_LANDLOCK_POLICY";
+#[cfg(any(test, target_os = "linux"))]
+const MAX_POLICY_BYTES: usize = 64 * 1024;
+
+#[cfg(target_os = "linux")]
+static TRAMPOLINE_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Seccomp `-sandbox` option string for a Linux QEMU invocation.
 ///
@@ -26,6 +51,364 @@ pub const fn policy(daemonized: bool, allow_resource_control: bool) -> &'static 
     }
 }
 
+/// Whether a Linux managed disk guest can run under Landlock filesystem confinement without
+/// breaking setuid bridge helpers, arbitrary runtime floppy swaps, device passthrough,
+/// host audio daemons, or 3D GPU drivers.
+#[cfg(any(test, target_os = "linux"))]
+pub const fn managed_fs_eligible(
+    uses_bridge_helper: bool,
+    floppy: bool,
+    passthrough: bool,
+    sound: bool,
+    gl_3d: bool,
+) -> bool {
+    !uses_bridge_helper && !floppy && !passthrough && !sound && !gl_3d
+}
+
+/// Filesystem allow-list enforced by Linux Landlock before `execve(qemu)`.
+#[cfg(not(any(test, target_os = "linux")))]
+pub struct FsPolicy;
+
+/// Filesystem allow-list enforced by Linux Landlock before `execve(qemu)`.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsPolicy {
+    /// System libraries, executables, and the QEMU binary itself (read + execute, optional on host).
+    pub read_exec: Vec<PathBuf>,
+    /// System read-only trees (`/etc`, `/proc`, `/sys`, resolver targets) — optional on host.
+    pub system_read_only: Vec<PathBuf>,
+    /// Guest-specific read-only paths (ISOs, firmware code, setup seeds/kernels, read-only shares) — required.
+    pub read_only: Vec<PathBuf>,
+    /// Guest-specific read-write directories/files (VM directory, disks, writable shares, private tmpdir) — required.
+    pub read_write: Vec<PathBuf>,
+    /// Device nodes needing read + write + ioctl (`/dev/kvm`, `/dev/null`, `/dev/net/tun`, ...) — optional on host.
+    pub devices: Vec<PathBuf>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl FsPolicy {
+    /// Base Linux paths required by QEMU and glibc/musl, deliberately excluding `$HOME`,
+    /// `/tmp`, `/var/tmp`, `/dev/shm`, and sibling VM folders.
+    pub fn system_defaults(qemu: &Path) -> Self {
+        let mut read_exec = vec![
+            PathBuf::from("/usr"),
+            PathBuf::from("/lib"),
+            PathBuf::from("/lib64"),
+            PathBuf::from("/lib32"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/sbin"),
+        ];
+        let resolved = qemu.canonicalize().unwrap_or_else(|_| qemu.to_path_buf());
+        if resolved.is_absolute() {
+            push_unique(&mut read_exec, resolved.clone());
+            if let Some(prefix) = package_prefix(&resolved) {
+                push_unique(&mut read_exec, prefix);
+            }
+        }
+        let mut system_read_only = vec![
+            PathBuf::from("/etc"),
+            PathBuf::from("/proc"),
+            PathBuf::from("/sys"),
+            PathBuf::from("/run/systemd/resolve"),
+        ];
+        // On systemd-resolved / NetworkManager hosts `/etc/resolv.conf` often symlinks into `/run`.
+        if let Ok(target) = std::fs::canonicalize("/etc/resolv.conf") {
+            push_unique(&mut system_read_only, target);
+        }
+        let devices = vec![
+            PathBuf::from("/dev/kvm"),
+            PathBuf::from("/dev/null"),
+            PathBuf::from("/dev/zero"),
+            PathBuf::from("/dev/full"),
+            PathBuf::from("/dev/urandom"),
+            PathBuf::from("/dev/random"),
+        ];
+        Self { read_exec, system_read_only, read_only: Vec::new(), read_write: Vec::new(), devices }
+    }
+
+    /// Build a confinement policy for a managed persistent disk guest or guided installation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_managed(
+        qemu: &Path,
+        dir: &Path,
+        image: &Path,
+        data: &[&Path],
+        efi: Option<(&Path, &Path)>,
+        optical: Option<&Path>,
+        shares: &[Share],
+        setup_files: &[&Path],
+        tap_bridged: bool,
+    ) -> Self {
+        let mut policy = Self::system_defaults(qemu);
+        push_unique(&mut policy.read_write, dir.to_path_buf());
+        if !image.starts_with(dir) {
+            push_unique(&mut policy.read_write, image.to_path_buf());
+        }
+        for disk in data {
+            if !disk.starts_with(dir) {
+                push_unique(&mut policy.read_write, disk.to_path_buf());
+            }
+        }
+        if let Some((code, vars)) = efi {
+            push_unique(&mut policy.read_only, code.to_path_buf());
+            if !vars.starts_with(dir) {
+                push_unique(&mut policy.read_write, vars.to_path_buf());
+            }
+        }
+        if let Some(iso) = optical {
+            push_unique(&mut policy.read_only, iso.to_path_buf());
+        }
+        for file in setup_files {
+            push_unique(&mut policy.read_only, file.to_path_buf());
+        }
+        for share in shares {
+            if share.read_only {
+                push_unique(&mut policy.read_only, PathBuf::from(&share.path));
+            } else {
+                push_unique(&mut policy.read_write, PathBuf::from(&share.path));
+            }
+        }
+        if tap_bridged {
+            push_unique(&mut policy.devices, PathBuf::from("/dev/net/tun"));
+        }
+        policy
+    }
+
+    /// Build a confinement policy for a live ISO or emulated ISO session.
+    pub fn for_live(qemu: &Path, session_dir: Option<&Path>, iso: &Path, efi: Option<(&Path, &Path)>) -> Self {
+        let mut policy = Self::system_defaults(qemu);
+        if let Some(dir) = session_dir {
+            push_unique(&mut policy.read_write, dir.to_path_buf());
+        }
+        push_unique(&mut policy.read_only, iso.to_path_buf());
+        if let Some((code, vars)) = efi {
+            push_unique(&mut policy.read_only, code.to_path_buf());
+            push_unique(&mut policy.read_only, vars.to_path_buf());
+        }
+        policy
+    }
+
+    /// Add a required read-write directory (for example, an embedded live console's private socket dir).
+    pub fn allow_read_write(&mut self, path: PathBuf) {
+        push_unique(&mut self.read_write, path);
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn push_unique(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if !list.iter().any(|existing| existing == &path) {
+        list.push(path);
+    }
+}
+
+/// Recognize non-FHS Linux package roots where a user's QEMU and its shared libraries may live
+/// (NixOS, Snap, Linuxbrew, `/opt`), without ever opening `/home/<user>` or `/tmp`.
+#[cfg(any(test, target_os = "linux"))]
+fn package_prefix(path: &Path) -> Option<PathBuf> {
+    for root in ["/nix/store", "/run/current-system", "/snap", "/opt", "/home/linuxbrew"] {
+        let root = Path::new(root);
+        if path.starts_with(root) {
+            return Some(root.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Probe whether this Linux kernel enables Landlock LSM ruleset creation. Cached once per process.
+#[cfg(target_os = "linux")]
+pub fn landlock_available() -> bool {
+    use landlock::{ABI, Access, AccessFs, Ruleset, RulesetAttr};
+    use std::sync::OnceLock;
+
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        Ruleset::default().handle_access(AccessFs::from_all(ABI::V1)).and_then(|ruleset| ruleset.create()).is_ok()
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn landlock_available() -> bool {
+    false
+}
+
+/// Apply a Landlock filesystem policy to the current process before `execve(qemu)`.
+#[cfg(target_os = "linux")]
+fn apply_landlock(policy: &FsPolicy) -> Result<(), String> {
+    use landlock::{
+        ABI, Access, AccessFs, BitFlags, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreated, RulesetCreatedAttr,
+        RulesetStatus,
+    };
+
+    const TARGET_ABI: ABI = ABI::V5;
+
+    let mut ruleset = Ruleset::default()
+        .handle_access(AccessFs::from_all(TARGET_ABI))
+        .map_err(|e| format!("Landlock handle_access failed: {e}"))?
+        .create()
+        .map_err(|e| format!("Landlock ruleset creation failed: {e}"))?;
+
+    let add_entry = |ruleset: &mut RulesetCreated,
+                     path: &Path,
+                     dir_access: BitFlags<AccessFs>,
+                     file_access: BitFlags<AccessFs>,
+                     required: bool|
+     -> Result<(), String> {
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(_) if !required => return Ok(()),
+            Err(e) => return Err(format!("Landlock cannot inspect required path {}: {e}", path.display())),
+        };
+        let fd = match PathFd::new(path) {
+            Ok(fd) => fd,
+            Err(_) if !required => return Ok(()),
+            Err(e) => return Err(format!("Landlock cannot open required path {}: {e}", path.display())),
+        };
+        let access = if meta.is_dir() { dir_access } else { file_access & AccessFs::from_file(TARGET_ABI) };
+        ruleset
+            .add_rule(PathBeneath::new(fd, access))
+            .map_err(|e| format!("Landlock rule failed for {}: {e}", path.display()))?;
+        Ok(())
+    };
+
+    let rx_dir = AccessFs::from_read(TARGET_ABI);
+    let rx_file = AccessFs::ReadFile | AccessFs::Execute;
+    for path in &policy.read_exec {
+        add_entry(&mut ruleset, path, rx_dir, rx_file, false)?;
+    }
+
+    let ro_dir = AccessFs::ReadFile | AccessFs::ReadDir;
+    let ro_file = BitFlags::from(AccessFs::ReadFile);
+    for path in &policy.system_read_only {
+        add_entry(&mut ruleset, path, ro_dir, ro_file, false)?;
+    }
+    for path in &policy.read_only {
+        add_entry(&mut ruleset, path, ro_dir, ro_file, true)?;
+    }
+
+    let rw_dir = AccessFs::from_all(TARGET_ABI) & !AccessFs::Execute & !AccessFs::IoctlDev;
+    let rw_file = AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::Truncate;
+    for path in &policy.read_write {
+        add_entry(&mut ruleset, path, rw_dir, rw_file, true)?;
+    }
+
+    let dev_dir = AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::WriteFile | AccessFs::IoctlDev;
+    let dev_file = AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::IoctlDev;
+    for path in &policy.devices {
+        add_entry(&mut ruleset, path, dev_dir, dev_file, false)?;
+    }
+
+    let status = ruleset.restrict_self().map_err(|e| format!("Landlock restrict_self failed: {e}"))?;
+    if matches!(status.ruleset, RulesetStatus::NotEnforced) {
+        return Err("Landlock ruleset was not enforced by the kernel".into());
+    }
+    Ok(())
+}
+
+/// Build the trampoline command that re-execs `launcher`, applies `policy`, and `exec`s `cmd`.
+#[cfg(any(test, target_os = "linux"))]
+fn build_trampoline_command(
+    launcher: &Path,
+    cmd: &Command,
+    policy: &FsPolicy,
+    tmpdir: Option<&Path>,
+) -> Result<Command, String> {
+    let encoded = serde_json::to_string(policy).map_err(|e| format!("Cannot encode Landlock policy ({e})"))?;
+    if encoded.len() > MAX_POLICY_BYTES {
+        return Err("Landlock policy exceeds size limit".into());
+    }
+    let mut wrapped = Command::new(launcher);
+    if let Some(dir) = cmd.get_current_dir() {
+        wrapped.current_dir(dir);
+    }
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(value) => {
+                wrapped.env(key, value);
+            }
+            None => {
+                wrapped.env_remove(key);
+            }
+        }
+    }
+    if let Some(tmp) = tmpdir {
+        wrapped.env("TMPDIR", tmp);
+    }
+    wrapped.env(TRAMPOLINE_ENV, encoded);
+    wrapped.arg(TRAMPOLINE_ARG).arg("--").arg(cmd.get_program()).args(cmd.get_args());
+    Ok(wrapped)
+}
+
+/// Call at the very start of `main()` in BoxCraft binaries (`boxcraft`, `boxcraft-cli`,
+/// `boxcraft-server`). When re-execed as the unprivileged Landlock trampoline, enforces the
+/// serialized filesystem policy and replaces the process image with QEMU via safe `CommandExt::exec`.
+#[cfg(target_os = "linux")]
+pub fn init_trampoline() {
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::Ordering;
+
+    let mut args = std::env::args_os();
+    let _argv0 = args.next();
+    let is_trampoline = args.next().as_deref() == Some(OsStr::new(TRAMPOLINE_ARG));
+    let Some(raw_policy) = std::env::var_os(TRAMPOLINE_ENV) else {
+        TRAMPOLINE_READY.store(true, Ordering::Relaxed);
+        return;
+    };
+    if !is_trampoline {
+        TRAMPOLINE_READY.store(true, Ordering::Relaxed);
+        return;
+    }
+
+    let fail = |code: i32, msg: &str| -> ! {
+        eprintln!("boxcraft-landlock: {msg}");
+        std::process::exit(code);
+    };
+
+    if args.next().as_deref() != Some(OsStr::new("--")) {
+        fail(126, "missing '--' separator before confined command");
+    }
+    let Some(program) = args.next() else {
+        fail(126, "missing executable path after '--'");
+    };
+    let policy_str = raw_policy.to_str().unwrap_or_else(|| fail(126, "non-UTF-8 Landlock policy"));
+    if policy_str.len() > MAX_POLICY_BYTES {
+        fail(126, "Landlock policy exceeds size limit");
+    }
+    let policy: FsPolicy =
+        serde_json::from_str(policy_str).unwrap_or_else(|e| fail(126, &format!("invalid Landlock policy: {e}")));
+    if let Err(err) = apply_landlock(&policy) {
+        fail(126, &err);
+    }
+
+    let mut target = Command::new(program);
+    target.args(args).env_remove(TRAMPOLINE_ENV);
+    let err = target.exec();
+    fail(127, &format!("exec failed: {err}"));
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn init_trampoline() {}
+
+/// Wrap `cmd` in the unprivileged Landlock trampoline when running inside an initialized BoxCraft
+/// binary on a Linux kernel that supports Landlock. Returns `cmd` unchanged otherwise.
+#[cfg(target_os = "linux")]
+pub fn wrap_command(cmd: Command, policy: &FsPolicy, tmpdir: Option<&Path>) -> Command {
+    use std::sync::atomic::Ordering;
+
+    if !TRAMPOLINE_READY.load(Ordering::Relaxed) || !landlock_available() {
+        return cmd;
+    }
+    let Ok(launcher) = std::env::current_exe() else {
+        return cmd;
+    };
+    build_trampoline_command(&launcher, &cmd, policy, tmpdir).unwrap_or(cmd)
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn wrap_command(cmd: std::process::Command, _policy: &(), _tmpdir: Option<&Path>) -> std::process::Command {
+    cmd
+}
+
 /// Probe whether `qemu` and this kernel can actually load QEMU's seccomp filter, caching the
 /// result by canonical path, file size, and modification time. Transient spawn failures are not
 /// cached.
@@ -33,8 +416,7 @@ pub const fn policy(daemonized: bool, allow_resource_control: bool) -> &'static 
 pub fn probe(qemu: &Path) -> bool {
     use std::collections::HashMap;
     use std::io::Write;
-    use std::path::PathBuf;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant, SystemTime};
 
@@ -125,6 +507,122 @@ mod tests {
         assert_eq!(policy(false, true), "on,obsolete=deny,elevateprivileges=deny,spawn=deny");
         assert_eq!(policy(true, false), "on,obsolete=deny,resourcecontrol=deny");
         assert_eq!(policy(true, true), "on,obsolete=deny");
+    }
+
+    #[test]
+    fn managed_fs_eligibility_opts_out_incompatible_features_only() {
+        assert!(managed_fs_eligible(false, false, false, false, false));
+        assert!(!managed_fs_eligible(true, false, false, false, false));
+        assert!(!managed_fs_eligible(false, true, false, false, false));
+        assert!(!managed_fs_eligible(false, false, true, false, false));
+        assert!(!managed_fs_eligible(false, false, false, true, false));
+        assert!(!managed_fs_eligible(false, false, false, false, true));
+    }
+
+    #[test]
+    fn managed_and_live_fs_policies_scope_paths_without_broad_home_or_tmp_access() {
+        let vm_dir = Path::new("/var/lib/boxcraft/vm-1");
+        let sys = vm_dir.join("disk.qcow2");
+        let extra = Path::new("/srv/extra/data.qcow2");
+        let code = Path::new("/usr/share/OVMF/OVMF_CODE.fd");
+        let vars = vm_dir.join("vars.fd");
+        let iso = Path::new("/media/install.iso");
+        let seed = Path::new("/dev/shm/seed.iso");
+        let shares = vec![
+            Share { tag: "docs".into(), path: "/shared/ro".into(), read_only: true },
+            Share { tag: "work".into(), path: "/shared/rw".into(), read_only: false },
+        ];
+        let managed = FsPolicy::for_managed(
+            Path::new("/opt/qemu/bin/qemu-system-x86_64"),
+            vm_dir,
+            &sys,
+            &[extra],
+            Some((code, &vars)),
+            Some(iso),
+            &shares,
+            &[seed],
+            true,
+        );
+        assert!(managed.read_exec.contains(&PathBuf::from("/opt")));
+        assert!(managed.read_write.contains(&vm_dir.to_path_buf()));
+        assert!(managed.read_write.contains(&extra.to_path_buf()));
+        assert!(!managed.read_write.contains(&sys));
+        assert!(!managed.read_write.contains(&vars));
+        assert!(managed.read_only.contains(&code.to_path_buf()));
+        assert!(managed.read_only.contains(&iso.to_path_buf()));
+        assert!(managed.read_only.contains(&seed.to_path_buf()));
+        assert!(managed.read_only.contains(&PathBuf::from("/shared/ro")));
+        assert!(managed.read_write.contains(&PathBuf::from("/shared/rw")));
+        assert!(managed.devices.contains(&PathBuf::from("/dev/net/tun")));
+        // Never grant blanket /tmp, /dev/shm, or /home access.
+        for list in [&managed.read_exec, &managed.system_read_only, &managed.read_only, &managed.read_write] {
+            assert!(!list.contains(&PathBuf::from("/tmp")));
+            assert!(!list.contains(&PathBuf::from("/dev/shm")));
+            assert!(!list.contains(&PathBuf::from("/home")));
+        }
+
+        let mut live = FsPolicy::for_live(
+            Path::new("/usr/bin/qemu-system-x86_64"),
+            None,
+            iso,
+            Some((code, Path::new("/usr/share/OVMF/OVMF_VARS.fd"))),
+        );
+        live.allow_read_write(PathBuf::from("/tmp/boxcraft-live-1"));
+        assert!(live.read_write.contains(&PathBuf::from("/tmp/boxcraft-live-1")));
+        assert!(live.read_only.contains(&iso.to_path_buf()));
+        assert!(live.read_only.contains(&PathBuf::from("/usr/share/OVMF/OVMF_VARS.fd")));
+        assert_eq!(package_prefix(Path::new("/home/dylan/bin/qemu")), None);
+        assert_eq!(package_prefix(Path::new("/nix/store/abc-qemu/bin/qemu")), Some(PathBuf::from("/nix/store")));
+    }
+
+    #[test]
+    fn trampoline_command_preserves_program_args_cwd_envs_and_serializes_policy() {
+        let mut inner = Command::new("/usr/bin/qemu-system-x86_64");
+        inner
+            .current_dir("/var/lib/boxcraft/vm-1")
+            .env("KEEP_VAR", "yes")
+            .env_remove("DROP_VAR")
+            .args(["-machine", "q35", "-m", "512M"]);
+        let policy = FsPolicy::for_live(
+            Path::new("/usr/bin/qemu-system-x86_64"),
+            Some(Path::new("/var/lib/boxcraft/vm-1")),
+            Path::new("/media/live.iso"),
+            None,
+        );
+        let wrapped = build_trampoline_command(
+            Path::new("/usr/bin/boxcraft-cli"),
+            &inner,
+            &policy,
+            Some(Path::new("/var/lib/boxcraft/vm-1")),
+        )
+        .unwrap();
+        assert_eq!(wrapped.get_program(), OsStr::new("/usr/bin/boxcraft-cli"));
+        assert_eq!(wrapped.get_current_dir(), Some(Path::new("/var/lib/boxcraft/vm-1")));
+        let args: Vec<_> = wrapped.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                OsStr::new(TRAMPOLINE_ARG),
+                OsStr::new("--"),
+                OsStr::new("/usr/bin/qemu-system-x86_64"),
+                OsStr::new("-machine"),
+                OsStr::new("q35"),
+                OsStr::new("-m"),
+                OsStr::new("512M"),
+            ]
+        );
+        let envs: Vec<_> = wrapped.get_envs().collect();
+        assert!(envs.contains(&(OsStr::new("KEEP_VAR"), Some(OsStr::new("yes")))));
+        assert!(envs.contains(&(OsStr::new("DROP_VAR"), None)));
+        assert!(envs.contains(&(OsStr::new("TMPDIR"), Some(OsStr::new("/var/lib/boxcraft/vm-1")))));
+        let encoded = envs
+            .iter()
+            .find_map(|(k, v)| (*k == OsStr::new(TRAMPOLINE_ENV)).then_some(v.unwrap()))
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let decoded: FsPolicy = serde_json::from_str(encoded).unwrap();
+        assert_eq!(decoded, policy);
     }
 
     #[test]
