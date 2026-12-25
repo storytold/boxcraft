@@ -192,7 +192,7 @@ pub fn devices() -> Vec<Device> {
     Vec::new()
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(all(test, unix), all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) fn usb_devices_at(
     root: &std::path::Path,
     sandboxed: bool,
