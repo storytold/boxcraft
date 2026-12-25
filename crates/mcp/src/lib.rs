@@ -285,8 +285,10 @@ impl LibraryTools {
             }
             "get_machine" => json!(open()?.get(id()?)?),
             "machine_activity" => {
+                let manager = open()?;
                 let id = id()?;
-                json!({"id":id,"activity":open()?.activity(id)?})
+                manager.get(id)?;
+                json!({"id":id,"activity":manager.activity(id)?})
             }
             "machine_status" => {
                 let manager = open()?;
@@ -684,6 +686,7 @@ impl LibraryTools {
                     return Err("disposable cannot be combined with installer".into());
                 }
                 let manager = open()?;
+                manager.get(id)?;
                 // A suspended machine does not boot: its saved memory is loaded, as the CLI reports it.
                 let boot = match (disposable, manager.is_suspended(id), &installer) {
                     (true, ..) => "disposable",
@@ -739,7 +742,9 @@ impl LibraryTools {
                 let control = match args["action"].as_str() {
                     // Not a console control: QEMU saves the guest's memory and then stops.
                     Some("suspend") => {
-                        open()?.suspend(id)?;
+                        let manager = open()?;
+                        manager.get(id)?;
+                        manager.suspend(id)?;
                         return Ok(Output::Json(json!({"id":id, "requested":"suspend"})));
                     }
                     Some("pause") => Control::Pause,
@@ -755,6 +760,7 @@ impl LibraryTools {
                     _ => return Err("Unknown power action".into()),
                 };
                 let manager = open()?;
+                manager.get(id)?;
                 manager.control(id, control.clone())?;
                 let mut done = json!({"id":id, "requested":args["action"]});
                 // A paused guest's clock stood still. Say whether it was corrected, as `power resume` does.
