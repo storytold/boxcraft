@@ -1261,6 +1261,9 @@ mod platform {
             return Err(CHOOSE);
         }
         let mut descriptor = source_file(path)?;
+        if !os::owned(&descriptor.metadata()?) {
+            return Err(Error::Appliance("Choose a regular libvirt domain XML file you own, without links"));
+        }
         let source = stamp(&descriptor)?;
         let vm = crate::appliance::libvirt::read(&mut descriptor)?;
         if source != stamp(&descriptor)? {
@@ -1270,7 +1273,23 @@ mod platform {
             .disks
             .iter()
             .map(|spec| {
-                let medium = source_file(&spec.path)?;
+                let medium = source_file(&spec.path).map_err(|error| match error {
+                    Error::File(io)
+                        if matches!(
+                            io.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        Error::Disk(format!(
+                            "Cannot read libvirt disk {}: {io}. If the disk moved, update its path in a copy of the XML. In a Flatpak sandbox, import the standalone disk file directly or use a non-Flatpak build.",
+                            spec.path.display()
+                        ))
+                    }
+                    other => other,
+                })?;
+                if !os::owned(&medium.metadata()?) {
+                    return Err(Error::Appliance("Choose regular libvirt disk files you own, without links"));
+                }
                 read_disk_with_format(spec.format.as_str(), medium)
             })
             .collect::<Result<Vec<_>, Error>>()?;

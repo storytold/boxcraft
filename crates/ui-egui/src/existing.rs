@@ -94,6 +94,37 @@ pub(super) fn dialog() -> FileDialog {
         .filter("Virtual disk (.qcow2, .vdi, .vhd, .vmdk)", &["qcow2", "vdi", "vhd", "vmdk"])
 }
 
+fn import_scope_copy(kind: ExistingKind) -> (&'static str, &'static str) {
+    match kind {
+        ExistingKind::VirtualBox => (
+            "Carried over: the name, processor count, memory, firmware, a recorded guest OS hint, and the contents of the supported disks beside the settings file. The lowest-numbered disk slot becomes the system disk.",
+            "Not carried over: network adapters and port rules, shared folders, USB, sound and display settings, boot order, optical and floppy media. The new machine is powered off and disconnected from the network.",
+        ),
+        ExistingKind::Libvirt => (
+            "Carried over: the name, processor count, memory, firmware and the contents of up to four supported local disks referenced by the XML, including paths outside the XML's folder. An explicit disk boot order picks the system disk; otherwise the first listed disk is used.",
+            "Not carried over: network adapters and port rules, shared folders, USB, sound, display and TPM settings, libvirt NVRAM variables, optical and floppy media. The new machine is powered off and disconnected from the network.",
+        ),
+        ExistingKind::Vmware => (
+            "Carried over: the name, processor count, memory, firmware and the contents of the one disk beside the settings file.",
+            "Not carried over: network adapters and port rules, shared folders, USB, sound and display settings, optical and floppy media, the guest type and further disks. The new machine is powered off and disconnected from the network.",
+        ),
+        ExistingKind::Disk => (
+            "Carried over: the contents of the disk. The new machine gets default processors and memory.",
+            "Not carried over: anything else, because a disk file records no machine settings. The new machine is powered off and disconnected from the network.",
+        ),
+    }
+}
+
+fn offered_architectures(found: &Existing) -> &'static [Architecture] {
+    if found.architecture == Some(Architecture::Aarch64) {
+        &[Architecture::Aarch64]
+    } else if matches!(found.kind, ExistingKind::VirtualBox | ExistingKind::Vmware) {
+        &[Architecture::X86, Architecture::X86_64]
+    } else {
+        &[Architecture::X86, Architecture::X86_64, Architecture::Aarch64]
+    }
+}
+
 impl Review {
     fn new(path: PathBuf, found: Existing) -> Self {
         let form = Form::new(&found);
@@ -167,22 +198,9 @@ impl Review {
         }
         ui.add_space(8.);
         section(ui, "What an import does");
-        Text::new(if self.found.kind == ExistingKind::VirtualBox {
-            "Carried over: the name, processor count, memory, firmware, a recorded guest OS hint, and the contents of the supported disks beside the settings file. The lowest-numbered disk slot becomes the system disk."
-        } else if machine {
-            "Carried over: the name, processor count, memory, firmware and the contents of the one disk beside the settings file."
-        } else {
-            "Carried over: the contents of the disk. The new machine gets default processors and memory."
-        })
-        .show(ui);
-        Text::new(if self.found.kind == ExistingKind::VirtualBox {
-            "Not carried over: network adapters and port rules, shared folders, USB, sound and display settings, boot order, optical and floppy media. The new machine is powered off and disconnected from the network."
-        } else if machine {
-            "Not carried over: network adapters and port rules, shared folders, USB, sound and display settings, optical and floppy media, the guest type and further disks. The new machine is powered off and disconnected from the network."
-        } else {
-            "Not carried over: anything else, because a disk file records no machine settings. The new machine is powered off and disconnected from the network."
-        })
-        .show(ui);
+        let (carried_over, not_carried_over) = import_scope_copy(self.found.kind);
+        Text::new(carried_over).show(ui);
+        Text::new(not_carried_over).show(ui);
         ui.add_space(8.);
         section(ui, "Import a copy");
         if APPLE_MANAGED_HOST {
@@ -192,14 +210,7 @@ impl Review {
         ui.horizontal_wrapped(|ui| {
             // The VirtualBox Arm platform specifies Arm64; older x86 settings still need bitness.
             Text::new("Architecture").show(ui);
-            let offered: &[Architecture] = if self.found.architecture == Some(Architecture::Aarch64) {
-                &[Architecture::Aarch64]
-            } else if machine {
-                &[Architecture::X86, Architecture::X86_64]
-            } else {
-                &[Architecture::X86, Architecture::X86_64, Architecture::Aarch64]
-            };
-            for &architecture in offered {
+            for &architecture in offered_architectures(&self.found) {
                 if choice(ui, architecture.label(), self.form.architecture == Some(architecture)) {
                     self.form.architecture = Some(architecture);
                     // The Arm board starts with UEFI only.
@@ -504,5 +515,18 @@ mod tests {
         review.form.architecture = Some(Architecture::X86);
         review.host_refusal();
         assert_eq!(review.host.as_ref().map(|(asked, _)| asked.0), Some(Architecture::X86));
+    }
+
+    #[test]
+    fn libvirt_review_describes_referenced_disks_and_offers_arm64_when_architecture_is_omitted() {
+        let (carried, omitted) = import_scope_copy(ExistingKind::Libvirt);
+        assert!(carried.contains("up to four") && carried.contains("outside the XML"));
+        assert!(!omitted.contains("further disks"));
+        let (_, vmware_omitted) = import_scope_copy(ExistingKind::Vmware);
+        assert!(vmware_omitted.contains("further disks"));
+        let libvirt = found(ExistingKind::Libvirt, Some(Firmware::Uefi));
+        assert_eq!(offered_architectures(&libvirt), &[Architecture::X86, Architecture::X86_64, Architecture::Aarch64]);
+        let vbox = found(ExistingKind::VirtualBox, Some(Firmware::Bios));
+        assert_eq!(offered_architectures(&vbox), &[Architecture::X86, Architecture::X86_64]);
     }
 }

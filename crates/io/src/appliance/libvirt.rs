@@ -82,29 +82,53 @@ fn parse_memory_mib(node: &El) -> Result<u32, Error> {
         return Err(INVALID);
     }
     let unit = node.attr("unit").unwrap_or("KiB");
-    let mib = match unit {
+    let mib = match unit.to_ascii_lowercase().as_str() {
         "b" | "bytes" => raw.div_ceil(1024 * 1024),
-        "k" | "KiB" => raw.div_ceil(1024),
-        "KB" => raw.checked_mul(1000).ok_or(INVALID)?.div_ceil(1024 * 1024),
-        "M" | "MiB" => raw,
-        "MB" => raw.checked_mul(1_000_000).ok_or(INVALID)?.div_ceil(1024 * 1024),
-        "G" | "GiB" => raw.checked_mul(1024).ok_or(INVALID)?,
-        "GB" => raw.checked_mul(1_000_000_000).ok_or(INVALID)?.div_ceil(1024 * 1024),
-        "T" | "TiB" => raw.checked_mul(1024 * 1024).ok_or(INVALID)?,
-        "TB" => raw.checked_mul(1_000_000_000_000).ok_or(INVALID)?.div_ceil(1024 * 1024),
+        "k" | "kib" => raw.div_ceil(1024),
+        "kb" => raw.checked_mul(1000).ok_or(INVALID)?.div_ceil(1024 * 1024),
+        "m" | "mib" => raw,
+        "mb" => raw.checked_mul(1_000_000).ok_or(INVALID)?.div_ceil(1024 * 1024),
+        "g" | "gib" => raw.checked_mul(1024).ok_or(INVALID)?,
+        "gb" => raw.checked_mul(1_000_000_000).ok_or(INVALID)?.div_ceil(1024 * 1024),
+        "t" | "tib" => raw.checked_mul(1024 * 1024).ok_or(INVALID)?,
+        "tb" => raw.checked_mul(1_000_000_000_000).ok_or(INVALID)?.div_ceil(1024 * 1024),
         _ => return Err(Error::Appliance("Unsupported memory unit in libvirt domain XML")),
     };
     u32::try_from(mib).ok().filter(|n| (4..=16_777_216).contains(n)).ok_or(INVALID)
+}
+
+fn parse_vcpus(xml: &El) -> Result<u16, Error> {
+    let Some(node) = xml.child("vcpu") else { return Ok(1) };
+    let max = node.text().trim().parse::<u16>().ok().filter(|n| (1..=1024).contains(n)).ok_or(INVALID)?;
+    match node.attr("current") {
+        Some(raw) => {
+            let current = raw.trim().parse::<u16>().ok().filter(|n| (1..=max).contains(n)).ok_or(INVALID)?;
+            Ok(current)
+        }
+        None => Ok(max),
+    }
 }
 
 fn validate_local_disk_path(raw: &str) -> Result<PathBuf, Error> {
     if raw.is_empty() || raw.len() > 4096 || raw.chars().any(char::is_control) {
         return Err(Error::Appliance("Libvirt disk source path is invalid"));
     }
+    if raw.starts_with("\\\\") || raw.starts_with("//") {
+        return Err(Error::Appliance("Network share and device paths are not supported in libvirt domain XML"));
+    }
     if raw.split(['/', '\\']).any(|part| part == "..") {
         return Err(Error::Appliance("Libvirt disk source must be an absolute local path without '..'"));
     }
     let path = PathBuf::from(raw);
+    if path.components().any(|c| match c {
+        Component::Prefix(prefix) => matches!(
+            prefix.kind(),
+            std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..) | std::path::Prefix::DeviceNS(..)
+        ),
+        _ => false,
+    }) {
+        return Err(Error::Appliance("Network share and device paths are not supported in libvirt domain XML"));
+    }
     let is_abs = path.is_absolute() || raw.starts_with('/');
     if !is_abs || path.components().any(|c| matches!(c, Component::ParentDir)) || path.file_name().is_none() {
         return Err(Error::Appliance("Libvirt disk source must be an absolute local path without '..'"));
@@ -164,10 +188,7 @@ pub(crate) fn read(input: impl Read) -> Result<Machine, Error> {
         .or_else(|| xml.child_text("name").as_deref().and_then(clean_label))
         .ok_or(INVALID)?;
 
-    let cpus = match xml.child_text("vcpu") {
-        Some(text) => text.trim().parse::<u16>().ok().filter(|n| (1..=1024).contains(n)).ok_or(INVALID)?,
-        None => 1,
-    };
+    let cpus = parse_vcpus(&xml)?;
     let memory_mib = xml.child("memory").ok_or(INVALID).and_then(parse_memory_mib)?;
 
     let os = xml.child("os").ok_or(INVALID)?;
@@ -188,8 +209,9 @@ pub(crate) fn read(input: impl Read) -> Result<Machine, Error> {
     }
 
     let devices = xml.child("devices").ok_or(INVALID)?;
-    let mut disks = Vec::new();
+    let mut disks: Vec<(Option<u32>, usize, DiskSpec)> = Vec::new();
     let mut seen_paths = HashSet::new();
+    let mut seen_boot_orders = HashSet::new();
 
     for disk in devices.children("disk") {
         let device = disk.attr("device").unwrap_or("disk");
@@ -210,6 +232,20 @@ pub(crate) fn read(input: impl Read) -> Result<Machine, Error> {
                 "Libvirt disks with backing files cannot be imported; flatten the disk first",
             ));
         }
+        let boot_order = match disk.child("boot") {
+            Some(boot) => {
+                let order = boot
+                    .attr("order")
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .filter(|&n| n >= 1)
+                    .ok_or(Error::Appliance("Invalid disk boot order in libvirt domain XML"))?;
+                if !seen_boot_orders.insert(order) {
+                    return Err(Error::Appliance("Duplicate disk boot order in libvirt domain XML"));
+                }
+                Some(order)
+            }
+            None => None,
+        };
         let source = disk.child("source").ok_or(INVALID)?;
         let raw_file =
             source.attr("file").ok_or(Error::Appliance("Only local file-backed libvirt disks can be imported"))?;
@@ -225,11 +261,14 @@ pub(crate) fn read(input: impl Read) -> Result<Machine, Error> {
         if disks.len() >= MAX_DISKS {
             return Err(Error::Appliance("Libvirt import supports at most 4 local disks"));
         }
-        disks.push(DiskSpec { path, format });
+        let index = disks.len();
+        disks.push((boot_order, index, DiskSpec { path, format }));
     }
     if disks.is_empty() {
         return Err(Error::Appliance("Choose a libvirt domain XML with at least one local disk"));
     }
+    disks.sort_by_key(|(boot_order, index, _)| (boot_order.is_none(), boot_order.unwrap_or(u32::MAX), *index));
+    let disks = disks.into_iter().map(|(_, _, spec)| spec).collect();
 
     Ok(Machine { disks, settings: VirtualBoxMetadata { name, architecture, guest: None, cpus, memory_mib, firmware } })
 }
@@ -427,11 +466,14 @@ mod tests {
         </domain>"#;
         assert!(read(Cursor::new(five_disks_xml)).unwrap_err().to_string().contains("at most 4"));
 
-        // Verify remaining memory unit conversions and vhd/vpc driver formats.
+        // Verify remaining memory unit conversions (including lowercase suffixes) and vhd/vpc driver formats.
         for (unit, raw, expected_mib) in [
             ("bytes", "10485760", 10),
+            ("kib", "2097152", 2048),
             ("KB", "1048576", 1000),
+            ("mib", "512", 512),
             ("MB", "1024", 977),
+            ("gib", "2", 2048),
             ("GB", "2", 1908),
             ("TB", "1", 953_675),
         ] {
@@ -441,6 +483,52 @@ mod tests {
             let parsed = read(Cursor::new(xml)).unwrap();
             assert_eq!(parsed.settings.memory_mib, expected_mib, "unit={unit}");
             assert_eq!(parsed.disks[0].format, DiskFormat::Vhd);
+        }
+
+        // Boot-time vcpu current attribute overrides max when valid and rejects mismatches/zeros.
+        let current_vcpu = GNOME_BOXES_XML.replace("<vcpu placement='static'>4</vcpu>", "<vcpu current='2'>8</vcpu>");
+        assert_eq!(read(Cursor::new(&current_vcpu)).unwrap().settings.cpus, 2);
+        assert!(
+            read(Cursor::new(
+                GNOME_BOXES_XML.replace("<vcpu placement='static'>4</vcpu>", "<vcpu current='9'>8</vcpu>")
+            ))
+            .is_err()
+        );
+        assert!(
+            read(Cursor::new(
+                GNOME_BOXES_XML.replace("<vcpu placement='static'>4</vcpu>", "<vcpu current='0'>8</vcpu>")
+            ))
+            .is_err()
+        );
+
+        // Explicit disk boot order selects the system disk and rejects duplicates/invalid orders.
+        let ordered_xml = r#"<domain type='kvm'>
+          <name>Ordered</name>
+          <memory unit='MiB'>1024</memory>
+          <os><type arch='x86_64'>hvm</type></os>
+          <devices>
+            <disk type='file' device='disk'><driver type='raw'/><source file='/tmp/data.raw'/></disk>
+            <disk type='file' device='disk'><driver type='qcow2'/><source file='/tmp/boot.qcow2'/><boot order='1'/></disk>
+            <disk type='file' device='disk'><driver type='raw'/><source file='/tmp/second.raw'/><boot order='2'/></disk>
+          </devices>
+        </domain>"#;
+        let ordered = read(Cursor::new(ordered_xml)).unwrap();
+        assert_eq!(
+            ordered.disks.iter().map(|d| d.path.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            vec!["/tmp/boot.qcow2", "/tmp/second.raw", "/tmp/data.raw"]
+        );
+        let dup_boot = ordered_xml.replace("order='2'", "order='1'");
+        assert!(read(Cursor::new(dup_boot)).unwrap_err().to_string().contains("Duplicate disk boot order"));
+        let bad_boot = ordered_xml.replace("order='2'", "order='0'");
+        assert!(read(Cursor::new(bad_boot)).unwrap_err().to_string().contains("Invalid disk boot order"));
+
+        // Windows UNC / network share and device paths are rejected before filesystem access.
+        for share in [r"\\server\share\disk.qcow2", "//server/share/disk.qcow2", r"\\.\PhysicalDrive0"] {
+            let unc_xml = GNOME_BOXES_XML.replace("/home/user/.local/share/gnome-boxes/images/fedora42", share);
+            assert!(
+                read(Cursor::new(unc_xml)).unwrap_err().to_string().contains("Network share"),
+                "expected share rejection for {share}"
+            );
         }
     }
 }

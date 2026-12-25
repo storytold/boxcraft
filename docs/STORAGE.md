@@ -704,13 +704,15 @@ This importer was built from the public `.vmx` key names and checked against han
 
 BoxCraft can inspect and import a cold libvirt/QEMU domain XML file (such as `~/.config/libvirt/qemu/MachineName.xml` from GNOME Boxes or virt-manager) or a standalone QCOW2 disk directly, without converting through another format. This creates an independent managed copy and does not attach the original file in place or reuse libvirt NVRAM or TPM state.
 
-1. Shut down the source guest completely in GNOME Boxes or virt-manager. Do not import a running or suspended guest, an encrypted image, or a disk with a backing file or external data file.
+1. Shut down the source guest completely in GNOME Boxes or virt-manager. Do not import a running or suspended guest, an encrypted image, or a disk with a backing file or external data file. Both the XML and each referenced disk must be regular local files owned by your account, without links or network share paths.
 2. Select the domain `.xml` file (or a standalone `.qcow2` disk) in **File → Add existing machine or disk…**, or inspect and import it from the CLI:
 
    ```sh
    boxcraft-cli inspect ~/.config/libvirt/qemu/MachineName.xml
    boxcraft-cli import-libvirt ~/.config/libvirt/qemu/MachineName.xml --trust-source
    ```
+
+   The importer opens the absolute local disk paths recorded in the XML (up to four disks, honoring explicit `<boot order>` to select the system disk). If a referenced disk was moved, update its `<source file=...>` path in a copy of the XML before inspecting it. In the Flatpak build, picking an `.xml` through the document portal does not grant sandbox access to referenced host disk paths outside the portal: import standalone `.qcow2` disks directly or use a non-Flatpak installation.
 
    Or import a standalone `.qcow2` disk directly (supplying its actual architecture and firmware):
 
