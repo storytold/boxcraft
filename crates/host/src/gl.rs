@@ -174,6 +174,7 @@ fn software_renderer_env() -> Option<String> {
 }
 
 /// Extracts a bounded, single-line EGL error reason from QEMU stderr.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) fn parse_egl_probe_error(stderr: &str) -> String {
     let pick = stderr
         .lines()
