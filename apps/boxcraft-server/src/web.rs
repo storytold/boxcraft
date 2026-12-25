@@ -513,6 +513,37 @@ impl Server {
         Err(Response::error(404, "No such resource", None))
     }
 
+    fn check_post_cors(
+        &self,
+        method: &str,
+        host: &str,
+        origin: Option<&str>,
+    ) -> Result<Option<String>, Result<Response, Response>> {
+        let cors_origin = match origin {
+            Some(raw) => match self.allowed_origin(raw, host) {
+                Some(allowed) => Some(allowed),
+                None => {
+                    return Err(Err(Response::error(
+                        403,
+                        "This browser origin is not allowed. Pass --allow-origin or serve the UI with --static-dir.",
+                        None,
+                    )));
+                }
+            },
+            None => None,
+        };
+        if method == "OPTIONS" {
+            return Err(match cors_origin {
+                Some(allowed) => Ok(Response::preflight(allowed)),
+                None => Err(Response::error(403, "Preflight requires an allowed Origin header", None)),
+            });
+        }
+        if method != "POST" {
+            return Err(Err(Response::error(405, "Use POST", cors_origin)));
+        }
+        Ok(cors_origin)
+    }
+
     fn handle_rpc(
         &self,
         method: &str,
@@ -522,28 +553,10 @@ impl Server {
         json_body: bool,
         body: &[u8],
     ) -> Result<Response, Response> {
-        let cors_origin = match origin {
-            Some(raw) => match self.allowed_origin(raw, host) {
-                Some(allowed) => Some(allowed),
-                None => {
-                    return Err(Response::error(
-                        403,
-                        "This browser origin is not allowed. Pass --allow-origin or serve the UI with --static-dir.",
-                        None,
-                    ));
-                }
-            },
-            None => None,
+        let cors_origin = match self.check_post_cors(method, host, origin) {
+            Ok(origin) => origin,
+            Err(early) => return early,
         };
-        if method == "OPTIONS" {
-            return match cors_origin {
-                Some(allowed) => Ok(Response::preflight(allowed)),
-                None => Err(Response::error(403, "Preflight requires an allowed Origin header", None)),
-            };
-        }
-        if method != "POST" {
-            return Err(Response::error(405, "Use POST", cors_origin));
-        }
         let Some((effective_permissions, host_fingerprint)) = self.authorize(bearer) else {
             return Err(Response::error(401, "A valid bearer token is required", cors_origin));
         };
@@ -599,28 +612,10 @@ impl Server {
         json_body: bool,
         body: &[u8],
     ) -> Result<Response, Response> {
-        let cors_origin = match origin {
-            Some(raw) => match self.allowed_origin(raw, host) {
-                Some(allowed) => Some(allowed),
-                None => {
-                    return Err(Response::error(
-                        403,
-                        "This browser origin is not allowed. Pass --allow-origin or serve the UI with --static-dir.",
-                        None,
-                    ));
-                }
-            },
-            None => None,
+        let cors_origin = match self.check_post_cors(method, host, origin) {
+            Ok(origin) => origin,
+            Err(early) => return early,
         };
-        if method == "OPTIONS" {
-            return match cors_origin {
-                Some(allowed) => Ok(Response::preflight(allowed)),
-                None => Err(Response::error(403, "Preflight requires an allowed Origin header", None)),
-            };
-        }
-        if method != "POST" {
-            return Err(Response::error(405, "Use POST", cors_origin));
-        }
         let Some(grants_file) = &self.grants_file else {
             return Err(Response::error(
                 403,
