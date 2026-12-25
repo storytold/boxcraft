@@ -1251,25 +1251,7 @@ impl Editor {
         // Every host checks free memory before starting a guest. Only a QEMU disk boot on Linux has
         // the balloon, and QEMU reads the hardware clock on Linux and on an Apple silicon Mac.
         if !super::PERSISTENT_HOST {
-            ui.add_space(super::gaps(ui).section);
-            super::section(ui, "Memory management");
-            self.overcommit(ui);
-            if self.runs_on_qemu {
-                ui.add_space(super::gaps(ui).section);
-                self.clock_section(ui);
-            }
-            ui.add_space(super::gaps(ui).section);
-            caption(
-                ui,
-                &format!(
-                    "{} {ELSEWHERE}",
-                    if self.runs_on_qemu {
-                        "Sockets, the CPU model, nested virtualization and the memory balloon are offered for QEMU disk guests on Linux x86-64."
-                    } else {
-                        "Sockets, the CPU model, nested virtualization, the memory balloon and the hardware clock are offered for QEMU disk guests on Linux x86-64."
-                    }
-                ),
-            );
+            self.non_linux_system_page(ui);
             return;
         }
         ui.add_space(14.);
@@ -1282,6 +1264,23 @@ impl Editor {
         self.overcommit(ui);
         ui.add_space(14.);
         self.clock_section(ui);
+    }
+
+    fn non_linux_system_page(&mut self, ui: &mut Ui) {
+        ui.add_space(super::gaps(ui).section);
+        super::section(ui, "Memory management");
+        self.overcommit(ui);
+        if self.runs_on_qemu {
+            ui.add_space(super::gaps(ui).section);
+            self.clock_section(ui);
+        }
+        ui.add_space(super::gaps(ui).section);
+        let note = if self.runs_on_qemu {
+            "Sockets, the CPU model, nested virtualization and the memory balloon are offered for QEMU disk guests on Linux x86-64."
+        } else {
+            "Sockets, the CPU model, nested virtualization, the memory balloon and the hardware clock are offered for QEMU disk guests on Linux x86-64."
+        };
+        caption(ui, &format!("{note} {ELSEWHERE}"));
     }
 
     fn clock_section(&mut self, ui: &mut Ui) {
@@ -1514,27 +1513,7 @@ impl Editor {
             caption(ui, "A guest watchdog is available only for x86 QEMU disk guests.");
         }
         ui.add_space(super::gaps(ui).section);
-        super::section(ui, "Guest agent");
-        // Only a QEMU disk guest has the channel, on Linux and on a Mac alike.
-        if super::PERSISTENT_HOST || self.runs_on_qemu {
-            let before = self.guest_agent.unwrap_or_else(|| agent_by_default(self.guest.trim()));
-            let mut on = before;
-            Checkbox::new(Bind::bound(&mut on)).label("Add the guest agent channel").show(ui);
-            if on != before {
-                self.guest_agent = Some(on);
-            }
-            caption(
-                ui,
-                "On by default, except for guests labelled DOS, OS/2, ReactOS or a Windows before 10: they have no agent and ask for a driver for the channel's device. Guest details, sending and fetching files, time sync and guest commands need the channel and qemu-guest-agent running in the guest. It applies at the next start from disk and moves the machine's other devices by one slot, which an installed system notices. A machine that shares its clipboard keeps the channel's controller.",
-            );
-        } else {
-            caption(
-                ui,
-                &format!(
-                    "The guest agent channel is offered for QEMU disk guests on Linux x86-64 and on an Apple silicon Mac. {ELSEWHERE}"
-                ),
-            );
-        }
+        self.guest_agent_section(ui, super::PERSISTENT_HOST || self.runs_on_qemu);
         ui.add_space(14.);
         super::section(ui, "Random number generator");
         // Only a QEMU disk guest has the device, on Linux and on a Mac alike.
@@ -1600,6 +1579,30 @@ impl Editor {
         caption(ui, gpu_partition::SUPPORT);
         for (n, step) in report.steps.iter().enumerate() {
             caption(ui, &format!("{}. {step}", n + 1));
+        }
+    }
+
+    fn guest_agent_section(&mut self, ui: &mut Ui, offered: bool) {
+        super::section(ui, "Guest agent");
+        // Only a QEMU disk guest has the channel, on Linux and on a Mac alike.
+        if offered {
+            let before = self.guest_agent.unwrap_or_else(|| agent_by_default(self.guest.trim()));
+            let mut on = before;
+            Checkbox::new(Bind::bound(&mut on)).label("Add the guest agent channel").show(ui);
+            if on != before {
+                self.guest_agent = Some(on);
+            }
+            caption(
+                ui,
+                "On by default, except for guests labelled DOS, OS/2, ReactOS or a Windows before 10: they have no agent and ask for a driver for the channel's device. Guest details, sending and fetching files, time sync and guest commands need the channel and qemu-guest-agent running in the guest. It applies at the next start from disk and moves the machine's other devices by one slot, which an installed system notices. A machine that shares its clipboard keeps the channel's controller.",
+            );
+        } else {
+            caption(
+                ui,
+                &format!(
+                    "The guest agent channel is offered for QEMU disk guests on Linux x86-64 and on an Apple silicon Mac. {ELSEWHERE}"
+                ),
+            );
         }
     }
 
@@ -3281,26 +3284,37 @@ mod tests {
 
     #[test]
     fn qemu_machines_offer_hardware_clock_and_guest_agent_controls_on_every_host() {
-        use super::{MachineId, Place};
+        use super::MachineId;
         use craft_ui::testing::Fixture;
 
         let config = Definition { name: "Arm".into(), ..Default::default() };
-        let mut sys = Editor::new(Some(MachineId::new_v4()), config.clone());
-        sys.runs_on_qemu = true;
-        sys.open_on(Place::System);
-        let mut sys_fixture = Fixture::new(move |ui| {
-            let _ = sys.show(ui);
-        });
-        sys_fixture.room(egui::vec2(960., 760.)).settle();
-        assert!(sys_fixture.texts().iter().any(|run| run.text.contains("Hardware clock")));
 
-        let mut dev = Editor::new(Some(MachineId::new_v4()), config);
-        dev.runs_on_qemu = true;
-        dev.open_on(Place::Devices);
-        let mut dev_fixture = Fixture::new(move |ui| {
-            let _ = dev.show(ui);
-        });
-        dev_fixture.room(egui::vec2(960., 760.)).settle();
-        assert!(dev_fixture.by_label("Add the guest agent channel").is_some());
+        // Non-Linux host with QEMU: Hardware clock is editable and omitted from the Linux-only list.
+        let mut qemu_sys = Editor::new(Some(MachineId::new_v4()), config.clone());
+        qemu_sys.runs_on_qemu = true;
+        let mut qemu_sys_fixture = Fixture::new(move |ui| qemu_sys.non_linux_system_page(ui));
+        qemu_sys_fixture.room(egui::vec2(960., 760.)).settle();
+        assert!(qemu_sys_fixture.texts().iter().any(|run| run.text.contains("Hardware clock")));
+        assert!(!qemu_sys_fixture.texts().iter().any(|run| run.text.contains("and the hardware clock are offered")));
+
+        // Non-Linux host without QEMU (e.g. Apple Virtualization): Hardware clock stays in the note.
+        let mut native_sys = Editor::new(Some(MachineId::new_v4()), config.clone());
+        native_sys.runs_on_qemu = false;
+        let mut native_sys_fixture = Fixture::new(move |ui| native_sys.non_linux_system_page(ui));
+        native_sys_fixture.room(egui::vec2(960., 760.)).settle();
+        assert!(!native_sys_fixture.texts().iter().any(|run| run.text.contains("Hardware clock")));
+        assert!(native_sys_fixture.texts().iter().any(|run| run.text.contains("and the hardware clock are offered")));
+
+        // Guest agent channel is offered when QEMU runs the machine, and explained when not.
+        let mut dev_on = Editor::new(Some(MachineId::new_v4()), config.clone());
+        let mut dev_on_fixture = Fixture::new(move |ui| dev_on.guest_agent_section(ui, true));
+        dev_on_fixture.room(egui::vec2(960., 400.)).settle();
+        assert!(dev_on_fixture.by_label("Add the guest agent channel").is_some());
+
+        let mut dev_off = Editor::new(Some(MachineId::new_v4()), config);
+        let mut dev_off_fixture = Fixture::new(move |ui| dev_off.guest_agent_section(ui, false));
+        dev_off_fixture.room(egui::vec2(960., 400.)).settle();
+        assert!(dev_off_fixture.by_label("Add the guest agent channel").is_none());
+        assert!(dev_off_fixture.texts().iter().any(|run| run.text.contains("Apple silicon Mac")));
     }
 }
