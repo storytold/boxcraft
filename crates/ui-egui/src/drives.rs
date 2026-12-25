@@ -495,23 +495,21 @@ fn a_background_start_says_how_to_see_the_guest_again() {
 }
 
 fn should_prompt_background_remote_display(
-    persistent_host: bool,
-    apple_managed_host: bool,
+    host_supported: bool,
     reconnect: bool,
     selected: bool,
     has_remote_display: bool,
 ) -> bool {
-    (persistent_host || apple_managed_host) && reconnect && selected && has_remote_display
+    host_supported && reconnect && selected && has_remote_display
 }
 
 #[test]
 fn background_start_prompts_remote_display_password_on_linux_and_apple_silicon() {
-    assert!(should_prompt_background_remote_display(true, false, true, true, true));
-    assert!(should_prompt_background_remote_display(false, true, true, true, true));
-    assert!(!should_prompt_background_remote_display(false, false, true, true, true));
-    assert!(!should_prompt_background_remote_display(false, true, false, true, true));
-    assert!(!should_prompt_background_remote_display(false, true, true, false, true));
-    assert!(!should_prompt_background_remote_display(false, true, true, true, false));
+    assert!(should_prompt_background_remote_display(true, true, true, true));
+    assert!(!should_prompt_background_remote_display(false, true, true, true));
+    assert!(!should_prompt_background_remote_display(true, false, true, true));
+    assert!(!should_prompt_background_remote_display(true, true, false, true));
+    assert!(!should_prompt_background_remote_display(true, true, true, false));
 }
 
 impl Desktop {
@@ -818,16 +816,16 @@ impl Desktop {
                     self.background.insert(id);
                     let reconnect = self.manager.can_reconnect(id);
                     // A saved remote display stays closed until its password is given for this session.
-                    if let Ok(machine) = self.manager.get(id)
+                    let (host, sel) = (PERSISTENT_HOST || APPLE_MANAGED_HOST, self.selection == Some(id));
+                    if let Ok(m) = self.manager.get(id)
                         && should_prompt_background_remote_display(
-                            PERSISTENT_HOST,
-                            APPLE_MANAGED_HOST,
+                            host,
                             reconnect,
-                            self.selection == Some(id),
-                            machine.config.remote_display.is_some(),
+                            sel,
+                            m.config.remote_display.is_some(),
                         )
                     {
-                        self.page = Some(Page::RemoteDisplay(crate::remote_display::Page::new(machine, true, None)));
+                        self.page = Some(Page::RemoteDisplay(crate::remote_display::Page::new(m, true, None)));
                     }
                     format!("{} {clock}", background_started(resumed, reconnect)).trim_end().to_owned()
                 }
