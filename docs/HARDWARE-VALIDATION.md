@@ -53,7 +53,7 @@ python3 -m unittest discover -s scripts -p 'test_validate_host.py' -v
 | Host lane | Hypervisor / backend | Automated disposable lanes | Additional physical checks |
 | --- | --- | --- | --- |
 | Linux x86-64 (Intel / AMD / NVIDIA) | KVM + QEMU (seccomp + Landlock) | All 13 lanes in `scripts/validate-host.py` (8 real-guest lanes + 5 migration/remote lanes) | Real Linux guest Virgl/Venus 3D rendering on Intel/AMD/NVIDIA render nodes; guest clipboard/file/agent transfer; desktop offscreen & interactive focus check |
-| macOS Arm64 (Apple silicon) | Virtualization.framework + QEMU (HVF/TCG) | Applicable cross-platform lanes (`provider-session`, `network-isolation`, `multidisk-snapshots`, `disposable-overlays`, `remote-console`, `vbox-snapshots`, `appliance-import`, `ova-export`, `disk-export`, `vmware-import`, `node-provider`) | Native Arm64 Linux & macOS guest boot via `Virtualization.framework`; `smoke-vbox-uefi-snapshots.py` with Arm64 EDK II; browser-to-Mac remote console |
+| macOS Arm64 (Apple silicon) | Virtualization.framework + QEMU (HVF/TCG) | Applicable cross-platform lanes (`network-isolation`, `multidisk-snapshots`, `disposable-overlays`, `vbox-snapshots`, `appliance-import`, `ova-export`, `disk-export`, `vmware-import`, `node-provider`) | Native Arm64 Linux & macOS guest boot via `Virtualization.framework`; `smoke-vbox-uefi-snapshots.py` with Arm64 EDK II; browser-to-Mac remote console |
 | Windows x64 (and ARM64) | WHPX + Hyper-V | Host/check/GPU-readiness probes (`scripts/validate-host.py` skips Unix-only smoke scripts cleanly) | Hyper-V Gen 1/Gen 2 guest boot & KVP guest info; WHPX QEMU BIOS/UEFI disk boot; Hyper-V GPU partitioning (`gpu-readiness`) |
 
 ## Recorded validation runs

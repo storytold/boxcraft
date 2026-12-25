@@ -19,8 +19,10 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Callable
 
@@ -42,10 +44,29 @@ class LaneSpec:
     name: str
     category: str
     boots_guest: bool
-    platforms: tuple[str, ...]  # ("Linux", "Darwin", "Windows")
+    # Each entry is (os_name, normalized_arch_or_None), e.g. ("Linux", "x86_64") or ("Darwin", None).
+    targets: tuple[tuple[str, str | None], ...]
     requires_kvm_on_linux: bool
     requires_qemu_img: bool
     command: Callable[[Path, Path, bool], list[str]]
+
+    @property
+    def target_labels(self) -> list[str]:
+        return [f"{os_name}/{arch}" if arch else os_name for os_name, arch in self.targets]
+
+
+def _normalize_arch(machine: str) -> str:
+    lower = machine.lower()
+    if lower in ("x86_64", "amd64"):
+        return "x86_64"
+    if lower in ("aarch64", "arm64"):
+        return "aarch64"
+    return lower
+
+
+def _matches_target(targets: tuple[tuple[str, str | None], ...], system: str, arch: str) -> bool:
+    norm = _normalize_arch(arch)
+    return any(t_os == system and (t_arch is None or t_arch == norm) for t_os, t_arch in targets)
 
 
 def _env_isolated() -> dict[str, str]:
@@ -101,7 +122,7 @@ def build_lanes() -> list[LaneSpec]:
             name="provider-session",
             category="boot-and-isolation",
             boots_guest=True,
-            platforms=("Linux", "Darwin"),
+            targets=(("Linux", "x86_64"),),
             requires_kvm_on_linux=True,
             requires_qemu_img=True,
             command=lambda cli, srv, skip_kvm: _script_cmd(
@@ -115,7 +136,7 @@ def build_lanes() -> list[LaneSpec]:
             name="landlock-confinement",
             category="boot-and-isolation",
             boots_guest=True,
-            platforms=("Linux",),
+            targets=(("Linux", "x86_64"),),
             requires_kvm_on_linux=True,
             requires_qemu_img=True,
             command=lambda cli, _srv, skip_kvm: _script_cmd(
@@ -128,7 +149,7 @@ def build_lanes() -> list[LaneSpec]:
             name="network-isolation",
             category="networking",
             boots_guest=True,
-            platforms=("Linux", "Darwin"),
+            targets=(("Linux", "x86_64"), ("Darwin", None)),
             requires_kvm_on_linux=True,
             requires_qemu_img=True,
             command=lambda cli, _srv, skip_kvm: _script_cmd(
@@ -141,7 +162,7 @@ def build_lanes() -> list[LaneSpec]:
             name="multidisk-snapshots",
             category="storage-and-snapshots",
             boots_guest=True,
-            platforms=("Linux", "Darwin"),
+            targets=(("Linux", "x86_64"), ("Darwin", None)),
             requires_kvm_on_linux=True,
             requires_qemu_img=True,
             command=lambda cli, _srv, _skip: _script_cmd("smoke-multidisk-snapshots.py", str(cli)),
@@ -150,7 +171,7 @@ def build_lanes() -> list[LaneSpec]:
             name="disposable-overlays",
             category="storage-and-snapshots",
             boots_guest=True,
-            platforms=("Linux", "Darwin"),
+            targets=(("Linux", "x86_64"), ("Darwin", None)),
             requires_kvm_on_linux=True,
             requires_qemu_img=True,
             command=lambda cli, _srv, skip_kvm: _script_cmd(
@@ -163,7 +184,7 @@ def build_lanes() -> list[LaneSpec]:
             name="remote-console",
             category="remote",
             boots_guest=True,
-            platforms=("Linux", "Darwin"),
+            targets=(("Linux", "x86_64"),),
             requires_kvm_on_linux=True,
             requires_qemu_img=True,
             command=lambda cli, srv, skip_kvm: _script_cmd(
@@ -177,7 +198,7 @@ def build_lanes() -> list[LaneSpec]:
             name="rest-api",
             category="remote",
             boots_guest=True,
-            platforms=("Linux",),
+            targets=(("Linux", "x86_64"),),
             requires_kvm_on_linux=True,
             requires_qemu_img=True,
             command=lambda cli, _srv, skip_kvm: _script_cmd(
@@ -190,7 +211,7 @@ def build_lanes() -> list[LaneSpec]:
             name="vbox-snapshots",
             category="migration",
             boots_guest=True,
-            platforms=("Linux", "Darwin"),
+            targets=(("Linux", "x86_64"), ("Darwin", None)),
             requires_kvm_on_linux=False,
             requires_qemu_img=True,
             command=lambda cli, _srv, _skip: _script_cmd("smoke-vbox-snapshots.py", str(cli)),
@@ -199,7 +220,7 @@ def build_lanes() -> list[LaneSpec]:
             name="appliance-import",
             category="migration",
             boots_guest=False,
-            platforms=("Linux", "Darwin"),
+            targets=(("Linux", None), ("Darwin", None)),
             requires_kvm_on_linux=False,
             requires_qemu_img=True,
             command=lambda cli, _srv, _skip: _script_cmd("smoke-appliance.py", str(cli)),
@@ -208,7 +229,7 @@ def build_lanes() -> list[LaneSpec]:
             name="ova-export",
             category="migration",
             boots_guest=False,
-            platforms=("Linux", "Darwin"),
+            targets=(("Linux", None), ("Darwin", None)),
             requires_kvm_on_linux=False,
             requires_qemu_img=True,
             command=lambda cli, _srv, _skip: _script_cmd("smoke-ova-export.py", str(cli)),
@@ -217,7 +238,7 @@ def build_lanes() -> list[LaneSpec]:
             name="disk-export",
             category="migration",
             boots_guest=False,
-            platforms=("Linux", "Darwin"),
+            targets=(("Linux", None), ("Darwin", None)),
             requires_kvm_on_linux=False,
             requires_qemu_img=True,
             command=lambda cli, _srv, _skip: _script_cmd("smoke-disk-export.py", str(cli)),
@@ -226,7 +247,7 @@ def build_lanes() -> list[LaneSpec]:
             name="vmware-import",
             category="migration",
             boots_guest=False,
-            platforms=("Linux", "Darwin"),
+            targets=(("Linux", None), ("Darwin", None)),
             requires_kvm_on_linux=False,
             requires_qemu_img=True,
             command=lambda cli, _srv, _skip: _script_cmd("smoke-vmware-import.py", str(cli)),
@@ -235,7 +256,7 @@ def build_lanes() -> list[LaneSpec]:
             name="node-provider",
             category="remote",
             boots_guest=False,
-            platforms=("Linux", "Darwin"),
+            targets=(("Linux", None), ("Darwin", None)),
             requires_kvm_on_linux=False,
             requires_qemu_img=False,
             command=lambda cli, _srv, _skip: _script_cmd("smoke-node.py", str(cli)),
@@ -251,32 +272,87 @@ def _has_kvm() -> bool:
         return False
 
 
+def _run_with_cooperative_timeout(
+    cmd: list[str],
+    env: dict[str, str],
+    timeout: float,
+    cleanup_grace: float = 15.0,
+) -> tuple[bool, int | None, str, str, str]:
+    """Run `cmd`, sending SIGINT before SIGTERM/SIGKILL on timeout so script `finally:` cleanup runs."""
+    posix = os.name == "posix"
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=posix,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return False, proc.returncode, stdout, stderr, ""
+    except subprocess.TimeoutExpired:
+        cleanup_note = "cleanup completed after interrupt"
+        if posix:
+            # First interrupt the Python smoke runner itself so its `finally:` block can power off
+            # daemonized QEMU guests and remove temporary fixtures cleanly.
+            try:
+                os.kill(proc.pid, signal.SIGINT)
+            except ProcessLookupError:
+                pass
+            try:
+                stdout, stderr = proc.communicate(timeout=cleanup_grace)
+                return True, proc.returncode, stdout, stderr, cleanup_note
+            except subprocess.TimeoutExpired:
+                cleanup_note = "cleanup required SIGTERM"
+                try:
+                    os.kill(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    stdout, stderr = proc.communicate(timeout=min(5.0, cleanup_grace))
+                    return True, proc.returncode, stdout, stderr, cleanup_note
+                except subprocess.TimeoutExpired:
+                    cleanup_note = "cleanup timed out; forced SIGKILL on process group"
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    stdout, stderr = proc.communicate()
+                    return True, proc.returncode, stdout, stderr, cleanup_note
+        else:
+            proc.terminate()
+            try:
+                stdout, stderr = proc.communicate(timeout=cleanup_grace)
+                return True, proc.returncode, stdout, stderr, cleanup_note
+            except subprocess.TimeoutExpired:
+                cleanup_note = "cleanup timed out; forced kill"
+                proc.kill()
+                stdout, stderr = proc.communicate()
+                return True, proc.returncode, stdout, stderr, cleanup_note
+
+
 def run_lane(
     spec: LaneSpec,
     cli: Path,
     server: Path,
     system: str,
     allow_no_kvm: bool,
-    timeout: int,
+    timeout: float,
+    arch: str | None = None,
+    cleanup_grace: float = 15.0,
 ) -> LaneResult:
-    if system not in spec.platforms:
+    host_arch = _normalize_arch(arch if arch is not None else platform.machine())
+    if not _matches_target(spec.targets, system, host_arch):
         return LaneResult(
             name=spec.name,
             category=spec.category,
             boots_guest=spec.boots_guest,
             status="skipped",
             duration_secs=0.0,
-            detail=f"lane targets {', '.join(spec.platforms)} (host is {system})",
+            detail=f"lane targets {', '.join(spec.target_labels)} (host is {system}/{host_arch})",
         )
-    if spec.requires_qemu_img and shutil.which("qemu-img") is None:
-        return LaneResult(
-            name=spec.name,
-            category=spec.category,
-            boots_guest=spec.boots_guest,
-            status="skipped",
-            duration_secs=0.0,
-            detail="qemu-img is not installed on PATH",
-        )
+    # Enforce the strict Linux KVM prerequisite before checking optional tool skips.
     if system == "Linux" and spec.requires_kvm_on_linux and not _has_kvm():
         if allow_no_kvm:
             return LaneResult(
@@ -295,26 +371,33 @@ def run_lane(
             duration_secs=0.0,
             detail="/dev/kvm is absent or inaccessible (re-run with --allow-no-kvm only on virtualized runners)",
         )
-
-    cmd = spec.command(cli, server, allow_no_kvm)
-    started = time.monotonic()
-    try:
-        done = subprocess.run(
-            cmd,
-            env=_env_isolated(),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
+    if system == "Linux" and spec.boots_guest and shutil.which("qemu-system-x86_64") is None:
         return LaneResult(
             name=spec.name,
             category=spec.category,
             boots_guest=spec.boots_guest,
-            status="failed",
-            duration_secs=round(time.monotonic() - started, 2),
-            detail=f"timed out after {timeout}s",
+            status="skipped",
+            duration_secs=0.0,
+            detail="qemu-system-x86_64 is not installed on PATH (no guest boot is possible)",
+        )
+    if spec.requires_qemu_img and shutil.which("qemu-img") is None:
+        return LaneResult(
+            name=spec.name,
+            category=spec.category,
+            boots_guest=spec.boots_guest,
+            status="skipped",
+            duration_secs=0.0,
+            detail="qemu-img is not installed on PATH",
+        )
+
+    cmd = spec.command(cli, server, allow_no_kvm)
+    started = time.monotonic()
+    try:
+        timed_out, rc, stdout, stderr, cleanup_note = _run_with_cooperative_timeout(
+            cmd,
+            env=_env_isolated(),
+            timeout=timeout,
+            cleanup_grace=cleanup_grace,
         )
     except OSError as exc:
         return LaneResult(
@@ -327,9 +410,19 @@ def run_lane(
         )
 
     elapsed = round(time.monotonic() - started, 2)
-    combined = "\n".join(part.strip() for part in (done.stdout, done.stderr) if part.strip())
+    if timed_out:
+        return LaneResult(
+            name=spec.name,
+            category=spec.category,
+            boots_guest=spec.boots_guest,
+            status="failed",
+            duration_secs=elapsed,
+            detail=f"timed out after {timeout}s ({cleanup_note})",
+        )
+
+    combined = "\n".join(part.strip() for part in (stdout, stderr) if part.strip())
     tail = combined.splitlines()[-1] if combined else "ok"
-    if done.returncode == 0:
+    if rc == 0:
         return LaneResult(
             name=spec.name,
             category=spec.category,
@@ -344,13 +437,72 @@ def run_lane(
         boots_guest=spec.boots_guest,
         status="failed",
         duration_secs=elapsed,
-        detail=f"exit {done.returncode}: {tail[:240]}",
+        detail=f"exit {rc}: {tail[:240]}",
     )
+
+
+def _summarize_gpu_readiness(entry: dict) -> str:
+    probe_ok = entry.get("probe_ok", entry.get("ok"))
+    output = entry.get("output")
+    if not probe_ok:
+        return f"probe failed ({output})"
+    if not isinstance(output, dict):
+        return "probe executed"
+    if "skipped" in output:
+        return f"skipped ({output['skipped']})"
+    if "supported" in output and not output.get("supported"):
+        return "not supported on this host"
+    parts = []
+    if "iommu" in output:
+        parts.append(f"iommu={output['iommu']}")
+    if "vfio_pci" in output:
+        parts.append(f"vfio_pci={output['vfio_pci']}")
+    gpus = output.get("gpus")
+    if isinstance(gpus, list):
+        parts.append(f"gpus={len(gpus)}")
+    return ", ".join(parts) if parts else "probe executed"
+
+
+def _summarize_readiness_3d(entry: dict) -> str:
+    probe_ok = entry.get("probe_ok", entry.get("ok"))
+    output = entry.get("output")
+    if not probe_ok:
+        return f"probe failed ({output})"
+    if not isinstance(output, dict):
+        return "probe executed"
+    if "skipped" in output:
+        return f"skipped ({output['skipped']})"
+    if not output.get("supported", True):
+        return f"not supported ({output.get('opengl') or 'unsupported host'})"
+    gl = "ready" if output.get("opengl") is None else f"unavailable ({output.get('opengl')})"
+    vk = "ready" if output.get("vulkan") is None else f"unavailable ({output.get('vulkan')})"
+    node = output.get("default_node") or "none"
+    return f"OpenGL={gl}; Vulkan={vk}; default_node={node}"
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def render_markdown(report: dict) -> str:
     host = report["host_probe"] if isinstance(report["host_probe"], dict) else {}
     qemu = host.get("qemu") if isinstance(host.get("qemu"), dict) else {}
+    gpu_summary = _summarize_gpu_readiness(report.get("gpu_readiness", {}))
+    r3d_summary = _summarize_readiness_3d(report.get("readiness_3d", {}))
     lines = [
         f"## Hardware validation run ({report['timestamp_utc']})",
         "",
@@ -359,6 +511,8 @@ def render_markdown(report: dict) -> str:
         f"- **Backend:** `{host.get('backend', 'unknown')}` (`{host.get('status', 'unknown')}`)",
         f"- **QEMU:** `{qemu.get('version', 'not found')}` (seccomp: `{qemu.get('seccomp_sandbox')}`, landlock: `{qemu.get('landlock_sandbox')}`)",
         f"- **Empty VM check (`boxcraft-cli check`):** `{report['vm_check']['status']}`",
+        f"- **GPU readiness probe:** {gpu_summary}",
+        f"- **3D readiness probe:** {r3d_summary}",
         "",
         "| Lane | Category | Boots guest | Status | Duration (s) | Detail |",
         "| --- | --- | --- | --- | ---: | --- |",
@@ -378,6 +532,11 @@ def render_markdown(report: dict) -> str:
         ]
     )
     return "\n".join(lines) + "\n"
+
+
+def _compute_exit_code(host_ok: bool, check_ok: bool, allow_no_kvm: bool, failed: int) -> int:
+    effective_check_ok = check_ok or allow_no_kvm
+    return 0 if (host_ok and effective_check_ok and failed == 0) else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -400,7 +559,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.list:
         for spec in lanes:
             kind = "real-guest" if spec.boots_guest else "storage/api"
-            print(f"{spec.name:24s} [{spec.category:21s}] ({kind}) platforms={','.join(spec.platforms)}")
+            print(f"{spec.name:24s} [{spec.category:21s}] ({kind}) targets={','.join(spec.target_labels)}")
         return 0
 
     if not args.cli or not args.server:
@@ -420,10 +579,11 @@ def main(argv: list[str] | None = None) -> int:
         selected = [spec for spec in lanes if spec.name in wanted]
 
     system = platform.system()
+    arch = _normalize_arch(platform.machine())
     host_ok, host_probe = _probe_json(cli, ["host"])
     check_ok, check_data = _probe_json(cli, ["check"])
-    gpu_ok, gpu_data = _probe_json(cli, ["gpu-readiness"])
-    readiness_3d_ok, readiness_3d = (
+    gpu_probe_ok, gpu_data = _probe_json(cli, ["gpu-readiness"])
+    readiness_3d_probe_ok, readiness_3d = (
         _probe_json(cli, ["3d-readiness"])
         if system == "Linux"
         else (True, {"skipped": f"3d-readiness is Linux-only (host is {system})"})
@@ -431,7 +591,7 @@ def main(argv: list[str] | None = None) -> int:
 
     results: list[LaneResult] = []
     for spec in selected:
-        res = run_lane(spec, cli, server, system, args.allow_no_kvm, args.timeout)
+        res = run_lane(spec, cli, server, system, args.allow_no_kvm, args.timeout, arch=arch)
         results.append(res)
         print(f"[{res.status.upper():7s}] {res.name:24s} ({res.duration_secs:5.2f}s) {res.detail}", flush=True)
 
@@ -445,13 +605,13 @@ def main(argv: list[str] | None = None) -> int:
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "commit": _git_head(),
         "os": system,
-        "arch": platform.machine(),
+        "arch": arch,
         "release": platform.release(),
         "host_probe_ok": host_ok,
         "host_probe": host_probe,
         "vm_check": {"status": "passed" if check_ok else "failed", "output": check_data},
-        "gpu_readiness": {"ok": gpu_ok, "output": gpu_data},
-        "readiness_3d": {"ok": readiness_3d_ok, "output": readiness_3d},
+        "gpu_readiness": {"probe_ok": gpu_probe_ok, "output": gpu_data},
+        "readiness_3d": {"probe_ok": readiness_3d_probe_ok, "output": readiness_3d},
         "lanes": [asdict(r) for r in results],
         "summary": {
             "passed": passed,
@@ -463,15 +623,13 @@ def main(argv: list[str] | None = None) -> int:
 
     md = render_markdown(report)
     if args.json_out:
-        args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        _write_atomic(args.json_out, json.dumps(report, indent=2) + "\n")
     if args.markdown_out:
-        args.markdown_out.parent.mkdir(parents=True, exist_ok=True)
-        args.markdown_out.write_text(md, encoding="utf-8")
+        _write_atomic(args.markdown_out, md)
 
     print()
     print(md, end="")
-    return 0 if (host_ok and failed == 0) else 1
+    return _compute_exit_code(host_ok, check_ok, args.allow_no_kvm, failed)
 
 
 if __name__ == "__main__":
