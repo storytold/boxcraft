@@ -4556,7 +4556,7 @@ pub(crate) fn headless(
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, crate::windows::CREATE_NO_WINDOW);
     let mut child = cmd.spawn().map_err(|e| format!("Cannot start QEMU. Install qemu-system-x86_64 ({e})"))?;
-    // Like a Linux child, QEMU ends with this process, however this process ends.
+    // On Windows, a job object ends QEMU with this process; on Unix, the caller stops it on exit or signal.
     #[cfg(windows)]
     if let Err(e) = crate::windows::job(&child).map(std::mem::forget) {
         let _ = child.kill();

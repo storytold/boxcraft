@@ -1,7 +1,7 @@
 //! Local stdio MCP server. Only the launching user can select the library or enable writes.
-use std::cell::RefCell;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use boxcraft_engine::{
     Control, Definition, Frame, Host, LiveSession, MachineId, Manager, SnapshotAction, catalog, plan_install,
@@ -25,6 +25,65 @@ enum Output {
     Frame(Frame),
 }
 
+#[derive(Clone, Default)]
+struct SessionCleanup {
+    library: Option<PathBuf>,
+    downloads: Arc<download::Downloads>,
+    /// Live guests are children of this process and end with it, as they end with `boxcraft-cli live`.
+    lives: Arc<Mutex<Vec<(MachineId, LiveSession)>>>,
+}
+
+impl SessionCleanup {
+    fn new(library: Option<PathBuf>) -> Self {
+        Self { library, downloads: Default::default(), lives: Default::default() }
+    }
+
+    fn take_lives(&self) -> Vec<(MachineId, LiveSession)> {
+        std::mem::take(&mut *self.lives.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+}
+
+#[cfg(unix)]
+struct TerminationGuard {
+    handle: signal_hook::iterator::Handle,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl TerminationGuard {
+    fn install(cleanup: SessionCleanup) -> io::Result<Self> {
+        Self::install_with(cleanup, |sig| std::process::exit(128 + sig))
+    }
+
+    fn install_with(cleanup: SessionCleanup, on_exit: impl FnOnce(i32) + Send + 'static) -> io::Result<Self> {
+        use signal_hook::consts::signal::{SIGINT, SIGTERM};
+        let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT])?;
+        let handle = signals.handle();
+        let worker = std::thread::Builder::new().name("mcp-signal".into()).spawn(move || {
+            if let Some(sig) = signals.forever().next() {
+                finish_on_signal(&cleanup, sig, on_exit);
+            }
+        })?;
+        Ok(Self { handle, worker: Some(worker) })
+    }
+}
+
+#[cfg(unix)]
+fn finish_on_signal(cleanup: &SessionCleanup, sig: i32, on_exit: impl FnOnce(i32)) {
+    cleanup.finish();
+    on_exit(sig);
+}
+
+#[cfg(unix)]
+impl Drop for TerminationGuard {
+    fn drop(&mut self) {
+        self.handle.close();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 struct LibraryTools {
     library: Option<PathBuf>,
     machine: Option<MachineId>,
@@ -34,9 +93,7 @@ struct LibraryTools {
     guest_agent: Scope,
     /// The only host folders a tool argument may name a file in.
     roots: Roots,
-    downloads: download::Downloads,
-    /// Live guests are children of this process and end with it, as they end with `boxcraft-cli live`.
-    lives: RefCell<Vec<(MachineId, LiveSession)>>,
+    cleanup: SessionCleanup,
 }
 
 /// What the launching user grants one MCP session.
@@ -88,6 +145,8 @@ pub fn serve(session: Session) -> Result<(), String> {
     })?;
     let mut tools = LibraryTools::new(library, machine, allow_write, allow_capture, input, roots);
     tools.guest_agent = guest_agent;
+    #[cfg(unix)]
+    let _termination = TerminationGuard::install(tools.cleanup.clone()).map_err(|error| error.to_string())?;
     tools.run(io::stdin().lock(), io::stdout().lock()).map_err(|error| error.to_string())
 }
 
@@ -116,17 +175,8 @@ impl LibraryTools {
         input: Scope,
         roots: Roots,
     ) -> Self {
-        Self {
-            library,
-            machine,
-            allow_write,
-            allow_capture,
-            input,
-            guest_agent: Scope::Off,
-            roots,
-            downloads: Default::default(),
-            lives: Default::default(),
-        }
+        let cleanup = SessionCleanup::new(library.clone());
+        Self { library, machine, allow_write, allow_capture, input, guest_agent: Scope::Off, roots, cleanup }
     }
 
     /// Input reaches a guest only under a grant that names its scope, checked again at every call.
@@ -165,14 +215,16 @@ impl LibraryTools {
                 output.flush()?;
             }
         }
-        server.tools().finish();
+        server.tools().cleanup.finish();
         Ok(())
     }
+}
 
+impl SessionCleanup {
     /// End what lives only as long as the session: downloads, which leave no partial file, and live guests.
     fn finish(&self) {
         self.downloads.cancel();
-        for (id, mut session) in self.lives.take() {
+        for (id, mut session) in self.take_lives() {
             if matches!(session.try_wait(), Ok(None)) {
                 let _ = session.force_stop();
                 for _ in 0..100 {
@@ -187,7 +239,9 @@ impl LibraryTools {
             }
         }
     }
+}
 
+impl LibraryTools {
     fn inventory(&self) -> Result<Value, String> {
         let manager = Manager::open(self.library.clone()).map_err(|error| error.to_string())?;
         let machines: Vec<_> = manager
@@ -721,9 +775,10 @@ impl LibraryTools {
                 // A headless QEMU guest answers by machine ID. A host that has only its provider's own
                 // console window for a live guest gives this session nothing to see or press.
                 let reachable = manager.is_running(id);
-                let mut lives = self.lives.borrow_mut();
+                let mut lives = self.cleanup.lives.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 lives.retain_mut(|(_, session)| matches!(session.try_wait(), Ok(None)));
                 lives.push((id, session));
+                drop(lives);
                 let mut started = json!({"id":id, "requested":"live", "ends_with_session":true, "reachable":reachable});
                 if !reachable {
                     started["note"] = json!(
@@ -738,7 +793,7 @@ impl LibraryTools {
                     Value::Null => self.roots.write().first().cloned().ok_or("No write root was given")?,
                     _ => file("directory", Access::Write)?,
                 };
-                self.downloads.follow(image, &directory)?
+                self.cleanup.downloads.follow(image, &directory)?
             }
             "power" => {
                 let id = id()?;
