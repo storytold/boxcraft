@@ -1678,8 +1678,8 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::SerialSocket { id } => {
             let manager = open()?;
             let socket = manager.serial_socket(id)?;
-            // QEMU leaves the socket file behind when it stops.
-            serial_socket_response(id, &socket, manager.is_running(id) && socket.exists(), cfg!(target_os = "macos"))
+            // QEMU leaves the socket file behind when it stops, and live ISO sessions attach no serial socket.
+            serial_socket_response(id, &socket, manager.serial_socket_listening(id), cfg!(target_os = "macos"))
         }
         Command::SerialSend { id, mut text, enter, wait_ms } => {
             if enter {
