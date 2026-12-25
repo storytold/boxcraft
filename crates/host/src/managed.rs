@@ -3926,7 +3926,11 @@ pub fn check(plan: &Boot<'_>) -> Result<(), String> {
     if !cfg!(target_os = "linux") {
         unavailable_here(plan, &run)?;
     }
-    command(plan, &run).map(drop)
+    command(plan, &run)?;
+    if run.network && matches!(plan.config.network, Network::Nat | Network::HostOnly) {
+        check_forward_ports(plan.forwards)?;
+    }
+    Ok(())
 }
 
 /// The session `plan` would start, without a token of its own.
@@ -4622,17 +4626,59 @@ fn nat(forwards: &[Forward], host_only: bool) -> Result<String, String> {
     Ok(options)
 }
 
+fn port_in_use_message(rule: &Forward) -> String {
+    let protocol = rule.protocol.to_string().to_uppercase();
+    format!(
+        "{protocol} port {} on this computer is already in use, by another program or another guest, so the machine was not started. Stop what uses it, or choose another host port for the rule to guest port {} in Port forwarding.",
+        rule.host_port, rule.guest_port
+    )
+}
+
+/// Probe whether any configured loopback forward port is already occupied before automatic snapshots run.
+fn check_forward_ports(forwards: &[Forward]) -> Result<(), String> {
+    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+    for rule in forwards {
+        let addr = (Ipv4Addr::LOCALHOST, rule.host_port);
+        let bound = match rule.protocol {
+            boxcraft_model::Transport::Tcp => TcpListener::bind(addr).map(drop),
+            boxcraft_model::Transport::Udp => UdpSocket::bind(addr).map(drop),
+        };
+        if let Err(err) = bound
+            && err.kind() == io::ErrorKind::AddrInUse
+        {
+            return Err(port_in_use_message(rule));
+        }
+    }
+    Ok(())
+}
+
 /// QEMU cannot listen on a forwarded host port that another program, or another guest, already has.
 fn taken_port(error: &str, forwards: &[Forward]) -> Option<String> {
     let rule = forwards.iter().find(|rule| {
         let hostfwd = format!("{}:127.0.0.1:{}-:{}", rule.protocol, rule.host_port, rule.guest_port);
         error.contains(&format!("Could not set up host forwarding rule '{hostfwd}'"))
     })?;
-    let protocol = rule.protocol.to_string().to_uppercase();
-    Some(format!(
-        "{protocol} port {} on this computer is already in use, by another program or another guest, so the machine was not started. Stop what uses it, or choose another host port for the rule to guest port {} in Port forwarding.",
-        rule.host_port, rule.guest_port
-    ))
+    Some(port_in_use_message(rule))
+}
+
+#[test]
+fn check_forward_ports_rejects_busy_tcp_and_udp_loopback_ports() {
+    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let tcp_port = tcp.local_addr().unwrap().port();
+    let tcp_rule = Forward { protocol: boxcraft_model::Transport::Tcp, host_port: tcp_port, guest_port: 22 };
+    let err = check_forward_ports(&[tcp_rule]).unwrap_err();
+    assert!(err.contains(&format!("TCP port {tcp_port}")) && err.contains("already in use"), "{err}");
+    drop(tcp);
+    check_forward_ports(&[tcp_rule]).unwrap();
+
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let udp_port = udp.local_addr().unwrap().port();
+    let udp_rule = Forward { protocol: boxcraft_model::Transport::Udp, host_port: udp_port, guest_port: 53 };
+    let err = check_forward_ports(&[udp_rule]).unwrap_err();
+    assert!(err.contains(&format!("UDP port {udp_port}")) && err.contains("already in use"), "{err}");
+    drop(udp);
+    check_forward_ports(&[udp_rule]).unwrap();
 }
 
 /// Internal guests of one library exchange Ethernet frames over a multicast group joined on the
