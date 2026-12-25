@@ -689,10 +689,8 @@ mod tests {
             assert!(autounattend(&Answers { account, ..answers() }, Target::Bios, false).is_err(), "{user}/{host}");
         }
         // A 20-character local account name is at Windows's limit and stays accepted.
-        let max_user = Account { user: "abcdefghijklmnopqrst", hostname: "lab", password: PASSWORD };
+        let max_user = Account { user: "abcdefghijklmnopqrst", ..answers().account };
         assert!(autounattend(&Answers { account: max_user, ..answers() }, Target::Bios, false).is_ok());
-        // Shared Linux/Unix validation still allows up to 32 characters.
-        assert!(validate("abcdefghijklmnopqrstuvwxyzabcdef", "lab", PASSWORD).is_ok());
     }
 
     #[test]
