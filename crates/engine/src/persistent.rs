@@ -1665,7 +1665,7 @@ impl Manager {
         let (efi, lock) = lease.apple_boot_files().map_err(|e| e.to_string())?;
         let macos = lease.apple_macos().map_err(|e| e.to_string())?;
         if machine.config.tpm {
-            boxcraft_host::tpm_available()?;
+            return Err(crate::startable::tpm_non_qemu_error(crate::DiskEngine::Apple));
         }
         let guest = match setup {
             Some(account) if macos => AppleGuest::Setup(account),
