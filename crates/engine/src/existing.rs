@@ -241,6 +241,13 @@ mod tests {
         assert!(manager.import_existing(&fake, None, Architecture::X86_64, Some(Firmware::Bios), None).is_err());
         assert!(manager.machines().is_empty());
         assert_eq!(std::fs::read(&fake).unwrap(), b"not a disk");
+
+        // VMware import is x86/x86_64 only and must refuse Arm64 before reading or registering anything.
+        let vmx = dir.path().join("Lab.vmx");
+        std::fs::write(&vmx, b".encoding = \"UTF-8\"\n").unwrap();
+        let err = manager.import_vmware(&vmx, None, Architecture::Aarch64).unwrap_err();
+        assert!(err.contains("x86 or x86_64"), "{err}");
+        assert!(manager.machines().is_empty());
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
