@@ -546,6 +546,9 @@ enum Command {
     /// Copy one host file of up to 64 MiB to a new path in a running disk guest.
     /// The guest must run qemu-guest-agent.
     SendFile { id: MachineId, file: PathBuf, guest_path: String },
+    /// Copy one host directory (up to 64 MiB, 256 files, depth 16, rejecting all symbolic links)
+    /// into a POSIX directory inside a running disk guest through qemu-guest-agent.
+    SendDir { id: MachineId, directory: PathBuf, guest_path: String },
     /// Copy one guest file of up to 64 MiB from a running disk guest to a new host path.
     /// The guest must run qemu-guest-agent.
     FetchFile { id: MachineId, guest_path: String, file: PathBuf },
@@ -1719,6 +1722,10 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::SendFile { id, file, guest_path } => {
             json!({"bytes": open()?.send_file(id, &file, &guest_path)?, "guest_path": guest_path})
+        }
+        Command::SendDir { id, directory, guest_path } => {
+            let sent = open()?.send_dir(id, &directory, &guest_path)?;
+            json!({"files": sent.files, "directories": sent.directories, "bytes": sent.bytes, "guest_path": guest_path})
         }
         Command::FetchFile { id, guest_path, file } => {
             json!({"bytes": open()?.fetch_file(id, &guest_path, &file)?, "file": file})

@@ -694,3 +694,23 @@ fn landlock_trampoline_confines_filesystem_access_and_fails_closed() {
     assert!(!write_secret.status.success());
     assert!(!secret_dir.join("pwn.txt").exists());
 }
+
+#[test]
+fn cli_send_dir_fails_cleanly_on_a_stopped_machine() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("lab.json");
+    let created = boxcraft().args(["--library", library.to_str().unwrap(), "create", "TransferTest"]).output().unwrap();
+    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    let id = serde_json::from_slice::<Value>(&created.stdout).unwrap()["id"].as_str().unwrap().to_owned();
+
+    let payload = dir.path().join("payload");
+    std::fs::create_dir(&payload).unwrap();
+    std::fs::write(payload.join("a.txt"), b"hello").unwrap();
+
+    let res = boxcraft()
+        .args(["--library", library.to_str().unwrap(), "send-dir", &id, payload.to_str().unwrap(), "/tmp/drop"])
+        .output()
+        .unwrap();
+    assert!(!res.status.success());
+    assert!(!String::from_utf8_lossy(&res.stderr).trim().is_empty());
+}

@@ -879,6 +879,15 @@ impl Instance {
     }
     /// Copies one host file to a new guest path through the QEMU guest agent.
     pub fn send_file(&self, source: &Path, guest: &str) -> Result<u64, String> {
+        self.send_file_with_progress(source, guest, &mut |_, _| true)
+    }
+    /// Copies one host file to a new guest path with chunk progress and cancellation support.
+    pub fn send_file_with_progress(
+        &self,
+        source: &Path,
+        guest: &str,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<u64, String> {
         guest_path(guest)?;
         if !source.metadata().map_err(text)?.is_file() {
             return Err("Choose a regular file to send".into());
@@ -889,7 +898,24 @@ impl Instance {
             return Err(format!("Files over {} MiB cannot be sent", SEND_FILE_LIMIT >> 20));
         }
         let (_lock, mut stream) = self.agent_channel()?;
-        transfer(&mut stream, &data, guest)
+        transfer_with_progress(&mut stream, &data, guest, progress)
+    }
+    /// Copies one host directory (up to 64 MiB, 256 files, depth 16, rejecting all symlinks)
+    /// into a new POSIX guest directory through the QEMU guest agent.
+    pub fn send_dir(&self, source: &Path, guest_dir: &str) -> Result<crate::DirectoryTransfer, String> {
+        self.send_dir_with_progress(source, guest_dir, &mut |_, _| true)
+    }
+    /// Copies one host directory into a guest directory with cumulative byte progress and cancellation.
+    pub fn send_dir_with_progress(
+        &self,
+        source: &Path,
+        guest_dir: &str,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<crate::DirectoryTransfer, String> {
+        let base = guest_dir_path(guest_dir)?;
+        let tree = collect_directory_tree(source)?;
+        let (_lock, mut stream) = self.agent_channel()?;
+        transfer_directory_with_progress(&mut stream, &tree, &base, progress)
     }
     fn agent_channel(&self) -> Result<(File, Monitor), String> {
         let lock = lock(&self.dir, "agent.lock")?;
@@ -920,16 +946,26 @@ impl Instance {
     }
     /// Copies one guest file of up to 64 MiB to a new host path through the QEMU guest agent.
     pub fn fetch_file(&self, guest: &str, dest: &Path) -> Result<u64, String> {
+        self.fetch_file_with_progress(guest, dest, &mut |_, _| true)
+    }
+    /// Copies one guest file of up to 64 MiB to a new host path with chunk progress, cancellation,
+    /// and durable host sync.
+    pub fn fetch_file_with_progress(
+        &self,
+        guest: &str,
+        dest: &Path,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<u64, String> {
         guest_path(guest)?;
         if dest.symlink_metadata().is_ok() {
             return Err("That host path already exists. Choose a new name.".into());
         }
         let data = {
             let (_lock, mut stream) = self.agent_channel()?;
-            fetch(&mut stream, guest)?
+            fetch_with_progress(&mut stream, guest, progress)?
         };
         let mut file = File::options().write(true).create_new(true).open(dest).map_err(text)?;
-        file.write_all(&data).map_err(|e| {
+        file.write_all(&data).and_then(|()| file.sync_all()).map_err(|e| {
             let _ = fs::remove_file(dest);
             text(e)
         })?;
@@ -1002,11 +1038,103 @@ fn only_a_qemu_started_with_the_agent_port_counts_as_having_the_channel() {
 }
 const UNREADABLE: &str = "The guest agent sent an unreadable answer";
 
+const DIR_MAX_DEPTH: usize = 16;
+const DIR_MAX_FILES: usize = 256;
+const DIR_MAX_DIRS: usize = 256;
+const TRANSFER_CANCELLED: &str = "File transfer cancelled.";
+
 fn guest_path(guest: &str) -> Result<(), String> {
     if guest.is_empty() || guest.len() > 4096 || guest.chars().any(char::is_control) {
         return Err("Enter the guest path for the file".into());
     }
+    if guest.split(['/', '\\']).any(|part| part == "..") {
+        return Err("Guest path must not contain '..' parent-directory traversal.".into());
+    }
     Ok(())
+}
+
+fn guest_dir_path(guest_dir: &str) -> Result<String, String> {
+    guest_path(guest_dir)?;
+    if !guest_dir.starts_with('/') {
+        return Err("Directory transfer expects an absolute POSIX guest path starting with '/'.".into());
+    }
+    if guest_dir.contains('\\') {
+        return Err("Directory transfer expects a POSIX guest path without backslashes.".into());
+    }
+    let trimmed = guest_dir.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Choose a subdirectory inside the guest rather than '/'.".into());
+    }
+    if trimmed[1..].split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+        return Err("Guest directory path must not contain empty, '.', or '..' components.".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[derive(Debug)]
+struct DirectoryTree {
+    dirs: Vec<String>,
+    files: Vec<(String, PathBuf, u64)>,
+    total_bytes: u64,
+}
+
+fn collect_directory_tree(root: &Path) -> Result<DirectoryTree, String> {
+    let root_meta = root.symlink_metadata().map_err(text)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err("Choose a regular directory (not a symbolic link) to send.".into());
+    }
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
+    while let Some((current, prefix, depth)) = stack.pop() {
+        let mut entries: Vec<_> =
+            fs::read_dir(&current).map_err(text)?.collect::<io::Result<Vec<_>>>().map_err(text)?;
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let ft = entry.file_type().map_err(text)?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "Directory contains a non-UTF-8 file name, which cannot be sent.".to_owned())?;
+            if name.is_empty()
+                || matches!(name.as_str(), "." | "..")
+                || name.contains(['/', '\\'])
+                || name.chars().any(char::is_control)
+            {
+                return Err(format!("Refusing unsafe file name {name:?} inside the directory."));
+            }
+            let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            if ft.is_symlink() {
+                return Err(format!("Refusing to transfer symbolic link {rel:?} inside the directory."));
+            }
+            if ft.is_dir() {
+                let next_depth = depth + 1;
+                if next_depth > DIR_MAX_DEPTH {
+                    return Err(format!("Directory exceeds the maximum nesting depth of {DIR_MAX_DEPTH}."));
+                }
+                if dirs.len() >= DIR_MAX_DIRS {
+                    return Err(format!("Directory exceeds the maximum of {DIR_MAX_DIRS} subdirectories."));
+                }
+                dirs.push(rel.clone());
+                stack.push((entry.path(), rel, next_depth));
+            } else if ft.is_file() {
+                if files.len() >= DIR_MAX_FILES {
+                    return Err(format!("Directory exceeds the maximum of {DIR_MAX_FILES} files."));
+                }
+                let size = entry.metadata().map_err(text)?.len();
+                total_bytes = total_bytes.checked_add(size).filter(|&sum| sum <= SEND_FILE_LIMIT).ok_or_else(|| {
+                    format!("Directory contents exceed the {} MiB transfer limit.", SEND_FILE_LIMIT >> 20)
+                })?;
+                files.push((rel, entry.path(), size));
+            } else {
+                return Err(format!("Refusing to transfer special file {rel:?} inside the directory."));
+            }
+        }
+    }
+    dirs.sort();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(DirectoryTree { dirs, files, total_bytes })
 }
 
 fn unbase64(text: &str) -> Option<Vec<u8>> {
@@ -1113,7 +1241,17 @@ fn info(stream: &mut Monitor) -> Result<crate::GuestInfo, String> {
     Ok(crate::GuestInfo { os, hostname, addresses })
 }
 
+#[cfg(test)]
 fn fetch(stream: &mut Monitor, guest: &str) -> Result<Vec<u8>, String> {
+    fetch_with_progress(stream, guest, &mut |_, _| true)
+}
+
+fn fetch_with_progress(
+    stream: &mut Monitor,
+    guest: &str,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<Vec<u8>, String> {
+    guest_path(guest)?;
     sync(stream)?;
     stream.get_ref().set_read_timeout(Some(Duration::from_secs(30))).map_err(text)?;
     let handle = agent(stream, "guest-file-open", json!({"path":guest,"mode":"rb"}))?;
@@ -1127,6 +1265,9 @@ fn fetch(stream: &mut Monitor, guest: &str) -> Result<Vec<u8>, String> {
         data.extend_from_slice(&bytes);
         if data.len() as u64 > SEND_FILE_LIMIT {
             break Err(format!("Files over {} MiB cannot be copied", SEND_FILE_LIMIT >> 20));
+        }
+        if !progress(data.len() as u64, 0) {
+            break Err(TRANSFER_CANCELLED.to_owned());
         }
         if part["eof"] == true || bytes.is_empty() {
             break Ok(());
@@ -1176,7 +1317,18 @@ fn exec(stream: &mut Monitor, command: &[String], wait: Duration) -> Result<crat
     }
 }
 
+#[cfg(test)]
 fn transfer(stream: &mut Monitor, data: &[u8], guest: &str) -> Result<u64, String> {
+    transfer_with_progress(stream, data, guest, &mut |_, _| true)
+}
+
+fn transfer_with_progress(
+    stream: &mut Monitor,
+    data: &[u8],
+    guest: &str,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<u64, String> {
+    guest_path(guest)?;
     sync(stream)?;
     // A guest may take a while to flush a chunk to a slow disk.
     stream.get_ref().set_read_timeout(Some(Duration::from_secs(30))).map_err(text)?;
@@ -1185,17 +1337,79 @@ fn transfer(stream: &mut Monitor, data: &[u8], guest: &str) -> Result<u64, Strin
         return Err("That guest path already exists. Choose a new name.".into());
     }
     let handle = agent(stream, "guest-file-open", json!({"path":guest,"mode":"wb"}))?;
-    let written = data.chunks(48 * 1024).try_for_each(|chunk| {
-        let done = agent(stream, "guest-file-write", json!({"handle":handle,"buf-b64":base64(chunk)}))?;
-        if done["count"].as_u64() != Some(chunk.len() as u64) {
-            return Err("The guest stored only part of the file. Check free space in the guest.".to_owned());
-        }
-        Ok(())
-    });
+    let total = data.len() as u64;
+    let mut sent = 0u64;
+    let written = if data.is_empty() {
+        if !progress(0, 0) { Err(TRANSFER_CANCELLED.to_owned()) } else { Ok(()) }
+    } else {
+        data.chunks(48 * 1024).try_for_each(|chunk| {
+            let done = agent(stream, "guest-file-write", json!({"handle":handle,"buf-b64":base64(chunk)}))?;
+            if done["count"].as_u64() != Some(chunk.len() as u64) {
+                return Err("The guest stored only part of the file. Check free space in the guest.".to_owned());
+            }
+            sent += chunk.len() as u64;
+            if !progress(sent, total) {
+                return Err(TRANSFER_CANCELLED.to_owned());
+            }
+            Ok(())
+        })
+    };
+    let flushed =
+        if written.is_ok() { agent(stream, "guest-file-flush", json!({"handle":handle})).map(drop) } else { Ok(()) };
     let closed = agent(stream, "guest-file-close", json!({"handle":handle}));
     written?;
+    flushed?;
     closed?;
-    Ok(data.len() as u64)
+    Ok(total)
+}
+
+fn transfer_directory_with_progress(
+    stream: &mut Monitor,
+    tree: &DirectoryTree,
+    guest_base: &str,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<crate::DirectoryTransfer, String> {
+    let mut targets = Vec::with_capacity(1 + tree.dirs.len());
+    targets.push(guest_base.to_owned());
+    for rel in &tree.dirs {
+        targets.push(format!("{guest_base}/{rel}"));
+    }
+    for batch in targets.chunks(64) {
+        let mut cmd = Vec::with_capacity(batch.len() + 3);
+        cmd.push("mkdir".to_owned());
+        cmd.push("-p".to_owned());
+        cmd.push("--".to_owned());
+        cmd.extend(batch.iter().cloned());
+        let outcome = exec(stream, &cmd, Duration::from_secs(30))?;
+        if outcome.exit_code != Some(0) {
+            let detail = outcome.stderr.trim();
+            return Err(if detail.is_empty() {
+                "Could not create the target directory inside the guest.".to_owned()
+            } else {
+                format!("Could not create the target directory inside the guest: {detail}")
+            });
+        }
+    }
+    let mut transferred_bytes = 0u64;
+    let total = tree.total_bytes;
+    for (rel, host_path, _planned_size) in &tree.files {
+        // Re-verify right before reading so a concurrent symlink swap cannot escape the directory.
+        let meta = host_path.symlink_metadata().map_err(text)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!("Refusing to transfer changed or symbolic-link entry {rel:?}."));
+        }
+        let remaining = SEND_FILE_LIMIT.saturating_sub(transferred_bytes);
+        let mut data = Vec::new();
+        File::open(host_path).map_err(text)?.take(remaining + 1).read_to_end(&mut data).map_err(text)?;
+        if data.len() as u64 > remaining {
+            return Err(format!("Directory contents exceed the {} MiB transfer limit.", SEND_FILE_LIMIT >> 20));
+        }
+        let target = format!("{guest_base}/{rel}");
+        let base_done = transferred_bytes;
+        let written = transfer_with_progress(stream, &data, &target, &mut |done, _| progress(base_done + done, total))?;
+        transferred_bytes += written;
+    }
+    Ok(crate::DirectoryTransfer { files: tree.files.len(), directories: targets.len(), bytes: transferred_bytes })
 }
 
 #[test]
@@ -1233,6 +1447,7 @@ fn a_file_reaches_the_guest_agent_and_a_silent_guest_is_reported() {
             "guest-file-open /tmp/a",
             "guest-file-open /tmp/a",
             "guest-file-write YWJj",
+            "guest-file-flush ",
             "guest-file-close "
         ]
     );
@@ -1260,6 +1475,265 @@ fn a_file_reaches_the_guest_agent_and_a_silent_guest_is_reported() {
     assert!(fake.join().unwrap()[0] >= before);
     let (mut host, _guest) = pair();
     assert_eq!(set_time(&mut host).unwrap_err(), TIME_SYNC_NEEDS_AGENT);
+}
+
+#[test]
+fn guest_paths_reject_traversal_and_directory_transfers_enforce_symlinks_progress_and_cancellation() {
+    // Traversal rejection on POSIX and Windows paths.
+    for bad in ["", "../etc/passwd", "/tmp/../etc/shadow", r"C:\Users\..\Windows\win.ini", "/tmp/a\nb"] {
+        assert!(guest_path(bad).is_err(), "{bad:?}");
+    }
+    for ok in ["/tmp/file.txt", "sub/file.txt", r"C:\Users\demo\file.txt", "/tmp/a..b"] {
+        assert!(guest_path(ok).is_ok(), "{ok:?}");
+    }
+    for bad_dir in
+        ["/", "///", "relative/dir", "/tmp/../escape", "/tmp//dup", "/tmp/./dot", r"\windows\path", r"/tmp\bad"]
+    {
+        assert!(guest_dir_path(bad_dir).is_err(), "{bad_dir:?}");
+    }
+    assert_eq!(guest_dir_path("/tmp/drop/").unwrap(), "/tmp/drop");
+
+    // Host directory walk enforces regular tree, bounds (depth, dir count, file count), and rejects symlinks.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("bundle");
+    fs::create_dir_all(root.join("nested")).unwrap();
+    fs::write(root.join("a.txt"), b"hello").unwrap();
+    fs::write(root.join("nested/b.txt"), b"world!").unwrap();
+    assert!(collect_directory_tree(&root.join("a.txt")).unwrap_err().contains("regular directory"));
+    let tree = collect_directory_tree(&root).unwrap();
+    assert_eq!(tree.dirs, ["nested"]);
+    assert_eq!(tree.files.len(), 2);
+    assert_eq!(tree.total_bytes, 11);
+
+    let deep_root = dir.path().join("too-deep");
+    let mut deep = deep_root.clone();
+    for i in 0..=DIR_MAX_DEPTH {
+        deep = deep.join(format!("d{i}"));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    assert!(collect_directory_tree(&deep_root).unwrap_err().contains("nesting depth"));
+
+    let many_dirs = dir.path().join("too-many-dirs");
+    fs::create_dir(&many_dirs).unwrap();
+    for i in 0..=DIR_MAX_DIRS {
+        fs::create_dir(many_dirs.join(format!("d{i}"))).unwrap();
+    }
+    assert!(collect_directory_tree(&many_dirs).unwrap_err().contains("subdirectories"));
+
+    let many_files = dir.path().join("too-many-files");
+    fs::create_dir(&many_files).unwrap();
+    for i in 0..=DIR_MAX_FILES {
+        fs::write(many_files.join(format!("f{i}.txt")), b"").unwrap();
+    }
+    assert!(collect_directory_tree(&many_files).unwrap_err().contains("files"));
+
+    #[cfg(unix)]
+    {
+        let link_root = dir.path().join("link-root");
+        std::os::unix::fs::symlink(&root, &link_root).unwrap();
+        assert!(collect_directory_tree(&link_root).unwrap_err().contains("symbolic link"));
+
+        let poisoned = dir.path().join("with-symlink");
+        fs::create_dir_all(&poisoned).unwrap();
+        std::os::unix::fs::symlink(root.join("a.txt"), poisoned.join("escape.txt")).unwrap();
+        assert!(collect_directory_tree(&poisoned).unwrap_err().contains("symbolic link"));
+
+        let ctrl_dir = dir.path().join("with-ctrl");
+        fs::create_dir_all(&ctrl_dir).unwrap();
+        fs::write(ctrl_dir.join("bad\nname"), b"x").unwrap();
+        assert!(collect_directory_tree(&ctrl_dir).unwrap_err().contains("unsafe file name"));
+    }
+
+    // Mock guest-agent round-trip for directory upload: creates directories via mkdir -p --,
+    // writes + flushes each file, and reports cumulative byte progress.
+    let (host_sock, guest_sock) = UnixStream::pair().unwrap();
+    host_sock.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    let (mut host, mut guest) = (BufReader::new(host_sock), BufReader::new(guest_sock));
+    let fake = std::thread::spawn(move || {
+        let mut created_dirs = Vec::new();
+        let mut written_paths = Vec::new();
+        let mut flushes = 0usize;
+        while let Ok(call) = read_message(&mut guest) {
+            let (name, args) = (call["execute"].as_str().unwrap(), &call["arguments"]);
+            let answer = match name {
+                "guest-sync" => json!({"return": args["id"]}),
+                "guest-exec" => {
+                    created_dirs.push((args["path"].clone(), args["arg"].clone()));
+                    json!({"return": {"pid": 9}})
+                }
+                "guest-exec-status" => json!({"return": {"exited": true, "exitcode": 0}}),
+                "guest-file-open" if args["mode"] == "r" => {
+                    json!({"error": {"class": "GenericError", "desc": "missing"}})
+                }
+                "guest-file-open" => {
+                    written_paths.push(args["path"].as_str().unwrap().to_owned());
+                    json!({"return": 12})
+                }
+                "guest-file-write" => {
+                    let bytes = unbase64(args["buf-b64"].as_str().unwrap()).unwrap();
+                    json!({"return": {"count": bytes.len(), "eof": false}})
+                }
+                "guest-file-flush" => {
+                    flushes += 1;
+                    json!({"return": {}})
+                }
+                _ => json!({"return": {}}),
+            };
+            writeln!(guest.get_mut(), "{answer}").unwrap();
+        }
+        (created_dirs, written_paths, flushes)
+    });
+    let mut progress_points = Vec::new();
+    let summary = transfer_directory_with_progress(&mut host, &tree, "/tmp/drop", &mut |done, total| {
+        progress_points.push((done, total));
+        true
+    })
+    .unwrap();
+    // Empty file transfer succeeds and reports (0, 0), and refuses when cancelled.
+    let mut empty_progress = Vec::new();
+    assert_eq!(
+        transfer_with_progress(&mut host, &[], "/tmp/empty", &mut |done, total| {
+            empty_progress.push((done, total));
+            true
+        })
+        .unwrap(),
+        0
+    );
+    assert_eq!(empty_progress, [(0, 0)]);
+    assert!(
+        transfer_with_progress(&mut host, &[], "/tmp/empty-cancel", &mut |_, _| false)
+            .unwrap_err()
+            .contains("cancelled")
+    );
+    drop(host);
+    let (created_dirs, written_paths, flushes) = fake.join().unwrap();
+    assert_eq!(summary, crate::DirectoryTransfer { files: 2, directories: 2, bytes: 11 });
+    assert_eq!(created_dirs, vec![(json!("mkdir"), json!(["-p", "--", "/tmp/drop", "/tmp/drop/nested"]))]);
+    assert_eq!(written_paths, ["/tmp/drop/a.txt", "/tmp/drop/nested/b.txt", "/tmp/empty", "/tmp/empty-cancel"]);
+    assert_eq!(flushes, 3);
+    assert_eq!(progress_points, [(5, 11), (11, 11)]);
+
+    // Guest mkdir failure reports stderr detail when present and a generic message when absent.
+    for (stderr_b64, expected_msg) in
+        [(Some(base64(b"permission denied\n")), "permission denied"), (None, "Could not create")]
+    {
+        let (host_sock, guest_sock) = UnixStream::pair().unwrap();
+        host_sock.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let (mut host, mut guest) = (BufReader::new(host_sock), BufReader::new(guest_sock));
+        let fake_mkdir = std::thread::spawn(move || {
+            while let Ok(call) = read_message(&mut guest) {
+                let (name, args) = (call["execute"].as_str().unwrap(), &call["arguments"]);
+                let answer = match name {
+                    "guest-sync" => json!({"return": args["id"]}),
+                    "guest-exec" => json!({"return": {"pid": 10}}),
+                    "guest-exec-status" => match &stderr_b64 {
+                        Some(err) => json!({"return": {"exited": true, "exitcode": 1, "err-data": err}}),
+                        None => json!({"return": {"exited": true, "exitcode": 1}}),
+                    },
+                    _ => json!({"return": {}}),
+                };
+                writeln!(guest.get_mut(), "{answer}").unwrap();
+            }
+        });
+        let err = transfer_directory_with_progress(&mut host, &tree, "/tmp/fail", &mut |_, _| true).unwrap_err();
+        assert!(err.contains(expected_msg), "{err}");
+        drop(host);
+        fake_mkdir.join().unwrap();
+    }
+
+    // TOCTOU symlink swap after tree collection is refused before reading the file.
+    #[cfg(unix)]
+    {
+        let swap_dir = dir.path().join("toctou");
+        fs::create_dir(&swap_dir).unwrap();
+        let victim = swap_dir.join("x.txt");
+        fs::write(&victim, b"ok").unwrap();
+        let swap_tree = collect_directory_tree(&swap_dir).unwrap();
+        fs::remove_file(&victim).unwrap();
+        std::os::unix::fs::symlink(root.join("a.txt"), &victim).unwrap();
+
+        let (host_sock, guest_sock) = UnixStream::pair().unwrap();
+        host_sock.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let (mut host, mut guest) = (BufReader::new(host_sock), BufReader::new(guest_sock));
+        let fake_ok_mkdir = std::thread::spawn(move || {
+            while let Ok(call) = read_message(&mut guest) {
+                let (name, args) = (call["execute"].as_str().unwrap(), &call["arguments"]);
+                let answer = match name {
+                    "guest-sync" => json!({"return": args["id"]}),
+                    "guest-exec" => json!({"return": {"pid": 11}}),
+                    "guest-exec-status" => json!({"return": {"exited": true, "exitcode": 0}}),
+                    _ => json!({"return": {}}),
+                };
+                writeln!(guest.get_mut(), "{answer}").unwrap();
+            }
+        });
+        let err = transfer_directory_with_progress(&mut host, &swap_tree, "/tmp/toctou", &mut |_, _| true).unwrap_err();
+        assert!(err.contains("symbolic-link"), "{err}");
+        drop(host);
+        fake_ok_mkdir.join().unwrap();
+    }
+
+    // Instance wrapper methods validate paths, sources, destinations, and running state before opening the channel.
+    let id = MachineId::new_v4();
+    let stopped = Instance {
+        dir: dir.path().to_path_buf(),
+        ..serde_json::from_value(json!({"id":id,"token":id,"guided":false,"optical":false})).unwrap()
+    };
+    assert!(stopped.send_file(&root.join("a.txt"), "/tmp/../bad").unwrap_err().contains(".."));
+    assert!(stopped.send_file(&root, "/tmp/ok").unwrap_err().contains("regular file"));
+    assert!(
+        stopped
+            .send_file_with_progress(&root.join("a.txt"), "/tmp/ok", &mut |_, _| true)
+            .unwrap_err()
+            .contains("not running")
+    );
+    assert!(stopped.send_dir(&root, "/tmp/../bad").unwrap_err().contains(".."));
+    assert!(stopped.send_dir(&root.join("a.txt"), "/tmp/ok").unwrap_err().contains("regular directory"));
+    assert!(stopped.send_dir_with_progress(&root, "/tmp/ok", &mut |_, _| true).unwrap_err().contains("not running"));
+    assert!(stopped.fetch_file("/tmp/../bad", &dir.path().join("out")).unwrap_err().contains(".."));
+    assert!(stopped.fetch_file("/tmp/ok", &root.join("a.txt")).unwrap_err().contains("already exists"));
+    assert!(
+        stopped
+            .fetch_file_with_progress("/tmp/ok", &dir.path().join("new-out"), &mut |_, _| true)
+            .unwrap_err()
+            .contains("not running")
+    );
+
+    // Cancellation stops transfer immediately and closes the open guest handle without flushing.
+    let (host_sock, guest_sock) = UnixStream::pair().unwrap();
+    host_sock.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    let (mut host, mut guest) = (BufReader::new(host_sock), BufReader::new(guest_sock));
+    let fake_cancel = std::thread::spawn(move || {
+        let mut ops = Vec::new();
+        while let Ok(call) = read_message(&mut guest) {
+            let (name, args) = (call["execute"].as_str().unwrap(), &call["arguments"]);
+            ops.push(name.to_owned());
+            let answer = match name {
+                "guest-sync" => json!({"return": args["id"]}),
+                "guest-file-open" if args["mode"] == "r" => {
+                    json!({"error": {"class": "GenericError", "desc": "missing"}})
+                }
+                "guest-file-open" => json!({"return": 13}),
+                "guest-file-write" => {
+                    let bytes = unbase64(args["buf-b64"].as_str().unwrap()).unwrap();
+                    json!({"return": {"count": bytes.len(), "eof": false}})
+                }
+                "guest-file-read" => json!({"return": {"count": 4, "buf-b64": base64(b"abcd"), "eof": false}}),
+                _ => json!({"return": {}}),
+            };
+            writeln!(guest.get_mut(), "{answer}").unwrap();
+        }
+        ops
+    });
+    let big_payload = vec![0x41u8; 96 * 1024];
+    let cancelled = transfer_with_progress(&mut host, &big_payload, "/tmp/cancel", &mut |_, _| false).unwrap_err();
+    assert!(cancelled.contains("cancelled"), "{cancelled}");
+    let fetch_cancelled = fetch_with_progress(&mut host, "/tmp/remote", &mut |_, _| false).unwrap_err();
+    assert!(fetch_cancelled.contains("cancelled"), "{fetch_cancelled}");
+    drop(host);
+    let ops = fake_cancel.join().unwrap();
+    assert!(ops.iter().filter(|op| op.as_str() == "guest-file-close").count() == 2, "{ops:?}");
+    assert!(!ops.iter().any(|op| op == "guest-file-flush"), "{ops:?}");
 }
 
 #[test]
