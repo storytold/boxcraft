@@ -358,6 +358,26 @@ pub(super) fn format_idle_minutes(mins: u16) -> String {
     if mins == 1 { "1 minute".to_owned() } else { format!("{mins} minutes") }
 }
 
+fn should_sync_clock_on_resume(
+    persistent_host: bool,
+    apple_managed_host: bool,
+    persistent_session: bool,
+    installing: bool,
+    sending: bool,
+) -> bool {
+    (persistent_host || apple_managed_host) && persistent_session && !installing && !sending
+}
+
+#[test]
+fn console_resume_syncs_clock_on_linux_and_apple_silicon_qemu_sessions() {
+    assert!(should_sync_clock_on_resume(true, false, true, false, false));
+    assert!(should_sync_clock_on_resume(false, true, true, false, false));
+    assert!(!should_sync_clock_on_resume(false, false, true, false, false));
+    assert!(!should_sync_clock_on_resume(false, true, false, false, false));
+    assert!(!should_sync_clock_on_resume(false, true, true, true, false));
+    assert!(!should_sync_clock_on_resume(false, true, true, false, true));
+}
+
 impl Running {
     pub fn new(id: MachineId, name: String, session: LiveSession) -> Self {
         let visible = session.console().is_some();
@@ -1484,10 +1504,13 @@ impl Running {
         let persistent = self.session.persistent();
         // Only a QEMU disk guest has the agent channel, and an installer has no agent to answer.
         if std::mem::take(&mut self.sync_time)
-            && cfg!(all(target_os = "linux", target_arch = "x86_64"))
-            && persistent
-            && !self.session.installing()
-            && self.sending.is_none()
+            && should_sync_clock_on_resume(
+                super::PERSISTENT_HOST,
+                super::APPLE_MANAGED_HOST,
+                persistent,
+                self.session.installing(),
+                self.sending.is_some(),
+            )
         {
             let (sender, done) = mpsc::channel();
             let (library, id, ctx) = (library.to_owned(), self.id, ui.ctx().clone());
