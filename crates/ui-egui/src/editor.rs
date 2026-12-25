@@ -3029,11 +3029,26 @@ mod tests {
 
     #[test]
     fn system_settings_offer_free_memory_override_on_every_host() {
-        use super::{MachineId, Place};
+        use super::{CpuPriority, Field, MachineId, Place, Processor};
         use craft_ui::testing::Fixture;
 
-        let mut editor =
-            Editor::new(Some(MachineId::new_v4()), Definition { name: "Lab".into(), ..Default::default() });
+        let config = Definition {
+            name: "Lab".into(),
+            cpus: 4,
+            processor: Processor { sockets: 1, threads: 2, ..Default::default() },
+            cpu_priority: CpuPriority::Low,
+            cpu_affinity: vec![0, 1],
+            ..Default::default()
+        };
+        let mut editor = Editor::new(Some(MachineId::new_v4()), config.clone());
+        assert_eq!(editor.definition().unwrap(), config);
+        assert_eq!(Field::of("config.processor.threads"), Some(Field::Sockets));
+        assert_eq!(Field::of("config.cpu_affinity"), Some(Field::CpuAffinity));
+        editor.cpu_affinity = "bogus".into();
+        let refused = editor.definition().unwrap_err();
+        assert!(refused.contains("CPU"), "{refused}");
+        editor.cpu_affinity = "0-1".into();
+
         editor.open_on(Place::System);
         let mut fixture = Fixture::new(move |ui| {
             let _ = editor.show(ui);
@@ -3044,5 +3059,10 @@ mod tests {
             "{:?}",
             fixture.texts()
         );
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert!(fixture.texts().iter().any(|run| run.text.contains("Threads per core")));
+            assert!(fixture.texts().iter().any(|run| run.text.contains("CPU scheduling priority")));
+            assert!(fixture.texts().iter().any(|run| run.text.contains("Host CPU affinity")));
+        }
     }
 }

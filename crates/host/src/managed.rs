@@ -2565,7 +2565,7 @@ fn cpu_placement_checks_online_cpus_and_wraps_commands_without_losing_env_or_cwd
     assert!(unsupported_priority(false, true, CpuPriority::Low).is_none());
 
     let mut base = Command::new("/usr/bin/qemu-system-x86_64");
-    base.args(["-smp", "2"]).current_dir("/tmp").env("BOXCRAFT_TEST", "1");
+    base.args(["-smp", "2"]).current_dir("/tmp").env("BOXCRAFT_TEST", "1").env_remove("BOXCRAFT_REMOVED");
     let wrapped = build_cpu_placement_command(
         base,
         Some(Path::new("/usr/bin/nice")),
@@ -2578,11 +2578,57 @@ fn cpu_placement_checks_online_cpus_and_wraps_commands_without_losing_env_or_cwd
     assert_eq!(args, ["-n", "10", "/usr/bin/taskset", "-c", "0-1", "/usr/bin/qemu-system-x86_64", "-smp", "2"]);
     assert_eq!(wrapped.get_current_dir(), Some(Path::new("/tmp")));
     assert!(wrapped.get_envs().any(|(k, v)| k == "BOXCRAFT_TEST" && v == Some(std::ffi::OsStr::new("1"))));
+    assert!(wrapped.get_envs().any(|(k, v)| k == "BOXCRAFT_REMOVED" && v.is_none()));
+
+    // Nice-only and taskset-only wrapper arms.
+    let nice_only = build_cpu_placement_command(
+        Command::new("/usr/bin/qemu-system-x86_64"),
+        Some(Path::new("/usr/bin/nice")),
+        None,
+        CpuPriority::Idle,
+        &[],
+    );
+    assert_eq!(nice_only.get_program(), "/usr/bin/nice");
+    let nice_args: Vec<_> = nice_only.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert_eq!(nice_args, ["-n", "19", "/usr/bin/qemu-system-x86_64"]);
+
+    let pin_only = build_cpu_placement_command(
+        Command::new("/usr/bin/qemu-system-x86_64"),
+        None,
+        Some(Path::new("/usr/bin/taskset")),
+        CpuPriority::Normal,
+        &[0, 2],
+    );
+    assert_eq!(pin_only.get_program(), "/usr/bin/taskset");
+    let pin_args: Vec<_> = pin_only.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert_eq!(pin_args, ["-c", "0,2", "/usr/bin/qemu-system-x86_64"]);
 
     let mut plain = Command::new("/usr/bin/qemu-system-x86_64");
     plain.arg("-smp").arg("2");
     let unchanged = build_cpu_placement_command(plain, None, None, CpuPriority::Normal, &[]);
     assert_eq!(unchanged.get_program(), "/usr/bin/qemu-system-x86_64");
+
+    // Empty sysroot falls back to cpu_count() cleanly.
+    let empty_root = tempfile::tempdir().unwrap();
+    assert!(online_cpus_from(empty_root.path()).is_some_and(|cpus| !cpus.is_empty()));
+
+    // Host preflight and real wrapper helpers on Linux/macOS.
+    assert!(check_cpu_placement(&Definition::default()).is_ok());
+    #[cfg(target_os = "linux")]
+    {
+        assert!(find_system_binary("no-such-boxcraft-binary-xyz").is_none());
+        let bad_pin = Definition { cpu_affinity: vec![1023], ..Default::default() };
+        assert!(check_cpu_placement(&bad_pin).unwrap_err().contains("Host CPU 1023"));
+        let good_pin = Definition { cpu_priority: CpuPriority::Low, cpu_affinity: vec![0], ..Default::default() };
+        if find_system_binary("nice").is_some() && find_system_binary("taskset").is_some() {
+            assert!(check_cpu_placement(&good_pin).is_ok());
+            let wrapped = wrap_cpu_placement(Command::new("/usr/bin/qemu-system-x86_64"), &good_pin).unwrap();
+            assert!(wrapped.get_program().to_string_lossy().ends_with("nice"));
+        }
+        let plain_wrapped =
+            wrap_cpu_placement(Command::new("/usr/bin/qemu-system-x86_64"), &Definition::default()).unwrap();
+        assert_eq!(plain_wrapped.get_program(), "/usr/bin/qemu-system-x86_64");
+    }
 }
 
 /// The saved settings a start from a QEMU disk refuses on this host, each with the member of the definition
