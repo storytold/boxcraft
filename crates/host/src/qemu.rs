@@ -532,6 +532,7 @@ fn handshake(s: &mut UnixStream, clipboard: bool) -> io::Result<(usize, usize)> 
     s.write_all(&[1])?;
     let w = word(s)?;
     let h = word(s)?;
+    check(fits(w, h))?;
     bytes::<16>(s)?;
     skip_string(s)?;
     s.write_all(&[0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0])?;
@@ -736,6 +737,24 @@ fn reject_excessive_or_empty_displays() {
     assert!(canvas(0, 480).is_err());
     assert!(canvas(8192, 8192).is_err());
     assert!(canvas(1920, 1080).is_ok());
+}
+
+#[test]
+fn a_display_that_starts_with_an_unsupported_size_is_refused_before_the_size_is_used() {
+    // What QEMU sends up to its display's size, the pixel format and an empty name.
+    let greet = |width: u16, height: u16| {
+        let (mut viewer, mut peer) = UnixStream::pair().unwrap();
+        viewer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut hello = b"RFB 003.008\n\x01\x01\0\0\0\0".to_vec();
+        hello.extend([width.to_be_bytes(), height.to_be_bytes()].concat());
+        hello.extend([0; 20]);
+        peer.write_all(&hello).unwrap();
+        handshake(&mut viewer, false)
+    };
+    assert_eq!(greet(1280, 800).unwrap(), (1280, 800));
+    for (width, height) in [(u16::MAX, u16::MAX), (u16::MAX, 1), (0, 800)] {
+        assert!(greet(width, height).is_err(), "{width} × {height}");
+    }
 }
 
 #[test]
