@@ -299,6 +299,8 @@ struct ToolbarState {
     clone: bool,
     /// A start from this machine's disk can open a remote display on this computer.
     remote_display: bool,
+    /// This machine's disk has a QEMU launch and serial log on this computer.
+    log: bool,
     /// This machine's guest runs outside this window and takes power requests from here.
     connect: bool,
     /// That guest has a console this window can open.
@@ -363,6 +365,7 @@ impl ToolbarState {
             forwarding,
             no_console,
             remote_display,
+            log,
             macos,
         } = self;
         [
@@ -433,7 +436,7 @@ impl ToolbarState {
             ("boxcraft.encryption", "Disk encryption…", Encryption, manage && PERSISTENT_HOST),
             ("boxcraft.reveal", "Show disk folder", Reveal, available && disk),
             ("boxcraft.captures", "Traffic captures…", Captures, available && disk && PERSISTENT_HOST),
-            ("boxcraft.log", "Troubleshooting log…", Log, available && disk && PERSISTENT_HOST),
+            ("boxcraft.log", "Troubleshooting log…", Log, available && disk && log),
             // In every state. A running guest is powered off first, after its own question.
             ("boxcraft.remove", "Remove…", Remove, idle || running || (available && background)),
         ]
@@ -462,6 +465,7 @@ impl ToolbarState {
             Pause | Shutdown | Reset | PowerOff | Connect if !live => "Select a machine that runs in the background.",
             Console if !self.console => "No guest runs in this window.",
             Reveal | Log | Captures | RemoteDisplay if !disk => "Select a machine that has a disk.",
+            Log if APPLE_MANAGED_HOST && !self.log => "Only QEMU disks keep a troubleshooting log.",
             Remove if !idle && !live => "Select a machine first.",
             // These work on a running machine too, or depend on more than this state knows.
             New | Pause | Shutdown | Reset | PowerOff | Connect | Console => return None,
@@ -923,6 +927,7 @@ impl Desktop {
             clone: clone_supported(engine),
             forwarding: selection.is_some_and(|id| self.manager.forwarding(id).is_ok()),
             remote_display: selection.is_some_and(|id| self.manager.remote_display_offered(id).is_ok()),
+            log: (PERSISTENT_HOST || APPLE_MANAGED_HOST) && engine == Some(boxcraft_engine::DiskEngine::Qemu),
         }
     }
 
@@ -2801,14 +2806,16 @@ fn double_click_runs_the_primary_action_and_disabled_commands_say_why() {
 fn clone_follows_the_selected_machines_engine_and_shared_folders_do_not() {
     let commands = |state: ToolbarState| state.context_items().map(|(_, command)| command).collect::<Vec<_>>();
     let apple = ToolbarState { available: true, idle: true, manage: true, disk: true, ..Default::default() };
-    let qemu = ToolbarState { clone: true, ..apple };
+    let qemu = ToolbarState { clone: true, log: true, ..apple };
     assert!(commands(qemu).contains(&Command::Clone) && !commands(apple).contains(&Command::Clone));
+    assert!(commands(qemu).contains(&Command::Log) && !commands(apple).contains(&Command::Log));
     // Both engines of a Mac serve folders: QEMU over 9p and Apple's framework over virtiofs.
     for state in [apple, qemu] {
         assert_eq!(commands(state).contains(&Command::Shares), SHARES_HOST);
     }
     // Where a host has both engines, the control that is off says which engine it needs.
     assert_eq!(apple.unavailable(Command::Clone).is_some(), APPLE_MANAGED_HOST);
+    assert_eq!(apple.unavailable(Command::Log).is_some(), APPLE_MANAGED_HOST);
     assert_eq!(qemu.unavailable(Command::Clone), None);
 }
 
