@@ -165,6 +165,8 @@ fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
         "config.disk_controller" => return given(DiskBus::of(c).label(), c.disk_controller.label()),
         "config.network_card" => return given(network_card(c).1, c.network_card.label()),
         _ if linux => return Here::Used,
+        "config.display" if c.display.is_3d() => return Here::Refused,
+        "config.network" if c.network == boxcraft_model::Network::Bridged => return Here::Refused,
         _ => {}
     }
     let holds = |feature: &&LinuxOnly| {
@@ -180,6 +182,9 @@ fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
         };
     }
     let (model, nested, sockets) = processor_read(c);
+    if key == "config.processor.nested" && !nested && c.processor.nested == Some(true) {
+        return Here::Refused;
+    }
     let unused = match key {
         "config.processor.model" => !model,
         "config.processor.nested" => !nested,
@@ -903,9 +908,41 @@ mod tests {
             // The clipboard members belong to the one feature, which a Mac's QEMU also gives.
             let clipboard = if cfg!(target_os = "macos") { Here::Used } else { Here::Refused };
             assert_eq!(here(&shared, Runner::Qemu, "config.clipboard.to_host"), clipboard);
-            // NAT is read. Only the Internal network is missing.
+            // NAT is read. Internal and Bridged are refused on non-Linux QEMU hosts.
             assert_eq!(here(&pc, Runner::Qemu, "config.network"), Here::Used);
             assert_eq!(here(&machine(json!({"network": "internal"})), Runner::Qemu, "config.network"), Here::Refused);
+            assert_eq!(
+                here(&machine(json!({"network": "bridged", "bridge": "en0"})), Runner::Qemu, "config.network"),
+                Here::Refused
+            );
+        }
+        // On non-Linux QEMU runners, 3D display adapters, Bridged networking, and exposed nested virtualization
+        // are refused at start and must be reported as refused regardless of the test host OS.
+        #[cfg(qemu_host)]
+        {
+            assert_eq!(qemu_reads(&machine(json!({"display": "virgl"})), false, "config.display"), Here::Refused);
+            assert_eq!(qemu_reads(&machine(json!({"display": "venus"})), false, "config.display"), Here::Refused);
+            assert_eq!(qemu_reads(&machine(json!({"display": "virtio"})), false, "config.display"), Here::Used);
+            assert_eq!(
+                qemu_reads(&machine(json!({"network": "bridged", "bridge": "en0"})), false, "config.network"),
+                Here::Refused
+            );
+            assert_eq!(
+                qemu_reads(&machine(json!({"processor": {"nested": true}})), false, "config.processor.nested"),
+                if boxcraft_host::managed::processor_read(&machine(json!({"processor": {"nested": true}})).config).1 {
+                    Here::Used
+                } else {
+                    Here::Refused
+                }
+            );
+            assert_eq!(
+                qemu_reads(&machine(json!({"processor": {"nested": false}})), false, "config.processor.nested"),
+                if boxcraft_host::managed::processor_read(&machine(json!({"processor": {"nested": false}})).config).1 {
+                    Here::Used
+                } else {
+                    Here::Unused
+                }
+            );
         }
         assert!(Here::Refused.note().is_some() && Here::Instead("x").note().is_some() && Here::Used.note().is_none());
     }
