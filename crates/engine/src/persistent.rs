@@ -477,6 +477,11 @@ mod qemu {
             if self.native_disk(id) {
                 return Err(NATIVE_SUSPEND.into());
             }
+            if self.boot_kernel(id)?.is_some() {
+                return Err(
+                    "Shut down this guest instead: suspend to disk is not available with a saved boot kernel.".into()
+                );
+            }
             let machine = self.get(id).map_err(|e| e.to_string())?;
             let run = self.instance(id)?;
             if !run.running() {
@@ -909,6 +914,7 @@ mod qemu {
             if resume && (optical.is_some() || !devices.is_empty() || setup.is_some() || passphrase.is_some()) {
                 return Err("This machine is suspended. Start it from its disk with nothing added to resume it, or discard its saved state first.".into());
             }
+            let kernel = if optical.is_none() && setup.is_none() { self.checked_boot_kernel(id)? } else { None };
             // A snapshot taken now would change the disk under the saved memory.
             if setup.is_none() && !resume {
                 self.auto_snapshot(id);
@@ -961,6 +967,7 @@ mod qemu {
                 installer,
                 disc_prompt,
                 floppy: floppy.as_ref().map(|floppy| (floppy.image.as_path(), floppy.writable)),
+                kernel: kernel.as_deref(),
                 setup,
             });
             if result.is_ok() {
