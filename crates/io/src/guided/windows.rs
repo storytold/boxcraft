@@ -387,6 +387,13 @@ pub fn autounattend(answers: &Answers, target: Target, drivers: bool) -> Result<
     ))
 }
 
+/// Validate every Windows guided-setup answer rule (username, computer name, password, edition,
+/// product key) without retaining the rendered answer file in memory.
+pub fn validate_answers(answers: &Answers, target: Target, drivers: bool) -> Result<(), String> {
+    let _ = Zeroizing::new(autounattend(answers, target, drivers)?);
+    Ok(())
+}
+
 /// Owns the answer disc. Drop after QEMU opens it, or on abort. No Debug or Serialize on purpose.
 pub struct Prepared {
     pub seed: PathBuf,
