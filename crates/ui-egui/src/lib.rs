@@ -19,6 +19,7 @@ mod macos;
 mod manager;
 mod media_library;
 mod network;
+mod networks;
 mod preferences;
 pub use preferences::{open_library, open_library_for_profile, path_overlaps_any};
 mod raw;
@@ -204,6 +205,8 @@ pub struct Desktop {
     catalog: Option<download::Catalog>,
     /// The Disks and media page, shown in place of the selected machine.
     files: Option<media_library::Page>,
+    /// The library Virtual networks page, shown in place of the selected machine (or over Settings).
+    networks: Option<networks::Page>,
     devices: Option<Vec<Device>>,
     selected_devices: Passthrough,
     about: bool,
@@ -377,6 +380,7 @@ impl Desktop {
             views: HashMap::new(),
             catalog: None,
             files: None,
+            networks: None,
             devices: None,
             selected_devices: Passthrough::default(),
             about: false,
@@ -418,7 +422,9 @@ impl Desktop {
         desktop.media = kept.filter_map(|m| Some((m.id, manager.optical(m.id).ok()??))).collect();
         desktop.start_with_preferences(note);
         if let Some(iso) = installer {
-            desktop.editor = Some(Editor::new(None, desktop.new_machine()));
+            let mut editor = Editor::new(None, desktop.new_machine());
+            editor.virtual_networks = desktop.manager.networks().to_vec();
+            desktop.editor = Some(editor);
             desktop.attach(None, iso);
         }
         desktop
@@ -479,6 +485,7 @@ impl Desktop {
         self.selected_devices = Passthrough::default();
         self.catalog = None;
         self.files = None;
+        self.networks = None;
         self.about = false;
         self.preferences.open = false;
         self.shortcuts = false;
@@ -734,6 +741,7 @@ impl Desktop {
         self.page.is_none()
             && self.job.is_none()
             && self.files.is_none()
+            && self.networks.is_none()
             && self.catalog.is_none()
             && !self.about
             && self.existing.is_none()
@@ -1030,13 +1038,17 @@ impl Desktop {
             self.storage_page(ui);
         } else if self.files.is_some() {
             self.media_library_page(ui);
+        } else if self.networks.is_some() {
+            self.virtual_networks_page(ui);
         } else if let Some(catalog) = &mut self.catalog {
             match catalog.show(ui, self.manager.path().with_file_name("Media")) {
                 Some(download::Event::Close) => self.catalog = None,
                 Some(download::Event::Use { path, pinned }) => {
                     self.catalog = None;
                     if self.editor.is_none() {
-                        self.editor = Some(Editor::new(None, self.new_machine()));
+                        let mut editor = Editor::new(None, self.new_machine());
+                        editor.virtual_networks = self.manager.networks().to_vec();
+                        self.editor = Some(editor);
                     }
                     self.attach(None, path);
                     self.message = if pinned {

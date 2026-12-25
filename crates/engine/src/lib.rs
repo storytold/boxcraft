@@ -66,7 +66,7 @@ pub use boxcraft_io::storage::{
     CloneMode, DeletedFolder, DiskLease, Engine as DiskEngine, SnapshotAction, is_automatic as is_automatic_snapshot,
 };
 pub use boxcraft_model::tools::bundled_drivers;
-pub use boxcraft_model::{DataDisk, Disk, Forward, Share, Transport};
+pub use boxcraft_model::{DataDisk, Disk, Forward, Share, Transport, VirtualNetwork, VirtualNetworkMode};
 pub use persistent::AUTOSTART_DELAY;
 
 /// Where guided Windows setup takes the VirtIO drivers from, as [`Manager::driver_disc`] found them.
