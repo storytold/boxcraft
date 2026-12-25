@@ -195,10 +195,14 @@ pub(crate) fn parse_egl_probe_error(stderr: &str) -> String {
 /// Zero-guest probe: checks whether QEMU's `egl-headless` can initialize EGL on one render node.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn probe_egl_node(qemu: &Path, node_path: &str) -> Result<(), String> {
+    probe_egl_node_with_timeout(qemu, node_path, std::time::Duration::from_secs(3))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn probe_egl_node_with_timeout(qemu: &Path, node_path: &str, timeout: std::time::Duration) -> Result<(), String> {
     use std::io::{BufRead, BufReader, Read};
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
-    use std::time::Duration;
 
     let mut child = Command::new(qemu)
         .args([
@@ -236,7 +240,7 @@ fn probe_egl_node(qemu: &Path, node_path: &str) -> Result<(), String> {
         text
     });
 
-    let result = match rx.recv_timeout(Duration::from_secs(3)) {
+    let result = match rx.recv_timeout(timeout) {
         Ok(line) if line.trim_start().starts_with("{\"QMP\":") => {
             // Stop the zero-guest probe directly after QMP greeting; avoids slow driver teardown aborts.
             let _ = child.kill();
@@ -872,8 +876,14 @@ mod tests {
             egl_error: Some(err.clone()),
             ..node("/dev/dri/renderD129", true, false)
         };
+        let sw_extra = RenderNode {
+            driver: Some("vkms".into()),
+            software_driver: true,
+            egl_ready: None,
+            ..node("/dev/dri/renderD130", true, false)
+        };
         let hybrid = evaluate(Facts {
-            nodes: vec![node("/dev/dri/renderD128", true, true), failed_gpu.clone(), sw_node],
+            nodes: vec![node("/dev/dri/renderD128", true, true), failed_gpu.clone(), sw_extra],
             ..facts(DEVICES, DISPLAYS, PROPERTIES, "6.14")
         });
         assert_eq!(hybrid.default_node.as_deref(), Some("/dev/dri/renderD128"));
@@ -881,10 +891,46 @@ mod tests {
         let bad_choice = Definition { render_node: Some("/dev/dri/renderD129".into()), ..gl(DisplayAdapter::Virgl) };
         let refused = args(&bad_choice, &hybrid).unwrap_err();
         assert!(refused.contains("EGL_NOT_INITIALIZED") && refused.contains("/dev/dri/renderD129"), "{refused}");
+        let sw_choice = Definition { render_node: Some("/dev/dri/renderD130".into()), ..gl(DisplayAdapter::Virgl) };
+        let sw_refused = args(&sw_choice, &hybrid).unwrap_err();
+        assert!(sw_refused.contains("vkms") && sw_refused.contains("/dev/dri/renderD130"), "{sw_refused}");
 
         // When every accessible hardware node fails EGL init, readiness refuses with the EGL error.
         let all_failed = evaluate(Facts { nodes: vec![failed_gpu], ..facts(DEVICES, DISPLAYS, PROPERTIES, "6.14") });
         assert_eq!(all_failed.default_node, None);
         assert!(all_failed.opengl.as_deref().unwrap().contains("EGL_NOT_INITIALIZED"));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn probe_egl_node_handles_qmp_greeting_egl_failure_timeout_and_missing_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        let ok_bin = make("fake-qemu-ok", "printf '{\"QMP\":{\"version\":{}}}\\n'; exec sleep 5");
+        assert_eq!(probe_egl_node(&ok_bin, "/dev/dri/renderD128"), Ok(()));
+
+        let fail_bin = make(
+            "fake-qemu-fail",
+            "echo 'qemu-system-x86_64: egl: eglInitialize failed: EGL_NOT_INITIALIZED' >&2; exit 1",
+        );
+        let err = probe_egl_node(&fail_bin, "/dev/dri/renderD129").unwrap_err();
+        assert!(err.contains("EGL_NOT_INITIALIZED"), "{err}");
+
+        let slow_bin = make("fake-qemu-slow", "exec sleep 5");
+        let err = probe_egl_node_with_timeout(&slow_bin, "/dev/dri/renderD128", Duration::from_millis(80)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+
+        let missing = dir.path().join("no-such-qemu");
+        let err = probe_egl_node(&missing, "/dev/dri/renderD128").unwrap_err();
+        assert!(err.contains("failed to launch QEMU probe"), "{err}");
     }
 }

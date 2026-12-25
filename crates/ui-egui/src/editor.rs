@@ -1322,21 +1322,9 @@ impl Editor {
                     let mut button = Button::new(label)
                         .variant(if chosen { Variant::PRIMARY } else { Variant::SECONDARY })
                         .selected(chosen);
-                    if !node.accessible {
-                        button = button.enabled(false).tooltip(TooltipSpec::new(node.path.clone()).disabled_text(
-                            "BoxCraft cannot open this node. Join the group that owns it, usually render.",
-                        ));
-                    } else if node.software_driver {
-                        let drv = node.driver.as_deref().unwrap_or("software");
-                        button = button.enabled(false).tooltip(TooltipSpec::new(node.path.clone()).disabled_text(
-                            format!("Software or non-3D driver ({drv}) cannot provide hardware 3D acceleration."),
-                        ));
-                    } else if node.egl_ready == Some(false) {
-                        let why = node.egl_error.as_deref().unwrap_or("EGL initialization failed");
-                        button = button.enabled(false).tooltip(
-                            TooltipSpec::new(node.path.clone())
-                                .disabled_text(format!("QEMU egl-headless failed on this node: {why}")),
-                        );
+                    if let Some(reason) = render_node_disabled_reason(node) {
+                        button =
+                            button.enabled(false).tooltip(TooltipSpec::new(node.path.clone()).disabled_text(reason));
                     }
                     if button.show(ui).clicked() {
                         self.render_node = Some(node.path.clone());
@@ -2336,9 +2324,24 @@ fn refusal(ui: &mut Ui, message: &str) {
     Notice::new(Tone::Bad, message.to_owned()).announce(Politeness::Assertive).show(ui);
 }
 
+/// Why a render node button in Settings → Display is disabled, or `None` when selectable.
+fn render_node_disabled_reason(node: &boxcraft_engine::RenderNode) -> Option<String> {
+    if !node.accessible {
+        Some("BoxCraft cannot open this node. Join the group that owns it, usually render.".into())
+    } else if node.software_driver {
+        let drv = node.driver.as_deref().unwrap_or("software");
+        Some(format!("Software or non-3D driver ({drv}) cannot provide hardware 3D acceleration."))
+    } else if node.egl_ready == Some(false) {
+        let why = node.egl_error.as_deref().unwrap_or("EGL initialization failed");
+        Some(format!("QEMU egl-headless failed on this node: {why}"))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Definition, Editor, Network, SetupPlan};
+    use super::{Definition, Editor, Network, SetupPlan, render_node_disabled_reason};
 
     fn plan(guest: &str, cpus: u16) -> SetupPlan {
         SetupPlan {
@@ -2889,6 +2892,46 @@ mod tests {
         // Advertise only the firmware the current configuration does not use.
         editor.iso_boot_modes = Some((firmware != Firmware::Bios, firmware != Firmware::Uefi));
         assert!(editor.boot_offer(&Status::NativeReady, false).unwrap_err().contains(firmware.label()));
+    }
+
+    #[test]
+    fn render_node_disabled_reason_reports_permission_software_and_egl_failures() {
+        use boxcraft_engine::RenderNode;
+        let base = RenderNode {
+            path: "/dev/dri/renderD128".into(),
+            pci: Some("0000:00:02.0".into()),
+            driver: Some("i915".into()),
+            name: Some("Intel GPU".into()),
+            boot_display: true,
+            accessible: true,
+            software_driver: false,
+            egl_ready: Some(true),
+            egl_error: None,
+        };
+        assert_eq!(render_node_disabled_reason(&base), None);
+        assert!(
+            render_node_disabled_reason(&RenderNode { accessible: false, ..base.clone() })
+                .unwrap()
+                .contains("cannot open this node")
+        );
+        assert!(
+            render_node_disabled_reason(&RenderNode {
+                driver: Some("vkms".into()),
+                software_driver: true,
+                ..base.clone()
+            })
+            .unwrap()
+            .contains("vkms")
+        );
+        assert!(
+            render_node_disabled_reason(&RenderNode {
+                egl_ready: Some(false),
+                egl_error: Some("EGL_NOT_INITIALIZED".into()),
+                ..base
+            })
+            .unwrap()
+            .contains("EGL_NOT_INITIALIZED")
+        );
     }
 
     #[test]
