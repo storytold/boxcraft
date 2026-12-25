@@ -151,6 +151,8 @@ class ValidateHostTests(unittest.TestCase):
             validate_host._write_atomic(target, "new")
             self.assertEqual(target.read_text(encoding="utf-8"), "new")
             self.assertEqual(list(Path(tmp).iterdir()), [target])
+            with self.assertRaises(ValueError):
+                validate_host._write_atomic(Path(tmp) / ".." / "escape.md", "bad")
 
 
 if __name__ == "__main__":

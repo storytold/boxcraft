@@ -480,16 +480,29 @@ def _summarize_readiness_3d(entry: dict) -> str:
     return f"OpenGL={gl}; Vulkan={vk}; default_node={node}"
 
 
+def _resolve_output_path(raw: Path) -> Path:
+    if ".." in raw.parts:
+        raise ValueError(f"Refusing report output path containing '..': {raw}")
+    resolved = raw.resolve()
+    allowed_roots = (Path.cwd().resolve(), Path(tempfile.gettempdir()).resolve())
+    if not any(resolved.is_relative_to(root) for root in allowed_roots):
+        raise ValueError(
+            f"Refusing report output path outside working or temporary directory: {resolved}"
+        )
+    return resolved
+
+
 def _write_atomic(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    safe_path = _resolve_output_path(path)
+    safe_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{safe_path.name}.", suffix=".tmp", dir=safe_path.parent)
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
+        os.replace(tmp_path, safe_path)
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
