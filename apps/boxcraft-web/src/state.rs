@@ -6,8 +6,8 @@
 use boxcraft_model::{Machine, MachineId};
 use boxcraft_remote::{
     BackendStatus, GuestPreview, HostReport, MachineStatus, Operation, PROTOCOL_VERSION, RemoteControl,
-    RemotePointerButton, Reply, Request, ServerUrl, available_controls, map_display_point, validate_remote_click,
-    validate_remote_key, validate_remote_scroll, validate_remote_text,
+    RemotePointerButton, Reply, Request, ServerUrl, available_controls, map_display_point, normalize_host_fingerprint,
+    validate_remote_click, validate_remote_key, validate_remote_scroll, validate_remote_text,
 };
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -31,9 +31,16 @@ pub struct ConnectedHost {
     pub machines: Vec<Machine>,
     pub selected: Option<MachineId>,
     pub checked: Option<CheckedStatus>,
+    pub host_fingerprint: Option<String>,
+    pub pinned_fingerprint: Option<String>,
 }
 
 impl ConnectedHost {
+    /// Expected fingerprint for every follow-up RPC on this connection: the explicitly pinned
+    /// fingerprint when given, or the host fingerprint observed when connecting.
+    pub fn expected_fingerprint(&self) -> Option<String> {
+        self.pinned_fingerprint.clone().or_else(|| self.host_fingerprint.clone())
+    }
     pub fn fresh_remaining_secs(&self, id: MachineId, now_secs: f64) -> Option<f64> {
         let checked = self.checked.as_ref()?;
         if checked.status.id != id {
@@ -127,17 +134,20 @@ pub enum Outgoing {
         generation: u64,
         server: ServerUrl,
         token: Zeroizing<String>,
+        expected_fingerprint: Option<String>,
     },
     CheckStatus {
         generation: u64,
         server: ServerUrl,
         token: Zeroizing<String>,
+        expected_fingerprint: Option<String>,
         id: MachineId,
     },
     Preview {
         generation: u64,
         server: ServerUrl,
         token: Zeroizing<String>,
+        expected_fingerprint: Option<String>,
         id: MachineId,
         if_none_match: Option<u64>,
         live_session: Option<u64>,
@@ -146,6 +156,7 @@ pub enum Outgoing {
         generation: u64,
         server: ServerUrl,
         token: Zeroizing<String>,
+        expected_fingerprint: Option<String>,
         id: MachineId,
         input: RemoteInput,
     },
@@ -153,6 +164,7 @@ pub enum Outgoing {
         generation: u64,
         server: ServerUrl,
         token: Zeroizing<String>,
+        expected_fingerprint: Option<String>,
         id: MachineId,
         target_name: String,
         control: RemoteControl,
@@ -163,7 +175,8 @@ pub enum Incoming {
     Connected {
         generation: u64,
         server: ServerUrl,
-        result: Result<(HostReport, Vec<Machine>), String>,
+        pinned_fingerprint: Option<String>,
+        result: Result<(HostReport, Vec<Machine>, Option<String>), String>,
     },
     Status {
         generation: u64,
@@ -194,6 +207,7 @@ pub enum Incoming {
 pub struct AppState {
     pub server_input: String,
     pub token_input: Zeroizing<String>,
+    pub fingerprint_input: String,
     pub connected: Option<ConnectedHost>,
     pub preview: Option<PreviewFrame>,
     pub live: Option<LiveConsole>,
@@ -210,6 +224,7 @@ impl AppState {
         Self {
             server_input: initial_server,
             token_input: Zeroizing::new(String::new()),
+            fingerprint_input: String::new(),
             connected: None,
             preview: None,
             live: None,
@@ -263,11 +278,27 @@ impl AppState {
             self.error = Some("Enter the bearer token from the remote server's --token-file.".into());
             return None;
         }
+        let expected_fingerprint = if self.fingerprint_input.trim().is_empty() {
+            None
+        } else {
+            match normalize_host_fingerprint(&self.fingerprint_input) {
+                Ok(fp) => Some(fp),
+                Err(error) => {
+                    self.error = Some(error.into());
+                    return None;
+                }
+            }
+        };
         self.generation = self.generation.wrapping_add(1);
         self.preview = None;
         self.live = None;
         self.busy = true;
-        Some(Outgoing::Connect { generation: self.generation, server, token: Zeroizing::new(token.to_owned()) })
+        Some(Outgoing::Connect {
+            generation: self.generation,
+            server,
+            token: Zeroizing::new(token.to_owned()),
+            expected_fingerprint,
+        })
     }
 
     pub fn request_status(&mut self, id: MachineId) -> Option<Outgoing> {
@@ -276,6 +307,7 @@ impl AppState {
         }
         let host = self.connected.as_mut()?;
         host.checked = None;
+        let expected_fingerprint = host.expected_fingerprint();
         self.preview = None;
         self.live = None;
         self.error = None;
@@ -285,6 +317,7 @@ impl AppState {
             generation: self.generation,
             server: host.server.clone(),
             token: Zeroizing::new(self.token_input.trim().to_owned()),
+            expected_fingerprint,
             id,
         })
     }
@@ -302,6 +335,7 @@ impl AppState {
             self.error = Some("Check current machine status and enable remote previews on the server first.".into());
             return None;
         }
+        let expected_fingerprint = host.expected_fingerprint();
         self.error = None;
         self.notice = None;
         self.preview = None;
@@ -311,6 +345,7 @@ impl AppState {
             generation: self.generation,
             server: host.server.clone(),
             token: Zeroizing::new(self.token_input.trim().to_owned()),
+            expected_fingerprint,
             id,
             if_none_match: None,
             live_session: None,
@@ -333,6 +368,7 @@ impl AppState {
         let supports_conditional = host.report.operations.live_preview;
         host.selected = Some(id);
         let server = host.server.clone();
+        let expected_fingerprint = host.expected_fingerprint();
         self.error = None;
         self.notice = None;
         self.preview = None;
@@ -356,6 +392,7 @@ impl AppState {
             generation: self.generation,
             server,
             token: Zeroizing::new(self.token_input.trim().to_owned()),
+            expected_fingerprint,
             id,
             if_none_match: supports_conditional.then_some(0),
             live_session: Some(session),
@@ -371,6 +408,7 @@ impl AppState {
                 generation: self.generation,
                 server: host.server.clone(),
                 token: Zeroizing::new(self.token_input.trim().to_owned()),
+                expected_fingerprint: host.expected_fingerprint(),
                 id: live.id,
                 input: RemoteInput::ReleaseKeys,
             })
@@ -387,6 +425,7 @@ impl AppState {
             return None;
         }
         let server = host.server.clone();
+        let expected_fingerprint = host.expected_fingerprint();
         let live = self.live.as_mut()?;
         if armed {
             if !live.can_accept_input {
@@ -412,6 +451,7 @@ impl AppState {
                 generation: self.generation,
                 server,
                 token: Zeroizing::new(self.token_input.trim().to_owned()),
+                expected_fingerprint,
                 id: live.id,
                 input: RemoteInput::ReleaseKeys,
             })
@@ -434,6 +474,7 @@ impl AppState {
             return None;
         }
         let server = host.server.clone();
+        let expected_fingerprint = host.expected_fingerprint();
         let live = self.live.as_mut()?;
         let is_release = matches!(input, RemoteInput::ReleaseKeys);
         if !is_release && !live.input_armed {
@@ -457,6 +498,7 @@ impl AppState {
             generation: self.generation,
             server,
             token: Zeroizing::new(self.token_input.trim().to_owned()),
+            expected_fingerprint,
             id: live.id,
             input,
         })
@@ -499,10 +541,12 @@ impl AppState {
         } else {
             None
         };
+        let expected_fingerprint = host.expected_fingerprint();
         Some(Outgoing::Preview {
             generation: self.generation,
             server: host.server.clone(),
             token: Zeroizing::new(self.token_input.trim().to_owned()),
+            expected_fingerprint,
             id: live.id,
             if_none_match,
             live_session: Some(live.session),
@@ -520,6 +564,7 @@ impl AppState {
         }
         let target_name =
             host.machines.iter().find(|m| m.id == id).map_or_else(|| id.to_string(), |m| m.config.name.clone());
+        let expected_fingerprint = host.expected_fingerprint();
         // Invalidate cached status immediately so a lost reply can never enable a duplicate mutation.
         host.checked = None;
         self.preview = None;
@@ -531,6 +576,7 @@ impl AppState {
             generation: self.generation,
             server: host.server.clone(),
             token: Zeroizing::new(self.token_input.trim().to_owned()),
+            expected_fingerprint,
             id,
             target_name,
             control,
@@ -549,12 +595,20 @@ impl AppState {
             return None;
         }
         match event {
-            Incoming::Connected { server, result, .. } => {
+            Incoming::Connected { server, pinned_fingerprint, result, .. } => {
                 self.busy = false;
                 match result {
-                    Ok((report, machines)) => {
+                    Ok((report, machines, host_fingerprint)) => {
                         let selected = machines.first().map(|m| m.id);
-                        self.connected = Some(ConnectedHost { server, report, machines, selected, checked: None });
+                        self.connected = Some(ConnectedHost {
+                            server,
+                            report,
+                            machines,
+                            selected,
+                            checked: None,
+                            host_fingerprint,
+                            pinned_fingerprint,
+                        });
                         self.error = None;
                         self.notice = None;
                     }
@@ -686,7 +740,8 @@ impl AppState {
                 None
             }
             Incoming::Input { id, result, .. } => {
-                let server = self.connected.as_ref().map(|host| host.server.clone())?;
+                let (server, expected_fingerprint) =
+                    self.connected.as_ref().map(|host| (host.server.clone(), host.expected_fingerprint()))?;
                 let live = self.live.as_mut().filter(|live| live.id == id)?;
                 live.input_in_flight = false;
                 match result {
@@ -699,6 +754,7 @@ impl AppState {
                         generation: self.generation,
                         server,
                         token: Zeroizing::new(self.token_input.trim().to_owned()),
+                        expected_fingerprint,
                         id,
                         input: next,
                     })
@@ -735,6 +791,8 @@ impl AppState {
                     "arch": host.report.host.arch,
                     "backend": host.report.host.backend,
                 },
+                "host_fingerprint": host.host_fingerprint,
+                "fingerprint_verified": host.pinned_fingerprint.is_some(),
                 "machine_count": host.machines.len(),
                 "live_console": self.live.is_some(),
                 "input_armed": self.live.as_ref().is_some_and(|live| live.input_armed),
@@ -933,15 +991,37 @@ mod tests {
         assert!(state.error.as_deref().unwrap().contains("bearer token"));
 
         state.token_input = Zeroizing::new("secret-token-value-1234567890123456".into());
+        // Malformed optional fingerprint is rejected before sending any network request.
+        state.fingerprint_input = "not-a-valid-fingerprint".into();
+        assert!(state.request_connect().is_none());
+        assert!(state.error.as_deref().unwrap().contains("sha256:"));
+
+        let fp = format!("sha256:{}", "ab".repeat(32));
+        state.fingerprint_input = format!("  SHA256:{} ", "AB".repeat(32));
         let outgoing = state.request_connect().unwrap();
-        let Outgoing::Connect { generation, server, .. } = outgoing else {
+        let Outgoing::Connect { generation, server, expected_fingerprint, .. } = outgoing else {
             panic!("expected connect");
         };
-        let (report, machines, _) = sample_host(true);
-        state.apply(Incoming::Connected { generation, server, result: Ok((report, machines)) });
-        let public = state.public_status_json().to_string();
-        assert!(public.contains("remote-web"));
-        assert!(!public.contains("secret-token-value"));
+        assert_eq!(expected_fingerprint.as_deref(), Some(fp.as_str()));
+        let (report, machines, id) = sample_host(true);
+        state.apply(Incoming::Connected {
+            generation,
+            server,
+            pinned_fingerprint: expected_fingerprint,
+            result: Ok((report, machines, Some(fp.clone()))),
+        });
+        let public = state.public_status_json();
+        assert_eq!(public["host_fingerprint"], fp);
+        assert_eq!(public["fingerprint_verified"], true);
+        let public_str = public.to_string();
+        assert!(public_str.contains("remote-web"));
+        assert!(!public_str.contains("secret-token-value"));
+
+        // Follow-up RPCs continue enforcing the verified host fingerprint.
+        let Some(Outgoing::CheckStatus { expected_fingerprint: status_fp, .. }) = state.request_status(id) else {
+            panic!("expected status");
+        };
+        assert_eq!(status_fp.as_deref(), Some(fp.as_str()));
     }
 
     #[test]
@@ -959,6 +1039,8 @@ mod tests {
                 status: MachineStatus { id, state: Some("running".into()), disk },
                 checked_at_secs: 100.0,
             }),
+            host_fingerprint: None,
+            pinned_fingerprint: None,
         });
         assert!(state.connected.as_ref().unwrap().controls_for(id, 110.0).contains(&RemoteControl::Shutdown));
         assert!(state.connected.as_ref().unwrap().controls_for(id, 116.0).is_empty());
@@ -989,6 +1071,8 @@ mod tests {
                     status: MachineStatus { id, state: Some("off".into()), disk },
                     checked_at_secs: 100.0,
                 }),
+                host_fingerprint: None,
+                pinned_fingerprint: None,
             };
             assert_eq!(host.controls_for(id, 101.0), &[RemoteControl::Start]);
             host.checked.as_mut().unwrap().status.state = Some("running".into());
@@ -1012,6 +1096,8 @@ mod tests {
                 status: MachineStatus { id, state: Some("running".into()), disk },
                 checked_at_secs: 100.0,
             }),
+            host_fingerprint: None,
+            pinned_fingerprint: None,
         });
         assert!(state.request_preview(id, 101.0).is_none());
         report.operations.preview = true;
@@ -1061,6 +1147,8 @@ mod tests {
                 status: MachineStatus { id, state: Some("running".into()), disk },
                 checked_at_secs: 100.0,
             }),
+            host_fingerprint: Some(format!("sha256:{}", "cd".repeat(32))),
+            pinned_fingerprint: None,
         });
 
         let Some(Outgoing::Preview { generation, if_none_match, live_session: Some(session), .. }) =
@@ -1183,7 +1271,12 @@ mod tests {
 
         // Stale connect reply after cancel is ignored.
         let (report, machines, _) = sample_host(false);
-        state.apply(Incoming::Connected { generation, server, result: Ok((report, machines)) });
+        state.apply(Incoming::Connected {
+            generation,
+            server,
+            pinned_fingerprint: None,
+            result: Ok((report, machines, None)),
+        });
         assert!(state.connected.is_none());
 
         // Disconnect clears the token from memory so changing hosts cannot submit it to another server.
@@ -1206,7 +1299,12 @@ mod tests {
         assert!(state.request_control(MachineId::new_v4(), RemoteControl::Pause, 1.0).is_none());
 
         // Connection failure clears connected host and records error.
-        state.apply(Incoming::Connected { generation, server: server.clone(), result: Err("refused".into()) });
+        state.apply(Incoming::Connected {
+            generation,
+            server: server.clone(),
+            pinned_fingerprint: None,
+            result: Err("refused".into()),
+        });
         assert!(state.connected.is_none());
         assert_eq!(state.error.as_deref(), Some("refused"));
 
@@ -1216,7 +1314,12 @@ mod tests {
         let Some(Outgoing::Connect { generation, .. }) = state.request_connect() else {
             panic!("expected connect");
         };
-        state.apply(Incoming::Connected { generation, server, result: Ok((report, machines)) });
+        state.apply(Incoming::Connected {
+            generation,
+            server,
+            pinned_fingerprint: None,
+            result: Ok((report, machines, None)),
+        });
 
         // Reject control before fresh status exists.
         assert!(state.request_control(id, RemoteControl::Pause, 50.0).is_none());

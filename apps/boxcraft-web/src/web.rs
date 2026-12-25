@@ -1,7 +1,9 @@
 //! Browser runtime (`craft_ui::shell::app::start_web` + `web-sys` `fetch` + `craft-web-host` + `craft-web-api`).
 use crate::state::{AppState, Incoming, Outgoing, decode_reply, encode_request};
 use boxcraft_model::Machine;
-use boxcraft_remote::{HostReport, MachineStatus, Operation, ServerUrl};
+use boxcraft_remote::{
+    HOST_FINGERPRINT_HEADER, HostReport, MachineStatus, Operation, ServerUrl, verify_host_fingerprint,
+};
 use craft_behavior::placement::Defaults;
 use craft_ui::runtime::frame::FrameInput;
 use craft_ui::shell::app::{AppSpec, ShellApp, start_web};
@@ -111,34 +113,44 @@ impl ShellApp for WebApp {
 fn spawn_request(ctx: egui::Context, inbox: Rc<RefCell<VecDeque<Incoming>>>, outgoing: Outgoing) {
     wasm_bindgen_futures::spawn_local(async move {
         let event = match outgoing {
-            Outgoing::Connect { generation, server, token } => {
+            Outgoing::Connect { generation, server, token, expected_fingerprint } => {
+                let pinned = expected_fingerprint.clone();
                 let result = async {
-                    let host_val = rpc_call(&server, &token, Operation::Host {}).await?;
+                    let (host_val, observed_fp) =
+                        rpc_call(&server, &token, expected_fingerprint.as_deref(), Operation::Host {}).await?;
                     let report: HostReport =
                         serde_json::from_value(host_val).map_err(|error| format!("Invalid host report: {error}"))?;
-                    let list_val = rpc_call(&server, &token, Operation::List {}).await?;
+                    let session_fp = expected_fingerprint.as_deref().or(observed_fp.as_deref());
+                    let (list_val, list_fp) = rpc_call(&server, &token, session_fp, Operation::List {}).await?;
                     let machines: Vec<Machine> =
                         serde_json::from_value(list_val).map_err(|error| format!("Invalid machine list: {error}"))?;
-                    Ok((report, machines))
+                    Ok((report, machines, list_fp.or(observed_fp)))
                 }
                 .await;
-                Incoming::Connected { generation, server, result }
+                Incoming::Connected { generation, server, pinned_fingerprint: pinned, result }
             }
-            Outgoing::CheckStatus { generation, server, token, id } => {
+            Outgoing::CheckStatus { generation, server, token, expected_fingerprint, id } => {
                 // Record the observation start time before the RPC so request latency counts toward
                 // the 15-second freshness window.
                 let now_secs = js_sys::Date::now() / 1000.0;
                 let result = async {
-                    let val = rpc_call(&server, &token, Operation::Status { id }).await?;
+                    let (val, _) =
+                        rpc_call(&server, &token, expected_fingerprint.as_deref(), Operation::Status { id }).await?;
                     serde_json::from_value::<MachineStatus>(val)
                         .map_err(|error| format!("Invalid status reply: {error}"))
                 }
                 .await;
                 Incoming::Status { generation, id, now_secs, result }
             }
-            Outgoing::Preview { generation, server, token, id, if_none_match, live_session } => {
+            Outgoing::Preview { generation, server, token, expected_fingerprint, id, if_none_match, live_session } => {
                 let result = async {
-                    let value = rpc_call(&server, &token, Operation::Preview { id, if_none_match }).await?;
+                    let (value, _) = rpc_call(
+                        &server,
+                        &token,
+                        expected_fingerprint.as_deref(),
+                        Operation::Preview { id, if_none_match },
+                    )
+                    .await?;
                     serde_json::from_value::<boxcraft_remote::GuestPreview>(value)
                         .map_err(|error| format!("Invalid guest preview: {error}"))
                 }
@@ -146,9 +158,10 @@ fn spawn_request(ctx: egui::Context, inbox: Rc<RefCell<VecDeque<Incoming>>>, out
                 let now_secs = js_sys::Date::now() / 1000.0;
                 Incoming::Preview { generation, id, live_session, now_secs, result }
             }
-            Outgoing::Input { generation, server, token, id, input } => {
+            Outgoing::Input { generation, server, token, expected_fingerprint, id, input } => {
                 let result = async {
-                    let val = rpc_call(&server, &token, input.into_operation(id)).await?;
+                    let (val, _) =
+                        rpc_call(&server, &token, expected_fingerprint.as_deref(), input.into_operation(id)).await?;
                     if val.get("id") != Some(&json!(id)) {
                         return Err("Server acknowledged a different machine.".into());
                     }
@@ -157,10 +170,11 @@ fn spawn_request(ctx: egui::Context, inbox: Rc<RefCell<VecDeque<Incoming>>>, out
                 .await;
                 Incoming::Input { generation, id, result }
             }
-            Outgoing::Control { generation, server, token, id, target_name, control } => {
+            Outgoing::Control { generation, server, token, expected_fingerprint, id, target_name, control } => {
                 let label = control.label();
                 let result = async {
-                    let val = rpc_call(&server, &token, control.operation(id)).await?;
+                    let (val, _) =
+                        rpc_call(&server, &token, expected_fingerprint.as_deref(), control.operation(id)).await?;
                     if val.get("id") != Some(&json!(id)) {
                         return Err("Server acknowledged a different machine.".into());
                     }
@@ -175,7 +189,12 @@ fn spawn_request(ctx: egui::Context, inbox: Rc<RefCell<VecDeque<Incoming>>>, out
     });
 }
 
-async fn rpc_call(server: &ServerUrl, token: &str, operation: Operation) -> Result<Value, String> {
+async fn rpc_call(
+    server: &ServerUrl,
+    token: &str,
+    expected_fingerprint: Option<&str>,
+    operation: Operation,
+) -> Result<(Value, Option<String>), String> {
     let body = encode_request(operation)?;
     let headers = web_sys::Headers::new().map_err(|e| format!("Headers error: {e:?}"))?;
     headers.set("Content-Type", "application/json").map_err(|e| format!("Content-Type header error: {e:?}"))?;
@@ -200,6 +219,7 @@ async fn rpc_call(server: &ServerUrl, token: &str, operation: Operation) -> Resu
     let response: web_sys::Response =
         resp_value.dyn_into().map_err(|_| "Unexpected fetch response object".to_owned())?;
     let status = response.status();
+    let observed_header = response.headers().get(HOST_FINGERPRINT_HEADER).ok().flatten();
     let text_promise = response.text().map_err(|e| format!("Failed reading response body: {e:?}"))?;
     let text = JsFuture::from(text_promise)
         .await
@@ -214,5 +234,7 @@ async fn rpc_call(server: &ServerUrl, token: &str, operation: Operation) -> Resu
         }
         return Err(format!("HTTP {status} from server"));
     }
-    decode_reply(text.as_bytes())
+    let verified_fingerprint = verify_host_fingerprint(expected_fingerprint, observed_header.as_deref())?;
+    let decoded = decode_reply(text.as_bytes())?;
+    Ok((decoded, verified_fingerprint))
 }

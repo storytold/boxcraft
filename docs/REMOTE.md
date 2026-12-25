@@ -130,6 +130,10 @@ boxcraft-server grant fingerprint --grants-file /private/path/grants.json
   fingerprint printed by `boxcraft-server web` and `boxcraft-server grant fingerprint`,
   and returned on authenticated RPC responses via `X-BoxCraft-Host-Fingerprint` (exposed
   for CORS clients via `Access-Control-Expose-Headers`) for out-of-band host verification.
+  `boxcraft-web` lets you optionally pin that fingerprint on the Connect screen, refuses
+  the connection if the header is missing or does not match, displays the observed
+  fingerprint on the connected host summary, and keeps verifying the same fingerprint on
+  every follow-up request during the session.
 
 Omit both `--allow-power` and
 `--allow-input` for read-only inventory and status (keeping `--allow-preview`

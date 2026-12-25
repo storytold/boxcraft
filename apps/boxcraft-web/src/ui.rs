@@ -115,8 +115,21 @@ fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>)
         .allocate_ui(egui::vec2(ui.available_width(), 30.0), |ui| {
             TextField::new("Bearer token", Bind::bound(&mut *state.token_input))
                 .id_salt("bearer_token")
-                .placeholder("Paste the token from --token-file (kept in memory only)")
+                .placeholder("Paste the token from --token-file or grant create (kept in memory only)")
                 .masked()
+                .sizing(Sizing::Fill)
+                .enabled(!busy)
+                .submits()
+                .show(ui)
+                .submitted
+        })
+        .inner;
+    ui.add_space(8.0);
+    let fingerprint_submit = ui
+        .allocate_ui(egui::vec2(ui.available_width(), 30.0), |ui| {
+            TextField::new("Host fingerprint (optional)", Bind::bound(&mut state.fingerprint_input))
+                .id_salt("host_fingerprint")
+                .placeholder("sha256:... from boxcraft-server grant fingerprint")
                 .sizing(Sizing::Fill)
                 .enabled(!busy)
                 .submits()
@@ -126,7 +139,7 @@ fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>)
         .inner;
     ui.add_space(12.0);
     let clicked = Button::new("Connect").variant(Variant::PRIMARY).enabled(!busy).show(ui).clicked();
-    if (clicked || url_submit || token_submit)
+    if (clicked || url_submit || token_submit || fingerprint_submit)
         && let Some(req) = state.request_connect()
     {
         outgoing.push(req);
@@ -519,7 +532,15 @@ fn host_summary(ui: &mut Ui, host: &ConnectedHost) {
             "Input disabled"
         })
         .show(ui);
+        if host.host_fingerprint.is_some() {
+            Badge::new(if host.pinned_fingerprint.is_some() { "Fingerprint verified" } else { "Fingerprint unpinned" })
+                .show(ui);
+        }
     });
+    if let Some(fingerprint) = &host.host_fingerprint {
+        ui.add_space(6.0);
+        SelectableText::new("Host fingerprint", fingerprint.as_str()).mono().show(ui);
+    }
 }
 
 #[cfg(test)]
@@ -618,6 +639,8 @@ mod tests {
                     status: MachineStatus { id, state: Some("running".into()), disk },
                     checked_at_secs: 100.0,
                 }),
+                host_fingerprint: None,
+                pinned_fingerprint: None,
             });
         }
         let emitted = Rc::new(RefCell::new(None));
@@ -670,6 +693,8 @@ mod tests {
                     status: MachineStatus { id, state: Some("running".into()), disk },
                     checked_at_secs: 100.0,
                 }),
+                host_fingerprint: None,
+                pinned_fingerprint: None,
             });
         }
         let emitted: Rc<RefCell<Vec<Outgoing>>> = Rc::new(RefCell::new(Vec::new()));
@@ -732,6 +757,8 @@ mod tests {
                 machines: Vec::new(),
                 selected: None,
                 checked: None,
+                host_fingerprint: Some(format!("sha256:{}", "ef".repeat(32))),
+                pinned_fingerprint: Some(format!("sha256:{}", "ef".repeat(32))),
             });
         }
         let emitted: Rc<RefCell<Option<Outgoing>>> = Rc::new(RefCell::new(None));
@@ -745,6 +772,7 @@ mod tests {
         });
         fixture.window(egui::vec2(960., 760.));
         fixture.settle();
+        assert!(fixture.by_label("Fingerprint verified").is_some());
 
         let refresh = fixture.by_label("Refresh").expect("Refresh button");
         fixture.click(&refresh);
@@ -777,6 +805,8 @@ mod tests {
                     status: MachineStatus { id, state: Some("running".into()), disk: disk.clone() },
                     checked_at_secs: 100.0,
                 }),
+                host_fingerprint: Some(format!("sha256:{}", "12".repeat(32))),
+                pinned_fingerprint: None,
             });
         }
         let now = Rc::new(RefCell::new(105.0_f64));
@@ -793,6 +823,7 @@ mod tests {
         });
         fixture.window(egui::vec2(960., 760.));
         fixture.settle();
+        assert!(fixture.by_label("Fingerprint unpinned").is_some());
 
         // Click a fresh power control ("Pause").
         let pause = fixture.by_label("Pause").expect("Pause button");
