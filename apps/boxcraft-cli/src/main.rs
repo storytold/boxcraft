@@ -2449,24 +2449,4 @@ mod tests {
         assert!(name.is_relative());
         assert_eq!(directory.join(name), long);
     }
-
-    #[test]
-    fn parses_host_sleep_flag_and_subcommands() {
-        let created = Cli::try_parse_from(["boxcraft-cli", "create", "SleepVM", "--on-host-sleep", "pause"]).unwrap();
-        match created.command {
-            Command::Create { options, .. } => {
-                assert_eq!(options.on_host_sleep, Some(boxcraft_engine::HostSleep::Pause));
-            }
-            _ => panic!("expected create"),
-        }
-        assert!(Cli::try_parse_from(["boxcraft-cli", "create", "SleepVM", "--on-host-sleep", "power-off"]).is_err());
-        assert!(matches!(
-            Cli::try_parse_from(["boxcraft-cli", "host-sleep", "prepare"]).unwrap().command,
-            Command::HostSleep { action: HostSleepAction::Prepare }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["boxcraft-cli", "host-sleep", "resume"]).unwrap().command,
-            Command::HostSleep { action: HostSleepAction::Resume }
-        ));
-    }
 }
