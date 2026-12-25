@@ -287,6 +287,7 @@ impl Running {
     /// window. True when the window was full screen for it.
     pub fn park(&mut self) -> bool {
         self.release();
+        self.stop_typing();
         self.cancel_clipboard_work();
         self.clipboard_shown = false;
         self.serial.close();
@@ -350,6 +351,7 @@ impl Running {
     }
     fn hide(&mut self, ctx: &Context) {
         self.release();
+        self.stop_typing();
         // Let go of the serial socket while the console is away, so another program can have it.
         self.serial.close();
         if self.fullscreen {
@@ -1118,16 +1120,19 @@ impl Running {
         ctx: &Context,
     ) {
         match choice {
-            Choice::TypeText => match host_clipboard().read_text() {
-                Ok(text) => {
-                    self.clipboard_gate.observe(Observed::Text(text.clone()));
-                    match Typing::new(&text.unwrap_or_default()) {
-                        Ok(typing) => self.typing = Some(typing),
-                        Err(e) => self.info = e,
+            Choice::TypeText => {
+                self.release();
+                match host_clipboard().read_text() {
+                    Ok(text) => {
+                        self.clipboard_gate.observe(Observed::Text(text.clone()));
+                        match Typing::new(&text.unwrap_or_default()) {
+                            Ok(typing) => self.typing = Some(typing),
+                            Err(e) => self.info = e,
+                        }
                     }
+                    Err(e) => self.info = format!("Cannot read the host clipboard ({e})"),
                 }
-                Err(e) => self.info = format!("Cannot read the host clipboard ({e})"),
-            },
+            }
             Choice::Memory(percent) => {
                 let (sender, done) = mpsc::channel();
                 let (library, id, ctx) = (library.to_owned(), self.id, ctx.clone());
@@ -1323,9 +1328,9 @@ impl Running {
             paste: self.session.clipboard().to_guest,
             copy: self.session.clipboard().to_host,
             copied: self.guest_text.is_some(),
-            // Keys reach any guest that reads its keyboard. Checked in real guests on Hyper-V only.
+            // Keys reach any guest that reads its keyboard across Linux, macOS and Windows.
             hold_pointer: self.guest_relative.map(|guest| (self.relative(), !guest)),
-            type_text: cfg!(target_os = "windows") && self.session.console().is_some() && !self.session.installing(),
+            type_text: self.session.console().is_some() && !self.session.installing(),
             monitor: self.monitor,
             terminal: serial.then_some(self.serial.shown),
         };
@@ -1883,6 +1888,7 @@ fn host_clipboard_limited() -> craft_platform::clipboard::Clipboard {
 /// console has its own gate, so nothing here can leak into it.
 impl Drop for Running {
     fn drop(&mut self) {
+        self.stop_typing();
         self.cancel_clipboard_work();
     }
 }

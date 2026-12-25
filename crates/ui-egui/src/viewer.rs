@@ -425,6 +425,24 @@ mod tests {
     }
 
     #[test]
+    fn type_clipboard_menu_item_tracks_availability_and_blocking() {
+        let view = View::default();
+        let entry = |options: Options| {
+            view.entries(options)
+                .into_iter()
+                .flat_map(|(_, items)| items)
+                .find(|entry| entry.id == "boxcraft.keys.type-clipboard")
+        };
+        assert!(entry(Options { active: true, type_text: false, ..Default::default() }).is_none());
+        let active = entry(Options { active: true, type_text: true, ..Default::default() }).unwrap();
+        assert!(active.enabled);
+        let paused = entry(Options { active: false, type_text: true, ..Default::default() }).unwrap();
+        assert!(!paused.enabled);
+        let blocked = entry(Options { active: true, blocked: true, type_text: true, ..Default::default() }).unwrap();
+        assert!(!blocked.enabled);
+    }
+
+    #[test]
     fn panning_is_limited_at_native_pixels_and_resets_on_fit() {
         let area = Rect::from_min_size(egui::pos2(8., 100.), egui::vec2(800., 400.));
         let size = egui::vec2(1920., 1080.);
