@@ -849,16 +849,22 @@ mod tests {
         assert!(!policy.devices.contains(&PathBuf::from("/dev/kvm")));
         assert!(!policy.devices.contains(&PathBuf::from("/dev/net/tun")));
         assert!(policy.devices.contains(&PathBuf::from("/dev/urandom")));
-        assert!(policy.read_exec.contains(&PathBuf::from("/home/u/boxcraft/tools/lib")));
-        assert!(!policy.read_exec.contains(&PathBuf::from("/home/u")));
+        #[cfg(unix)]
+        {
+            assert!(policy.read_exec.contains(&PathBuf::from("/home/u/boxcraft/tools/lib")));
+            assert!(!policy.read_exec.contains(&PathBuf::from("/home/u")));
+        }
         for list in [&policy.read_exec, &policy.system_read_only, &policy.read_only, &policy.read_write] {
             assert!(!list.contains(&PathBuf::from("/tmp")));
             assert!(!list.contains(&PathBuf::from("/dev/shm")));
             assert!(!list.contains(&PathBuf::from("/home")));
         }
 
-        let nix_policy = FsPolicy::for_swtpm(Path::new("/nix/store/abc-swtpm/bin/swtpm"), &vm_dir);
-        assert!(nix_policy.read_exec.contains(&PathBuf::from("/nix/store")));
+        #[cfg(unix)]
+        {
+            let nix_policy = FsPolicy::for_swtpm(Path::new("/nix/store/abc-swtpm/bin/swtpm"), &vm_dir);
+            assert!(nix_policy.read_exec.contains(&PathBuf::from("/nix/store")));
+        }
 
         #[cfg(target_os = "linux")]
         if landlock_available() {
