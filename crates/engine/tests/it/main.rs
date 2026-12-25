@@ -106,7 +106,9 @@ fn profiles_include_manual_fallback_and_windows_firmware_warning() {
         ("debian-aarch64-64-bit.iso", Some("aarch64"), Architecture::Aarch64),
         ("debian-12-i386.iso", Some("x86"), Architecture::X86),
         ("debian-12-i686.iso", Some("x86"), Architecture::X86),
+        ("debian-i386-64bit-host.iso", Some("x86"), Architecture::X86),
         ("linux-32bit.iso", Some("x86"), Architecture::X86),
+        ("linux-32bit-64-bit.iso", Some("x86"), Architecture::X86),
         ("riscv-64bit.iso", None, Architecture::Native),
     ] {
         let p = plan(name);

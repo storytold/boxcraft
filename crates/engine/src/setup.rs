@@ -57,9 +57,22 @@ fn architecture(hint: &str) -> Option<&'static str> {
         Some("aarch64")
     } else if ["amd64", "x86_64", "x86-64", "x64"].iter().any(|s| hint.contains(s))
         || (["64bit", "64-bit"].iter().any(|s| hint.contains(s))
-            && !["riscv", "ppc", "powerpc", "sparc", "mips", "s390", "loongarch"]
-                .iter()
-                .any(|other| hint.contains(other)))
+            && ![
+                "i386",
+                "i486",
+                "i586",
+                "i686",
+                "32bit",
+                "riscv",
+                "ppc",
+                "powerpc",
+                "sparc",
+                "mips",
+                "s390",
+                "loongarch",
+            ]
+            .iter()
+            .any(|other| hint.contains(other)))
     {
         Some("x86_64")
     } else if ["i386", "i486", "i586", "i686", "x86", "32bit"].iter().any(|s| hint.contains(s)) {
