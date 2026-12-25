@@ -109,7 +109,9 @@ pub use boxcraft_host::{
     swtpm, tpm_available, tpm_for, tpm_offered, typed_keys,
 };
 pub use boxcraft_host::{CAPTURE_LIMIT, TrafficCapture};
-pub use boxcraft_host::{Memory as HostMemory, cpu_count as host_cpu_count, memory as host_memory};
+pub use boxcraft_host::{
+    CpuDefinition, HostCpuReport, Memory as HostMemory, cpu_count as host_cpu_count, cpu_models, memory as host_memory,
+};
 pub use boxcraft_host::{PointerButton, PointerStep};
 pub use boxcraft_io::capture::{CaptureSummary, ProtocolCount};
 pub use boxcraft_io::catalog;
@@ -119,9 +121,9 @@ pub use boxcraft_io::{Appliance, Declared, inspect};
 use boxcraft_model::Library;
 pub use boxcraft_model::{
     Architecture, BootMenu, BootOrder, Clipboard, Clock, CpuModel, CpuPriority, Definition, DiskController,
-    DisplayAdapter, Firmware, GuestReset, HostSleep, Machine, MachineId, Network, NetworkCard, Processor, SecureBoot,
-    Serial, SnapshotHardware, Sort, agent_by_default, balloon_floor_mib, format_cpu_affinity, parse_cpu_affinity,
-    time_label, utc_label,
+    DisplayAdapter, Firmware, GuestReset, HostSleep, Machine, MachineId, MachineType, Network, NetworkCard, Processor,
+    SecureBoot, Serial, SnapshotHardware, Sort, agent_by_default, balloon_floor_mib, format_cpu_affinity,
+    parse_cpu_affinity, time_label, utc_label,
 };
 pub use network::SummarizedCapture;
 pub use persistent::HostSleepOutcome;

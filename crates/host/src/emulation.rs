@@ -86,10 +86,17 @@ pub(crate) fn console(config: &Definition, iso: &Path) -> Result<LiveSession, St
 }
 
 /// Host passthrough is not available to TCG. The default remains QEMU's maximum CPU.
-pub(crate) fn x86_64_cpu(model: CpuModel) -> &'static str {
+/// The QEMU `-cpu` argument for an emulated x86-64 guest. `host-model` requires native x86-64 virtualization
+/// and is refused under software emulation rather than silently falling back to `max`.
+pub(crate) fn x86_64_cpu(model: &CpuModel) -> Result<String, String> {
     match model {
-        CpuModel::Host => "max",
-        CpuModel::Baseline => "Nehalem-v1,+nx",
+        CpuModel::Host => Ok("max".into()),
+        CpuModel::Baseline => Ok("Nehalem-v1,+nx".into()),
+        CpuModel::HostModel => Err(
+            "Copy host CPU configuration (host-model) needs native x86-64 virtualization. Under x86-64 software emulation, choose Emulator maximum, Baseline, or a named CPU model."
+                .into(),
+        ),
+        CpuModel::Named(name) => Ok(name.clone()),
     }
 }
 
@@ -115,12 +122,16 @@ fn prepare_with_available(
         ));
     }
     crate::no_secure_boot(config)?;
-    let x86_64_cpu = x86_64_cpu(config.processor.model);
+    let x86_64_cpu = if config.architecture.resolved() == Architecture::X86_64 {
+        Some(x86_64_cpu(&config.processor.model)?)
+    } else {
+        None
+    };
     let (machine, cpu) = match (config.architecture.resolved(), config.firmware) {
         (Architecture::X86, Firmware::Auto | Firmware::Bios) => ("pc", "qemu32"),
-        (Architecture::X86_64, Firmware::Auto | Firmware::Bios) => ("q35", x86_64_cpu),
+        (Architecture::X86_64, Firmware::Auto | Firmware::Bios) => ("q35", x86_64_cpu.as_deref().unwrap_or("max")),
         // The firmware files come from the same lookup as KVM guests. Windows has no such lookup yet.
-        (Architecture::X86_64, Firmware::Uefi) if cfg!(qemu_host) => ("q35", x86_64_cpu),
+        (Architecture::X86_64, Firmware::Uefi) if cfg!(qemu_host) => ("q35", x86_64_cpu.as_deref().unwrap_or("max")),
         // Not emulation: Apple's hypervisor runs the guest's CPU, QEMU supplies the devices.
         (Architecture::Aarch64, Firmware::Auto | Firmware::Uefi)
             if cfg!(all(target_os = "macos", target_arch = "aarch64")) =>
@@ -406,7 +417,16 @@ mod tests {
         };
         assert_eq!(cpu(Architecture::X86_64, CpuModel::Host), "max");
         assert_eq!(cpu(Architecture::X86_64, CpuModel::Baseline), "Nehalem-v1,+nx");
+        assert_eq!(cpu(Architecture::X86_64, CpuModel::Named("Skylake-Client-v4".into())), "Skylake-Client-v4");
         assert_eq!(cpu(Architecture::X86, CpuModel::Baseline), "qemu32");
+        let host_model = Definition {
+            name: "HostModel".into(),
+            architecture: Architecture::X86_64,
+            processor: Processor { model: CpuModel::HostModel, ..Default::default() },
+            ..Default::default()
+        };
+        let err = prepare_with_available(&host_model, &iso, &qemu, true, None).unwrap_err();
+        assert!(err.contains("host-model") && err.contains("software emulation"), "{err}");
     }
 
     #[test]

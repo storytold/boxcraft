@@ -1,6 +1,8 @@
 //! One machine's definition in plain words: every saved setting with a label, a readable value, a short
 //! explanation and the place that changes it. The desktop's configuration page and `config --explain` show it.
-use boxcraft_model::{Architecture, Firmware, Machine, Network as Mode, agent_by_default, utc_label};
+use boxcraft_model::{
+    Architecture, CpuModel, Firmware, Machine, MachineType, Network as Mode, agent_by_default, utc_label,
+};
 
 /// Where a setting is changed without editing JSON.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -174,6 +176,39 @@ fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
         }
         "config.disk_controller" => return given(DiskBus::of(c).label(), c.disk_controller.label()),
         "config.network_card" => return given(network_card(c).1, c.network_card.label()),
+        "config.machine_type" => {
+            return match c.architecture.resolved() {
+                Architecture::Aarch64 => {
+                    if c.machine_type != MachineType::Auto {
+                        Here::Refused
+                    } else {
+                        Here::Instead("virt")
+                    }
+                }
+                Architecture::X86 => {
+                    if c.machine_type == MachineType::Q35 {
+                        Here::Refused
+                    } else {
+                        Here::Used
+                    }
+                }
+                _ => Here::Used,
+            };
+        }
+        "config.processor.mitigations" if c.architecture.resolved() == Architecture::Aarch64 || crate::emulates(c) => {
+            return Here::Unused;
+        }
+        "config.processor.model" if c.architecture.resolved() != Architecture::Aarch64 => {
+            let emulated = crate::emulates(c);
+            if matches!(c.processor.model, CpuModel::HostModel | CpuModel::Named(_))
+                && boxcraft_host::cpu::check_cpu_model(c, emulated, false).is_err()
+            {
+                return Here::Refused;
+            }
+            if linux {
+                return Here::Used;
+            }
+        }
         _ if linux => return Here::Used,
         "config.display" if c.display.is_3d() => return Here::Refused,
         "config.network" if c.network == boxcraft_model::Network::Bridged => return Here::Refused,
@@ -230,7 +265,15 @@ fn reads(machine: &Machine, runner: Runner, key: &str, linux_only: bool) -> Here
     if key == "config.watchdog" && runner == Runner::Native {
         return if machine.config.watchdog { Here::Refused } else { Here::Unused };
     }
-    if matches!(key, "config.guest_reset" | "config.boot_menu" | "config.boot_order") && runner == Runner::Native {
+    if matches!(
+        key,
+        "config.guest_reset"
+            | "config.boot_menu"
+            | "config.boot_order"
+            | "config.machine_type"
+            | "config.processor.mitigations"
+    ) && runner == Runner::Native
+    {
         return Here::Unused;
     }
     if key == "config.virtual_network" && runner == Runner::Native {
@@ -498,6 +541,21 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             false,
         ),
         row(
+            "config.machine_type",
+            "Machine type",
+            match c.machine_type {
+                MachineType::Auto => match c.architecture.resolved() {
+                    Architecture::Aarch64 => "Automatic (virt)".into(),
+                    _ if c.legacy_pc() => "Automatic (i440FX)".into(),
+                    _ => "Automatic (Q35)".into(),
+                },
+                other => other.label().into(),
+            },
+            "Chipset for an x86-64 QEMU disk guest: Q35 (modern PCIe/SATA, required for Secure Boot, no legacy IDE) or i440FX (legacy PC with IDE ports, no built-in SATA or Secure Boot). 32-bit x86 uses i440FX and Arm64 uses virt.",
+            System,
+            false,
+        ),
+        row(
             "config.cpus",
             "Virtual CPUs",
             c.cpus.to_string(),
@@ -540,14 +598,29 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
         row(
             "config.processor.model",
             "CPU model",
-            if emulated_x86 { c.processor.model.emulated_label() } else { c.processor.model.label() }.into(),
+            match &c.processor.model {
+                _ if emulated_x86 => c.processor.model.emulated_label().into(),
+                CpuModel::HostModel => match crate::cpu_models().host_model.as_deref() {
+                    Some(resolved) => format!("Copy host CPU (host-model → {resolved})"),
+                    None => c.processor.model.label().into(),
+                },
+                model => model.label().into(),
+            },
             if emulated_x86 {
-                "Emulator maximum uses the features QEMU provides. Baseline uses a fixed Nehalem CPU with NX."
+                "Emulator maximum uses the features QEMU provides. Baseline uses a fixed Nehalem CPU with NX. Named models pick a specific QEMU CPU definition."
             } else {
-                "Host passthrough shows the guest this computer's processor. Baseline is a fixed older Intel model."
+                "Host passthrough shows this computer's processor directly. Copy host CPU (host-model) chooses the closest migratable named QEMU model. Baseline is a fixed older Intel model, or pick any runnable model reported by QEMU."
             },
             System,
             !emulated_x86,
+        ),
+        row(
+            "config.processor.mitigations",
+            "CPU security mitigations",
+            on(c.processor.mitigations),
+            "Add available host x86 CPU security flaw mitigation flags (such as spec-ctrl, ssbd and md-clear) to the guest CPU on the next start.",
+            System,
+            true,
         ),
         row(
             "config.processor.nested",
@@ -850,9 +923,9 @@ mod tests {
     fn every_saved_setting_is_described_and_a_change_to_it_shows() {
         // Every optional member set away from its default, so each one is written out.
         let full = machine(json!({
-            "display": "virtio", "render_node": "/dev/dri/renderD129", "vram_mib": 512, "monitors": 2, "cpus": 4, "disk_controller": "ide", "clipboard": {"to_guest": true, "to_host": true, "automatic": true}, "serial": "log", "tpm": true,
+            "display": "virtio", "render_node": "/dev/dri/renderD129", "vram_mib": 512, "monitors": 2, "cpus": 4, "disk_controller": "ide", "machine_type": "pc", "clipboard": {"to_guest": true, "to_host": true, "automatic": true}, "serial": "log", "tpm": true,
             "firmware": "uefi", "architecture": "x86_64", "secure_boot": "capable", "auto_snapshots": 3,
-            "processor": {"sockets": 2, "threads": 2, "nested": true, "model": "baseline"}, "cpu_priority": "low", "cpu_affinity": [0, 1], "sound": true, "balloon": true,
+            "processor": {"sockets": 2, "threads": 2, "nested": true, "model": "baseline", "mitigations": true}, "cpu_priority": "low", "cpu_affinity": [0, 1], "sound": true, "balloon": true,
             "overcommit": true, "network_delay_ms": 20, "remote_display": {"port": 5901, "address": "0.0.0.0"},
             "notes": "n", "group": "g", "favorite": true, "autostart": true, "clock": "local",
             "keep_running_on_close": true, "host_sleep": "pause", "idle_pause_minutes": 15, "network_card": "pcnet", "guest_agent": false, "network": "nat",
@@ -898,6 +971,22 @@ mod tests {
             assert_eq!(disk(&pc), Here::Used);
             // A 32-bit PC has IDE ports whatever is saved.
             assert!(matches!(disk(&old), Here::Instead(_)));
+            assert_eq!(here(&arm, runner, "config.machine_type"), Here::Instead("virt"));
+            assert_eq!(here(&pc, runner, "config.machine_type"), Here::Used);
+            assert_eq!(here(&old, runner, "config.machine_type"), Here::Used);
+            assert_eq!(
+                here(
+                    &machine(json!({"architecture": "aarch64", "machine_type": "q35"})),
+                    runner,
+                    "config.machine_type"
+                ),
+                Here::Refused
+            );
+            assert_eq!(
+                here(&machine(json!({"architecture": "x86", "machine_type": "q35"})), runner, "config.machine_type"),
+                Here::Refused
+            );
+            assert_eq!(here(&arm, runner, "config.processor.mitigations"), Here::Unused);
             assert!(matches!(here(&arm, runner, "config.network_card"), Here::Instead(_)));
             assert_eq!(here(&pc, runner, "config.network_card"), Here::Used);
             for key in
@@ -906,6 +995,28 @@ mod tests {
                 assert_eq!(here(&arm, runner, key), Here::Used, "{key}");
             }
         }
+        let native_pc = machine(json!({"architecture": "x86_64", "machine_type": "q35"}));
+        assert_eq!(here(&native_pc, Runner::Native, "config.machine_type"), Here::Unused);
+        assert_eq!(here(&native_pc, Runner::Native, "config.processor.mitigations"), Here::Unused);
+        let q35_row =
+            describe_for(&native_pc, Runner::Linux).into_iter().find(|r| r.key == "config.machine_type").unwrap();
+        assert_eq!(q35_row.value, "Q35");
+        let arm_auto = describe_for(&arm, Runner::Linux).into_iter().find(|r| r.key == "config.machine_type").unwrap();
+        assert_eq!(arm_auto.value, "Automatic (virt)");
+        let old_auto = describe_for(&old, Runner::Linux).into_iter().find(|r| r.key == "config.machine_type").unwrap();
+        assert_eq!(old_auto.value, "Automatic (i440FX)");
+        let host_model_vm =
+            machine(json!({"architecture": "x86_64", "processor": {"model": "host-model", "mitigations": true}}));
+        let model_row = describe_for(&host_model_vm, Runner::Linux)
+            .into_iter()
+            .find(|r| r.key == "config.processor.model")
+            .unwrap();
+        assert!(model_row.value.contains("Copy host CPU"), "{}", model_row.value);
+        let mit_row = describe_for(&host_model_vm, Runner::Linux)
+            .into_iter()
+            .find(|r| r.key == "config.processor.mitigations")
+            .unwrap();
+        assert_eq!(mit_row.value, "On");
         // Another engine reads none of QEMU's settings, and the board's devices are not claimed for it.
         let mac_guest = machine(json!({"guest": "macOS 27", "sound": true}));
         assert_eq!(

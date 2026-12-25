@@ -2480,6 +2480,7 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
     }
     crate::secure_boot_available(cfg.secure_boot, cfg.architecture)?;
     super::live::nested_allowed(cfg)?;
+    crate::cpu::check_cpu_model(cfg, crate::emulates(cfg), true)?;
     if !guided {
         check_cpu_placement(cfg)?;
     }
@@ -2844,28 +2845,38 @@ fn begin<'a>(
 /// The QEMU that runs this machine on this host, its accelerator and its `-cpu` and `-smp` values:
 /// KVM on Linux, the Windows Hypervisor Platform on Windows, and on an Apple silicon Mac Apple's
 /// hypervisor for an Arm64 machine and software emulation for an x86 one.
-fn accelerated(cfg: &Definition) -> (Command, &'static str, String, String) {
-    let (cpu, smp) = super::live::processor_args(cfg, crate::nested_virtualization().ok());
+fn accelerated(cfg: &Definition) -> Result<(Command, &'static str, String, String), String> {
     // A missing QEMU is reported by `preflight`, or by the launch itself.
     #[cfg(target_os = "windows")]
     let engine = {
+        let (cpu, smp) = super::live::processor_args(cfg, crate::nested_virtualization().ok())?;
         let qemu = crate::windows::qemu().map_or_else(|_| Tool::QemuX86_64.name().into(), |found| found.path);
-        (Command::new(qemu), "whpx", cpu, smp)
+        Ok((Command::new(qemu), "whpx", cpu, smp))
     };
     #[cfg(target_os = "macos")]
     let engine = {
         // Apple Arm guests use the host CPU. Emulated x86-64 guests use the same model as a TCG live preview.
-        let _ = cpu;
+        let smp = match (cfg.processor.sockets, cfg.processor.threads) {
+            (1, 1) => cfg.cpus.to_string(),
+            (sockets, threads) => {
+                format!("{},sockets={sockets},cores={},threads={threads}", cfg.cpus, cfg.cpus / (sockets * threads))
+            }
+        };
         match cfg.architecture.resolved() {
-            Architecture::Aarch64 => (tools::command(Tool::QemuAarch64), "hvf", "host".into(), cfg.cpus.to_string()),
-            Architecture::X86 => (tools::command(Tool::QemuX86_64), "tcg", "qemu32".into(), smp),
+            Architecture::Aarch64 => {
+                Ok((tools::command(Tool::QemuAarch64), "hvf", "host".into(), cfg.cpus.to_string()))
+            }
+            Architecture::X86 => Ok((tools::command(Tool::QemuX86_64), "tcg", "qemu32".into(), smp)),
             _ => {
-                (tools::command(Tool::QemuX86_64), "tcg", super::emulation::x86_64_cpu(cfg.processor.model).into(), smp)
+                Ok((tools::command(Tool::QemuX86_64), "tcg", super::emulation::x86_64_cpu(&cfg.processor.model)?, smp))
             }
         }
     };
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let engine = (tools::command(Tool::QemuX86_64), "kvm", cpu, smp);
+    let engine = {
+        let (cpu, smp) = super::live::processor_args(cfg, crate::nested_virtualization().ok())?;
+        Ok((tools::command(Tool::QemuX86_64), "kvm", cpu, smp))
+    };
     engine
 }
 
@@ -2876,13 +2887,19 @@ fn mac_qemu_disk_selects_the_saved_cpu_model_only_for_x86_64() {
     let args = |architecture, model| {
         let config =
             Definition { architecture, processor: Processor { model, ..Default::default() }, ..Default::default() };
-        let (_, accel, cpu, _) = accelerated(&config);
+        let (_, accel, cpu, _) = accelerated(&config).unwrap();
         (accel, cpu)
     };
     assert_eq!(args(Architecture::X86_64, CpuModel::Host), ("tcg", "max".into()));
     assert_eq!(args(Architecture::X86_64, CpuModel::Baseline), ("tcg", "Nehalem-v1,+nx".into()));
     assert_eq!(args(Architecture::X86, CpuModel::Baseline), ("tcg", "qemu32".into()));
     assert_eq!(args(Architecture::Aarch64, CpuModel::Baseline), ("hvf", "host".into()));
+    let host_model = Definition {
+        architecture: Architecture::X86_64,
+        processor: Processor { model: CpuModel::HostModel, ..Default::default() },
+        ..Default::default()
+    };
+    assert!(accelerated(&host_model).is_err());
 }
 
 fn unsupported_sound(linux: bool, macos: bool, sound: bool) -> Option<(&'static str, String)> {
@@ -3245,6 +3262,16 @@ pub fn unsupported(cfg: &Definition) -> Vec<(&'static str, String)> {
     if cfg.watchdog && cfg.architecture.resolved() == Architecture::Aarch64 {
         refused.push(("watchdog", boxcraft_model::Invalid::WatchdogArchitecture.to_string()));
     }
+    if cfg.machine_type != boxcraft_model::MachineType::Auto && cfg.architecture.resolved() == Architecture::Aarch64 {
+        refused.push((
+            "machine_type",
+            "Machine type i440FX or Q35 is for x86-64 QEMU disk guests. Leave Machine type on Automatic for an Arm64 machine."
+                .into(),
+        ));
+    }
+    if let Err(why) = crate::cpu::check_cpu_model(cfg, crate::emulates(cfg), false) {
+        refused.push(("processor.model", why));
+    }
     if cfg.tpm
         && let Err(why) = crate::tpm_offered(cfg.architecture)
     {
@@ -3361,13 +3388,20 @@ impl DiskBus {
             Self::Nvme
         } else if cfg.architecture.resolved() == Architecture::Aarch64 {
             Self::VirtioBlock
-        } else if cfg.legacy_pc() {
+        } else if cfg.architecture.resolved() == Architecture::X86 {
             Self::Ide
         } else {
             match cfg.disk_controller {
                 DiskController::Virtio => Self::VirtioBlock,
                 DiskController::Nvme => Self::Nvme,
-                DiskController::Sata | DiskController::Ide => Self::Sata,
+                DiskController::Ide => Self::Ide,
+                DiskController::Sata => {
+                    if cfg.legacy_pc() {
+                        Self::Ide
+                    } else {
+                        Self::Sata
+                    }
+                }
             }
         }
     }
@@ -3619,7 +3653,7 @@ fn command_with_backing(
     let cfg = plan.config;
     let arm = cfg.architecture.resolved() == Architecture::Aarch64;
     let windows_arm = windows_arm(cfg);
-    let (mut cmd, accel, cpu, smp) = accelerated(cfg);
+    let (mut cmd, accel, cpu, smp) = accelerated(cfg)?;
     // A 3D display draws offscreen on a host GPU and still reaches the console over the display socket.
     let gl = crate::gl::launch_args(cfg)?;
     let mut machine = String::from(match (arm, cfg.legacy_pc(), cfg.secure_boot.is_off()) {
@@ -3754,8 +3788,8 @@ fn command_with_backing(
     let (pc, first) = (!arm, !run.floppy && !(plan.optical.is_some() && plan.installer));
     cmd.arg("-blockdev").arg(system.to_string()).arg("-device").arg(bus.system(pc, first, optical_first));
     // Q35 has six one-drive ports and the optical drives use ports 2 and 3. A legacy PC has two
-    // two-drive channels, and the optical drives fill the second.
-    let slots: &[(u8, u8)] = if ide { &[(0, 1)] } else { &[(1, 0), (4, 0), (5, 0)] };
+    // two-drive IDE channels, and the optical drives fill the second. VirtIO and NVMe use PCI slots.
+    let slots: &[(u8, u8)] = if bus == DiskBus::Ide { &[(0, 1)] } else { &[(1, 0), (4, 0), (5, 0)] };
     if plan.data.len() > slots.len() {
         return Err("This machine has more data disks than free drive slots".into());
     }

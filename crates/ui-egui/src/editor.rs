@@ -1,8 +1,8 @@
 use super::{action, caption, heading};
 use boxcraft_engine::{
     Architecture, BootMenu, BootOrder, Clipboard, Clock, CpuModel, CpuPriority, DataDisk, Definition, DiskController,
-    DisplayAdapter, Firmware, GuestReset, HostSleep, Machine, MachineId, Network, NetworkCard, Place, Processor,
-    SecureBoot, Serial, Setting, SetupPlan, Status, agent_by_default, describe, format_cpu_affinity,
+    DisplayAdapter, Firmware, GuestReset, HostSleep, Machine, MachineId, MachineType, Network, NetworkCard, Place,
+    Processor, SecureBoot, Serial, Setting, SetupPlan, Status, agent_by_default, describe, format_cpu_affinity,
     live_compatibility, parse_cpu_affinity,
 };
 use craft_behavior::{IconId, Selection, keyed};
@@ -10,8 +10,11 @@ use craft_theme::Variant;
 use craft_theme::variant::Tone;
 use craft_ui::buttons::Button;
 use craft_ui::choice::Checkbox;
-use craft_ui::contract::{Bind, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, Sizing, TooltipSpec};
+use craft_ui::contract::{
+    Bind, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, TooltipSpec,
+};
 use craft_ui::display::Text;
+use craft_ui::form::{Field as FormField, FieldGroup};
 use craft_ui::list::{List, ListRow};
 use craft_ui::notices::Notice;
 use craft_ui::pickers::ComboBox;
@@ -156,6 +159,8 @@ pub(super) enum Field {
     Notes,
     Cpus,
     Sockets,
+    CpuModel,
+    MachineType,
     CpuAffinity,
     Memory,
     Disk,
@@ -175,6 +180,8 @@ impl Field {
             "config.notes" => Self::Notes,
             "config.cpus" => Self::Cpus,
             "config.processor.sockets" | "config.processor.threads" => Self::Sockets,
+            "config.processor.model" => Self::CpuModel,
+            "config.machine_type" => Self::MachineType,
             "config.cpu_affinity" => Self::CpuAffinity,
             "config.memory_mib" => Self::Memory,
             "config.disk_gib" => Self::Disk,
@@ -188,7 +195,9 @@ impl Field {
     fn category(self) -> Category {
         match self {
             Self::Name | Self::Guest | Self::Group | Self::Notes => Category::General,
-            Self::Cpus | Self::Sockets | Self::CpuAffinity | Self::Memory => Category::System,
+            Self::Cpus | Self::Sockets | Self::CpuModel | Self::MachineType | Self::CpuAffinity | Self::Memory => {
+                Category::System
+            }
             Self::Disk => Category::Storage,
             Self::NetworkDelay | Self::VirtualNetwork => Category::Network,
             Self::SecureBoot => Category::Security,
@@ -337,6 +346,11 @@ pub struct Editor {
     secure_boot_microsoft: [bool; 2],
     sockets: String,
     processor: Processor,
+    named_cpu_model: String,
+    cpu_model_options: Option<Vec<Entry<String>>>,
+    /// Host QEMU CPU model discovery report loaded asynchronously off the UI thread.
+    cpu_report: Option<boxcraft_engine::HostCpuReport>,
+    cpu_probe: Option<std::sync::mpsc::Receiver<boxcraft_engine::HostCpuReport>>,
     cpu_priority: CpuPriority,
     cpu_affinity: String,
     serial: Serial,
@@ -369,6 +383,7 @@ pub struct Editor {
     boot_order: BootOrder,
     network_card: NetworkCard,
     disk_controller: DiskController,
+    machine_type: MachineType,
     /// None follows the guest label, as the saved definition does.
     guest_agent: Option<bool>,
     rng: bool,
@@ -476,6 +491,13 @@ impl Editor {
                 boxcraft_engine::secure_boot_microsoft(&enforcing) == Some(true)
             }),
             sockets: config.processor.sockets.to_string(),
+            named_cpu_model: match &config.processor.model {
+                CpuModel::Named(name) => name.clone(),
+                _ => String::new(),
+            },
+            cpu_model_options: None,
+            cpu_report: None,
+            cpu_probe: None,
             processor: config.processor,
             cpu_priority: config.cpu_priority,
             cpu_affinity: format_cpu_affinity(&config.cpu_affinity),
@@ -497,6 +519,7 @@ impl Editor {
             clock: config.clock,
             network_card: config.network_card,
             disk_controller: config.disk_controller,
+            machine_type: config.machine_type,
             guest_agent: config.guest_agent,
             rng: config.rng,
             gpu_partition: config.gpu_partition,
@@ -574,7 +597,11 @@ impl Editor {
         self.vram_mib = config.vram_mib;
         self.monitors = config.monitors;
         self.sockets = config.processor.sockets.to_string();
-        self.processor = config.processor;
+        self.processor = config.processor.clone();
+        self.named_cpu_model = match &config.processor.model {
+            CpuModel::Named(name) => name.clone(),
+            _ => String::new(),
+        };
         self.serial = config.serial;
         self.sound = config.sound;
         self.microphone = config.microphone;
@@ -587,6 +614,7 @@ impl Editor {
         self.boot_order = config.boot_order;
         self.network_card = config.network_card;
         self.disk_controller = config.disk_controller;
+        self.machine_type = config.machine_type;
         self.guest_agent = config.guest_agent;
         self.rng = config.rng;
         if self.problem.refused.as_ref().is_some_and(|r| {
@@ -596,6 +624,8 @@ impl Editor {
                     Field::Guest
                         | Field::Cpus
                         | Field::Sockets
+                        | Field::CpuModel
+                        | Field::MachineType
                         | Field::Memory
                         | Field::NetworkDelay
                         | Field::VirtualNetwork
@@ -744,7 +774,7 @@ impl Editor {
                     .trim()
                     .parse()
                     .map_err(|_| Refused::at(Field::Sockets, "Enter a whole socket count"))?,
-                ..self.processor
+                ..self.processor.clone()
             },
             cpu_priority: self.cpu_priority,
             cpu_affinity: parse_cpu_affinity(&self.cpu_affinity).map_err(|why| Refused::at(Field::CpuAffinity, why))?,
@@ -773,6 +803,7 @@ impl Editor {
             boot_order: self.boot_order,
             network_card: self.network_card,
             disk_controller: self.disk_controller,
+            machine_type: self.machine_type,
             // A choice that matches the label's default is not saved, so it follows a later change of label.
             guest_agent: self.guest_agent.filter(|&on| on != agent_by_default(self.guest.trim())),
             rng: self.rng,
@@ -1913,9 +1944,10 @@ impl Editor {
         if self.firmware != Firmware::Uefi
             || self.architecture == Architecture::X86
             || self.disk_controller == DiskController::Ide
+            || self.machine_type == MachineType::Pc
         {
             const REASON: &str =
-                "Secure Boot needs UEFI firmware on a 64-bit machine with a disk controller other than IDE.";
+                "Secure Boot needs UEFI firmware on a 64-bit Q35 machine with a disk controller other than IDE.";
             if !self.secure_boot.is_off() || (self.fixed_disk && self.secure_boot != self.secure_boot_saved) {
                 choices_where(ui, "Secure Boot", &mut self.secure_boot, SecureBoot::ALL, SecureBoot::label, |mode| {
                     (!mode.is_off()).then_some(REASON)
@@ -1979,6 +2011,35 @@ impl Editor {
             choices_where(ui, "Firmware", &mut self.firmware, Firmware::ALL, Firmware::label, |firmware| {
                 architecture.firmware_refusal(firmware)
             });
+            if architecture.resolved() != Architecture::X86_64 && self.machine_type != MachineType::Auto {
+                self.machine_type = MachineType::Auto;
+            }
+        }
+        if (super::PERSISTENT_HOST || super::APPLE_MANAGED_HOST) && self.architecture.resolved() == Architecture::X86_64
+        {
+            let before = self.machine_type;
+            let disk_controller = self.disk_controller;
+            let secure_boot = self.secure_boot;
+            choices_where(ui, "Machine type", &mut self.machine_type, MachineType::ALL, MachineType::label, |mt| {
+                match mt {
+                    MachineType::Q35 if disk_controller == DiskController::Ide => {
+                        Some("Q35 has no legacy IDE controller. Switch Disk controller away from IDE first.")
+                    }
+                    MachineType::Pc if disk_controller == DiskController::Sata => Some(
+                        "i440FX has IDE ports and no built-in SATA controller. Choose IDE, VirtIO block or NVMe under Disk controller first.",
+                    ),
+                    MachineType::Pc if !secure_boot.is_off() => {
+                        Some("i440FX cannot run Secure Boot. Turn Secure Boot off first.")
+                    }
+                    _ => None,
+                }
+            });
+            self.problem.edited(Field::MachineType, self.machine_type != before);
+            caption(
+                ui,
+                "Chipset for an x86-64 QEMU disk guest. Automatic chooses Q35 for SATA, VirtIO block and NVMe, and i440FX for IDE.",
+            );
+            beside(ui, &self.problem, Field::MachineType);
         }
         let cpus = self.cpus.clone();
         checked_field(ui, "Virtual CPUs", &mut self.cpus, "Count", &mut self.problem, Field::Cpus);
@@ -1992,9 +2053,135 @@ impl Editor {
         checked_field(ui, "Memory (MiB)", &mut self.memory, "MiB", &mut self.problem, Field::Memory);
     }
 
+    fn ensure_cpu_report(&mut self, ctx: &egui::Context) -> Option<&boxcraft_engine::HostCpuReport> {
+        if let Some(rx) = &self.cpu_probe {
+            match rx.try_recv() {
+                Ok(report) => {
+                    self.cpu_probe = None;
+                    self.cpu_model_options = None;
+                    if matches!(self.processor.model, CpuModel::Named(_))
+                        && self.named_cpu_model.is_empty()
+                        && let Some(first) = report.host_model.as_deref().or_else(|| {
+                            report.models.iter().find(|m| m.runnable && m.migration_safe).map(|m| m.name.as_str())
+                        })
+                    {
+                        self.named_cpu_model = first.to_owned();
+                        self.processor.model = CpuModel::Named(self.named_cpu_model.clone());
+                    }
+                    self.cpu_report = Some(report);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.cpu_probe = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.cpu_report.is_none() && self.cpu_probe.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let wake = ctx.clone();
+            self.cpu_probe = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(boxcraft_engine::cpu_models().clone());
+                wake.request_repaint();
+            });
+        }
+        self.cpu_report.as_ref()
+    }
+
     fn cpu_model(&mut self, ui: &mut Ui, emulated: bool) {
-        let label = if emulated { CpuModel::emulated_label } else { CpuModel::label };
-        choices(ui, "CPU model", &mut self.processor.model, CpuModel::ALL, label);
+        let before = self.processor.model.clone();
+        let is_named = matches!(self.processor.model, CpuModel::Named(_));
+        ui.horizontal_wrapped(|ui| {
+            field_label(ui, "CPU model");
+            for preset in CpuModel::PRESETS {
+                let selected = self.processor.model == preset;
+                let disabled_reason = (emulated && preset == CpuModel::HostModel)
+                    .then_some("Copy host CPU configuration (host-model) needs native x86-64 virtualization.");
+                let label = if emulated { preset.emulated_label() } else { preset.label() }.to_owned();
+                let mut button = Button::new(label)
+                    .variant(if selected { Variant::PRIMARY } else { Variant::SECONDARY })
+                    .selected(selected)
+                    .enabled(disabled_reason.is_none());
+                if let Some(reason) = disabled_reason {
+                    button = button.tooltip(TooltipSpec::new(reason));
+                }
+                if button.show(ui).clicked() {
+                    self.processor.model = preset;
+                }
+            }
+            if Button::new("Named model")
+                .variant(if is_named { Variant::PRIMARY } else { Variant::SECONDARY })
+                .selected(is_named)
+                .show(ui)
+                .clicked()
+                && !is_named
+            {
+                if self.named_cpu_model.is_empty()
+                    && let Some(report) = &self.cpu_report
+                    && let Some(first) = report.host_model.as_deref().or_else(|| {
+                        report.models.iter().find(|m| m.runnable && m.migration_safe).map(|m| m.name.as_str())
+                    })
+                {
+                    self.named_cpu_model = first.to_owned();
+                }
+                self.processor.model = CpuModel::Named(self.named_cpu_model.clone());
+            }
+        });
+        if matches!(self.processor.model, CpuModel::Named(_)) {
+            let report = self.ensure_cpu_report(ui.ctx()).cloned();
+            let options = if let Some(report) = &report {
+                self.cpu_model_options.get_or_insert_with(|| {
+                    report
+                        .models
+                        .iter()
+                        .filter(|m| m.runnable)
+                        .map(|m| Entry::new(m.name.clone(), m.name.clone()))
+                        .collect()
+                })
+            } else {
+                self.cpu_model_options.get_or_insert_with(Vec::new)
+            };
+            let before_name = self.named_cpu_model.clone();
+            FieldGroup::new("Named CPU model").show(ui, |ui, _| {
+                FormField::new("Named CPU model").show(ui, |ui, _| {
+                    let picker = ComboBox::new("Named CPU model", Bind::bound(&mut self.named_cpu_model), options)
+                        .id_salt("Named CPU model")
+                        .placeholder("e.g. Skylake-Client-v4")
+                        .sizing(Sizing::Fill);
+                    take_focus(picker, &mut self.problem, Field::CpuModel).show(ui);
+                });
+            });
+            if self.named_cpu_model != before_name {
+                self.processor.model = CpuModel::Named(self.named_cpu_model.trim().to_owned());
+            }
+            let trimmed = self.named_cpu_model.trim();
+            if let Some(report) = &report {
+                if let Some(found) = report.models.iter().find(|m| m.name == trimmed)
+                    && !found.runnable
+                {
+                    caption(
+                        ui,
+                        &format!(
+                            "This host cannot run {trimmed}: QEMU reports missing host features {}.",
+                            found.unavailable_features.join(", ")
+                        ),
+                    );
+                }
+            } else {
+                caption(ui, "Checking host CPU models…");
+            }
+        } else if self.processor.model == CpuModel::HostModel && !emulated {
+            match self.ensure_cpu_report(ui.ctx()) {
+                Some(report) => {
+                    if let Some(resolved) = report.host_model.as_deref() {
+                        caption(ui, &format!("Resolves to {resolved} on this host."));
+                    }
+                }
+                None => caption(ui, "Checking host CPU models…"),
+            }
+        }
+        self.problem.edited(Field::CpuModel, self.processor.model != before);
+        beside(ui, &self.problem, Field::CpuModel);
     }
 
     fn processor(&mut self, ui: &mut Ui) {
@@ -2024,6 +2211,13 @@ impl Editor {
             Field::CpuAffinity,
         );
         self.cpu_model(ui, false);
+        Checkbox::new(Bind::bound(&mut self.processor.mitigations))
+            .label("Enable available CPU security flaw mitigations")
+            .show(ui);
+        caption(
+            ui,
+            "Adds host-supported x86 security flaw mitigation flags (such as spec-ctrl, ssbd and md-clear) on the next start.",
+        );
         let host = &*super::NESTED;
         ui.horizontal_wrapped(|ui| {
             field_label(ui, "Nested virtualization");
@@ -3168,7 +3362,14 @@ mod tests {
             network: Network::Internal,
             display: DisplayAdapter::Virtio,
             monitors: 2,
-            processor: Processor { sockets: 2, threads: 1, model: CpuModel::Baseline, nested: Some(false) },
+            processor: Processor {
+                sockets: 2,
+                threads: 1,
+                model: CpuModel::Baseline,
+                nested: Some(false),
+                mitigations: true,
+            },
+            machine_type: boxcraft_engine::MachineType::Q35,
             serial: Serial::ALL[1],
             sound: true,
             balloon: false,
@@ -3605,5 +3806,100 @@ mod tests {
         editor.borrow_mut().network = Network::Nat;
         let nat = editor.borrow().checked().expect("valid NAT definition");
         assert!(nat.virtual_network.is_empty());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn system_settings_select_machine_type_cpu_model_and_mitigations() {
+        use boxcraft_engine::{Architecture, CpuDefinition, CpuModel, DiskController, HostCpuReport, MachineType};
+        use craft_ui::testing::Fixture;
+        use std::{cell::RefCell, rc::Rc};
+
+        let mut initial = Editor::new(
+            Some(super::MachineId::new_v4()),
+            Definition { name: "Lab".into(), architecture: Architecture::X86_64, ..Default::default() },
+        );
+        // Inject a synthetic CPU discovery report so this UI test never spawns QEMU.
+        initial.cpu_report = Some(HostCpuReport {
+            supported: true,
+            accel: Some("kvm".into()),
+            host_model: Some("Skylake-Client-v4".into()),
+            host_mitigations: vec!["spec-ctrl".into()],
+            mitigations_probed: true,
+            models: vec![
+                CpuDefinition {
+                    name: "Skylake-Client-v4".into(),
+                    runnable: true,
+                    unavailable_features: vec![],
+                    migration_safe: true,
+                    deprecated: false,
+                    alias_of: None,
+                },
+                CpuDefinition {
+                    name: "phenom".into(),
+                    runnable: false,
+                    unavailable_features: vec!["3dnow".into()],
+                    migration_safe: true,
+                    deprecated: false,
+                    alias_of: None,
+                },
+            ],
+            note: None,
+        });
+        let editor = Rc::new(RefCell::new(initial));
+        let state = editor.clone();
+        let mut fixture = Fixture::new(move |ui| state.borrow_mut().hardware(ui));
+        fixture.room(egui::vec2(960., 1200.)).settle();
+
+        // On SATA, i440FX is disabled while Q35 is enabled.
+        let i440fx = fixture.by_label("i440FX").expect("i440FX button");
+        assert!(fixture.tree().is_disabled_key(i440fx.node));
+        let q35 = fixture.by_label("Q35").expect("Q35 button");
+        assert!(!fixture.tree().is_disabled_key(q35.node));
+        fixture.click(&q35);
+        fixture.settle();
+
+        // Select Copy host CPU (host-model) and verify resolved caption + mitigations toggle.
+        let host_model = fixture.by_label("Copy host CPU (host-model)").expect("host-model button");
+        fixture.click(&host_model);
+        fixture.settle();
+        assert!(fixture.texts().iter().any(|run| run.text.contains("Resolves to Skylake-Client-v4")));
+        let mitigations =
+            fixture.by_label("Enable available CPU security flaw mitigations").expect("mitigations checkbox");
+        fixture.click(&mitigations);
+        fixture.settle();
+
+        let saved = editor.borrow().definition().unwrap();
+        assert_eq!(saved.machine_type, MachineType::Q35);
+        assert_eq!(saved.processor.model, CpuModel::HostModel);
+        assert!(saved.processor.mitigations);
+
+        // Select Named model (auto-fills host_model) and verify unrunnable warning caption.
+        let named_btn = fixture.by_label("Named model").expect("Named model button");
+        fixture.click(&named_btn);
+        fixture.settle();
+        assert_eq!(editor.borrow().definition().unwrap().processor.model, CpuModel::Named("Skylake-Client-v4".into()));
+        editor.borrow_mut().named_cpu_model = "phenom".into();
+        editor.borrow_mut().processor.model = CpuModel::Named("phenom".into());
+        fixture.settle();
+        assert!(fixture.texts().iter().any(|run| run.text.contains("missing host features 3dnow")));
+
+        // Switching architecture away from x86-64 resets an incompatible Q35 machine type to Auto.
+        editor.borrow_mut().architecture = Architecture::Aarch64;
+        fixture.settle();
+        assert_eq!(editor.borrow().machine_type, MachineType::Auto);
+
+        // Switching back to x86-64 + IDE disables Q35 and enables i440FX.
+        editor.borrow_mut().architecture = Architecture::X86_64;
+        editor.borrow_mut().disk_controller = DiskController::Ide;
+        editor.borrow_mut().machine_type = MachineType::Auto;
+        fixture.settle();
+        let q35_now = fixture.by_label("Q35").expect("Q35 button");
+        assert!(fixture.tree().is_disabled_key(q35_now.node));
+        let i440fx_now = fixture.by_label("i440FX").expect("i440FX button");
+        assert!(!fixture.tree().is_disabled_key(i440fx_now.node));
+        fixture.click(&i440fx_now);
+        fixture.settle();
+        assert_eq!(editor.borrow().definition().unwrap().machine_type, MachineType::Pc);
     }
 }

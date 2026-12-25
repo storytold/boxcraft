@@ -272,8 +272,9 @@ fn mcp_cli_grants_and_single_machine_inventory_are_enforced_over_stdio() {
         (tools, inventory, replies[3]["result"].clone())
     };
     let (tools, inventory, reply) = request(&[]);
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 16);
     assert!(tools.iter().any(|item| item == "list_networks"));
+    assert!(tools.iter().any(|item| item == "list_cpu_models"));
     for name in ["power", "screenshot", "send_key", "create_machine"] {
         assert!(!tools.iter().any(|item| item == name));
     }
@@ -1584,4 +1585,60 @@ fn named_virtual_networks_cli_lifecycle_and_qemu_preview() {
         serde_json::from_slice::<Value>(&run(&["network", "list"]).stdout).unwrap()["networks"],
         serde_json::json!([])
     );
+}
+
+#[test]
+fn cpu_models_mitigations_and_machine_type_round_trip_and_explain() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("lab.json");
+    let run = |args: &[&str]| boxcraft().arg("--library").arg(&library).args(args).output().unwrap();
+
+    let probe_out = run(&["cpu-models"]);
+    assert!(probe_out.status.success(), "{}", String::from_utf8_lossy(&probe_out.stderr));
+    let probe: Value = serde_json::from_slice(&probe_out.stdout).unwrap();
+    assert!(probe.get("supported").is_some());
+
+    let created_out = run(&[
+        "create",
+        "CpuLab",
+        "--architecture",
+        "x86_64",
+        "--cpu-model",
+        "baseline",
+        "--cpu-mitigations",
+        "true",
+        "--machine-type",
+        "q35",
+    ]);
+    assert!(created_out.status.success(), "{}", String::from_utf8_lossy(&created_out.stderr));
+    let created: Value = serde_json::from_slice(&created_out.stdout).unwrap();
+    let id = created["id"].as_str().unwrap();
+    assert_eq!(created["config"]["processor"]["model"], "baseline");
+    assert_eq!(created["config"]["processor"]["mitigations"], true);
+    assert_eq!(created["config"]["machine_type"], "q35");
+
+    // Incompatible chipset + disk controller combinations are refused.
+    assert!(!run(&["edit", id, "--machine-type", "pc"]).status.success());
+    let pc_ide = run(&["edit", id, "--machine-type", "pc", "--disk-controller", "ide"]);
+    assert!(pc_ide.status.success(), "{}", String::from_utf8_lossy(&pc_ide.stderr));
+    assert!(!run(&["edit", id, "--machine-type", "q35"]).status.success());
+
+    let explained: Value = serde_json::from_slice(&run(&["config", id, "--explain"]).stdout).unwrap();
+    let settings = explained["settings"].as_array().unwrap();
+    assert!(settings.iter().any(|r| r["setting"] == "config.machine_type" && r["value"] == "i440FX"));
+    assert!(settings.iter().any(|r| r["setting"] == "config.processor.mitigations" && r["value"] == "On"));
+
+    // On a Linux QEMU host, requesting an unrunnable model reported by QEMU is refused with QEMU's reason.
+    if cfg!(target_os = "linux")
+        && probe["supported"] == true
+        && let Some(bad) = probe["models"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|m| m["runnable"] == false))
+            .and_then(|m| m["name"].as_str())
+    {
+        let refused = run(&["edit", id, "--cpu-model", bad]);
+        assert!(!refused.status.success());
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains(bad) && stderr.contains("missing host features"), "{stderr}");
+    }
 }

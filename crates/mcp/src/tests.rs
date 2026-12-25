@@ -125,6 +125,51 @@ fn optical_first_can_be_saved_and_cleared_through_mcp() {
 }
 
 #[test]
+fn mcp_edits_cpu_model_mitigations_and_machine_type_and_lists_cpu_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::new(INFO, library(&dir, true, false));
+    let report = data(&call(&mut server, "list_cpu_models", json!({})));
+    assert!(report.get("supported").is_some());
+
+    let created = data(&call(
+        &mut server,
+        "create_machine",
+        json!({
+            "name": "Chipset",
+            "architecture": "x86_64",
+            "memory_mib": 512,
+            "cpu_model": "baseline",
+            "cpu_mitigations": true,
+            "machine_type": "q35"
+        }),
+    ));
+    let id = created["id"].clone();
+    assert_eq!(created["config"]["processor"]["model"], "baseline");
+    assert_eq!(created["config"]["processor"]["mitigations"], true);
+    assert_eq!(created["config"]["machine_type"], "q35");
+
+    // Switching to i440FX with SATA still selected is refused cleanly.
+    let bad_pc = call(&mut server, "edit_machine", json!({"id": id, "machine_type": "pc"}));
+    assert_eq!(bad_pc["result"]["isError"], true);
+    // Switching to i440FX with IDE succeeds, and Q35 with IDE is refused.
+    let pc_ide = data(&call(
+        &mut server,
+        "edit_machine",
+        json!({"id": id, "machine_type": "pc", "disk_controller": "ide", "cpu_mitigations": false}),
+    ));
+    assert_eq!(pc_ide["config"]["machine_type"], "pc");
+    assert_eq!(pc_ide["config"]["disk_controller"], "ide");
+    assert!(pc_ide["config"]["processor"].get("mitigations").is_none());
+    let bad_q35 = call(&mut server, "edit_machine", json!({"id": id, "machine_type": "q35"}));
+    assert_eq!(bad_q35["result"]["isError"], true);
+
+    let explained = data(&call(&mut server, "explain_settings", json!({"id": id})));
+    let settings = explained["settings"].as_array().unwrap();
+    assert!(settings.iter().any(|s| s["setting"] == "config.machine_type" && s["value"] == "i440FX"));
+    assert!(settings.iter().any(|s| s["setting"] == "config.processor.mitigations" && s["value"] == "Off"));
+}
+
+#[test]
 fn one_library_is_shared_with_the_engine_and_read_resources_refresh() {
     let dir = tempfile::tempdir().unwrap();
     let mut reader = Server::new(INFO, library(&dir, false, false));
