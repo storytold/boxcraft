@@ -481,6 +481,12 @@ impl Manager {
                     .into());
             }
         };
+        if let Some((snapshot, hardware)) =
+            storage::kept_restored_hardware(&self.path, id).map_err(|e| e.to_string())?
+        {
+            hardware.apply_to(&mut machine.config);
+            notes.push(format!("Applied hardware settings from interrupted restore of snapshot “{snapshot}”."));
+        }
         if let Some(name) = name {
             machine.config.name = name;
         }
@@ -502,11 +508,13 @@ impl Manager {
         }
         // The disk is checked against this definition and held until the library names it. A disk
         // another program has open is refused here.
-        let _lease = storage::lease(&self.path, &machine).map_err(|e| e.to_string())?;
+        let lease = storage::lease_for_restore(&self.path, &machine).map_err(|e| e.to_string())?;
         let restored = RestoredDisk { id, name: machine.config.name.clone(), saved_definition, notes };
         let mut next = self.library.clone();
-        next.machines.push(machine);
+        next.machines.push(machine.clone());
         self.commit(next).map_err(|e| e.to_string())?;
+        drop(lease);
+        let _ = storage::finish_kept_restore(&self.path, &machine);
         // The library holds the definition again. Only remove definition.json when one was loaded.
         if saved_definition {
             let _ = std::fs::remove_file(folder.path.join(KEPT_DEFINITION));
@@ -1872,5 +1880,59 @@ mod tests {
         // Converting would drop snapshots, so a disk that has one is not encrypted.
         manager.snapshot(id, "Plain", SnapshotAction::Create).unwrap();
         assert!(manager.set_disk_passphrase(id, None, Some("third-fixture")).unwrap_err().contains("snapshots"));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn restore_kept_disk_reconciles_interrupted_snapshot_restore_metadata() {
+        use crate::SnapshotAction;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lab.json");
+        let mut manager = Manager::open(Some(path.clone())).unwrap();
+        let id = manager
+            .create(Definition {
+                name: "Lab".into(),
+                cpus: 1,
+                memory_mib: 512,
+                disk_gib: 1,
+                architecture: crate::Architecture::X86_64,
+                firmware: crate::Firmware::Bios,
+                ..Default::default()
+            })
+            .unwrap();
+        manager.allocate_disk(id).unwrap();
+        manager.snapshot(id, "one", SnapshotAction::Create).unwrap();
+        let updated = Definition { cpus: 2, ..manager.get(id).unwrap().config.clone() };
+        manager.update(id, updated).unwrap();
+
+        // Simulate an interrupted snapshot restore: disk and restored-meta.json are at "one" (1 CPU),
+        // while the library still holds 2 CPUs.
+        let folder = manager.disk_dir(id).unwrap();
+        let snap_hw = boxcraft_model::SnapshotHardware::from_definition(&Definition {
+            name: "Lab".into(),
+            cpus: 1,
+            memory_mib: 512,
+            disk_gib: 1,
+            architecture: crate::Architecture::X86_64,
+            firmware: crate::Firmware::Bios,
+            ..Default::default()
+        });
+        std::fs::write(
+            folder.join("restored-meta.json"),
+            serde_json::to_vec(&serde_json::json!({ "snapshot": "one", "hardware": snap_hw })).unwrap(),
+        )
+        .unwrap();
+
+        // Control: while still in the library, leasing/starting refuses until the restore is repeated.
+        assert!(manager.lease(id).unwrap_err().contains("Restore “one” again"));
+
+        // Removing the machine with files kept and restoring the kept disk reconciles the metadata cleanly.
+        manager.remove(id).unwrap();
+        let restored = manager.restore_kept_disk(id, None).unwrap();
+        assert_eq!(restored.id, id);
+        assert!(restored.notes.iter().any(|n| n.contains("interrupted restore of snapshot")), "{:?}", restored.notes);
+        assert_eq!(manager.get(id).unwrap().config.cpus, 1);
+        assert!(!folder.join("restored-meta.json").exists());
+        assert_eq!(manager.snapshots(id).unwrap(), ["one"]);
     }
 }
