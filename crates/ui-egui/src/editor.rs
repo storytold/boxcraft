@@ -1974,7 +1974,7 @@ impl Editor {
     fn disk_capacity(&mut self, ui: &mut Ui) {
         if !self.fixed_disk {
             checked_field(ui, "Planned disk (GiB)", &mut self.disk, "GiB", &mut self.problem, Field::Disk);
-        } else if super::PERSISTENT_HOST {
+        } else if super::PERSISTENT_HOST || self.qemu_disk {
             checked_field(ui, "Disk capacity (GiB)", &mut self.disk, "GiB", &mut self.problem, Field::Disk);
         } else {
             readout(ui, "Disk capacity", &format!("{} GiB", self.disk));
@@ -3245,5 +3245,22 @@ mod tests {
         fixture.room(egui::vec2(960., 760.)).settle();
         let texts: Vec<String> = fixture.texts().iter().map(|run| run.text.clone()).collect();
         assert!(!texts.iter().any(|t| t.contains("Set this machine's guest OS to macOS first")), "{texts:?}");
+    }
+
+    #[test]
+    fn storage_settings_offer_editable_disk_capacity_for_qemu_disks() {
+        use super::{MachineId, Place};
+        use craft_ui::testing::Fixture;
+
+        let config = Definition { name: "Arm".into(), disk_gib: 10, ..Default::default() };
+        let mut editor = Editor::new(Some(MachineId::new_v4()), config);
+        editor.fixed_disk = true;
+        editor.qemu_disk = true;
+        editor.open_on(Place::Storage);
+        let mut fixture = Fixture::new(move |ui| {
+            let _ = editor.show(ui);
+        });
+        fixture.room(egui::vec2(960., 760.)).settle();
+        assert!(fixture.by_label("Disk capacity (GiB)").is_some(), "QEMU disk capacity must be editable");
     }
 }
