@@ -630,7 +630,11 @@ impl AppState {
             return None;
         }
         if live.input_in_flight {
-            if live.pending_inputs.len() >= MAX_INPUT_QUEUE {
+            // A release is always admitted, or a full queue would leave keys held in the guest. One at the end is enough.
+            if is_release && live.pending_inputs.back() == Some(&RemoteInput::ReleaseKeys) {
+                return None;
+            }
+            if !is_release && live.pending_inputs.len() >= MAX_INPUT_QUEUE {
                 live.last_input_error = Some("Input queue is full; waiting for the server.".into());
                 return None;
             }
@@ -1670,6 +1674,41 @@ mod tests {
         );
         assert_eq!(egui_key_to_guest_key(egui::Key::A, egui::Modifiers::NONE), None);
         assert_eq!(egui_key_to_guest_key(egui::Key::Delete, egui::Modifiers::CTRL | egui::Modifiers::ALT), None);
+    }
+
+    #[test]
+    fn releasing_keys_is_queued_even_when_the_input_queue_is_full() {
+        let mut state = AppState::new("https://vm-host.example.com".into());
+        state.token_input = Zeroizing::new("0123456789abcdef0123456789abcdef".into());
+        let (mut report, machines, id) = sample_host(false);
+        report.operations.preview = true;
+        report.operations.input = true;
+        report.operations.interactive_console = true;
+        let status = MachineStatus { id, state: Some("running".into()), disk: machines[0].disk.clone() };
+        state.connected = Some(ConnectedHost {
+            server: ServerUrl::parse("https://vm-host.example.com").unwrap(),
+            report,
+            machines,
+            selected: Some(id),
+            checked: Some(CheckedStatus { status, checked_at_secs: 10.0 }),
+            host_fingerprint: None,
+            pinned_fingerprint: None,
+        });
+        assert!(state.start_live(id, 10.0).is_some());
+        state.set_input_armed(true);
+        let key = || RemoteInput::Key { key: "a".into(), confirm: false };
+        assert!(state.queue_input(key()).is_some());
+        for _ in 0..=MAX_INPUT_QUEUE {
+            state.queue_input(key());
+        }
+        let queued = |state: &AppState| state.live.as_ref().unwrap().pending_inputs.clone();
+        assert_eq!(queued(&state).len(), MAX_INPUT_QUEUE);
+        state.queue_input(RemoteInput::ReleaseKeys);
+        assert_eq!(queued(&state).back(), Some(&RemoteInput::ReleaseKeys));
+        // Asking again while one already waits at the end adds nothing.
+        let waiting = queued(&state).len();
+        state.queue_input(RemoteInput::ReleaseKeys);
+        assert_eq!(queued(&state).len(), waiting);
     }
 
     #[test]
