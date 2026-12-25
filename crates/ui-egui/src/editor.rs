@@ -1866,55 +1866,56 @@ impl Editor {
     }
 
     fn secure_boot(&mut self, ui: &mut Ui) {
+        let before = self.secure_boot;
         if self.firmware != Firmware::Uefi
             || self.architecture == Architecture::X86
             || self.disk_controller == DiskController::Ide
         {
             const REASON: &str =
                 "Secure Boot needs UEFI firmware on a 64-bit machine with a disk controller other than IDE.";
-            if !self.secure_boot.is_off() {
+            if !self.secure_boot.is_off() || (self.fixed_disk && self.secure_boot != self.secure_boot_saved) {
                 choices_where(ui, "Secure Boot", &mut self.secure_boot, SecureBoot::ALL, SecureBoot::label, |mode| {
                     (!mode.is_off()).then_some(REASON)
                 });
             }
             caption(ui, REASON);
-            beside(ui, &self.problem, Field::SecureBoot);
-            return;
+        } else {
+            choices(ui, "Secure Boot", &mut self.secure_boot, SecureBoot::ALL, SecureBoot::label);
+            let arm = usize::from(self.architecture.resolved() == Architecture::Aarch64);
+            let (about, missing) = match self.secure_boot {
+                SecureBoot::Off => ("Off by default. The firmware has no Secure Boot.", None),
+                SecureBoot::Capable => (
+                    "The firmware can do Secure Boot, but no keys are enrolled, so it checks no signatures and the guest reports Secure Boot as off. This protects nothing. Windows 11 Setup accepts it together with a TPM.",
+                    self.secure_boot_missing[arm][0].as_ref(),
+                ),
+                SecureBoot::Enforcing => (
+                    "The machine starts from this computer's variables file with keys enrolled, usually Microsoft's, and its firmware refuses boot loaders those keys did not sign. The guest's firmware setup can still remove the keys.",
+                    self.secure_boot_missing[arm][1].as_ref(),
+                ),
+            };
+            caption(ui, about);
+            if self.secure_boot == SecureBoot::Enforcing && missing.is_none() {
+                caption(
+                    ui,
+                    if self.secure_boot_microsoft[arm] {
+                        "This computer's variables file has Microsoft's keys enrolled, which Windows starts with."
+                    } else {
+                        "This computer's variables file does not have Microsoft's keys enrolled, so it refuses Windows' own boot manager."
+                    },
+                );
+            }
+            if let Some(reason) = missing {
+                caption(ui, reason);
+            }
         }
-        choices(ui, "Secure Boot", &mut self.secure_boot, SecureBoot::ALL, SecureBoot::label);
-        let arm = usize::from(self.architecture.resolved() == Architecture::Aarch64);
-        let (about, missing) = match self.secure_boot {
-            SecureBoot::Off => ("Off by default. The firmware has no Secure Boot.", None),
-            SecureBoot::Capable => (
-                "The firmware can do Secure Boot, but no keys are enrolled, so it checks no signatures and the guest reports Secure Boot as off. This protects nothing. Windows 11 Setup accepts it together with a TPM.",
-                self.secure_boot_missing[arm][0].as_ref(),
-            ),
-            SecureBoot::Enforcing => (
-                "The machine starts from this computer's variables file with keys enrolled, usually Microsoft's, and its firmware refuses boot loaders those keys did not sign. The guest's firmware setup can still remove the keys.",
-                self.secure_boot_missing[arm][1].as_ref(),
-            ),
-        };
-        caption(ui, about);
-        if self.secure_boot == SecureBoot::Enforcing && missing.is_none() {
-            caption(
-                ui,
-                if self.secure_boot_microsoft[arm] {
-                    "This computer's variables file has Microsoft's keys enrolled, which Windows starts with."
-                } else {
-                    "This computer's variables file does not have Microsoft's keys enrolled, so it refuses Windows' own boot manager."
-                },
-            );
-        }
-        if let Some(reason) = missing {
-            caption(ui, reason);
-        }
+        self.problem.edited(Field::SecureBoot, self.secure_boot != before);
         if self.fixed_disk && self.secure_boot != self.secure_boot_saved {
             caption(ui, boxcraft_engine::SECURE_BOOT_CHANGE);
-            let before = self.replace_variables;
+            let before_replace = self.replace_variables;
             let replace = Checkbox::new(Bind::bound(&mut self.replace_variables))
                 .label("Replace this machine's UEFI variables file");
             take_focus(replace, &mut self.problem, Field::SecureBoot).show(ui);
-            self.problem.edited(Field::SecureBoot, self.replace_variables != before);
+            self.problem.edited(Field::SecureBoot, self.replace_variables != before_replace);
         }
         beside(ui, &self.problem, Field::SecureBoot);
     }
@@ -3379,7 +3380,9 @@ mod tests {
         editor.borrow_mut().suggest(iso, win11());
         editor.borrow_mut().expanded = true;
         editor.borrow_mut().firmware = Firmware::Bios;
-        assert!(editor.borrow().definition().is_err());
+        let refused = editor.borrow().checked().unwrap_err();
+        assert_eq!(refused.field, Some(super::Field::SecureBoot));
+        editor.borrow_mut().refuse(refused);
 
         let state = editor.clone();
         let mut fixture = Fixture::new(move |ui| {
@@ -3398,11 +3401,32 @@ mod tests {
         };
         click_by_name(&mut fixture, "Add a TPM 2.0 device");
         click_by_name(&mut fixture, "Off");
+        assert!(editor.borrow().problem.about(super::Field::SecureBoot).is_none());
 
         let created = editor.borrow().definition().unwrap();
         assert!(!created.tpm);
         assert_eq!(created.secure_boot, SecureBoot::Off);
         assert_eq!(created.firmware, Firmware::Bios);
+
+        // An existing fixed disk saved as Capable, switched to IDE and then Off, keeps the variables replacement
+        // confirmation checkbox reachable so Save can commit both changes atomically.
+        let fixed = Rc::new(RefCell::new(Editor::new(
+            Some(super::MachineId::new_v4()),
+            Definition {
+                name: "Win11".into(),
+                architecture: Architecture::X86_64,
+                firmware: Firmware::Uefi,
+                secure_boot: SecureBoot::Capable,
+                ..Default::default()
+            },
+        )));
+        fixed.borrow_mut().fixed_disk = true;
+        fixed.borrow_mut().disk_controller = boxcraft_engine::DiskController::Ide;
+        let fixed_state = fixed.clone();
+        let mut fixed_fixture = Fixture::new(move |ui| fixed_state.borrow_mut().secure_boot(ui));
+        fixed_fixture.room(egui::vec2(960., 400.)).settle();
+        click_by_name(&mut fixed_fixture, "Off");
+        assert!(fixed_fixture.by_label("Replace this machine's UEFI variables file").is_some());
 
         // A blank New machine without suggested TPM or Secure Boot does not show those controls.
         let mut blank = Editor::new(None, Definition::default());

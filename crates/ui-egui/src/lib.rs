@@ -858,7 +858,6 @@ impl Desktop {
                 grow = Some(std::mem::replace(&mut config.disk_gib, current));
             }
             // An attached disk's variables file belongs to its firmware build. Changing that is its own step.
-            let mut secure_boot = None;
             if editor.fixed_disk && config.secure_boot != secure {
                 if !editor.replace_variables {
                     return Err(editor::Refused {
@@ -866,11 +865,9 @@ impl Desktop {
                         field: Some(editor::Field::SecureBoot),
                     });
                 }
-                secure_boot = Some(std::mem::replace(&mut config.secure_boot, secure));
-            }
-            self.manager.update(id, config)?;
-            if let Some(mode) = secure_boot {
-                self.manager.set_secure_boot(id, mode, true)?;
+                self.manager.update_with_secure_boot(id, config, true)?;
+            } else {
+                self.manager.update(id, config)?;
             }
             id
         } else {
