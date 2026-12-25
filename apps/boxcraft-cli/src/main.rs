@@ -1199,8 +1199,22 @@ fn passphrases(count: usize) -> Result<Vec<Zeroizing<String>>, Box<dyn std::erro
 
 /// The result of an import: the machine, and what it did not get from its source.
 fn imported(manager: &Manager, id: MachineId, tpm_left_out: bool) -> Result<Value, Box<dyn std::error::Error>> {
+    imported_with_vars(manager, id, false, tpm_left_out)
+}
+
+fn imported_with_vars(
+    manager: &Manager,
+    id: MachineId,
+    uefi_variables_included: bool,
+    tpm_left_out: bool,
+) -> Result<Value, Box<dyn std::error::Error>> {
     let machine = manager.get(id)?;
-    let notes = boxcraft_engine::import_notes(machine.config.architecture, machine.config.firmware, tpm_left_out);
+    let notes = boxcraft_engine::import_notes_with_vars(
+        machine.config.architecture,
+        machine.config.firmware,
+        uefi_variables_included,
+        tpm_left_out,
+    );
     Ok(json!({ "id": id, "machine": machine, "not_carried": notes }))
 }
 
@@ -1295,7 +1309,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::ImportArchive { path, name, trust_source: true } => {
             let mut manager = open()?;
             let (id, summary) = manager.import_archive(&path, name)?;
-            let mut result = imported(&manager, id, summary.tpm_excluded)?;
+            let mut result = imported_with_vars(&manager, id, summary.uefi_variables_included, summary.tpm_excluded)?;
             result["snapshots"] = json!(summary.snapshots);
             result["uefi_variables_included"] = json!(summary.uefi_variables_included);
             result["exclusions"] = json!(summary.exclusions);
