@@ -1563,10 +1563,9 @@ impl Desktop {
                     if snapshots && offer(ui, "Snapshots", "camera", Variant::SECONDARY, state.manage, off) {
                         choice = Some(Choice::Run(Command::Snapshots));
                     }
-                    // A clone copies one disk, so a machine with data disks has no Clone button.
+                    // Clone copies the system disk and any attached data disks (not offered for Apple Virtualization disks).
                     if clone_supported(engine)
                         && attached
-                        && data_disks.is_empty()
                         && offer(ui, "Clone…", "cube", Variant::SECONDARY, state.manage, off)
                     {
                         choice = Some(Choice::Run(Command::Clone));

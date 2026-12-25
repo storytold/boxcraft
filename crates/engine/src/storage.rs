@@ -602,7 +602,7 @@ impl Manager {
     }
 
     /// Create an empty data disk beside the system disk of a powered-off machine.
-    /// The guest partitions and formats it. Offline snapshots cover attached data disks; clones do not.
+    /// The guest partitions and formats it. Offline snapshots and clones cover attached data disks; appliance exports do not.
     pub fn add_data_disk(&mut self, id: MachineId, gib: u32) -> Result<DataDisk, String> {
         let mut next = self.library.clone();
         let machine = next.machines.iter_mut().find(|m| m.id == id).ok_or_else(|| Error::Missing(id).to_string())?;
