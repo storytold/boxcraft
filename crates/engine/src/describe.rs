@@ -568,6 +568,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             true,
         ),
         row(
+            "config.vram_mib",
+            "Video memory (VRAM)",
+            c.vram_mib.map_or_else(|| "Automatic".into(), memory),
+            "Per-VM video memory or VirtIO GPU host-memory budget in MiB. Standard VGA takes 16–256 MiB; VirtIO takes 16–4096 MiB.",
+            Display,
+            true,
+        ),
+        row(
             "config.monitors",
             "Monitors",
             c.monitors.to_string(),
@@ -743,7 +751,7 @@ mod tests {
     fn every_saved_setting_is_described_and_a_change_to_it_shows() {
         // Every optional member set away from its default, so each one is written out.
         let full = machine(json!({
-            "display": "virtio", "render_node": "/dev/dri/renderD129", "monitors": 2, "cpus": 2, "disk_controller": "ide", "clipboard": {"to_guest": true, "to_host": true, "automatic": true}, "serial": "log", "tpm": true,
+            "display": "virtio", "render_node": "/dev/dri/renderD129", "vram_mib": 512, "monitors": 2, "cpus": 2, "disk_controller": "ide", "clipboard": {"to_guest": true, "to_host": true, "automatic": true}, "serial": "log", "tpm": true,
             "firmware": "uefi", "architecture": "x86_64", "secure_boot": "capable", "auto_snapshots": 3,
             "processor": {"sockets": 2, "nested": true, "model": "baseline"}, "sound": true, "balloon": true,
             "overcommit": true, "network_delay_ms": 20, "remote_display": {"port": 5901, "address": "0.0.0.0"},

@@ -802,6 +802,24 @@ enum MediaAction {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+struct VramArg(Option<u32>);
+
+impl std::str::FromStr for VramArg {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("default") {
+            return Ok(Self(None));
+        }
+        let mib: u32 = trimmed
+            .parse()
+            .map_err(|_| "Enter a power-of-two VRAM size in MiB (16–4096), or auto for QEMU's default".to_owned())?;
+        Ok(Self(Some(mib)))
+    }
+}
+
 #[derive(Args)]
 struct Options {
     /// Guest OS label, such as Debian, Windows 11 or FreeDOS. A new machine takes it from --iso when the media
@@ -841,6 +859,10 @@ struct Options {
     /// the boot GPU's when the guest starts.
     #[arg(long)]
     render_node: Option<String>,
+    /// Per-VM VRAM or VirtIO GPU host-memory budget in MiB (powers of two: 16–256 for VGA, 16–4096 for VirtIO/3D),
+    /// or auto to keep QEMU's adapter default.
+    #[arg(long, value_name = "MIB")]
+    vram_mib: Option<VramArg>,
     /// 1 or 2 guest monitors for a QEMU disk boot on Linux. 2 needs a 64-bit guest on the virtio display adapter.
     #[arg(long)]
     monitors: Option<u8>,
@@ -999,6 +1021,10 @@ impl Options {
                 None => current.render_node,
                 Some("auto") => None,
                 Some(node) => Some(node.to_owned()),
+            },
+            vram_mib: match self.vram_mib {
+                Some(VramArg(vram)) => vram,
+                None => current.vram_mib,
             },
             monitors: self.monitors.unwrap_or(current.monitors),
             architecture: self.architecture.unwrap_or(current.architecture),

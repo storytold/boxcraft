@@ -309,6 +309,8 @@ pub struct Editor {
     display: DisplayAdapter,
     /// The host render node a 3D display draws with. None lets BoxCraft pick at start.
     render_node: Option<String>,
+    /// Per-VM VRAM / VirtIO GPU host-memory budget in MiB. None keeps QEMU's adapter default.
+    vram_mib: Option<u32>,
     /// Whether a 3D display can start here, read when the Display page first needs it.
     readiness_3d: Option<boxcraft_engine::Readiness3d>,
     monitors: u8,
@@ -438,6 +440,7 @@ impl Editor {
             firmware: config.firmware,
             display: config.display,
             render_node: config.render_node,
+            vram_mib: config.vram_mib,
             readiness_3d: None,
             monitors: config.monitors,
             auto_snapshots: config.auto_snapshots,
@@ -535,6 +538,7 @@ impl Editor {
         self.memory = config.memory_mib.to_string();
         self.network = config.network;
         self.display = config.display;
+        self.vram_mib = config.vram_mib;
         self.monitors = config.monitors;
         self.sockets = config.processor.sockets.to_string();
         self.processor = config.processor;
@@ -676,6 +680,7 @@ impl Editor {
             firmware: self.firmware,
             display: self.display,
             render_node: self.render_node.clone(),
+            vram_mib: self.vram_mib,
             monitors: self.monitors,
             clipboard: self.clipboard,
             auto_snapshots: self.auto_snapshots,
@@ -1250,6 +1255,41 @@ impl Editor {
                 "Standard VGA is the compatible choice for guests without a VirtIO display driver. Resize guest to window needs VirtIO. Automatic gives 64-bit guests VirtIO and 32-bit guests Standard VGA. VirtIO 3D draws the guest's OpenGL, and Vulkan with the second 3D choice, on a GPU of this computer. The setting applies at the next start.",
             );
             ui.add_space(14.);
+            let vga_only = self.display.resolved(self.architecture) == DisplayAdapter::Vga;
+            ui.horizontal_wrapped(|ui| {
+                field_label(ui, "Video memory");
+                let auto = self.vram_mib.is_none();
+                if Button::new("Automatic")
+                    .variant(if auto { Variant::PRIMARY } else { Variant::SECONDARY })
+                    .selected(auto)
+                    .show(ui)
+                    .clicked()
+                {
+                    self.vram_mib = None;
+                }
+                for mib in Definition::VRAM_CHOICES_MIB {
+                    let selected = self.vram_mib == Some(mib);
+                    let label = if mib >= 1024 { format!("{} GiB", mib / 1024) } else { format!("{mib} MiB") };
+                    let allowed = !vga_only || mib <= Definition::MAX_VGA_VRAM_MIB;
+                    let mut button = Button::new(label)
+                        .variant(if selected { Variant::PRIMARY } else { Variant::SECONDARY })
+                        .selected(selected);
+                    if !allowed {
+                        button = button.enabled(false).tooltip(
+                            TooltipSpec::new("Video memory")
+                                .disabled_text("Standard VGA supports at most 256 MiB. Choose VirtIO for more."),
+                        );
+                    }
+                    if button.show(ui).clicked() {
+                        self.vram_mib = Some(mib);
+                    }
+                }
+            });
+            caption(
+                ui,
+                "Bounds per-VM display memory (`vgamem_mb` on Standard VGA; `max_hostmem` and 3D `hostmem` on VirtIO). Automatic keeps QEMU's adapter default.",
+            );
+            ui.add_space(super::gaps(ui).section);
             choices(ui, "Monitors", &mut self.monitors, &[1, 2], |count| if count == 2 { "2" } else { "1" });
             caption(
                 ui,
@@ -1343,6 +1383,7 @@ impl Editor {
                 display: self.display,
                 architecture: self.architecture,
                 render_node: self.render_node.clone(),
+                vram_mib: self.vram_mib,
                 memory_mib: self.memory.trim().parse().unwrap_or(2048),
                 ..Default::default()
             };
@@ -2932,6 +2973,26 @@ mod tests {
             .unwrap()
             .contains("EGL_NOT_INITIALIZED")
         );
+    }
+
+    #[test]
+    fn display_settings_preserve_and_reload_vram_budget() {
+        use super::{MachineId, Place};
+        use craft_ui::testing::Fixture;
+
+        let initial = Definition { name: "Lab".into(), vram_mib: Some(512), ..Default::default() };
+        let mut editor = Editor::new(Some(MachineId::new_v4()), initial.clone());
+        assert_eq!(editor.definition().unwrap().vram_mib, Some(512));
+        editor.reload_hardware(&Definition { vram_mib: Some(256), ..initial });
+        assert_eq!(editor.definition().unwrap().vram_mib, Some(256));
+        editor.open_on(Place::Display);
+        let mut fixture = Fixture::new(move |ui| {
+            let _ = editor.show(ui);
+        });
+        fixture.room(egui::vec2(960., 720.)).settle();
+        if super::super::PERSISTENT_HOST {
+            assert!(fixture.texts().iter().any(|run| run.text.contains("Video memory")), "{:?}", fixture.texts());
+        }
     }
 
     #[test]

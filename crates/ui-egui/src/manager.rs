@@ -1753,6 +1753,9 @@ impl Desktop {
                 if super::PERSISTENT_HOST && sockets > 1 {
                     cpus = format!("{cpus} ({sockets} sockets × {} cores)", cfg.cpus / sockets);
                 }
+                let vram_label = cfg.vram_mib.map(|mib| {
+                    if mib >= 1024 { format!("{} GiB ({mib} MiB)", mib / 1024) } else { format!("{mib} MiB") }
+                });
                 let mut system = vec![("Memory", memory.as_str()), ("Processors", &cpus), ("Firmware", fw)];
                 if macos {
                     system.push(("Engine", boxcraft_engine::DiskEngine::Apple.label()));
@@ -1774,6 +1777,9 @@ impl Desktop {
                 if super::PERSISTENT_HOST {
                     system.insert(2, ("CPU", &cpu));
                     system.push(("Display", cfg.display.resolved(cfg.architecture).label()));
+                    if let Some(vram) = &vram_label {
+                        system.push(("Video memory", vram));
+                    }
                     if let Some(renderer) = &renderer {
                         system.push(("Renderer", renderer));
                     }

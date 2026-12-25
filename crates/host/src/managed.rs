@@ -2653,13 +2653,16 @@ fn command_with_backing(
         "-display",
         gl.as_ref().map_or("none", |gl| gl.display.as_str()),
         "-device",
-        match (arm, two_monitors(plan), &gl) {
-            (_, _, Some(gl)) => gl.device.as_str(),
+        &match (arm, two_monitors(plan), &gl) {
+            (_, _, Some(gl)) => gl.device.clone(),
             // Windows Setup brings no VirtIO graphics driver. Guided setup adds it for the starts from disk.
-            (true, ..) if plan.setup.is_some() && cfg.guest.starts_with("Windows") => "ramfb",
-            (true, ..) => super::emulation::arm_display(cfg),
-            (false, true, _) => TWO_HEADS,
-            (false, false, _) => super::live::display_device(cfg),
+            (true, ..) if plan.setup.is_some() && cfg.guest.starts_with("Windows") => "ramfb".to_owned(),
+            (true, ..) => super::emulation::arm_display_arg(cfg),
+            (false, true, _) => match cfg.vram_mib {
+                Some(mib) => format!("{TWO_HEADS},max_hostmem={mib}M"),
+                None => TWO_HEADS.to_owned(),
+            },
+            (false, false, _) => super::live::display_device_arg(cfg),
         },
         "-qmp",
         "unix:monitor,server=on,wait=off",
