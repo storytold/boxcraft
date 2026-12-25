@@ -268,6 +268,19 @@ fn the_autostart_line_names_what_started_and_every_failure() {
     );
 }
 
+fn should_sample_console_exposure(persistent_host: bool, apple_managed_host: bool, persistent_session: bool) -> bool {
+    (persistent_host || apple_managed_host) && persistent_session
+}
+
+#[test]
+fn console_exposure_sampling_runs_on_linux_and_apple_silicon_persistent_sessions() {
+    assert!(should_sample_console_exposure(true, false, true));
+    assert!(should_sample_console_exposure(false, true, true));
+    assert!(!should_sample_console_exposure(false, false, true));
+    assert!(!should_sample_console_exposure(true, false, false));
+    assert!(!should_sample_console_exposure(false, true, false));
+}
+
 impl Desktop {
     /// A desktop on the default preferences, saved nowhere: what a test or an embedding starts with.
     pub fn new(ctx: &Context, manager: Manager, installer: Option<PathBuf>) -> Self {
@@ -1351,7 +1364,7 @@ impl Desktop {
         if let Some(running) = &mut self.session
             && running.visible
         {
-            if PERSISTENT_HOST && running.session.persistent() {
+            if should_sample_console_exposure(PERSISTENT_HOST, APPLE_MANAGED_HOST, running.session.persistent()) {
                 // Keep sampling while the console shows, so its status line can say when the guest is exposed.
                 let sample = running.meter.sample(ui.ctx(), &self.manager, running.id);
                 running.exposed = sample.and_then(|sample| sample.remote_display.clone());
