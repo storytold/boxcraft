@@ -753,7 +753,18 @@ fn guest_tools_reports_rollback_guidance_and_creates_explicit_non_automatic_chec
         serde_json::from_slice(&out.stdout).unwrap()
     };
 
-    let created = json(&["create", "DriverLab", "--guest", "Windows 11", "--firmware", "bios", "--disk-gib", "1"]);
+    let created = json(&[
+        "create",
+        "DriverLab",
+        "--guest",
+        "Windows 11",
+        "--architecture",
+        "x86_64",
+        "--firmware",
+        "bios",
+        "--disk-gib",
+        "1",
+    ]);
     let id = created["id"].as_str().unwrap();
 
     // Without a disk, guest-tools is read-only and reports rollback guidance honestly.

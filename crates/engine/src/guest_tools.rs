@@ -2,7 +2,7 @@
 //! plus opt-in pre-change driver/guest-tools rollback checkpoints and recovery guidance.
 //! Advice queries are read-only: nothing here probes a guest or creates a checkpoint unless requested.
 use crate::{DiskEngine, Manager, SnapshotAction};
-use boxcraft_model::{Definition, DisplayAdapter, Firmware, MachineId};
+use boxcraft_model::{Definition, DisplayAdapter, MachineId};
 use serde::Serialize;
 
 /// Default description saved on an offline pre-change driver/guest-tools checkpoint.
@@ -339,7 +339,7 @@ impl Manager {
             }
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             {
-                if machine.disk.as_ref().is_none_or(|d| d.firmware != Firmware::Bios) {
+                if machine.disk.as_ref().is_none_or(|d| d.firmware != boxcraft_model::Firmware::Bios) {
                     return Err(
                         "Power off this UEFI guest before taking a pre-change checkpoint so UEFI variables are saved with the disk."
                             .into(),
@@ -570,7 +570,7 @@ mod tests {
             id: MachineId::new_v4(),
             gib: tpm_machine.config.disk_gib,
             architecture: boxcraft_model::Architecture::X86_64,
-            firmware: Firmware::Uefi,
+            firmware: boxcraft_model::Firmware::Uefi,
         });
         let tpm_dir = manager.disk_dir(tpm_id).unwrap();
         std::fs::create_dir_all(&tpm_dir).unwrap();
