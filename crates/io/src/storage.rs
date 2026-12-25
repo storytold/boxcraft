@@ -505,6 +505,22 @@ pub fn import_archive(
     Err(Error::Disk("Importing a portable archive requires a QEMU host".into()))
 }
 
+#[cfg(qcow_store)]
+fn check_export_pid(dir: &Path, what: &str) -> Result<(), Error> {
+    // A crashed BoxCraft session leaves both runtime.json and a stale qemu.pid; the caller holds
+    // this disk's exclusive lease and verifies via runtime.json that no QEMU process runs.
+    // A stray qemu.pid without a regular runtime.json cannot be verified as stopped.
+    let pid = match std::fs::symlink_metadata(dir.join("qemu.pid")) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    if pid && !std::fs::symlink_metadata(dir.join("runtime.json")).is_ok_and(|meta| meta.is_file()) {
+        return Err(Error::Disk(format!("Confirm the VM has shut down normally before exporting its {what}")));
+    }
+    Ok(())
+}
+
 /// Create the disk of the host's own engine: a raw image for Apple's framework, a VHDX for Hyper-V.
 #[cfg(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64")))]
 pub use native::allocate as allocate_native;

@@ -117,14 +117,7 @@ fn prepare(lease: &DiskLease, destination: &Path) -> Result<(PathBuf, tempfile::
     if !absent(&destination)? {
         return Err(Error::Disk("The requested disk export destination already exists".into()));
     }
-    // A crashed BoxCraft session leaves both runtime.json and a stale qemu.pid; the caller holds
-    // this disk's exclusive lease and verifies via runtime.json that no QEMU process runs.
-    // A stray qemu.pid without a regular runtime.json cannot be verified as stopped.
-    if !absent(&lease.dir.join("qemu.pid"))?
-        && !fs::symlink_metadata(lease.dir.join("runtime.json")).is_ok_and(|meta| meta.is_file())
-    {
-        return Err(Error::Disk("Confirm the VM has shut down normally before exporting its disk".into()));
-    }
+    super::check_export_pid(&lease.dir, "disk")?;
     platform::recheck(lease)?;
     let virtual_bytes = u64::from(lease.disk.gib) * GIB;
     // Conservatively reserve the full logical disk plus conversion overhead.
