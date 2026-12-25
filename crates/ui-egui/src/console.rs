@@ -317,6 +317,28 @@ impl IdlePause {
         }
     }
 
+    fn eligible(persistent: bool, installing: bool, status: &str, busy: bool) -> bool {
+        persistent && !installing && status == "Running" && !busy
+    }
+
+    fn pause_notice(mins: u16) -> String {
+        format!("Paused automatically after {} idle. Click or press a key to resume.", format_idle_minutes(mins))
+    }
+
+    fn is_activity_event(event: &Input) -> bool {
+        matches!(event, Input::Key { .. } | Input::PointerMoved(_) | Input::PointerButton { .. })
+    }
+
+    fn wake_from_events(&self, menu_open: bool, focused: bool, screen: egui::Rect, events: &[Input]) -> bool {
+        self.is_auto_paused()
+            && !menu_open
+            && events.iter().any(|ev| match ev {
+                Input::PointerButton { pos, pressed: true, .. } => screen.contains(*pos),
+                Input::Key { pressed: true, .. } => focused,
+                _ => false,
+            })
+    }
+
     fn confirm_pause_sent(&mut self, mins: u16) {
         self.pending_pause = Some(mins);
     }
@@ -892,14 +914,7 @@ impl Running {
                     self.status = "Paused";
                     let auto_paused_mins = self.idle.on_notice_paused();
                     if !self.show_clipboard_fallback() {
-                        if let Some(mins) = auto_paused_mins {
-                            self.info = format!(
-                                "Paused automatically after {} idle. Click or press a key to resume.",
-                                format_idle_minutes(mins)
-                            );
-                        } else {
-                            self.info.clear();
-                        }
+                        self.info = auto_paused_mins.map(IdlePause::pause_notice).unwrap_or_default();
                     }
                 }
                 Notice::Message { text: m, at } => {
@@ -1085,15 +1100,14 @@ impl Running {
             self.release();
         }
         // Opt-in per-VM idle pause: pauses a running persistent guest cleanly and never powers it off.
-        let idle_eligible = self.session.persistent()
-            && !self.session.installing()
-            && self.status == "Running"
-            && self.confirm.is_none()
-            && !self.closing
-            && self.transfer.is_none()
-            && self.typing.is_none()
-            && self.active_transfer.is_none()
-            && self.sending.is_none();
+        let busy = self.confirm.is_some()
+            || self.closing
+            || self.transfer.is_some()
+            || self.typing.is_some()
+            || self.active_transfer.is_some()
+            || self.sending.is_some();
+        let idle_eligible =
+            IdlePause::eligible(self.session.persistent(), self.session.installing(), self.status, busy);
         if let IdleAction::Pause(mins) = self.idle.poll(Instant::now(), self.idle_pause_minutes, idle_eligible)
             && self.dispatch(Control::Pause)
         {
@@ -1854,16 +1868,9 @@ impl Running {
                 ui.painter().rect_filled(rect.intersect(area), 0., craft_ui::style::rgba_color(scrim));
                 ui.add_space((area.height() * 0.5 - 17.).max(0.));
                 if self.confirm.is_none() && !self.closing {
-                    let wake_input = self.idle.is_auto_paused()
-                        && !self.menu_open
-                        && ui.input(|i| {
-                            i.events.iter().any(|ev| match ev {
-                                Input::PointerButton { pos, pressed: true, .. } => rect.intersect(area).contains(*pos),
-                                Input::Key { pressed: true, .. } => i.focused,
-                                _ => false,
-                            })
-                        });
-                    if wake_input {
+                    if ui.input(|i| {
+                        self.idle.wake_from_events(self.menu_open, i.focused, rect.intersect(area), &i.events)
+                    }) {
                         self.note_user_activity();
                     }
                     ui.vertical_centered(|ui| {
@@ -2023,7 +2030,7 @@ impl Running {
             if !self.captured {
                 continue;
             }
-            if matches!(event, Input::Key { .. } | Input::PointerMoved(_) | Input::PointerButton { .. }) {
+            if IdlePause::is_activity_event(&event) {
                 self.note_user_activity();
             }
             if let Input::Key { modifiers, .. } | Input::PointerButton { modifiers, .. } = event
@@ -4060,4 +4067,46 @@ fn idle_pause_pauses_after_timeout_wakes_on_use_and_respects_manual_pauses() {
 
     assert_eq!(format_idle_minutes(1), "1 minute");
     assert_eq!(format_idle_minutes(15), "15 minutes");
+    assert!(IdlePause::pause_notice(1).contains("1 minute"));
+    assert!(IdlePause::pause_notice(30).contains("30 minutes"));
+    assert!(IdlePause::eligible(true, false, "Running", false));
+    assert!(!IdlePause::eligible(false, false, "Running", false));
+    assert!(!IdlePause::eligible(true, true, "Running", false));
+    assert!(!IdlePause::eligible(true, false, "Paused", false));
+    assert!(!IdlePause::eligible(true, false, "Running", true));
+
+    let screen = egui::Rect::from_min_max(egui::Pos2::new(10., 10.), egui::Pos2::new(110., 110.));
+    let click_in = Input::PointerButton {
+        pos: egui::Pos2::new(50., 50.),
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let click_out = Input::PointerButton {
+        pos: egui::Pos2::new(200., 200.),
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let key_press = Input::Key {
+        key: egui::Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    assert!(IdlePause::is_activity_event(&click_in));
+    assert!(IdlePause::is_activity_event(&key_press));
+    assert!(!IdlePause::is_activity_event(&Input::WindowFocused(true)));
+    // Not auto-paused: never triggers wake.
+    assert!(!idle.wake_from_events(false, true, screen, std::slice::from_ref(&click_in)));
+    // Auto-paused: click inside screen or focused keypress wakes; outside click, unfocused key, or open menu do not.
+    assert_eq!(idle.poll(t0 + Duration::from_secs(90 * 60), Some(15), true), IdleAction::Pause(15));
+    idle.confirm_pause_sent(15);
+    assert_eq!(idle.on_notice_paused(), Some(15));
+    assert!(idle.wake_from_events(false, false, screen, std::slice::from_ref(&click_in)));
+    assert!(!idle.wake_from_events(false, true, screen, std::slice::from_ref(&click_out)));
+    assert!(idle.wake_from_events(false, true, screen, std::slice::from_ref(&key_press)));
+    assert!(!idle.wake_from_events(false, false, screen, std::slice::from_ref(&key_press)));
+    assert!(!idle.wake_from_events(true, true, screen, std::slice::from_ref(&click_in)));
 }
