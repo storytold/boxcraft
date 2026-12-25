@@ -134,7 +134,7 @@ enum Command {
         #[arg(long, required = true)]
         trust_source: bool,
     },
-    /// Copy a standalone raw, QCOW2, VDI, VHD or sparse VMDK disk into a new powered-off, disconnected QEMU machine.
+    /// Copy a standalone raw, QCOW2, VDI, VHD or sparse VMDK disk (up to 128 GiB) into a new powered-off, disconnected QEMU machine.
     ImportDisk {
         path: PathBuf,
         #[arg(long)]

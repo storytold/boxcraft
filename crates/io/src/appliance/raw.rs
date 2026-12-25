@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 
 pub(crate) const MAX_DISK: u64 = 128 * 1024 * 1024 * 1024;
+pub(crate) const TOO_LARGE: Error = Error::Appliance("Disk images larger than 128 GiB cannot be imported");
 const MAX_AUX_META: u64 = 256 * 1024;
 const MAX_AUX_NVRAM: u64 = 16 * 1024 * 1024;
 const MAX_AUX_ISO: u64 = 8 * 1024 * 1024 * 1024;
