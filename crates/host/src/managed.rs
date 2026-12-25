@@ -4829,12 +4829,11 @@ fn stale_pid_is_not_an_orderly_exit_or_permission_to_control() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
     let id = MachineId::new_v4();
-    fs::write(
-        dir.join("runtime.json"),
-        json!({"id":id,"token":MachineId::new_v4(),"guided":false,"optical":false}).to_string(),
-    )
-    .unwrap();
+    let token = MachineId::new_v4();
+    fs::write(dir.join("runtime.json"), json!({"id":id,"token":token,"guided":false,"optical":false}).to_string())
+        .unwrap();
     let session = Instance::load(dir, id).unwrap();
+    assert_eq!(session.session_token(), token);
     assert_eq!(session.state().unwrap(), "off");
     assert_eq!(session.status_result(Err(io::ErrorKind::ConnectionReset.into())).unwrap(), "off");
     fs::write(dir.join("qemu.pid"), std::process::id().to_string()).unwrap();

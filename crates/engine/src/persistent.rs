@@ -1783,48 +1783,23 @@ impl Manager {
     pub fn prepare_for_host_sleep(&self) -> Result<Vec<HostSleepOutcome>, String> {
         let mut outcomes = Vec::new();
         for machine in self.machines() {
-            if machine.config.host_sleep != crate::HostSleep::Pause {
-                continue;
-            }
-            let Ok(state) = self.machine_state(machine.id) else {
-                continue;
-            };
-            match state.as_str() {
-                "running" => {
+            if let Some(outcome) = prepare_machine_for_host_sleep(
+                machine,
+                || self.machine_state(machine.id),
+                || {
                     #[cfg(qemu_host)]
-                    let token = self.instance(machine.id).ok().map(|run| run.session_token());
-                    #[cfg(not(qemu_host))]
-                    let token: Option<MachineId> = None;
-
-                    match self.control(machine.id, Control::Pause) {
-                        Ok(()) => {
-                            let detail = self
-                                .disk_dir(machine.id)
-                                .and_then(|dir| write_sleep_marker(&dir, token))
-                                .err()
-                                .map(|err| format!("Paused, but could not record sleep marker ({err})."));
-                            outcomes.push(HostSleepOutcome {
-                                id: machine.id,
-                                name: machine.config.name.clone(),
-                                action: "paused",
-                                detail,
-                            });
-                        }
-                        Err(err) => outcomes.push(HostSleepOutcome {
-                            id: machine.id,
-                            name: machine.config.name.clone(),
-                            action: "failed",
-                            detail: Some(err),
-                        }),
+                    {
+                        self.instance(machine.id).ok().map(|run| run.session_token())
                     }
-                }
-                "paused" => outcomes.push(HostSleepOutcome {
-                    id: machine.id,
-                    name: machine.config.name.clone(),
-                    action: "already_paused",
-                    detail: Some("Manually paused; left paused for wake.".into()),
-                }),
-                _ => {}
+                    #[cfg(not(qemu_host))]
+                    {
+                        None
+                    }
+                },
+                || self.control(machine.id, Control::Pause),
+                || self.disk_dir(machine.id),
+            ) {
+                outcomes.push(outcome);
             }
         }
         Ok(outcomes)
@@ -1839,79 +1814,132 @@ impl Manager {
             let Ok(dir) = self.disk_dir(machine.id) else {
                 continue;
             };
-            let marker = match read_sleep_marker(&dir) {
-                Ok(Some(marker)) => marker,
-                Ok(None) => continue,
-                Err(err) => {
-                    clear_sleep_marker(&dir);
-                    outcomes.push(HostSleepOutcome {
-                        id: machine.id,
-                        name: machine.config.name.clone(),
-                        action: "cleared_stale",
-                        detail: Some(err),
-                    });
-                    continue;
-                }
-            };
-            let state = match self.machine_state(machine.id) {
-                Ok(state) => state,
-                Err(err) => {
-                    outcomes.push(HostSleepOutcome {
-                        id: machine.id,
-                        name: machine.config.name.clone(),
-                        action: "failed",
-                        detail: Some(err),
-                    });
-                    continue;
-                }
-            };
-            if state != "paused" {
-                clear_sleep_marker(&dir);
-                outcomes.push(HostSleepOutcome {
-                    id: machine.id,
-                    name: machine.config.name.clone(),
-                    action: "cleared_stale",
-                    detail: Some(format!("Machine is {state}, not paused.")),
-                });
-                continue;
-            }
-            if let Some(expected_token) = marker.token {
-                #[cfg(qemu_host)]
-                let current_token = self.instance(machine.id).ok().map(|run| run.session_token());
-                #[cfg(not(qemu_host))]
-                let current_token: Option<MachineId> = None;
-                if current_token != Some(expected_token) {
-                    clear_sleep_marker(&dir);
-                    outcomes.push(HostSleepOutcome {
-                        id: machine.id,
-                        name: machine.config.name.clone(),
-                        action: "cleared_stale",
-                        detail: Some("Session changed since host sleep; left paused.".into()),
-                    });
-                    continue;
-                }
-            }
-            match self.control(machine.id, Control::Resume) {
-                Ok(()) => {
-                    clear_sleep_marker(&dir);
-                    let detail = self.sync_time(machine.id).ok().map(|()| "Guest clock synced.".to_owned());
-                    outcomes.push(HostSleepOutcome {
-                        id: machine.id,
-                        name: machine.config.name.clone(),
-                        action: "resumed",
-                        detail,
-                    });
-                }
-                Err(err) => outcomes.push(HostSleepOutcome {
-                    id: machine.id,
-                    name: machine.config.name.clone(),
-                    action: "failed",
-                    detail: Some(err),
-                }),
+            if let Some(outcome) = resume_machine_after_host_sleep(
+                machine,
+                &dir,
+                || self.machine_state(machine.id),
+                || {
+                    #[cfg(qemu_host)]
+                    {
+                        self.instance(machine.id).ok().map(|run| run.session_token())
+                    }
+                    #[cfg(not(qemu_host))]
+                    {
+                        None
+                    }
+                },
+                || self.control(machine.id, Control::Resume),
+                || self.sync_time(machine.id),
+            ) {
+                outcomes.push(outcome);
             }
         }
         Ok(outcomes)
     }
+}
+
+fn prepare_machine_for_host_sleep(
+    machine: &crate::Machine,
+    state: impl FnOnce() -> Result<String, String>,
+    session_token: impl FnOnce() -> Option<MachineId>,
+    pause: impl FnOnce() -> Result<(), String>,
+    disk_dir: impl FnOnce() -> Result<std::path::PathBuf, String>,
+) -> Option<HostSleepOutcome> {
+    if machine.config.host_sleep != crate::HostSleep::Pause {
+        return None;
+    }
+    let current = state().ok()?;
+    match current.as_str() {
+        "running" => {
+            let token = session_token();
+            Some(match pause() {
+                Ok(()) => {
+                    let detail = disk_dir()
+                        .and_then(|dir| write_sleep_marker(&dir, token))
+                        .err()
+                        .map(|err| format!("Paused, but could not record sleep marker ({err})."));
+                    HostSleepOutcome { id: machine.id, name: machine.config.name.clone(), action: "paused", detail }
+                }
+                Err(err) => HostSleepOutcome {
+                    id: machine.id,
+                    name: machine.config.name.clone(),
+                    action: "failed",
+                    detail: Some(err),
+                },
+            })
+        }
+        "paused" => Some(HostSleepOutcome {
+            id: machine.id,
+            name: machine.config.name.clone(),
+            action: "already_paused",
+            detail: Some("Manually paused; left paused for wake.".into()),
+        }),
+        _ => None,
+    }
+}
+
+fn resume_machine_after_host_sleep(
+    machine: &crate::Machine,
+    dir: &Path,
+    state: impl FnOnce() -> Result<String, String>,
+    session_token: impl FnOnce() -> Option<MachineId>,
+    resume: impl FnOnce() -> Result<(), String>,
+    sync_time: impl FnOnce() -> Result<(), String>,
+) -> Option<HostSleepOutcome> {
+    let marker = match read_sleep_marker(dir) {
+        Ok(Some(marker)) => marker,
+        Ok(None) => return None,
+        Err(err) => {
+            clear_sleep_marker(dir);
+            return Some(HostSleepOutcome {
+                id: machine.id,
+                name: machine.config.name.clone(),
+                action: "cleared_stale",
+                detail: Some(err),
+            });
+        }
+    };
+    let current = match state() {
+        Ok(state) => state,
+        Err(err) => {
+            return Some(HostSleepOutcome {
+                id: machine.id,
+                name: machine.config.name.clone(),
+                action: "failed",
+                detail: Some(err),
+            });
+        }
+    };
+    if current != "paused" {
+        clear_sleep_marker(dir);
+        return Some(HostSleepOutcome {
+            id: machine.id,
+            name: machine.config.name.clone(),
+            action: "cleared_stale",
+            detail: Some(format!("Machine is {current}, not paused.")),
+        });
+    }
+    if let Some(expected_token) = marker.token
+        && session_token() != Some(expected_token)
+    {
+        clear_sleep_marker(dir);
+        return Some(HostSleepOutcome {
+            id: machine.id,
+            name: machine.config.name.clone(),
+            action: "cleared_stale",
+            detail: Some("Session changed since host sleep; left paused.".into()),
+        });
+    }
+    Some(match resume() {
+        Ok(()) => {
+            clear_sleep_marker(dir);
+            let detail = sync_time().ok().map(|()| "Guest clock synced.".to_owned());
+            HostSleepOutcome { id: machine.id, name: machine.config.name.clone(), action: "resumed", detail }
+        }
+        Err(err) => {
+            HostSleepOutcome { id: machine.id, name: machine.config.name.clone(), action: "failed", detail: Some(err) }
+        }
+    })
 }
 
 /// Marker filename kept inside a machine folder while a guest is paused by `prepare_for_host_sleep`.
@@ -2204,4 +2232,151 @@ fn host_sleep_markers_and_stopped_machine_policies_behave_safely() {
     let base = crate::Definition::default();
     let edited = crate::Definition { host_sleep: crate::HostSleep::Pause, ..base.clone() };
     assert!(crate::only_running_changes(&base, &edited));
+
+    // Exercise every prepare/resume state transition directly on a machine folder.
+    let mut keep_machine = manager.get(id).unwrap().clone();
+    keep_machine.config.host_sleep = crate::HostSleep::KeepRunning;
+    assert!(
+        prepare_machine_for_host_sleep(
+            &keep_machine,
+            || Ok("running".into()),
+            || Some(token),
+            || panic!("KeepRunning must never pause"),
+            || Ok(vm_dir.clone()),
+        )
+        .is_none()
+    );
+
+    let pause_machine = manager.get(id).unwrap().clone();
+    // Manually paused guest is reported already_paused and gets no marker.
+    let already = prepare_machine_for_host_sleep(
+        &pause_machine,
+        || Ok("paused".into()),
+        || Some(token),
+        || panic!("already paused must not re-pause"),
+        || Ok(vm_dir.clone()),
+    )
+    .unwrap();
+    assert_eq!(already.action, "already_paused");
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
+
+    // Pause failure reports failed without writing a marker.
+    let failed_pause = prepare_machine_for_host_sleep(
+        &pause_machine,
+        || Ok("running".into()),
+        || Some(token),
+        || Err("qmp closed".into()),
+        || Ok(vm_dir.clone()),
+    )
+    .unwrap();
+    assert_eq!(failed_pause.action, "failed");
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
+
+    // Successful pause with failing marker write reports paused with detail.
+    let marker_err = prepare_machine_for_host_sleep(
+        &pause_machine,
+        || Ok("running".into()),
+        || Some(token),
+        || Ok(()),
+        || Err("no folder".into()),
+    )
+    .unwrap();
+    assert_eq!(marker_err.action, "paused");
+    assert!(marker_err.detail.as_deref().unwrap().contains("sleep marker"));
+
+    // Successful pause writes session-bound marker.
+    let paused = prepare_machine_for_host_sleep(
+        &pause_machine,
+        || Ok("running".into()),
+        || Some(token),
+        || Ok(()),
+        || Ok(vm_dir.clone()),
+    )
+    .unwrap();
+    assert_eq!(paused.action, "paused");
+    assert_eq!(paused.detail, None);
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(Some(SleepMarker { version: 1, token: Some(token) })));
+
+    // State query failure leaves marker untouched and reports failed.
+    let state_err = resume_machine_after_host_sleep(
+        &pause_machine,
+        &vm_dir,
+        || Err("probe failed".into()),
+        || Some(token),
+        || panic!("must not resume on state error"),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(state_err.action, "failed");
+    assert!(read_sleep_marker(&vm_dir).unwrap().is_some());
+
+    // Mismatched session token clears stale marker and leaves guest paused.
+    let other_token = MachineId::new_v4();
+    let stale_tok = resume_machine_after_host_sleep(
+        &pause_machine,
+        &vm_dir,
+        || Ok("paused".into()),
+        || Some(other_token),
+        || panic!("must not resume mismatched session"),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(stale_tok.action, "cleared_stale");
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
+
+    // Corrupt marker is cleared cleanly on resume.
+    std::fs::write(vm_dir.join(SLEEP_PAUSED), b"{bad").unwrap();
+    let corrupt = resume_machine_after_host_sleep(
+        &pause_machine,
+        &vm_dir,
+        || Ok("paused".into()),
+        || Some(token),
+        || panic!("must not resume corrupt marker"),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(corrupt.action, "cleared_stale");
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
+
+    // Resume failure reports failed and keeps marker for retry.
+    write_sleep_marker(&vm_dir, Some(token)).unwrap();
+    let resume_err = resume_machine_after_host_sleep(
+        &pause_machine,
+        &vm_dir,
+        || Ok("paused".into()),
+        || Some(token),
+        || Err("qmp refused".into()),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(resume_err.action, "failed");
+
+    // Matching session token resumes, clears marker, and records best-effort sync_time.
+    let resumed_ok = resume_machine_after_host_sleep(
+        &pause_machine,
+        &vm_dir,
+        || Ok("paused".into()),
+        || Some(token),
+        || Ok(()),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(resumed_ok.action, "resumed");
+    assert_eq!(resumed_ok.detail.as_deref(), Some("Guest clock synced."));
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
+
+    // Sync time failure does not fail resume.
+    write_sleep_marker(&vm_dir, Some(token)).unwrap();
+    let resumed_nosync = resume_machine_after_host_sleep(
+        &pause_machine,
+        &vm_dir,
+        || Ok("paused".into()),
+        || Some(token),
+        || Ok(()),
+        || Err("no agent".into()),
+    )
+    .unwrap();
+    assert_eq!(resumed_nosync.action, "resumed");
+    assert_eq!(resumed_nosync.detail, None);
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
 }
