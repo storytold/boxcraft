@@ -111,7 +111,7 @@ pub fn serve(config: Config) -> Result<(), Failure> {
     if let Some(fingerprint) = &server.host_fingerprint {
         banner["host_fingerprint"] = json!(fingerprint);
     }
-    println!("{banner}");
+    crate::emit(&banner.to_string())?;
     server.run(listener);
     Ok(())
 }
