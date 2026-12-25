@@ -707,9 +707,8 @@ impl LibraryTools {
                 if disposable {
                     result["disposable"] = json!(true);
                 }
-                if let Some(notice) = session.notice() {
-                    result["notice"] = json!(notice);
-                }
+                let win_notice = windows_qemu_session_notice(cfg!(target_os = "windows"), manager.disk_engine(id));
+                attach_start_notices(&mut result, session.notice(), win_notice);
                 result
             }
             "start_live" => {
@@ -857,6 +856,57 @@ fn install(
         done["virtio_drivers"] = json!(started.virtio_drivers);
     }
     Ok(done)
+}
+
+fn windows_qemu_session_notice(is_windows: bool, engine: Option<boxcraft_engine::DiskEngine>) -> Option<&'static str> {
+    (is_windows && engine == Some(boxcraft_engine::DiskEngine::Qemu)).then_some(
+        "On Windows, QEMU guests stop when the MCP or REST server ends. Shut the guest down before stopping the server.",
+    )
+}
+
+fn attach_start_notices(result: &mut Value, session_notice: Option<&str>, windows_qemu_notice: Option<&str>) {
+    if windows_qemu_notice.is_some() {
+        result["ends_with_session"] = json!(true);
+    }
+    let combined = match (session_notice, windows_qemu_notice) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (Some(a), None) => Some(a.to_owned()),
+        (None, Some(b)) => Some(b.to_owned()),
+        (None, None) => None,
+    };
+    if let Some(notice) = combined {
+        result["notice"] = json!(notice);
+    }
+}
+
+#[test]
+fn start_machine_reports_windows_qemu_session_lifetime_and_merges_notices() {
+    use boxcraft_engine::DiskEngine;
+    assert!(windows_qemu_session_notice(true, Some(DiskEngine::Qemu)).is_some());
+    assert!(windows_qemu_session_notice(true, Some(DiskEngine::HyperV)).is_none());
+    assert!(windows_qemu_session_notice(false, Some(DiskEngine::Qemu)).is_none());
+    assert!(windows_qemu_session_notice(true, None).is_none());
+
+    let mut plain = json!({"id": "1", "requested": "start"});
+    attach_start_notices(&mut plain, None, None);
+    assert!(plain.get("ends_with_session").is_none() && plain.get("notice").is_none());
+
+    let mut win_only = json!({"id": "1", "requested": "start"});
+    let win_msg = windows_qemu_session_notice(true, Some(DiskEngine::Qemu));
+    attach_start_notices(&mut win_only, None, win_msg);
+    assert_eq!(win_only["ends_with_session"], json!(true));
+    assert!(win_only["notice"].as_str().unwrap().contains("Windows"));
+
+    let mut both = json!({"id": "1", "requested": "start"});
+    attach_start_notices(&mut both, Some("NAT note."), win_msg);
+    assert_eq!(both["ends_with_session"], json!(true));
+    let merged = both["notice"].as_str().unwrap();
+    assert!(merged.contains("NAT note.") && merged.contains("Windows"), "{merged}");
+
+    let mut session_only = json!({"id": "1", "requested": "start"});
+    attach_start_notices(&mut session_only, Some("DNS note."), None);
+    assert!(session_only.get("ends_with_session").is_none());
+    assert_eq!(session_only["notice"], json!("DNS note."));
 }
 
 fn installers() -> Value {
