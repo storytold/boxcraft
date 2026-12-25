@@ -322,7 +322,7 @@ mod qemu {
         }
         fn serial_instance(&self, id: MachineId) -> Result<Instance, String> {
             self.serial_socket(id)?;
-            let instance = self.instance(id)?;
+            let instance = Instance::load(&self.disk_dir(id)?, id)?;
             if !instance.running() {
                 return Err("Start this machine from disk first. Its serial port exists only while it runs.".into());
             }
@@ -340,9 +340,13 @@ mod qemu {
         /// Whether a running disk session is currently serving this machine's serial socket.
         /// Live ISO sessions do not attach a serial socket, even if a stale socket file remains on disk.
         pub fn serial_socket_listening(&self, id: MachineId) -> bool {
-            self.serial_socket(id)
-                .ok()
-                .is_some_and(|socket| self.instance(id).is_ok_and(|instance| instance.running()) && socket.exists())
+            self.serial_socket(id).ok().is_some_and(|socket| {
+                self.disk_dir(id)
+                    .ok()
+                    .and_then(|dir| Instance::load(&dir, id).ok())
+                    .is_some_and(|instance| instance.running())
+                    && socket.exists()
+            })
         }
         /// The machine folder of a disk guest and its session, which may have ended.
         #[cfg(target_os = "linux")]
@@ -2431,4 +2435,21 @@ fn serial_socket_is_not_listening_with_only_a_stale_socket_or_live_session() {
     // Stale socket file left behind after an earlier disk run must not report listening when no disk session runs.
     std::fs::write(&socket, b"").unwrap();
     assert!(!manager.serial_socket_listening(id));
+
+    // Even when a live ISO session folder exists beside the disk folder, only the disk instance counts.
+    let live_dir = disk_dir.with_file_name(format!("{id}.live"));
+    std::fs::create_dir(&live_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&live_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(
+        live_dir.join("runtime.json"),
+        serde_json::json!({"id": id, "token": crate::MachineId::new_v4(), "guided": false, "optical": true})
+            .to_string(),
+    )
+    .unwrap();
+    assert!(!manager.serial_socket_listening(id));
+    assert!(manager.serial_send(id, "hi", std::time::Duration::from_millis(50)).is_err());
 }
