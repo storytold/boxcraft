@@ -20,9 +20,9 @@ enum Escape {
     Start,
     /// Inside `ESC [`, with the parameter bytes so far.
     Csi(String),
-    /// Inside `ESC ]` (an operating system command), up to BEL or `ESC \`.
-    Osc { escaped: bool },
-    /// After an ESC that takes one more byte, such as a character set choice.
+    /// Inside a control string (`ESC ]`, `ESC P` and the like), up to the ESC of `ESC \`. BEL ends some too.
+    Text { bell: bool },
+    /// After an ESC that takes more bytes, such as a character set choice.
     Skip,
 }
 
@@ -90,20 +90,33 @@ impl Screen {
     }
 
     fn put(&mut self, c: char) {
+        // ESC starts a new sequence and CAN or SUB gives up, wherever the guest left the last one.
+        if matches!(c, '\u{1b}' | '\u{18}' | '\u{1a}') {
+            self.escape = if c == '\u{1b}' { Escape::Start } else { Escape::None };
+            return;
+        }
+        // Other control characters act as usual in the middle of a sequence, but not of a string.
+        if c.is_control() && !matches!(self.escape, Escape::Text { .. }) {
+            return self.plain(c);
+        }
         match std::mem::replace(&mut self.escape, Escape::None) {
             Escape::None => self.plain(c),
             Escape::Start => {
                 self.escape = match c {
                     '[' => Escape::Csi(String::new()),
-                    ']' => Escape::Osc { escaped: false },
-                    '(' | ')' | '*' | '+' | '#' | '%' => Escape::Skip,
+                    ']' | 'P' | 'X' | '^' | '_' => Escape::Text { bell: c == ']' },
+                    ' '..='/' => Escape::Skip,
                     _ => Escape::None,
                 }
             }
-            Escape::Skip => {}
-            Escape::Osc { escaped } => {
-                if !(c == '\u{7}' || escaped && c == '\\') {
-                    self.escape = Escape::Osc { escaped: c == '\u{1b}' };
+            Escape::Skip => {
+                if (' '..='/').contains(&c) {
+                    self.escape = Escape::Skip;
+                }
+            }
+            Escape::Text { bell } => {
+                if !(bell && c == '\u{7}') {
+                    self.escape = Escape::Text { bell };
                 }
             }
             Escape::Csi(mut params) => {
@@ -127,7 +140,6 @@ impl Screen {
             '\n' | '\u{b}' | '\u{c}' => self.newline(),
             '\u{8}' => self.column = self.column.saturating_sub(1),
             '\t' => self.column = ((self.column / 8 + 1) * 8).min(WIDTH - 1),
-            '\u{1b}' => self.escape = Escape::Start,
             c if c.is_control() => {}
             c => {
                 let column = self.column;
@@ -252,6 +264,31 @@ fn a_character_split_between_reads_and_invalid_bytes_are_kept_apart() {
     screen.feed(&word[4..]);
     screen.feed(b" \xff!");
     assert_eq!(screen.text(), "caf\u{e9} \u{fffd}!");
+}
+
+#[test]
+fn control_strings_are_dropped_whole_and_an_unfinished_one_does_not_hide_what_follows() {
+    let shown = |bytes: &[u8]| {
+        let mut screen = Screen::default();
+        screen.feed(bytes);
+        screen.text()
+    };
+    // Device control, privacy, application and start-of-string payloads are not text.
+    for introducer in ["P", "X", "^", "_", "]"] {
+        assert_eq!(shown(format!("a\x1b{introducer}payload\x1b\\b").as_bytes()), "ab", "ESC {introducer}");
+    }
+    // An escape sequence with an intermediate byte takes one more.
+    assert_eq!(shown(b"a\x1b Fb"), "ab");
+    assert_eq!(shown(b"a\x1b$(Bb"), "ab");
+    // BEL ends a title. In the other strings it is content.
+    assert_eq!(shown(b"a\x1b]0;title\x07b"), "ab");
+    assert_eq!(shown(b"a\x1bPx\x07y\x1b\\b"), "ab");
+    // A title cut off by a reset ends at the next sequence, and a cancelled one at the cancel.
+    assert_eq!(shown(b"a\x1b]0;tit\x1b[0mb"), "ab");
+    assert_eq!(shown(b"a\x1b]0;tit\x18b"), "ab");
+    // So does a colour cut off half way. A line break inside a sequence still breaks the line.
+    assert_eq!(shown(b"a\x1b[1;3\x1b[0mb"), "ab");
+    assert_eq!(shown(b"a\x1b[1;3\r\n1mb"), "a\nb");
 }
 
 #[test]
