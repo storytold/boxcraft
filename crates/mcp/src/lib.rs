@@ -197,7 +197,15 @@ impl LibraryTools {
         }
     }
 
-    fn run(self, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    fn run(self, input: impl BufRead, output: impl Write) -> io::Result<()> {
+        let cleanup = self.cleanup.clone();
+        let result = self.answer(input, output);
+        // A client that went away ends the session with an error. What the session started ends all the same.
+        cleanup.finish();
+        result
+    }
+
+    fn answer(self, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
         let mut server =
             Server::new(INFO, self).with_options(Options { strict_request_ids: true, ..Default::default() });
         while let Some(message) = read_message(&mut input, INFO.max_line)? {
@@ -215,7 +223,6 @@ impl LibraryTools {
                 output.flush()?;
             }
         }
-        server.tools().cleanup.finish();
         Ok(())
     }
 }
