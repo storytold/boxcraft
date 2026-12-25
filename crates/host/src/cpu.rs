@@ -59,6 +59,9 @@ pub struct HostCpuReport {
     /// x86 CPU security flaw mitigation flags supported by this host.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_mitigations: Vec<String>,
+    /// True when host CPU expansion succeeded and `host_mitigations` was verified against this host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mitigations_probed: bool,
     /// Named CPU models reported by QEMU, runnable ones first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<CpuDefinition>,
@@ -225,7 +228,9 @@ pub fn resolve_cpu_model(cfg: &Definition, report: &HostCpuReport, emulated_x86_
         }
         CpuModel::Named(name) => {
             if !report.supported {
-                return Ok(name.clone());
+                return Err(report.note.clone().unwrap_or_else(|| {
+                    format!("Could not probe QEMU CPU models on this host to verify CPU model {name}.")
+                }));
             }
             if let Some(def) = report.models.iter().find(|d| d.name == *name) {
                 if def.runnable {
@@ -253,13 +258,26 @@ pub fn resolve_mitigations(cfg: &Definition, report: &HostCpuReport, emulated_x8
     report.host_mitigations.clone()
 }
 
-/// Check whether `cfg.processor.model` is runnable on this host, returning `Ok(())` when allowed or
-/// QEMU's exact refusal reason. Only invokes the QEMU QMP probe when `HostModel` or `Named` is used.
+/// Check whether `cfg.processor.model` and (when required) `cfg.processor.mitigations` can be honored
+/// on this host, returning `Ok(())` when allowed or QEMU's exact refusal reason.
 pub fn check_cpu_model(cfg: &Definition, emulated_x86_64: bool, require_probe: bool) -> Result<(), String> {
+    check_cpu_model_with_report(cfg, emulated_x86_64, require_probe, probe)
+}
+
+/// Pure testable variant of [`check_cpu_model`] that takes a lazy report provider so callers never
+/// spawn QEMU when `Host` / `Baseline` without mitigations is selected.
+pub fn check_cpu_model_with_report<'a>(
+    cfg: &Definition,
+    emulated_x86_64: bool,
+    require_probe: bool,
+    get_report: impl FnOnce() -> &'a HostCpuReport,
+) -> Result<(), String> {
     if cfg.architecture.resolved() == Architecture::Aarch64 {
         return Ok(());
     }
-    if matches!(cfg.processor.model, CpuModel::Host | CpuModel::Baseline) {
+    let needs_model = matches!(cfg.processor.model, CpuModel::HostModel | CpuModel::Named(_));
+    let needs_mitigations = cfg.processor.mitigations && !emulated_x86_64 && require_probe;
+    if !needs_model && !needs_mitigations {
         return Ok(());
     }
     if matches!(cfg.processor.model, CpuModel::HostModel) && emulated_x86_64 {
@@ -268,11 +286,20 @@ pub fn check_cpu_model(cfg: &Definition, emulated_x86_64: bool, require_probe: b
                 .into(),
         );
     }
-    let report = probe();
+    let report = get_report();
     if !report.supported && !require_probe {
         return Ok(());
     }
-    resolve_cpu_model(cfg, report, emulated_x86_64).map(|_| ())
+    if needs_model {
+        resolve_cpu_model(cfg, report, emulated_x86_64)?;
+    }
+    if needs_mitigations && (!report.supported || !report.mitigations_probed) {
+        return Err(report.note.clone().unwrap_or_else(|| {
+            "Could not verify host CPU security flaw mitigation flags from QEMU; turn off CPU mitigations or check the QEMU installation."
+                .into()
+        }));
+    }
+    Ok(())
 }
 
 #[cfg(qemu_host)]
@@ -404,6 +431,7 @@ fn probe_qemu_with_timeout(
         }
 
         let mut host_mitigations = Vec::new();
+        let mut mitigations_probed = false;
         let mut host_model = None;
         if native_x86_64
             && send(
@@ -418,6 +446,7 @@ fn probe_qemu_with_timeout(
                 .and_then(Value::as_object)
         {
             host_mitigations = parse_host_mitigations(host_props);
+            mitigations_probed = true;
             let mut expansions = Vec::new();
             for def in models.iter().filter(|d| is_host_model_candidate(d)) {
                 let req = serde_json::json!({
@@ -446,6 +475,7 @@ fn probe_qemu_with_timeout(
             accel: Some(accel_owned),
             host_model,
             host_mitigations,
+            mitigations_probed,
             models,
             note: None,
         });
@@ -553,6 +583,7 @@ mod tests {
             accel: Some("kvm".into()),
             host_model: best,
             host_mitigations: mitigations,
+            mitigations_probed: true,
             models: defs,
             note: None,
         };
@@ -578,11 +609,142 @@ mod tests {
         let unknown = resolve_cpu_model(&cfg(CpuModel::Named("NoSuchCpu".into()), false), &report, false).unwrap_err();
         assert!(unknown.contains("NoSuchCpu") && unknown.contains("cpu-models"), "{unknown}");
 
+        // Required probe refuses failed discovery for both Named models and enabled mitigations.
+        let unavailable =
+            HostCpuReport { supported: false, note: Some("QEMU probe failed".into()), ..Default::default() };
+        assert!(
+            check_cpu_model_with_report(&cfg(CpuModel::Named("Nehalem-v2".into()), false), false, false, || {
+                &unavailable
+            })
+            .is_ok()
+        );
+        let req_named =
+            check_cpu_model_with_report(&cfg(CpuModel::Named("Nehalem-v2".into()), false), false, true, || {
+                &unavailable
+            })
+            .unwrap_err();
+        assert!(req_named.contains("QEMU probe failed"), "{req_named}");
+
+        let unprobed_mit = HostCpuReport { mitigations_probed: false, ..report.clone() };
+        assert!(check_cpu_model_with_report(&cfg(CpuModel::Host, true), false, true, || &report).is_ok());
+        assert!(check_cpu_model_with_report(&cfg(CpuModel::Host, true), false, true, || &unprobed_mit).is_err());
+        assert!(check_cpu_model_with_report(&cfg(CpuModel::Host, true), true, true, || &unprobed_mit).is_ok());
+        assert!(
+            check_cpu_model_with_report(
+                &Definition { architecture: Architecture::Aarch64, ..cfg(CpuModel::HostModel, true) },
+                false,
+                true,
+                || &unavailable
+            )
+            .is_ok()
+        );
+
         assert_eq!(
             resolve_mitigations(&cfg(CpuModel::Baseline, true), &report, false),
             ["spec-ctrl", "ssbd", "md-clear"]
         );
         assert!(resolve_mitigations(&cfg(CpuModel::Baseline, false), &report, false).is_empty());
         assert!(resolve_mitigations(&cfg(CpuModel::Baseline, true), &report, true).is_empty());
+    }
+
+    #[cfg(all(unix, qemu_host))]
+    #[test]
+    fn qmp_cpu_probe_handles_full_discovery_non_native_empty_handshake_timeout_and_missing_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        let run = |path: &std::path::Path, accel: &str, native: bool, timeout: Duration| {
+            for _ in 0..20 {
+                let res = probe_qemu_with_timeout(path, accel, native, timeout);
+                if !res.note.as_deref().is_some_and(|n| n.contains("Text file busy")) {
+                    return res;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            probe_qemu_with_timeout(path, accel, native, timeout)
+        };
+
+        // Full native x86-64 QMP session with definitions and host + candidate expansions.
+        let ok_bin = make(
+            "fake-qemu-ok",
+            r#"
+printf '{"QMP":{"version":{}}}\n'
+while IFS= read -r line; do
+  case "$line" in
+    *qmp_capabilities*)
+      printf '{"return":{}}\n'
+      ;;
+    *query-cpu-definitions*)
+      printf '{"return":[{"name":"phenom","migration-safe":true,"deprecated":false,"unavailable-features":["3dnow"]},{"name":"Nehalem-v2","migration-safe":true,"deprecated":false,"unavailable-features":[]},{"name":"Skylake-Client-v4","migration-safe":true,"deprecated":false,"unavailable-features":[]}]}\n'
+      ;;
+    *'"name":"host"'*)
+      printf '{"return":{"model":{"name":"host","props":{"vendor":"GenuineIntel","lm":true,"avx2":true,"spec-ctrl":true,"ssbd":true}}}}\n'
+      ;;
+    *'"name":"Nehalem-v2"'*)
+      printf '{"return":{"model":{"name":"Nehalem-v2","props":{"vendor":"GenuineIntel","lm":true,"spec-ctrl":true}}}}\n'
+      ;;
+    *'"name":"Skylake-Client-v4"'*)
+      printf '{"return":{"model":{"name":"Skylake-Client-v4","props":{"vendor":"GenuineIntel","lm":true,"avx2":true,"spec-ctrl":true}}}}\n'
+      ;;
+    *'"quit"'*)
+      printf '{"return":{}}\n'
+      exit 0
+      ;;
+  esac
+done
+"#,
+        );
+        let full = run(&ok_bin, "kvm", true, Duration::from_secs(3));
+        assert!(full.supported, "{full:?}");
+        assert_eq!(full.accel.as_deref(), Some("kvm"));
+        assert_eq!(full.host_model.as_deref(), Some("Skylake-Client-v4"));
+        assert_eq!(full.host_mitigations, ["spec-ctrl", "ssbd"]);
+        assert!(full.mitigations_probed);
+        assert_eq!(full.models.len(), 3);
+
+        // Non-native probe skips host expansion and leaves mitigations_probed false.
+        let tcg = run(&ok_bin, "tcg", false, Duration::from_secs(3));
+        assert!(tcg.supported && !tcg.mitigations_probed && tcg.host_model.is_none());
+
+        // Empty definitions report unsupported with a note.
+        let empty_bin = make(
+            "fake-qemu-empty",
+            r#"
+printf '{"QMP":{"version":{}}}\n'
+read -r _
+printf '{"return":{}}\n'
+read -r _
+printf '{"return":[]}\n'
+"#,
+        );
+        let empty = run(&empty_bin, "kvm", true, Duration::from_secs(3));
+        assert!(!empty.supported && empty.note.as_deref().unwrap().contains("no CPU definitions"));
+
+        // Premature exit before QMP greeting.
+        let broken_bin = make("fake-qemu-broken", "exit 0");
+        let broken = run(&broken_bin, "kvm", true, Duration::from_secs(3));
+        assert!(!broken.supported && broken.note.as_deref().unwrap().contains("before QMP greeting"));
+
+        // Non-QMP first message fails handshake.
+        let bad_greeting = make("fake-qemu-bad-greeting", "printf '{\"return\":{}}\n'");
+        let bad = run(&bad_greeting, "kvm", true, Duration::from_secs(3));
+        assert!(!bad.supported && bad.note.as_deref().unwrap().contains("handshake"));
+
+        // Timeout kills the child and reports timeout.
+        let slow_bin = make("fake-qemu-slow", "exec sleep 5");
+        let timed_out = run(&slow_bin, "kvm", true, Duration::from_millis(80));
+        assert!(!timed_out.supported && timed_out.note.as_deref().unwrap().contains("timed out"));
+
+        // Missing binary reports launch failure.
+        let missing = probe_qemu_with_timeout(&dir.path().join("no-such-qemu"), "kvm", true, Duration::from_secs(1));
+        assert!(!missing.supported && missing.note.as_deref().unwrap().contains("Failed to launch"));
     }
 }

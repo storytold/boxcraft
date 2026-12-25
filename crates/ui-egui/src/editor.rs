@@ -348,6 +348,9 @@ pub struct Editor {
     processor: Processor,
     named_cpu_model: String,
     cpu_model_options: Option<Vec<Entry<String>>>,
+    /// Host QEMU CPU model discovery report loaded asynchronously off the UI thread.
+    cpu_report: Option<boxcraft_engine::HostCpuReport>,
+    cpu_probe: Option<std::sync::mpsc::Receiver<boxcraft_engine::HostCpuReport>>,
     cpu_priority: CpuPriority,
     cpu_affinity: String,
     serial: Serial,
@@ -493,6 +496,8 @@ impl Editor {
                 _ => String::new(),
             },
             cpu_model_options: None,
+            cpu_report: None,
+            cpu_probe: None,
             processor: config.processor,
             cpu_priority: config.cpu_priority,
             cpu_affinity: format_cpu_affinity(&config.cpu_affinity),
@@ -2006,6 +2011,9 @@ impl Editor {
             choices_where(ui, "Firmware", &mut self.firmware, Firmware::ALL, Firmware::label, |firmware| {
                 architecture.firmware_refusal(firmware)
             });
+            if architecture.resolved() != Architecture::X86_64 && self.machine_type != MachineType::Auto {
+                self.machine_type = MachineType::Auto;
+            }
         }
         if (super::PERSISTENT_HOST || super::APPLE_MANAGED_HOST) && self.architecture.resolved() == Architecture::X86_64
         {
@@ -2045,6 +2053,41 @@ impl Editor {
         checked_field(ui, "Memory (MiB)", &mut self.memory, "MiB", &mut self.problem, Field::Memory);
     }
 
+    fn ensure_cpu_report(&mut self, ctx: &egui::Context) -> Option<&boxcraft_engine::HostCpuReport> {
+        if let Some(rx) = &self.cpu_probe {
+            match rx.try_recv() {
+                Ok(report) => {
+                    self.cpu_probe = None;
+                    self.cpu_model_options = None;
+                    if matches!(self.processor.model, CpuModel::Named(_))
+                        && self.named_cpu_model.is_empty()
+                        && let Some(first) = report.host_model.as_deref().or_else(|| {
+                            report.models.iter().find(|m| m.runnable && m.migration_safe).map(|m| m.name.as_str())
+                        })
+                    {
+                        self.named_cpu_model = first.to_owned();
+                        self.processor.model = CpuModel::Named(self.named_cpu_model.clone());
+                    }
+                    self.cpu_report = Some(report);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.cpu_probe = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.cpu_report.is_none() && self.cpu_probe.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let wake = ctx.clone();
+            self.cpu_probe = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(boxcraft_engine::cpu_models().clone());
+                wake.request_repaint();
+            });
+        }
+        self.cpu_report.as_ref()
+    }
+
     fn cpu_model(&mut self, ui: &mut Ui, emulated: bool) {
         let before = self.processor.model.clone();
         let is_named = matches!(self.processor.model, CpuModel::Named(_));
@@ -2073,8 +2116,8 @@ impl Editor {
                 .clicked()
                 && !is_named
             {
-                let report = boxcraft_engine::cpu_models();
                 if self.named_cpu_model.is_empty()
+                    && let Some(report) = &self.cpu_report
                     && let Some(first) = report.host_model.as_deref().or_else(|| {
                         report.models.iter().find(|m| m.runnable && m.migration_safe).map(|m| m.name.as_str())
                     })
@@ -2085,15 +2128,19 @@ impl Editor {
             }
         });
         if matches!(self.processor.model, CpuModel::Named(_)) {
-            let report = boxcraft_engine::cpu_models();
-            let options = self.cpu_model_options.get_or_insert_with(|| {
-                report
-                    .models
-                    .iter()
-                    .filter(|m| m.runnable)
-                    .map(|m| Entry::new(m.name.clone(), m.name.clone()))
-                    .collect()
-            });
+            let report = self.ensure_cpu_report(ui.ctx()).cloned();
+            let options = if let Some(report) = &report {
+                self.cpu_model_options.get_or_insert_with(|| {
+                    report
+                        .models
+                        .iter()
+                        .filter(|m| m.runnable)
+                        .map(|m| Entry::new(m.name.clone(), m.name.clone()))
+                        .collect()
+                })
+            } else {
+                self.cpu_model_options.get_or_insert_with(Vec::new)
+            };
             let before_name = self.named_cpu_model.clone();
             FieldGroup::new("Named CPU model").show(ui, |ui, _| {
                 FormField::new("Named CPU model").show(ui, |ui, _| {
@@ -2108,22 +2155,30 @@ impl Editor {
                 self.processor.model = CpuModel::Named(self.named_cpu_model.trim().to_owned());
             }
             let trimmed = self.named_cpu_model.trim();
-            if let Some(found) = report.models.iter().find(|m| m.name == trimmed)
-                && !found.runnable
-            {
-                caption(
-                    ui,
-                    &format!(
-                        "This host cannot run {trimmed}: QEMU reports missing host features {}.",
-                        found.unavailable_features.join(", ")
-                    ),
-                );
+            if let Some(report) = &report {
+                if let Some(found) = report.models.iter().find(|m| m.name == trimmed)
+                    && !found.runnable
+                {
+                    caption(
+                        ui,
+                        &format!(
+                            "This host cannot run {trimmed}: QEMU reports missing host features {}.",
+                            found.unavailable_features.join(", ")
+                        ),
+                    );
+                }
+            } else {
+                caption(ui, "Checking host CPU models…");
             }
-        } else if self.processor.model == CpuModel::HostModel
-            && !emulated
-            && let Some(resolved) = boxcraft_engine::cpu_models().host_model.as_deref()
-        {
-            caption(ui, &format!("Resolves to {resolved} on this host."));
+        } else if self.processor.model == CpuModel::HostModel && !emulated {
+            match self.ensure_cpu_report(ui.ctx()) {
+                Some(report) => {
+                    if let Some(resolved) = report.host_model.as_deref() {
+                        caption(ui, &format!("Resolves to {resolved} on this host."));
+                    }
+                }
+                None => caption(ui, "Checking host CPU models…"),
+            }
         }
         self.problem.edited(Field::CpuModel, self.processor.model != before);
         beside(ui, &self.problem, Field::CpuModel);
@@ -3756,14 +3811,42 @@ mod tests {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn system_settings_select_machine_type_cpu_model_and_mitigations() {
-        use boxcraft_engine::{Architecture, CpuModel, DiskController, MachineType};
+        use boxcraft_engine::{Architecture, CpuDefinition, CpuModel, DiskController, HostCpuReport, MachineType};
         use craft_ui::testing::Fixture;
         use std::{cell::RefCell, rc::Rc};
 
-        let editor = Rc::new(RefCell::new(Editor::new(
+        let mut initial = Editor::new(
             Some(super::MachineId::new_v4()),
             Definition { name: "Lab".into(), architecture: Architecture::X86_64, ..Default::default() },
-        )));
+        );
+        // Inject a synthetic CPU discovery report so this UI test never spawns QEMU.
+        initial.cpu_report = Some(HostCpuReport {
+            supported: true,
+            accel: Some("kvm".into()),
+            host_model: Some("Skylake-Client-v4".into()),
+            host_mitigations: vec!["spec-ctrl".into()],
+            mitigations_probed: true,
+            models: vec![
+                CpuDefinition {
+                    name: "Skylake-Client-v4".into(),
+                    runnable: true,
+                    unavailable_features: vec![],
+                    migration_safe: true,
+                    deprecated: false,
+                    alias_of: None,
+                },
+                CpuDefinition {
+                    name: "phenom".into(),
+                    runnable: false,
+                    unavailable_features: vec!["3dnow".into()],
+                    migration_safe: true,
+                    deprecated: false,
+                    alias_of: None,
+                },
+            ],
+            note: None,
+        });
+        let editor = Rc::new(RefCell::new(initial));
         let state = editor.clone();
         let mut fixture = Fixture::new(move |ui| state.borrow_mut().hardware(ui));
         fixture.room(egui::vec2(960., 1200.)).settle();
@@ -3776,10 +3859,11 @@ mod tests {
         fixture.click(&q35);
         fixture.settle();
 
-        // Select Copy host CPU (host-model) and enable mitigations.
+        // Select Copy host CPU (host-model) and verify resolved caption + mitigations toggle.
         let host_model = fixture.by_label("Copy host CPU (host-model)").expect("host-model button");
         fixture.click(&host_model);
         fixture.settle();
+        assert!(fixture.texts().iter().any(|run| run.text.contains("Resolves to Skylake-Client-v4")));
         let mitigations =
             fixture.by_label("Enable available CPU security flaw mitigations").expect("mitigations checkbox");
         fixture.click(&mitigations);
@@ -3790,7 +3874,23 @@ mod tests {
         assert_eq!(saved.processor.model, CpuModel::HostModel);
         assert!(saved.processor.mitigations);
 
-        // Switching to IDE disables Q35 and enables i440FX.
+        // Select Named model (auto-fills host_model) and verify unrunnable warning caption.
+        let named_btn = fixture.by_label("Named model").expect("Named model button");
+        fixture.click(&named_btn);
+        fixture.settle();
+        assert_eq!(editor.borrow().definition().unwrap().processor.model, CpuModel::Named("Skylake-Client-v4".into()));
+        editor.borrow_mut().named_cpu_model = "phenom".into();
+        editor.borrow_mut().processor.model = CpuModel::Named("phenom".into());
+        fixture.settle();
+        assert!(fixture.texts().iter().any(|run| run.text.contains("missing host features 3dnow")));
+
+        // Switching architecture away from x86-64 resets an incompatible Q35 machine type to Auto.
+        editor.borrow_mut().architecture = Architecture::Aarch64;
+        fixture.settle();
+        assert_eq!(editor.borrow().machine_type, MachineType::Auto);
+
+        // Switching back to x86-64 + IDE disables Q35 and enables i440FX.
+        editor.borrow_mut().architecture = Architecture::X86_64;
         editor.borrow_mut().disk_controller = DiskController::Ide;
         editor.borrow_mut().machine_type = MachineType::Auto;
         fixture.settle();

@@ -198,8 +198,16 @@ fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
         "config.processor.mitigations" if c.architecture.resolved() == Architecture::Aarch64 || crate::emulates(c) => {
             return Here::Unused;
         }
-        "config.processor.model" if c.processor.model == CpuModel::HostModel && crate::emulates(c) => {
-            return Here::Refused;
+        "config.processor.model" if c.architecture.resolved() != Architecture::Aarch64 => {
+            let emulated = crate::emulates(c);
+            if matches!(c.processor.model, CpuModel::HostModel | CpuModel::Named(_))
+                && boxcraft_host::cpu::check_cpu_model(c, emulated, false).is_err()
+            {
+                return Here::Refused;
+            }
+            if linux {
+                return Here::Used;
+            }
         }
         _ if linux => return Here::Used,
         "config.display" if c.display.is_3d() => return Here::Refused,
@@ -963,6 +971,22 @@ mod tests {
             assert_eq!(disk(&pc), Here::Used);
             // A 32-bit PC has IDE ports whatever is saved.
             assert!(matches!(disk(&old), Here::Instead(_)));
+            assert_eq!(here(&arm, runner, "config.machine_type"), Here::Instead("virt"));
+            assert_eq!(here(&pc, runner, "config.machine_type"), Here::Used);
+            assert_eq!(here(&old, runner, "config.machine_type"), Here::Used);
+            assert_eq!(
+                here(
+                    &machine(json!({"architecture": "aarch64", "machine_type": "q35"})),
+                    runner,
+                    "config.machine_type"
+                ),
+                Here::Refused
+            );
+            assert_eq!(
+                here(&machine(json!({"architecture": "x86", "machine_type": "q35"})), runner, "config.machine_type"),
+                Here::Refused
+            );
+            assert_eq!(here(&arm, runner, "config.processor.mitigations"), Here::Unused);
             assert!(matches!(here(&arm, runner, "config.network_card"), Here::Instead(_)));
             assert_eq!(here(&pc, runner, "config.network_card"), Here::Used);
             for key in
@@ -971,6 +995,28 @@ mod tests {
                 assert_eq!(here(&arm, runner, key), Here::Used, "{key}");
             }
         }
+        let native_pc = machine(json!({"architecture": "x86_64", "machine_type": "q35"}));
+        assert_eq!(here(&native_pc, Runner::Native, "config.machine_type"), Here::Unused);
+        assert_eq!(here(&native_pc, Runner::Native, "config.processor.mitigations"), Here::Unused);
+        let q35_row =
+            describe_for(&native_pc, Runner::Linux).into_iter().find(|r| r.key == "config.machine_type").unwrap();
+        assert_eq!(q35_row.value, "Q35");
+        let arm_auto = describe_for(&arm, Runner::Linux).into_iter().find(|r| r.key == "config.machine_type").unwrap();
+        assert_eq!(arm_auto.value, "Automatic (virt)");
+        let old_auto = describe_for(&old, Runner::Linux).into_iter().find(|r| r.key == "config.machine_type").unwrap();
+        assert_eq!(old_auto.value, "Automatic (i440FX)");
+        let host_model_vm =
+            machine(json!({"architecture": "x86_64", "processor": {"model": "host-model", "mitigations": true}}));
+        let model_row = describe_for(&host_model_vm, Runner::Linux)
+            .into_iter()
+            .find(|r| r.key == "config.processor.model")
+            .unwrap();
+        assert!(model_row.value.contains("Copy host CPU"), "{}", model_row.value);
+        let mit_row = describe_for(&host_model_vm, Runner::Linux)
+            .into_iter()
+            .find(|r| r.key == "config.processor.mitigations")
+            .unwrap();
+        assert_eq!(mit_row.value, "On");
         // Another engine reads none of QEMU's settings, and the board's devices are not claimed for it.
         let mac_guest = machine(json!({"guest": "macOS 27", "sound": true}));
         assert_eq!(

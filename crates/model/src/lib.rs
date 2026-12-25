@@ -1240,14 +1240,13 @@ impl Machine {
     }
 
     /// Data disks use the drive slots the system disk and the two optical drives leave free:
-    /// three on SATA, VirtIO block or NVMe, and one on the IDE ports of a 32-bit machine or a 64-bit one set to IDE.
+    /// three on SATA, VirtIO block or NVMe (and always three on Arm64, which ignores `disk_controller`),
+    /// and one on the IDE ports of a 32-bit machine or a 64-bit x86 machine set to IDE.
     pub fn data_disk_limit(&self) -> usize {
-        if self.config.architecture.resolved() == Architecture::X86
-            || self.config.disk_controller == DiskController::Ide
-        {
-            1
-        } else {
-            3
+        match self.config.architecture.resolved() {
+            Architecture::X86 => 1,
+            Architecture::X86_64 if self.config.disk_controller == DiskController::Ide => 1,
+            _ => 3,
         }
     }
 
@@ -1986,5 +1985,35 @@ mod tests {
         assert_eq!(with_leading_dup, with_trailing_dup);
         assert!(parse_cpu_affinity("0-256").is_err());
         assert!(parse_cpu_affinity("0-255,256").is_err());
+    }
+
+    #[test]
+    fn arm64_keeps_three_data_disks_even_when_ide_controller_is_saved() {
+        let arm_ide = Machine {
+            id: MachineId::new_v4(),
+            config: Definition {
+                name: "ArmLab".into(),
+                architecture: Architecture::Aarch64,
+                firmware: Firmware::Uefi,
+                disk_controller: DiskController::Ide,
+                ..Default::default()
+            },
+            disk: Some(Disk {
+                id: MachineId::new_v4(),
+                gib: 30,
+                architecture: Architecture::Aarch64,
+                firmware: Firmware::Uefi,
+            }),
+            forwards: vec![],
+            shares: vec![],
+            data_disks: vec![
+                DataDisk { id: MachineId::new_v4(), gib: 1 },
+                DataDisk { id: MachineId::new_v4(), gib: 2 },
+                DataDisk { id: MachineId::new_v4(), gib: 3 },
+            ],
+            created: None,
+        };
+        assert_eq!(arm_ide.data_disk_limit(), 3);
+        Library { machines: vec![arm_ide], networks: vec![] }.validate().unwrap();
     }
 }
