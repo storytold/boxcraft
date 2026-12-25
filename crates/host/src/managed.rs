@@ -475,6 +475,11 @@ fn serial_port(plan: &Boot<'_>) -> boxcraft_model::Serial {
 }
 
 impl Instance {
+    /// Unique identifier for this running QEMU session (distinguishes restarts from the same run).
+    pub fn session_token(&self) -> MachineId {
+        self.token
+    }
+
     pub fn load(dir: &Path, id: MachineId) -> Result<Self, String> {
         let path = dir.join("runtime.json");
         regular(&path).map_err(|_| "No managed session found")?;
