@@ -2034,19 +2034,12 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Edit { id, name, replace_variables, options } => {
             let mut manager = open()?;
             let current = manager.get(id)?.clone();
-            // A disk's variables file belongs to its firmware build, so that change is its own step.
-            let mut secure_boot = options.secure_boot.filter(|_| current.disk.is_some());
-            if !replace_variables && let Some(mode) = secure_boot.take() {
-                // Unconfirmed, this refuses before anything else is saved, or has nothing to replace.
-                manager.set_secure_boot(id, mode, false)?;
-            }
-            let mut config = options.apply(current.config.clone(), name);
-            if secure_boot.is_some() {
-                config.secure_boot = current.config.secure_boot;
-            }
-            manager.update(id, config)?;
-            if let Some(mode) = secure_boot {
-                manager.set_secure_boot(id, mode, replace_variables)?;
+            let changing_secure_boot = options.secure_boot.is_some();
+            let config = options.apply(current.config.clone(), name);
+            if changing_secure_boot && current.disk.is_some() {
+                manager.update_with_secure_boot(id, config, replace_variables)?;
+            } else {
+                manager.update(id, config)?;
             }
             json!(manager.get(id)?)
         }

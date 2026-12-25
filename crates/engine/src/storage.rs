@@ -1032,6 +1032,39 @@ impl Manager {
             let config = machine.config.clone();
             return self.update(id, config).map_err(|e| e.to_string());
         }
+        self.commit_secure_boot(id, next, mode, confirmed)
+    }
+
+    /// Update a machine's definition together with its Secure Boot setting in one atomic step.
+    /// When the machine has a disk, any refusal leaves both the disk and every other field unchanged.
+    pub fn update_with_secure_boot(
+        &mut self,
+        id: MachineId,
+        config: boxcraft_model::Definition,
+        confirmed: bool,
+    ) -> Result<(), String> {
+        let current = self.get(id).map_err(|e| e.to_string())?.clone();
+        if current.disk.is_none() {
+            return self.update(id, config).map_err(|e| e.to_string());
+        }
+        config.validate().map_err(|e| e.to_string())?;
+        self.check_update(id, &current.config, &config).map_err(|e| e.to_string())?;
+        let mode = config.secure_boot;
+        let mut next = self.library.clone();
+        let machine = next.machines.iter_mut().find(|m| m.id == id).ok_or_else(|| Error::Missing(id).to_string())?;
+        machine.config = config;
+        machine.config.clipboard = machine.config.clipboard.normalized();
+        next.validate().map_err(|e| e.to_string())?;
+        self.commit_secure_boot(id, next, mode, confirmed)
+    }
+
+    fn commit_secure_boot(
+        &mut self,
+        id: MachineId,
+        next: boxcraft_model::Library,
+        mode: boxcraft_model::SecureBoot,
+        confirmed: bool,
+    ) -> Result<(), String> {
         self.not_suspended(id)?;
         if self.machine_state(id)? != "off" {
             return Err("Shut down the machine before changing Secure Boot".into());
@@ -1047,7 +1080,10 @@ impl Manager {
             Ok(())
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        Err("Changing Secure Boot on a machine with a disk requires a Linux x86-64 host".into())
+        {
+            let _ = next;
+            Err("Changing Secure Boot on a machine with a disk requires a Linux x86-64 host".into())
+        }
     }
 
     pub fn allocate_disk(&mut self, id: MachineId) -> Result<Disk, String> {

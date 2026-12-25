@@ -575,16 +575,34 @@ fn a_secure_boot_change_replaces_the_variables_file_only_when_confirmed_and_keep
     assert!(!owner.disk_dir(clone).unwrap().join("vars.fd.before-secure-boot").exists());
     drop(copy);
     // A snapshot keeps variables made for this build, so the build cannot change under it.
+    // A combined confirmed update must leave all other fields unchanged when Secure Boot is refused.
     owner.snapshot(id, "EFI", Create).unwrap();
     assert!(owner.set_secure_boot(id, SecureBoot::Off, true).unwrap_err().contains("snapshots"));
+    let combined_blocked = Definition {
+        name: "Blocked".into(),
+        notes: "Should not save".into(),
+        secure_boot: SecureBoot::Off,
+        ..owner.get(id).unwrap().config.clone()
+    };
+    assert!(owner.update_with_secure_boot(id, combined_blocked, true).unwrap_err().contains("snapshots"));
+    assert_eq!(owner.get(id).unwrap().config.name, "Source");
+    assert!(owner.get(id).unwrap().config.notes.is_empty());
+    assert_eq!(owner.get(id).unwrap().config.secure_boot, SecureBoot::Capable);
     owner.snapshot(id, "EFI", Delete).unwrap();
     // The sectors still export. The variables file is not part of a disk export.
     owner.export_disk(id, &tmp.path().join("out.vdi"), Default::default()).unwrap();
 
     // Encryption covers the disk image only, so the change works on an encrypted disk too. Changing back
-    // before a start brings the earlier file back.
+    // before a start brings the earlier file back, and combined edits commit atomically together.
     owner.set_disk_passphrase(id, None, Some("synthetic passphrase")).unwrap();
-    owner.set_secure_boot(id, SecureBoot::Off, true).unwrap();
+    let combined_ok = Definition {
+        notes: "Updated with Secure Boot".into(),
+        secure_boot: SecureBoot::Off,
+        ..owner.get(id).unwrap().config.clone()
+    };
+    owner.update_with_secure_boot(id, combined_ok, true).unwrap();
+    assert_eq!(owner.get(id).unwrap().config.notes, "Updated with Secure Boot");
+    assert_eq!(owner.get(id).unwrap().config.secure_boot, SecureBoot::Off);
     assert_eq!(fs::read(&vars).unwrap(), written);
     assert!(!kept.exists() && dir.join("vars.fd.without-keys").is_file());
     assert_eq!(owner.lease(id).unwrap().efi.unwrap().0, plain);

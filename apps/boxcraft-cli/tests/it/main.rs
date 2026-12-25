@@ -516,7 +516,6 @@ fn optical_first_can_be_saved_and_reset_to_an_omitted_default() {
     assert!(json(&["edit", id, "--boot-order", "default"])["config"].get("boot_order").is_none());
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn an_edit_refused_for_secure_boot_saves_none_of_its_other_changes() {
     let dir = tempfile::tempdir().unwrap();
@@ -530,10 +529,17 @@ fn an_edit_refused_for_secure_boot_saves_none_of_its_other_changes() {
     saved["library"]["machines"][0]["disk"] =
         serde_json::json!({"id": id, "gib": made["config"]["disk_gib"], "architecture": "x86_64", "firmware": "uefi"});
     std::fs::write(&library, serde_json::to_vec(&saved).unwrap()).unwrap();
-    let refused = cli(&["edit", id, "--notes", "Added", "--secure-boot", "capable"]);
-    assert!(!refused.status.success());
-    let listed: Value = serde_json::from_slice(&cli(&["list"]).stdout).unwrap();
-    assert!(listed[0]["config"]["notes"].is_null(), "{}", String::from_utf8_lossy(&refused.stderr));
+    for args in [
+        &["edit", id, "--name", "Unconfirmed", "--notes", "Added", "--secure-boot", "capable"][..],
+        &["edit", id, "--name", "Confirmed", "--notes", "Added", "--secure-boot", "capable", "--replace-variables"][..],
+    ] {
+        let refused = cli(args);
+        assert!(!refused.status.success(), "{args:?}");
+        let listed: Value = serde_json::from_slice(&cli(&["list"]).stdout).unwrap();
+        assert_eq!(listed[0]["config"]["name"], "Lab", "{}", String::from_utf8_lossy(&refused.stderr));
+        assert!(listed[0]["config"]["notes"].is_null(), "{}", String::from_utf8_lossy(&refused.stderr));
+        assert!(listed[0]["config"]["secure_boot"].is_null(), "{}", String::from_utf8_lossy(&refused.stderr));
+    }
 }
 
 #[test]
