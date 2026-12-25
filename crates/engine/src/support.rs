@@ -474,6 +474,7 @@ mod tests {
             version: "11.2.0 (test)".into(),
             origin: boxcraft_model::tools::Origin::Bundled,
             seccomp_sandbox: None,
+            landlock_sandbox: None,
         };
         assert_eq!(
             tool_version(boxcraft_model::tools::Tool::native_qemu().name(), "--version", Some(&fake_qemu)),
