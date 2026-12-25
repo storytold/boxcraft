@@ -1287,7 +1287,7 @@ impl Editor {
             });
             caption(
                 ui,
-                "Bounds per-VM display memory (`vgamem_mb` on Standard VGA; `max_hostmem` and 3D `hostmem` on VirtIO). Automatic keeps QEMU's adapter default.",
+                "Sets per-VM display memory (`vgamem_mb` on Standard VGA; `max_hostmem` on VirtIO 2D; `max_hostmem` and blob `hostmem` on VirtIO 3D with blob support). Automatic keeps QEMU's adapter default.",
             );
             ui.add_space(super::gaps(ui).section);
             choices(ui, "Monitors", &mut self.monitors, &[1, 2], |count| if count == 2 { "2" } else { "1" });

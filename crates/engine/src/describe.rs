@@ -154,6 +154,12 @@ fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
         "config.boot_menu" if c.architecture.resolved() == boxcraft_model::Architecture::Aarch64 => {
             return Here::Unused;
         }
+        "config.vram_mib"
+            if c.architecture.resolved() == boxcraft_model::Architecture::Aarch64
+                && boxcraft_host::arm_display(c) == "ramfb" =>
+        {
+            return Here::Unused;
+        }
         "config.disk_controller" => return given(DiskBus::of(c).label(), c.disk_controller.label()),
         "config.network_card" => return given(network_card(c).1, c.network_card.label()),
         _ if linux => return Here::Used,
@@ -897,5 +903,35 @@ mod tests {
         // `config.disk_gib` is not a member of `disk`, and `config` alone names no single setting.
         assert_eq!(label("config.disk_gib"), Some("Disk capacity"));
         assert_eq!(label("config"), None);
+    }
+
+    #[cfg(qemu_host)]
+    #[test]
+    fn arm_ramfb_reports_vram_budget_as_unused_while_virtio_uses_it() {
+        let arm_vga = machine(json!({
+            "architecture": "aarch64",
+            "firmware": "uefi",
+            "display": "vga",
+            "vram_mib": 64
+        }));
+        let arm_win = machine(json!({
+            "architecture": "aarch64",
+            "firmware": "uefi",
+            "guest": "Windows 11",
+            "vram_mib": 64
+        }));
+        let arm_virtio = machine(json!({
+            "architecture": "aarch64",
+            "firmware": "uefi",
+            "display": "virtio",
+            "vram_mib": 256
+        }));
+        let find = |m: &Machine, runner: Runner| {
+            describe_for(m, runner).into_iter().find(|row| row.key == "config.vram_mib").unwrap().here
+        };
+        assert_eq!(find(&arm_vga, Runner::Linux), Here::Unused);
+        assert_eq!(find(&arm_win, Runner::Qemu), Here::Unused);
+        assert_eq!(find(&arm_virtio, Runner::Linux), Here::Used);
+        assert_eq!(find(&arm_virtio, Runner::Qemu), Here::Used);
     }
 }

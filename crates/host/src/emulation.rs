@@ -132,6 +132,12 @@ fn prepare_with_available(
     if config.cpus > 16 || config.memory_mib > 16 * 1024 {
         return Err("Software emulation supports up to 16 vCPUs and 16 GiB of RAM for live previews".into());
     }
+    if machine != "virt" && config.vram_mib.is_some_and(|mib| mib > Definition::MAX_VGA_VRAM_MIB) {
+        return Err(format!(
+            "Software emulation uses Standard VGA, which supports at most {} MiB of video memory. Lower Video memory or set it to Automatic.",
+            Definition::MAX_VGA_VRAM_MIB
+        ));
+    }
     crate::memory_free(config, available_mib)?;
     // Never accept QEMU's default display here: a headless build may fall back to a VNC listener.
     let display = match std::env::consts::OS {
@@ -191,7 +197,7 @@ fn prepare_with_available(
 
 /// The display device of an Arm64 guest: a plain framebuffer (ramfb) that early kernels can keep, or VirtIO graphics.
 #[cfg(any(test, qemu_host))]
-pub(crate) fn arm_display(config: &Definition) -> &'static str {
+pub fn arm_display(config: &Definition) -> &'static str {
     use boxcraft_model::DisplayAdapter;
     match config.display {
         DisplayAdapter::Vga => "ramfb",
@@ -285,6 +291,7 @@ fn command(qemu: &Path, config: &Definition, machine: &str, cpu: &str, display: 
     // One argument is necessary but not sufficient: QEMU splits this option on unescaped commas.
     let media =
         format!("media=cdrom,readonly=on,format=raw,file={}{}", iso.replace(',', ",,"), crate::portal_lock(iso));
+    let vga = config.vram_mib.map_or_else(|| "VGA".to_owned(), |mib| format!("VGA,vgamem_mb={mib}"));
     cmd.args([
         "-no-user-config",
         "-nodefaults",
@@ -299,7 +306,7 @@ fn command(qemu: &Path, config: &Definition, machine: &str, cpu: &str, display: 
         "-display",
         display,
         "-device",
-        "VGA",
+        &vga,
         "-monitor",
         "none",
         "-serial",
@@ -333,6 +340,26 @@ mod tests {
         let value = |flag: &str| args.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1]);
         assert_eq!(value("-accel").unwrap(), "tcg");
         assert_eq!(value("-machine").unwrap(), "pc");
+        assert_eq!(value("-device").unwrap(), "VGA");
+
+        let budgeted = Definition { vram_mib: Some(64), ..Default::default() };
+        let budgeted_cmd = command(qemu, &budgeted, "pc", "qemu32", "none", "/media/a.iso");
+        let b_args: Vec<_> = budgeted_cmd.get_args().collect();
+        assert_eq!(b_args.windows(2).find(|p| p[0] == "-device").unwrap()[1], "VGA,vgamem_mb=64");
+
+        // Software-emulated x86-64 live preview uses Standard VGA and refuses budgets above 256 MiB.
+        let home = tempfile::tempdir().unwrap();
+        let iso = home.path().join("a.iso");
+        std::fs::write(&iso, "").unwrap();
+        let oversized = Definition {
+            name: "TooBig".into(),
+            architecture: Architecture::X86_64,
+            display: boxcraft_model::DisplayAdapter::Virtio,
+            vram_mib: Some(512),
+            ..Default::default()
+        };
+        let err = prepare_with_available(&oversized, &iso, qemu, true, Some(8192)).unwrap_err();
+        assert!(err.contains("256 MiB"), "{err}");
         assert_eq!(value("-cpu").unwrap(), "qemu32");
         assert_eq!(value("-display").unwrap(), "sdl");
         assert_eq!(value("-nic").unwrap(), "none");

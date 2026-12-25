@@ -24,6 +24,8 @@ pub use devices::{
     Device, Gpu, GpuReadiness, GroupMember, HostSetup, NOT_CHECKED_ON_HARDWARE, Passthrough, SetupStep, devices,
     gpu_readiness,
 };
+#[cfg(any(test, qemu_host))]
+pub use emulation::arm_display;
 pub use emulation::{NO_QEMU, boot_emulated, emulates, find_qemu, find_qemu_for, hypervisor_qemu, live_compatibility};
 pub use gl::{GlArgs, QemuGl, Readiness3d, RenderNode, readiness_3d, renderer};
 pub use keys::{GuestKey, TYPE_LIMIT, typed_keys, typed_qcodes};
