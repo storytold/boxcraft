@@ -257,6 +257,21 @@ fn finish(stream: &mut Monitor) -> Result<(), String> {
     }
 }
 
+pub(super) const OPTICAL_EJECTED: &str = "its optical disc was ejected while it ran";
+
+pub(super) fn optical_ejected_error(had_optical: bool, blocks: &Value) -> Option<String> {
+    if had_optical
+        && blocks
+            .as_array()
+            .is_some_and(|devices| !devices.iter().any(|d| d["removable"] == true && d["inserted"].is_object()))
+    {
+        return Some(format!(
+            "This guest cannot be suspended to disk because {OPTICAL_EJECTED}. Shut it down instead."
+        ));
+    }
+    None
+}
+
 impl Instance {
     /// Save the guest's memory and devices to the machine folder and stop QEMU. A failure before the
     /// state is complete leaves the guest running as it was. The disk is not written by this.
@@ -287,6 +302,12 @@ impl Instance {
             Some("paused") => true,
             other => return Err(format!("A guest in state {} cannot be suspended.", other.unwrap_or("unknown"))),
         };
+        if launch.optical.is_some()
+            && let Ok(blocks) = request(&mut stream, "query-block")
+            && let Some(err) = optical_ejected_error(true, &blocks)
+        {
+            return Err(err);
+        }
         let qemu = version(&mut stream)?;
         // An earlier state is gone before a new one is written, so a half-written file never counts.
         discard(&self.dir)?;
@@ -464,4 +485,22 @@ fn the_state_files_are_never_followed_through_a_link() {
     assert!(!saved(dir.path()));
     assert!(discard(dir.path()).is_err());
     assert_eq!(fs::read(&target).unwrap(), b"kept");
+}
+
+#[test]
+fn ejecting_an_optical_disc_blocks_suspend_and_empty_tray_is_detected() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = MachineId::new_v4();
+    let run: Instance = serde_json::from_value(json!({"id":id,"token":id,"guided":false,"optical":true})).unwrap();
+    let run = Instance { dir: dir.path().into(), ..run };
+    Launch { token: id, optical: Some(PathBuf::from("/tmp/disc.iso")), ..launch(&["qemu"]) }.record(dir.path());
+    block(dir.path(), OPTICAL_EJECTED);
+    let err = run.suspend().unwrap_err();
+    assert!(err.contains("optical disc was ejected while it ran"), "{err}");
+
+    let empty_tray = json!([{"removable": true}]);
+    let inserted = json!([{"removable": true, "inserted": {"file": "/tmp/disc.iso"}}]);
+    assert!(optical_ejected_error(true, &empty_tray).is_some_and(|m| m.contains(OPTICAL_EJECTED)));
+    assert!(optical_ejected_error(true, &inserted).is_none());
+    assert!(optical_ejected_error(false, &empty_tray).is_none());
 }

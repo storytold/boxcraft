@@ -731,6 +731,9 @@ impl Instance {
             }
         };
         execute(&mut stream, value).map_err(channel)?;
+        if matches!(action, Control::Eject) {
+            suspend::block(&self.dir, suspend::OPTICAL_EJECTED);
+        }
         if matches!(action, Control::Shutdown | Control::Reset | Control::PowerOff) {
             log::record(&self.dir, &[], &format!("{action:?} requested."));
         }
