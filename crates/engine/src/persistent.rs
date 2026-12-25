@@ -274,6 +274,13 @@ mod qemu {
             }
             managed::log::read(&self.disk_dir(id)?, id)
         }
+        /// Read existing troubleshooting logs without recording or rotating stop entries.
+        pub(crate) fn launch_log_read_only(&self, id: MachineId) -> Result<String, String> {
+            if self.get(id).map_err(|err| err.to_string())?.disk.is_none() {
+                return Err("No disk attached".into());
+            }
+            managed::log::read_only(&self.disk_dir(id)?)
+        }
         /// The end of what the guest wrote to its serial port, without terminal control characters.
         /// It can hold anything the guest printed, including secrets.
         pub fn serial_log(&self, id: MachineId) -> Result<String, String> {
@@ -1221,6 +1228,9 @@ mod unsupported {
             unavailable()
         }
         pub fn launch_log(&self, _: MachineId) -> Result<String, String> {
+            unavailable()
+        }
+        pub(crate) fn launch_log_read_only(&self, _: MachineId) -> Result<String, String> {
             unavailable()
         }
         pub fn serial_log(&self, _: MachineId) -> Result<String, String> {

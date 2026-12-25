@@ -748,8 +748,20 @@ impl Instance {
         Ok(())
     }
     pub fn activity(&self) -> Result<crate::Activity, String> {
+        self.activity_inner(true)
+    }
+    /// Read live activity counters only while this session is running and serving its command
+    /// socket, without recording troubleshooting log lines on channel errors.
+    pub fn peek_activity(&self) -> Result<crate::Activity, String> {
+        if !self.running() || !self.dir.join("commands").exists() {
+            return Err("Machine is not running".into());
+        }
+        self.activity_inner(false)
+    }
+    fn activity_inner(&self, log_errors: bool) -> Result<crate::Activity, String> {
         let _lock = lock(&self.dir, "command.lock")?;
-        let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
+        let mut stream =
+            self.monitor("commands").map_err(|e| if log_errors { self.unanswered(e) } else { channel(e) })?;
         let mut query = |name| request(&mut stream, name).map_err(channel);
         let status = query("query-status")?;
         let cpus = query("query-cpus-fast")?;
@@ -2880,6 +2892,7 @@ fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
 /// Take the startup lease, check the session entries QEMU will replace and record the new identity.
 fn register(run: &Instance) -> Result<File, String> {
     let guard = lock(&run.dir, "startup.lock")?;
+    let _command = lock(&run.dir, "command.lock")?;
     for name in ["display", SECOND_DISPLAY, "commands", "monitor", "agent", TPM_SOCKET, serial::SOCKET] {
         checked_path(&run.dir, name, true).map_err(text)?;
     }

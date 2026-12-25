@@ -229,18 +229,13 @@ impl Manager {
         self.support_bundle_for(machine, home.as_deref())
     }
 
-    /// Read live path-free activity counters only when a QEMU guest is actively running and serving
-    /// its command socket, so collecting a bundle never creates lock files or writes troubleshooting
-    /// log lines for stopped or crashed machines.
+    /// Read live path-free activity counters only when a QEMU guest (disk or live session) is
+    /// actively running and serving its command socket, so collecting a bundle never creates lock
+    /// files or writes troubleshooting log lines for stopped or crashed machines.
     fn bundle_activity(&self, id: MachineId) -> Option<crate::Activity> {
         #[cfg(qemu_host)]
         {
-            let dir = self.disk_dir(id).ok()?;
-            let instance = boxcraft_host::managed::Instance::load(&dir, id).ok()?;
-            if !instance.running() || !dir.join("commands").exists() || !dir.join("command.lock").exists() {
-                return None;
-            }
-            instance.activity().ok()
+            self.instance(id).ok()?.peek_activity().ok()
         }
         #[cfg(not(qemu_host))]
         {
@@ -295,7 +290,7 @@ impl Manager {
             for share in definition["shares"].as_array_mut().into_iter().flatten() {
                 share["path"] = json!("<shared folder>");
             }
-            let log = self.launch_log(machine.id);
+            let log = self.launch_log_read_only(machine.id);
             let mut entry = json!({
                 "definition": definition,
                 "disk_engine": self.disk_engine(machine.id).map(boxcraft_io::storage::Engine::label),
@@ -364,7 +359,28 @@ mod tests {
             fs::write(dir.join("disk.qcow2"), "GUEST-DISK-CONTENT").unwrap();
             fs::write(
                 dir.join("boxcraft.log"),
-                "2026-01-01 00:00:00Z Start failed. nic 52:54:00:a1:b2:c3 /home/alice/a.iso\n",
+                "2026-01-01 00:00:00Z Start failed. nic 52:54:00:a1:b2:c3 /home/alice/a.iso\n2026-01-01 00:00:01Z QEMU started.\n",
+            )
+            .unwrap();
+            // A stopped runtime.json must not cause bundle collection to append "Guest stopped"
+            // or create command.lock.
+            fs::write(
+                dir.join("runtime.json"),
+                json!({
+                    "dir": dir,
+                    "token": id,
+                    "id": id,
+                    "guided": false,
+                    "optical": false,
+                    "floppy": false,
+                    "network": false,
+                    "clipboard": "Off",
+                    "live": false,
+                    "disposable": false,
+                    "emulated": false,
+                    "balloon": false
+                })
+                .to_string(),
             )
             .unwrap();
             true
@@ -429,11 +445,18 @@ mod tests {
         assert_eq!(machine_json["activity"], Value::Null);
         assert!(machine_json.get("disk_engine").is_some());
         if listed {
-            assert!(!manager.disk_dir(id).unwrap().join("command.lock").exists());
+            let dir = manager.disk_dir(id).unwrap();
+            assert!(!dir.join("command.lock").exists());
+            assert!(
+                !fs::read_to_string(dir.join("boxcraft.log")).unwrap().contains("Guest stopped"),
+                "bundle collection must not append stop entries"
+            );
         }
         let install_json: Value =
             serde_json::from_str(&bundle.files().iter().find(|(n, _)| n == "installation.json").unwrap().1).unwrap();
-        assert!(!install_json["tools"].as_object().unwrap().is_empty());
+        assert_eq!(install_json["tools"].as_object().unwrap().len(), TOOLS.len());
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        assert!(!TOOLS.is_empty());
 
         // 3D display configs report either ready + renderer or unavailable + reason.
         let gl_def = Definition { display: crate::DisplayAdapter::Virgl, ..Definition::default() };
