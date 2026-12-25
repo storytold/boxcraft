@@ -151,6 +151,10 @@ impl Screen {
         if params.starts_with(['?', '>', '<', '=']) {
             return;
         }
+        // A byte such as a space before the end makes it another sequence, none of which this screen has.
+        if params.ends_with(|c| (' '..='/').contains(&c)) {
+            return;
+        }
         let first = params.split(';').next().and_then(|n| n.parse::<usize>().ok());
         let count = first.unwrap_or(1).max(1);
         let column = self.column;
@@ -174,6 +178,17 @@ impl Screen {
                     line.drain(column..end);
                 }
             }
+            // Make room at the cursor, as a line editor does before it prints a letter typed mid-line.
+            '@' => {
+                let line = self.line();
+                if column < line.len() {
+                    let room = count.min(WIDTH.saturating_sub(column));
+                    line.splice(column..column, std::iter::repeat_n(' ', room));
+                    line.truncate(WIDTH);
+                }
+            }
+            // Erase characters from the cursor on without moving the rest.
+            'X' => self.line().iter_mut().skip(column).take(count).for_each(|c| *c = ' '),
             // Clearing the screen starts a fresh page and keeps what was there for scrolling back.
             'J' if first.unwrap_or(0) >= 2 => {
                 if !self.line().is_empty() {
@@ -242,6 +257,25 @@ fn a_line_editor_and_colours_leave_the_text_a_reader_sees() {
     screen.feed(b"progress 10%\rprogress 100%\r\n\x1b]0;title\x07done\x1b[K");
     assert!(screen.text().ends_with("progress 100%\ndone"));
     assert_eq!(plain_lines(b"one\r\ntwo  \r\n"), ["one", "two"]);
+}
+
+#[test]
+fn text_typed_inside_a_line_moves_the_rest_along() {
+    // What a shell sends when a letter is added in the middle of the line: make room, then print it.
+    let mut screen = Screen::default();
+    screen.feed(b"kest> ct\x08\x1b[@a");
+    assert_eq!(screen.text(), "kest> cat");
+    screen.feed(b"\x08\x08\x1b[2@ro");
+    assert_eq!(screen.text(), "kest> rocat");
+    // Erasing characters blanks them and leaves the rest where it is.
+    screen.feed(b"\r\x1b[4X");
+    assert_eq!(screen.text(), "    > rocat");
+    // With a space before the end it is another sequence, which scrolls the screen sideways.
+    screen.feed(b"\x1b[2 @");
+    assert_eq!(screen.text(), "    > rocat");
+    // A count the guest chooses never makes the line longer than a line may be.
+    screen.feed(b"\x1b[18446744073709551615@\x1b[18446744073709551615X");
+    assert!(screen.text().chars().count() <= WIDTH);
 }
 
 #[test]
