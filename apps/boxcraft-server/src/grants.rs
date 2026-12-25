@@ -382,6 +382,10 @@ fn validate_grant_ttl(ttl_seconds: u64) -> Result<(), Failure> {
     Ok(())
 }
 
+fn prune_inactive_grants(store: &mut GrantStore, now: u64) {
+    store.grants.retain(|grant| grant.revoked_at.is_none() && now < grant.expires_at);
+}
+
 fn push_new_grant(store: &mut GrantStore, spec: CreateSpec, now: u64) -> Result<IssuedGrant, Failure> {
     let id = format!("gr_{}", *random_hex(12)?);
     let token = Zeroizing::new(format!("bcg_{}", *random_hex(32)?));
@@ -543,6 +547,9 @@ pub fn redeem_pair_code(
         return Err(PairRedeemError::InvalidOrExpired);
     }
     if store.grants.len() >= MAX_GRANTS {
+        prune_inactive_grants(&mut store, now);
+    }
+    if store.grants.len() >= MAX_GRANTS {
         return Err(PairRedeemError::LimitReached(format!("Grants store has reached its {MAX_GRANTS}-grant limit.")));
     }
     let pair = store.pending_pairs.remove(idx);
@@ -561,7 +568,12 @@ pub fn redeem_pair_code(
         now,
     )
     .map_err(|error| PairRedeemError::Store(error.to_string()))?;
-    let bytes_len = serialize_store(&store).map_err(|error| PairRedeemError::Store(error.to_string()))?.len() as u64;
+    let mut bytes_len =
+        serialize_store(&store).map_err(|error| PairRedeemError::Store(error.to_string()))?.len() as u64;
+    if bytes_len > MAX_STORE_BYTES {
+        prune_inactive_grants(&mut store, now);
+        bytes_len = serialize_store(&store).map_err(|error| PairRedeemError::Store(error.to_string()))?.len() as u64;
+    }
     if bytes_len > MAX_STORE_BYTES {
         return Err(PairRedeemError::LimitReached(
             "The grants file would exceed the 256 KiB size limit; leaving the existing store unchanged.".into(),
@@ -600,9 +612,18 @@ fn create_grant_at(path: &Path, spec: CreateSpec, now: u64) -> Result<IssuedGran
     validate_grant_ttl(spec.ttl_seconds)?;
     let mut store = load_or_new_store(path)?;
     if store.grants.len() >= MAX_GRANTS {
+        prune_inactive_grants(&mut store, now);
+    }
+    if store.grants.len() >= MAX_GRANTS {
         return Err(format!("Grants store has reached its {MAX_GRANTS}-grant limit.").into());
     }
     let issued = push_new_grant(&mut store, CreateSpec { label, ..spec }, now)?;
+    if serialize_store(&store)?.len() as u64 > MAX_STORE_BYTES {
+        store.pending_pairs.retain(|pair| now < pair.expires_at);
+    }
+    if serialize_store(&store)?.len() as u64 > MAX_STORE_BYTES {
+        prune_inactive_grants(&mut store, now);
+    }
     save_store(path, &store)?;
     Ok(issued)
 }
@@ -671,7 +692,7 @@ fn revoke_grant_at(path: &Path, id: Option<&str>, all: bool, now: u64) -> Result
         store.pending_pairs.retain(|pair| now < pair.expires_at);
     }
     if serialize_store(&store)?.len() as u64 > MAX_STORE_BYTES {
-        store.grants.retain(|grant| grant.revoked_at.is_none() && now < grant.expires_at);
+        prune_inactive_grants(&mut store, now);
     }
     save_store(path, &store)?;
     Ok(RevokeOutcome { host_fingerprint: store.host_fingerprint, revoked_ids })
@@ -987,5 +1008,108 @@ mod tests {
         fs::write(&oversized, format!("{{\"version\":1,\"host_fingerprint\":\"{fp}\",\"grants\":[]}}{padding}"))
             .unwrap();
         assert!(list_grants_at(&oversized, 1_100).unwrap_err().to_string().contains("256 KiB"));
+    }
+
+    #[test]
+    fn expired_and_revoked_grants_are_pruned_before_enforcing_max_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grants.json");
+        let fp = ensure_initialized(&path).unwrap();
+        let ceiling = Permissions { power: true, preview: true, input: true, machines: None };
+
+        // Fill the store with 256 active grants.
+        let mut first_batch = Vec::with_capacity(MAX_GRANTS);
+        for idx in 0..MAX_GRANTS {
+            let grant = create_grant_at(
+                &path,
+                CreateSpec {
+                    label: format!("job-{idx}"),
+                    machines: Vec::new(),
+                    power: false,
+                    preview: true,
+                    input: false,
+                    ttl_seconds: 60,
+                },
+                1_000,
+            )
+            .unwrap();
+            first_batch.push(grant);
+        }
+
+        // Control: while all 256 are active, both grant create and pairing redemption refuse.
+        let pair = create_pair_code_at(
+            &path,
+            CreatePairSpec {
+                label: "paired".into(),
+                machines: Vec::new(),
+                power: false,
+                preview: true,
+                input: false,
+                grant_ttl_seconds: 600,
+                code_ttl_seconds: 300,
+            },
+            1_010,
+        )
+        .unwrap();
+        assert!(
+            create_grant_at(
+                &path,
+                CreateSpec {
+                    label: "overflow".into(),
+                    machines: Vec::new(),
+                    power: false,
+                    preview: false,
+                    input: false,
+                    ttl_seconds: 600,
+                },
+                1_020,
+            )
+            .is_err()
+        );
+        assert!(matches!(redeem_pair_code(&path, &pair.code, &fp, 1_020), Err(PairRedeemError::LimitReached(_))));
+
+        // Once the 256 grants expire, issuing a new grant prunes them and preserves host fingerprint.
+        let after_expiry = create_grant_at(
+            &path,
+            CreateSpec {
+                label: "after-expiry".into(),
+                machines: Vec::new(),
+                power: false,
+                preview: true,
+                input: false,
+                ttl_seconds: 600,
+            },
+            1_061,
+        )
+        .unwrap();
+        assert_eq!(after_expiry.host_fingerprint, fp);
+        assert_eq!(read_fingerprint(&path).unwrap(), fp);
+        assert_eq!(list_grants_at(&path, 1_061).unwrap().grants.len(), 1);
+        assert!(authenticate(&path, first_batch[0].token.as_bytes(), &ceiling, 1_061).unwrap().is_none());
+        assert!(authenticate(&path, after_expiry.token.as_bytes(), &ceiling, 1_061).unwrap().is_some());
+
+        // Refill to 256 active grants, revoke them all, and verify pairing redemption prunes them too.
+        for idx in 1..MAX_GRANTS {
+            create_grant_at(
+                &path,
+                CreateSpec {
+                    label: format!("rev-{idx}"),
+                    machines: Vec::new(),
+                    power: false,
+                    preview: false,
+                    input: false,
+                    ttl_seconds: 600,
+                },
+                1_062,
+            )
+            .unwrap();
+        }
+        revoke_grant_at(&path, None, true, 1_063).unwrap();
+        let redeemed = redeem_pair_code(&path, &pair.code, &fp, 1_064).unwrap();
+        assert_eq!(redeemed.host_fingerprint, fp);
+        assert_eq!(read_fingerprint(&path).unwrap(), fp);
+        assert_eq!(list_grants_at(&path, 1_064).unwrap().grants.len(), 1);
+        assert!(authenticate(&path, after_expiry.token.as_bytes(), &ceiling, 1_064).unwrap().is_none());
+        assert!(authenticate(&path, redeemed.token.as_bytes(), &ceiling, 1_064).unwrap().is_some());
     }
 }
