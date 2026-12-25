@@ -454,4 +454,15 @@ mod tests {
         let error = manager.qemu_preview(apple).unwrap_err();
         assert!(error.contains("Apple Virtualization") && !error.contains("Linux"), "{error}");
     }
+
+    #[test]
+    fn raw_config_maps_invalid_idle_pause_minutes_to_its_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+        let id = manager.create(Definition { name: "Lab".into(), ..Default::default() }).unwrap();
+        let mut raw: serde_json::Value = serde_json::from_str(&manager.raw_config(id).unwrap()).unwrap();
+        raw["config"]["idle_pause_minutes"] = 0.into();
+        let refusal = manager.check_raw_config(id, &raw.to_string()).unwrap_err();
+        assert_eq!(refusal.setting.as_deref(), Some("config.idle_pause_minutes"));
+    }
 }

@@ -3188,5 +3188,11 @@ mod tests {
             assert!(fixture.texts().iter().any(|run| run.text.contains("Pause when idle")));
             assert!(fixture.texts().iter().any(|run| run.text.contains("Custom timeout saved: 45 min")));
         }
+        assert_eq!(super::idle_pause_label(None), "Off");
+        assert_eq!(super::idle_pause_label(Some(15)), "15 min");
+        assert_eq!(super::idle_pause_label(Some(30)), "30 min");
+        assert_eq!(super::idle_pause_label(Some(60)), "60 min");
+        assert_eq!(super::idle_pause_label(Some(120)), "2 hours");
+        assert_eq!(super::idle_pause_label(Some(45)), "Custom");
     }
 }

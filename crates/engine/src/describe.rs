@@ -829,6 +829,9 @@ mod tests {
             "notes": "n", "group": "g", "favorite": true, "autostart": true, "clock": "local",
             "keep_running_on_close": true, "host_sleep": "pause", "idle_pause_minutes": 15, "network_card": "pcnet", "guest_agent": false, "network": "nat",
         }));
+        let one_min = machine(json!({"idle_pause_minutes": 1}));
+        let one_row = describe(&one_min).into_iter().find(|r| r.key == "config.idle_pause_minutes").unwrap();
+        assert_eq!(one_row.value, "1 minute");
         let plain = machine(json!({}));
         let (full_rows, plain_rows) = (describe(&full), describe(&plain));
         let mut paths = Vec::new();

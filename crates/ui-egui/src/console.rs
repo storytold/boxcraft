@@ -339,12 +339,22 @@ impl IdlePause {
             })
     }
 
+    fn pause_command(&mut self, now: Instant, status: &str) -> Control {
+        if status == "Paused" {
+            self.on_manual_resume(now);
+            Control::Resume
+        } else {
+            self.on_manual_pause();
+            Control::Pause
+        }
+    }
+
     fn confirm_pause_sent(&mut self, mins: u16) {
         self.pending_pause = Some(mins);
     }
 }
 
-fn format_idle_minutes(mins: u16) -> String {
+pub(super) fn format_idle_minutes(mins: u16) -> String {
     if mins == 1 { "1 minute".to_owned() } else { format!("{mins} minutes") }
 }
 
@@ -1196,13 +1206,8 @@ impl Running {
                 self.wait_for_ctrl_release = ctx.input(|i| i.modifiers.ctrl);
             }
             Command::Pause => {
-                if self.status == "Paused" {
-                    self.idle.on_manual_resume(Instant::now());
-                    self.send(Control::Resume);
-                } else {
-                    self.idle.on_manual_pause();
-                    self.send(Control::Pause);
-                }
+                let control = self.idle.pause_command(Instant::now(), self.status);
+                self.send(control);
             }
             Command::SecureAttention => {
                 self.note_user_activity();
@@ -4109,4 +4114,9 @@ fn idle_pause_pauses_after_timeout_wakes_on_use_and_respects_manual_pauses() {
     assert!(idle.wake_from_events(false, true, screen, std::slice::from_ref(&key_press)));
     assert!(!idle.wake_from_events(false, false, screen, std::slice::from_ref(&key_press)));
     assert!(!idle.wake_from_events(true, true, screen, std::slice::from_ref(&click_in)));
+
+    // Manual pause/resume toggle routes through pause_command and clears auto-paused state.
+    assert!(matches!(idle.pause_command(t0 + Duration::from_secs(91 * 60), "Paused"), Control::Resume));
+    assert!(!idle.is_auto_paused());
+    assert!(matches!(idle.pause_command(t0 + Duration::from_secs(92 * 60), "Running"), Control::Pause));
 }
