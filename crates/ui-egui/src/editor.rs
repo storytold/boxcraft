@@ -1,8 +1,9 @@
 use super::{action, caption, heading};
 use boxcraft_engine::{
-    Architecture, BootMenu, BootOrder, Clipboard, Clock, CpuModel, DataDisk, Definition, DiskController,
+    Architecture, BootMenu, BootOrder, Clipboard, Clock, CpuModel, CpuPriority, DataDisk, Definition, DiskController,
     DisplayAdapter, Firmware, GuestReset, Machine, MachineId, Network, NetworkCard, Place, Processor, SecureBoot,
-    Serial, Setting, SetupPlan, Status, agent_by_default, describe, live_compatibility,
+    Serial, Setting, SetupPlan, Status, agent_by_default, describe, format_cpu_affinity, live_compatibility,
+    parse_cpu_affinity,
 };
 use craft_behavior::{IconId, Selection, keyed};
 use craft_theme::Variant;
@@ -154,6 +155,7 @@ pub(super) enum Field {
     Notes,
     Cpus,
     Sockets,
+    CpuAffinity,
     Memory,
     Disk,
     NetworkDelay,
@@ -170,7 +172,8 @@ impl Field {
             "config.group" => Self::Group,
             "config.notes" => Self::Notes,
             "config.cpus" => Self::Cpus,
-            "config.processor.sockets" => Self::Sockets,
+            "config.processor.sockets" | "config.processor.threads" => Self::Sockets,
+            "config.cpu_affinity" => Self::CpuAffinity,
             "config.memory_mib" => Self::Memory,
             "config.disk_gib" => Self::Disk,
             "config.network_delay_ms" => Self::NetworkDelay,
@@ -182,7 +185,7 @@ impl Field {
     fn category(self) -> Category {
         match self {
             Self::Name | Self::Guest | Self::Group | Self::Notes => Category::General,
-            Self::Cpus | Self::Sockets | Self::Memory => Category::System,
+            Self::Cpus | Self::Sockets | Self::CpuAffinity | Self::Memory => Category::System,
             Self::Disk => Category::Storage,
             Self::NetworkDelay => Category::Network,
             Self::SecureBoot => Category::Security,
@@ -331,6 +334,8 @@ pub struct Editor {
     secure_boot_microsoft: [bool; 2],
     sockets: String,
     processor: Processor,
+    cpu_priority: CpuPriority,
+    cpu_affinity: String,
     serial: Serial,
     sound: bool,
     balloon: bool,
@@ -462,6 +467,8 @@ impl Editor {
             }),
             sockets: config.processor.sockets.to_string(),
             processor: config.processor,
+            cpu_priority: config.cpu_priority,
+            cpu_affinity: format_cpu_affinity(&config.cpu_affinity),
             serial: config.serial,
             sound: config.sound,
             balloon: config.balloon,
@@ -697,6 +704,8 @@ impl Editor {
                     .map_err(|_| Refused::at(Field::Sockets, "Enter a whole socket count"))?,
                 ..self.processor
             },
+            cpu_priority: self.cpu_priority,
+            cpu_affinity: parse_cpu_affinity(&self.cpu_affinity).map_err(|why| Refused::at(Field::CpuAffinity, why))?,
             serial: self.serial,
             sound: self.sound,
             balloon: self.balloon,
@@ -1876,11 +1885,28 @@ impl Editor {
 
     fn processor(&mut self, ui: &mut Ui) {
         checked_field(ui, "Sockets", &mut self.sockets, "Count", &mut self.problem, Field::Sockets);
+        choices(ui, "Threads per core", &mut self.processor.threads, &[1, 2], |t| if t == 1 { "1" } else { "2" });
         let cores = match (self.cpus.trim().parse::<u16>(), self.sockets.trim().parse::<u16>()) {
-            (Ok(cpus), Ok(sockets)) if sockets > 0 && cpus.is_multiple_of(sockets) => (cpus / sockets).to_string(),
-            _ => "The sockets must divide the virtual CPUs evenly".into(),
+            (Ok(cpus), Ok(sockets))
+                if sockets > 0
+                    && sockets
+                        .checked_mul(self.processor.threads)
+                        .is_some_and(|per| per > 0 && cpus.is_multiple_of(per)) =>
+            {
+                (cpus / (sockets * self.processor.threads)).to_string()
+            }
+            _ => "Sockets times threads per core must divide the virtual CPUs evenly".into(),
         };
         readout(ui, "Cores per socket", &cores);
+        choices(ui, "CPU scheduling priority", &mut self.cpu_priority, CpuPriority::ALL, CpuPriority::label);
+        checked_field(
+            ui,
+            "Host CPU affinity",
+            &mut self.cpu_affinity,
+            "Automatic (e.g. 0-3,6)",
+            &mut self.problem,
+            Field::CpuAffinity,
+        );
         self.cpu_model(ui, false);
         let host = &*super::NESTED;
         ui.horizontal_wrapped(|ui| {
@@ -2895,7 +2921,7 @@ mod tests {
             network: Network::Internal,
             display: DisplayAdapter::Virtio,
             monitors: 2,
-            processor: Processor { sockets: 2, model: CpuModel::Baseline, nested: Some(false) },
+            processor: Processor { sockets: 2, threads: 1, model: CpuModel::Baseline, nested: Some(false) },
             serial: Serial::ALL[1],
             sound: true,
             balloon: false,

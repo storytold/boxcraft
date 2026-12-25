@@ -1975,6 +1975,9 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
     }
     crate::secure_boot_available(cfg.secure_boot, cfg.architecture)?;
     super::live::nested_allowed(cfg)?;
+    if !guided {
+        check_cpu_placement(cfg)?;
+    }
     // Off Linux, `qemu_disk` has checked the accelerator. What the saved settings ask for that this host
     // cannot give is refused here as `create` and `edit` refuse it. A manual installer start is told apart
     // by `unavailable_here`, which has the plan.
@@ -2372,6 +2375,211 @@ fn unsupported_sound(linux: bool, macos: bool, sound: bool) -> Option<(&'static 
     })
 }
 
+fn unsupported_priority(
+    linux: bool,
+    macos: bool,
+    priority: boxcraft_model::CpuPriority,
+) -> Option<(&'static str, String)> {
+    (!priority.is_normal() && !linux && !macos).then(|| {
+        (
+            "cpu_priority",
+            "CPU scheduling priority for a QEMU disk guest needs a Linux or macOS host so far. Set CPU scheduling priority to Normal in Settings → System."
+                .into(),
+        )
+    })
+}
+
+#[cfg(any(test, unix))]
+fn find_system_binary(name: &str) -> Option<PathBuf> {
+    for dir in ["/usr/bin", "/bin"] {
+        let candidate = Path::new(dir).join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    std::env::var_os("PATH")
+        .and_then(|paths| std::env::split_paths(&paths).map(|dir| dir.join(name)).find(|candidate| candidate.is_file()))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn parse_online_cpus(text: &str) -> Option<Vec<u16>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    boxcraft_model::parse_cpu_affinity(trimmed).ok().filter(|cpus| !cpus.is_empty())
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn online_cpus_from(root: &Path) -> Option<Vec<u16>> {
+    fs::read_to_string(root.join("sys/devices/system/cpu/online"))
+        .ok()
+        .and_then(|text| parse_online_cpus(&text))
+        .or_else(|| {
+            let count = u16::try_from(crate::cpu_count()?).ok()?;
+            (count > 0).then(|| (0..count).collect())
+        })
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn check_affinity_against(affinity: &[u16], online: &[u16]) -> Result<(), String> {
+    if let Some(&missing) = affinity.iter().find(|cpu| !online.contains(cpu)) {
+        return Err(format!(
+            "Host CPU {missing} is not online on this computer (online CPUs: {}). Update Host CPU affinity in Settings → System.",
+            boxcraft_model::format_cpu_affinity(online)
+        ));
+    }
+    Ok(())
+}
+
+/// Check host support for saved CPU affinity and scheduling priority before starting QEMU.
+pub fn check_cpu_placement(cfg: &Definition) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if !cfg.cpu_affinity.is_empty() {
+        if let Some(online) = online_cpus_from(Path::new("/")) {
+            check_affinity_against(&cfg.cpu_affinity, &online)?;
+        }
+        if find_system_binary("taskset").is_none() {
+            return Err(
+                "Host CPU affinity requires `taskset` (util-linux), which was not found on this host. Install util-linux or clear Host CPU affinity."
+                    .into(),
+            );
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if !cfg.cpu_priority.is_normal() && find_system_binary("nice").is_none() {
+        return Err(
+            "CPU scheduling priority requires `nice`, which was not found on this host. Set CPU scheduling priority to Normal."
+                .into(),
+        );
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = cfg;
+    Ok(())
+}
+
+/// Wrap `cmd` with unprivileged `nice` and/or `taskset` before `exec`, preserving working directory and env.
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+fn build_cpu_placement_command(
+    cmd: Command,
+    nice_bin: Option<&Path>,
+    taskset_bin: Option<&Path>,
+    priority: boxcraft_model::CpuPriority,
+    affinity: &[u16],
+) -> Command {
+    let want_nice = priority.nice_increment().zip(nice_bin);
+    let want_taskset = (!affinity.is_empty()).then_some(taskset_bin).flatten();
+    if want_nice.is_none() && want_taskset.is_none() {
+        return cmd;
+    }
+    let mut wrapped = match (want_nice, want_taskset) {
+        (Some((inc, nice)), Some(taskset)) => {
+            let mut outer = Command::new(nice);
+            outer
+                .args(["-n", &inc.to_string()])
+                .arg(taskset)
+                .args(["-c", &boxcraft_model::format_cpu_affinity(affinity)])
+                .arg(cmd.get_program())
+                .args(cmd.get_args());
+            outer
+        }
+        (Some((inc, nice)), None) => {
+            let mut outer = Command::new(nice);
+            outer.args(["-n", &inc.to_string()]).arg(cmd.get_program()).args(cmd.get_args());
+            outer
+        }
+        (None, Some(taskset)) => {
+            let mut outer = Command::new(taskset);
+            outer
+                .args(["-c", &boxcraft_model::format_cpu_affinity(affinity)])
+                .arg(cmd.get_program())
+                .args(cmd.get_args());
+            outer
+        }
+        (None, None) => return cmd,
+    };
+    if let Some(dir) = cmd.get_current_dir() {
+        wrapped.current_dir(dir);
+    }
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(value) => {
+                wrapped.env(key, value);
+            }
+            None => {
+                wrapped.env_remove(key);
+            }
+        }
+    }
+    wrapped
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wrap_cpu_placement(cmd: Command, cfg: &Definition) -> Result<Command, String> {
+    let nice_bin = if !cfg.cpu_priority.is_normal() {
+        Some(find_system_binary("nice").ok_or_else(|| {
+            "CPU scheduling priority requires `nice`, which was not found on this host. Set CPU scheduling priority to Normal."
+                .to_owned()
+        })?)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let taskset_bin = if !cfg.cpu_affinity.is_empty() {
+        Some(find_system_binary("taskset").ok_or_else(|| {
+            "Host CPU affinity requires `taskset` (util-linux), which was not found on this host. Install util-linux or clear Host CPU affinity."
+                .to_owned()
+        })?)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let taskset_bin: Option<PathBuf> = None;
+    Ok(build_cpu_placement_command(
+        cmd,
+        nice_bin.as_deref(),
+        taskset_bin.as_deref(),
+        cfg.cpu_priority,
+        if cfg!(target_os = "linux") { &cfg.cpu_affinity } else { &[] },
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn cpu_placement_checks_online_cpus_and_wraps_commands_without_losing_env_or_cwd() {
+    use boxcraft_model::CpuPriority;
+
+    assert_eq!(parse_online_cpus("0-3,6\n"), Some(vec![0, 1, 2, 3, 6]));
+    assert_eq!(parse_online_cpus(""), None);
+    assert!(check_affinity_against(&[0, 2], &[0, 1, 2, 3]).is_ok());
+    let err = check_affinity_against(&[0, 7], &[0, 1, 2, 3]).unwrap_err();
+    assert!(err.contains("Host CPU 7") && err.contains("0-3"), "{err}");
+
+    assert!(unsupported_priority(false, false, CpuPriority::Low).is_some());
+    assert!(unsupported_priority(true, false, CpuPriority::Idle).is_none());
+    assert!(unsupported_priority(false, true, CpuPriority::Low).is_none());
+
+    let mut base = Command::new("/usr/bin/qemu-system-x86_64");
+    base.args(["-smp", "2"]).current_dir("/tmp").env("BOXCRAFT_TEST", "1");
+    let wrapped = build_cpu_placement_command(
+        base,
+        Some(Path::new("/usr/bin/nice")),
+        Some(Path::new("/usr/bin/taskset")),
+        CpuPriority::Low,
+        &[0, 1],
+    );
+    assert_eq!(wrapped.get_program(), "/usr/bin/nice");
+    let args: Vec<_> = wrapped.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert_eq!(args, ["-n", "10", "/usr/bin/taskset", "-c", "0-1", "/usr/bin/qemu-system-x86_64", "-smp", "2"]);
+    assert_eq!(wrapped.get_current_dir(), Some(Path::new("/tmp")));
+    assert!(wrapped.get_envs().any(|(k, v)| k == "BOXCRAFT_TEST" && v == Some(std::ffi::OsStr::new("1"))));
+
+    let mut plain = Command::new("/usr/bin/qemu-system-x86_64");
+    plain.arg("-smp").arg("2");
+    let unchanged = build_cpu_placement_command(plain, None, None, CpuPriority::Normal, &[]);
+    assert_eq!(unchanged.get_program(), "/usr/bin/qemu-system-x86_64");
+}
+
 /// The saved settings a start from a QEMU disk refuses on this host, each with the member of the definition
 /// it is about and the reason. `create`, `edit` and the raw configuration refuse them with the same reason
 /// before they are saved, and every start refuses them again. Empty on Linux x86-64, where QEMU has them
@@ -2389,12 +2597,16 @@ pub fn unsupported(cfg: &Definition) -> Vec<(&'static str, String)> {
     if cfg!(target_os = "linux") {
         return refused;
     }
-    // Sound has no checked backend on Windows QEMU yet.
+    // Sound and CPU scheduling priority have no checked backend on Windows QEMU yet.
     if let Some(entry) = unsupported_sound(false, cfg!(target_os = "macos"), cfg.sound) {
+        refused.push(entry);
+    }
+    if let Some(entry) = unsupported_priority(false, cfg!(target_os = "macos"), cfg.cpu_priority) {
         refused.push(entry);
     }
     let linux_only = [
         (cfg.monitors == 2 && super::live::display_device(cfg) == "virtio-vga", "monitors", "A second monitor"),
+        (!cfg.cpu_affinity.is_empty(), "cpu_affinity", "Host CPU affinity"),
         // A Mac's QEMU relays it over the display connection as on Linux. QEMU for Windows is untried.
         (!cfg.clipboard.is_off() && !cfg!(target_os = "macos"), "clipboard", "Clipboard sharing"),
         (cfg.balloon, "balloon", "The memory balloon"),
@@ -2599,10 +2811,12 @@ pub enum LinuxOnly {
     NetworkDelay,
     Sound,
     SecureBoot,
+    CpuAffinity,
+    CpuPriority,
 }
 
 impl LinuxOnly {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::SecondMonitor,
         Self::Tpm,
         Self::Clipboard,
@@ -2613,6 +2827,8 @@ impl LinuxOnly {
         Self::NetworkDelay,
         Self::Sound,
         Self::SecureBoot,
+        Self::CpuAffinity,
+        Self::CpuPriority,
     ];
 
     /// Its name at the start of a refusal.
@@ -2628,6 +2844,8 @@ impl LinuxOnly {
             Self::NetworkDelay => "A network delay",
             Self::Sound => "Sound",
             Self::SecureBoot => "Secure Boot",
+            Self::CpuAffinity => "Host CPU affinity",
+            Self::CpuPriority => "CPU scheduling priority",
         }
     }
 
@@ -2644,6 +2862,8 @@ impl LinuxOnly {
             Self::NetworkDelay => "config.network_delay_ms",
             Self::Sound => "config.sound",
             Self::SecureBoot => "config.secure_boot",
+            Self::CpuAffinity => "config.cpu_affinity",
+            Self::CpuPriority => "config.cpu_priority",
         }
     }
 
@@ -2684,6 +2904,10 @@ impl LinuxOnly {
             Self::InternalNetwork => asking.network = Network::Internal,
             Self::NetworkDelay if asking.network_delay_ms == 0 => asking.network_delay_ms = 20,
             Self::Sound => asking.sound = true,
+            Self::CpuAffinity if asking.cpu_affinity.is_empty() => asking.cpu_affinity = vec![0],
+            Self::CpuPriority if asking.cpu_priority.is_normal() => {
+                asking.cpu_priority = boxcraft_model::CpuPriority::Low;
+            }
             _ => {}
         }
         asking
@@ -2702,6 +2926,8 @@ impl LinuxOnly {
             Self::NetworkDelay => cfg.network_delay_ms > 0,
             Self::Sound => cfg.sound,
             Self::SecureBoot => !cfg.secure_boot.is_off(),
+            Self::CpuAffinity => !cfg.cpu_affinity.is_empty(),
+            Self::CpuPriority => !cfg.cpu_priority.is_normal(),
         }
     }
 }
@@ -3132,10 +3358,12 @@ fn launch(
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     crate::vnc_probe::require(cmd.get_program())?;
     #[cfg(target_os = "linux")]
-    let mut cmd = match managed_fs_policy(&plan, &run, &cmd) {
+    let cmd = match managed_fs_policy(&plan, &run, &cmd) {
         Some(policy) => crate::sandbox::wrap_command(cmd, &policy, Some(plan.dir))?,
         None => cmd,
     };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut cmd = if !run.guided { wrap_cpu_placement(cmd, cfg)? } else { cmd };
     let _guard = register(&run)?;
     let serial_pipe = if run.guided { None } else { serial::prepare(plan.dir, serial_port(&plan))? };
     if wants_tpm(&plan) {

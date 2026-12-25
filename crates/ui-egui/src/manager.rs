@@ -1744,19 +1744,32 @@ impl Desktop {
                 general.extend(started.as_deref().map(|time| ("Last started", time)));
                 group(ui, "General", "cube", &general);
                 let (memory, mut cpus) = (format!("{} MiB", cfg.memory_mib), cfg.cpus.to_string());
-                let sockets = cfg.processor.sockets;
+                let (sockets, threads) = (cfg.processor.sockets, cfg.processor.threads);
                 let cpu = format!(
                     "{}, virtualization {}",
                     cfg.processor.model.label(),
                     if cfg.processor.exposes_virtualization(super::NESTED.is_ok()) { "exposed" } else { "hidden" }
                 );
-                if super::PERSISTENT_HOST && sockets > 1 {
-                    cpus = format!("{cpus} ({sockets} sockets × {} cores)", cfg.cpus / sockets);
+                if super::PERSISTENT_HOST && (sockets > 1 || threads > 1) {
+                    let per = sockets.saturating_mul(threads).max(1);
+                    let cores = cfg.cpus / per;
+                    cpus = if threads > 1 {
+                        format!("{cpus} ({sockets} sockets × {cores} cores × {threads} threads)")
+                    } else {
+                        format!("{cpus} ({sockets} sockets × {cores} cores)")
+                    };
                 }
                 let vram_label = cfg.vram_mib.map(|mib| {
                     if mib >= 1024 { format!("{} GiB ({mib} MiB)", mib / 1024) } else { format!("{mib} MiB") }
                 });
+                let affinity_label = boxcraft_engine::format_cpu_affinity(&cfg.cpu_affinity);
                 let mut system = vec![("Memory", memory.as_str()), ("Processors", &cpus), ("Firmware", fw)];
+                if !cfg.cpu_priority.is_normal() {
+                    system.push(("CPU priority", cfg.cpu_priority.label()));
+                }
+                if !affinity_label.is_empty() {
+                    system.push(("CPU affinity", affinity_label.as_str()));
+                }
                 if macos {
                     system.push(("Engine", boxcraft_engine::DiskEngine::Apple.label()));
                 } else if boxcraft_engine::emulates(&cfg) {
