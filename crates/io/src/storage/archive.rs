@@ -468,8 +468,14 @@ pub(super) fn export_archive(
     if !absent(&destination)? {
         return Err(Error::Disk("The requested archive destination already exists".into()));
     }
-    // The caller holds this disk's exclusive lease and verifies no running, paused, or suspended
-    // QEMU process uses it; a stale qemu.pid left after a crash (`interrupted`) must not block export.
+    // A crashed BoxCraft session leaves both runtime.json and a stale qemu.pid; the caller holds
+    // this disk's exclusive lease and verifies via runtime.json that no QEMU process runs.
+    // A stray qemu.pid without a regular runtime.json cannot be verified as stopped.
+    if !absent(&lease.dir.join("qemu.pid"))?
+        && !fs::symlink_metadata(lease.dir.join("runtime.json")).is_ok_and(|meta| meta.is_file())
+    {
+        return Err(Error::Disk("Confirm the VM has shut down normally before exporting its archive".into()));
+    }
     platform::recheck(lease)?;
 
     // Validate QCOW2 v3 standalone header and integrity on system disk and every data disk.

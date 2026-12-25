@@ -1964,5 +1964,12 @@ mod tests {
         assert!(manager.resize_disk(id, 3).is_err());
         assert!(manager.add_data_disk(id, 1).is_err());
         assert!(manager.export_disk(id, &dir.path().join("blocked.vdi"), Default::default()).is_err());
+
+        // Control: a stray qemu.pid without runtime.json cannot be verified as stopped for export.
+        std::fs::remove_file(folder.join("suspend.state")).unwrap();
+        std::fs::remove_file(folder.join("suspend.json")).unwrap();
+        std::fs::remove_file(folder.join("runtime.json")).unwrap();
+        assert!(manager.export_disk(id, &dir.path().join("ambiguous.vdi"), Default::default()).is_err());
+        assert!(manager.export_archive(id, &dir.path().join("ambiguous.boxcraft"), Default::default()).is_err());
     }
 }
