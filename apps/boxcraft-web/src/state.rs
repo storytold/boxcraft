@@ -7,7 +7,7 @@ use boxcraft_model::{Machine, MachineId};
 use boxcraft_remote::{
     BackendStatus, GuestPreview, HostReport, MachineStatus, Operation, PROTOCOL_VERSION, RemoteControl,
     RemotePointerButton, Reply, Request, ServerUrl, available_controls, map_display_point, normalize_host_fingerprint,
-    validate_remote_click, validate_remote_key, validate_remote_scroll, validate_remote_text,
+    validate_remote_click, validate_remote_key, validate_remote_scroll, validate_remote_text, verify_host_fingerprint,
 };
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -134,6 +134,7 @@ pub enum Outgoing {
         generation: u64,
         server: ServerUrl,
         token: Zeroizing<String>,
+        pinned_fingerprint: Option<String>,
         expected_fingerprint: Option<String>,
     },
     CheckStatus {
@@ -171,36 +172,69 @@ pub enum Outgoing {
     },
 }
 
+/// Distinguishes host identity verification failures from ordinary transport or RPC errors.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RpcError {
+    Identity(String),
+    Other(String),
+}
+
+impl RpcError {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Identity(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<String> for RpcError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for RpcError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.to_owned())
+    }
+}
+
 pub enum Incoming {
     Connected {
         generation: u64,
         server: ServerUrl,
         pinned_fingerprint: Option<String>,
-        result: Result<(HostReport, Vec<Machine>, Option<String>), String>,
+        result: Result<(HostReport, Vec<Machine>, Option<String>), RpcError>,
     },
     Status {
         generation: u64,
         id: MachineId,
         now_secs: f64,
-        result: Result<MachineStatus, String>,
+        result: Result<MachineStatus, RpcError>,
     },
     Preview {
         generation: u64,
         id: MachineId,
         live_session: Option<u64>,
         now_secs: f64,
-        result: Result<GuestPreview, String>,
+        result: Result<GuestPreview, RpcError>,
     },
     Input {
         generation: u64,
         id: MachineId,
-        result: Result<(), String>,
+        result: Result<(), RpcError>,
     },
     Controlled {
         generation: u64,
         label: &'static str,
         target_name: String,
-        result: Result<(), String>,
+        result: Result<(), RpcError>,
     },
 }
 
@@ -278,7 +312,7 @@ impl AppState {
             self.error = Some("Enter the bearer token from the remote server's --token-file.".into());
             return None;
         }
-        let expected_fingerprint = if self.fingerprint_input.trim().is_empty() {
+        let pinned_fingerprint = if self.fingerprint_input.trim().is_empty() {
             None
         } else {
             match normalize_host_fingerprint(&self.fingerprint_input) {
@@ -289,6 +323,11 @@ impl AppState {
                 }
             }
         };
+        // Preserve the existing session's observed fingerprint during Refresh at the same URL
+        // without promoting an unpinned session to explicitly verified.
+        let expected_fingerprint = pinned_fingerprint.clone().or_else(|| {
+            self.connected.as_ref().filter(|host| host.server == server).and_then(|host| host.host_fingerprint.clone())
+        });
         self.generation = self.generation.wrapping_add(1);
         self.preview = None;
         self.live = None;
@@ -297,6 +336,7 @@ impl AppState {
             generation: self.generation,
             server,
             token: Zeroizing::new(token.to_owned()),
+            pinned_fingerprint,
             expected_fingerprint,
         })
     }
@@ -583,6 +623,16 @@ impl AppState {
         })
     }
 
+    fn invalidate_for_identity_failure(&mut self, error: String) {
+        self.generation = self.generation.wrapping_add(1);
+        self.connected = None;
+        self.preview = None;
+        self.live = None;
+        self.busy = false;
+        self.notice = None;
+        self.error = Some(error);
+    }
+
     pub fn apply(&mut self, event: Incoming) -> Option<Outgoing> {
         let event_gen = match &event {
             Incoming::Connected { generation, .. }
@@ -612,7 +662,8 @@ impl AppState {
                         self.error = None;
                         self.notice = None;
                     }
-                    Err(error) => {
+                    Err(RpcError::Identity(error)) => self.invalidate_for_identity_failure(error),
+                    Err(RpcError::Other(error)) => {
                         self.connected = None;
                         self.error = Some(error);
                     }
@@ -629,7 +680,8 @@ impl AppState {
                             host.checked = Some(CheckedStatus { status, checked_at_secs: now_secs });
                         }
                     }
-                    Err(error) => self.error = Some(format!("Status check failed: {error}")),
+                    Err(RpcError::Identity(error)) => self.invalidate_for_identity_failure(error),
+                    Err(RpcError::Other(error)) => self.error = Some(format!("Status check failed: {error}")),
                 }
                 None
             }
@@ -682,7 +734,11 @@ impl AppState {
                             return release;
                         }
                     },
-                    Err(error)
+                    Err(RpcError::Identity(error)) => {
+                        self.invalidate_for_identity_failure(error);
+                        return None;
+                    }
+                    Err(RpcError::Other(error))
                         if self.preview.is_none()
                             && error.contains("not drawn a picture yet")
                             && self
@@ -696,7 +752,7 @@ impl AppState {
                             live.next_poll_at_secs = now_secs + LIVE_POLL_INTERVAL_SECS;
                         }
                     }
-                    Err(error) => {
+                    Err(RpcError::Other(error)) => {
                         let release = self.stop_live();
                         self.error = Some(format!("Live console stopped: {error}"));
                         return release;
@@ -706,7 +762,11 @@ impl AppState {
             }
             Incoming::Preview { id, live_session: None, result, .. } => {
                 self.busy = false;
-                match result.and_then(|frame| {
+                if let Err(RpcError::Identity(error)) = result {
+                    self.invalidate_for_identity_failure(error);
+                    return None;
+                }
+                match result.map_err(|err| err.as_str().to_owned()).and_then(|frame| {
                     if frame.id != id {
                         return Err("Server returned a preview for a different machine.".into());
                     }
@@ -740,13 +800,18 @@ impl AppState {
                 None
             }
             Incoming::Input { id, result, .. } => {
+                if let Err(RpcError::Identity(error)) = result {
+                    self.invalidate_for_identity_failure(error);
+                    return None;
+                }
                 let (server, expected_fingerprint) =
                     self.connected.as_ref().map(|host| (host.server.clone(), host.expected_fingerprint()))?;
                 let live = self.live.as_mut().filter(|live| live.id == id)?;
                 live.input_in_flight = false;
                 match result {
                     Ok(()) => live.last_input_error = None,
-                    Err(error) => live.last_input_error = Some(format!("Guest input failed: {error}")),
+                    Err(RpcError::Other(error)) => live.last_input_error = Some(format!("Guest input failed: {error}")),
+                    Err(RpcError::Identity(_)) => unreachable!(),
                 }
                 if let Some(next) = live.pending_inputs.pop_front() {
                     live.input_in_flight = true;
@@ -768,7 +833,8 @@ impl AppState {
                     Ok(()) => {
                         self.notice = Some(format!("{label} requested for {target_name}. Check status to confirm."));
                     }
-                    Err(error) => {
+                    Err(RpcError::Identity(error)) => self.invalidate_for_identity_failure(error),
+                    Err(RpcError::Other(error)) => {
                         self.error = Some(format!(
                             "{label} was not confirmed for {target_name}: {error}. Check status before trying again."
                         ));
@@ -806,6 +872,25 @@ impl AppState {
                 "busy": self.busy,
             }),
         }
+    }
+}
+
+/// Verify `X-BoxCraft-Host-Fingerprint` on an HTTP RPC response before inspecting status codes.
+///
+/// - Any response (200 or non-200) carrying a fingerprint header is verified strictly.
+/// - HTTP 200 responses must satisfy any expected fingerprint even when the header is absent.
+/// - Non-200 error responses without a header (such as unauthenticated 401 replies from
+///   `boxcraft-server`) pass through to normal HTTP error reporting without weakening checks
+///   when a header is present.
+pub fn verify_http_response_fingerprint(
+    status: u16,
+    expected_fingerprint: Option<&str>,
+    observed_header: Option<&str>,
+) -> Result<Option<String>, RpcError> {
+    if status == 200 || observed_header.is_some() {
+        verify_host_fingerprint(expected_fingerprint, observed_header).map_err(RpcError::Identity)
+    } else {
+        Ok(None)
     }
 }
 
@@ -1022,6 +1107,115 @@ mod tests {
             panic!("expected status");
         };
         assert_eq!(status_fp.as_deref(), Some(fp.as_str()));
+
+        // An identity mismatch on any follow-up RPC invalidates the session, clears verified status,
+        // and preserves the user's configured fingerprint input so they must explicitly reconnect.
+        state.apply(Incoming::Status {
+            generation,
+            id,
+            now_secs: 10.0,
+            result: Err(RpcError::Identity("Remote host fingerprint mismatch".into())),
+        });
+        assert!(state.connected.is_none());
+        assert_eq!(state.public_status_json()["connected"], false);
+        assert!(state.error.as_deref().unwrap().contains("mismatch"));
+        assert!(!state.fingerprint_input.is_empty());
+    }
+
+    #[test]
+    fn refresh_preserves_observed_fingerprint_without_marking_verified_and_identity_mismatch_stops_input_queue() {
+        let mut state = AppState::new("https://vm-host.example.com".into());
+        state.token_input = Zeroizing::new("0123456789abcdef0123456789abcdef".into());
+        let observed_fp = format!("sha256:{}", "ef".repeat(32));
+
+        // Initial unpinned connect observes a fingerprint; Refresh at the same URL must check
+        // against that observed fingerprint while keeping pinned_fingerprint None.
+        let Some(Outgoing::Connect { generation, server, pinned_fingerprint, expected_fingerprint, .. }) =
+            state.request_connect()
+        else {
+            panic!("expected connect");
+        };
+        assert_eq!(pinned_fingerprint, None);
+        assert_eq!(expected_fingerprint, None);
+        let (mut report, machines, id) = sample_host(true);
+        report.operations.preview = true;
+        report.operations.live_preview = true;
+        report.operations.input = true;
+        report.operations.interactive_console = true;
+        let disk = machines[0].disk.clone();
+        state.apply(Incoming::Connected {
+            generation,
+            server: server.clone(),
+            pinned_fingerprint,
+            result: Ok((report.clone(), machines.clone(), Some(observed_fp.clone()))),
+        });
+        assert_eq!(state.public_status_json()["fingerprint_verified"], false);
+
+        let Some(Outgoing::Connect {
+            generation: refresh_gen,
+            pinned_fingerprint: refresh_pin,
+            expected_fingerprint: refresh_expected,
+            ..
+        }) = state.request_connect()
+        else {
+            panic!("expected refresh connect");
+        };
+        assert_eq!(refresh_pin, None, "refresh must not promote an unpinned session to verified");
+        assert_eq!(
+            refresh_expected.as_deref(),
+            Some(observed_fp.as_str()),
+            "refresh must enforce the session's observed fingerprint"
+        );
+        state.apply(Incoming::Connected {
+            generation: refresh_gen,
+            server,
+            pinned_fingerprint: refresh_pin,
+            result: Ok((report, machines, Some(observed_fp))),
+        });
+        assert_eq!(state.public_status_json()["fingerprint_verified"], false);
+
+        // Start live console, arm input, and queue two inputs.
+        state.connected.as_mut().unwrap().checked = Some(CheckedStatus {
+            status: MachineStatus { id, state: Some("running".into()), disk },
+            checked_at_secs: 100.0,
+        });
+        let Some(Outgoing::Preview { generation: live_gen, .. }) = state.start_live(id, 101.0) else {
+            panic!("expected live preview");
+        };
+        assert!(state.set_input_armed(true).is_none());
+        assert!(state.queue_input(RemoteInput::Key { key: "a".into(), confirm: false }).is_some());
+        assert!(state.queue_input(RemoteInput::Key { key: "b".into(), confirm: false }).is_none());
+        assert!(state.queue_input(RemoteInput::Key { key: "c".into(), confirm: false }).is_none());
+
+        // Ordinary non-identity input failure still drains the next queued input.
+        let next = state.apply(Incoming::Input {
+            generation: live_gen,
+            id,
+            result: Err(RpcError::Other("transient timeout".into())),
+        });
+        assert!(matches!(next, Some(Outgoing::Input { input: RemoteInput::Key { key, .. }, .. }) if key == "b"));
+
+        // Identity mismatch on input must halt draining, disarm input, and invalidate the connection.
+        let halted = state.apply(Incoming::Input {
+            generation: live_gen,
+            id,
+            result: Err(RpcError::Identity("Remote host fingerprint mismatch".into())),
+        });
+        assert!(halted.is_none(), "must never send remaining queued inputs after identity mismatch");
+        assert!(state.connected.is_none());
+        assert!(state.live.is_none());
+        assert_eq!(state.public_status_json()["connected"], false);
+        assert!(state.error.as_deref().unwrap().contains("mismatch"));
+
+        // Verify HTTP response fingerprint helper across 200 and non-200 responses.
+        let fp_a = format!("sha256:{}", "11".repeat(32));
+        let fp_b = format!("sha256:{}", "22".repeat(32));
+        assert_eq!(verify_http_response_fingerprint(200, Some(&fp_a), Some(&fp_a)).unwrap(), Some(fp_a.clone()));
+        assert!(matches!(verify_http_response_fingerprint(200, Some(&fp_a), None), Err(RpcError::Identity(_))));
+        assert!(matches!(verify_http_response_fingerprint(401, Some(&fp_a), Some(&fp_b)), Err(RpcError::Identity(_))));
+        assert!(matches!(verify_http_response_fingerprint(500, None, Some("bad")), Err(RpcError::Identity(_))));
+        assert_eq!(verify_http_response_fingerprint(401, Some(&fp_a), None).unwrap(), None);
+        assert_eq!(verify_http_response_fingerprint(401, Some(&fp_a), Some(&fp_a)).unwrap(), Some(fp_a));
     }
 
     #[test]
