@@ -222,7 +222,7 @@ fn save_store(path: &Path, store: &GrantStore) -> Result<(), Failure> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let suffix = random_hex(8)?;
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("grants");
-    let temp = parent.join(format!(".{file_name}.{}.tmp", &*suffix));
+    let temp = parent.join(format!(".{file_name}.{}.tmp", *suffix));
 
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -292,8 +292,8 @@ fn create_grant_at(path: &Path, spec: CreateSpec, now: u64) -> Result<IssuedGran
     if store.grants.len() >= MAX_GRANTS {
         return Err(format!("Grants store has reached its {MAX_GRANTS}-grant limit.").into());
     }
-    let id = format!("gr_{}", &*random_hex(12)?);
-    let token = Zeroizing::new(format!("bcg_{}", &*random_hex(32)?));
+    let id = format!("gr_{}", *random_hex(12)?);
+    let token = Zeroizing::new(format!("bcg_{}", *random_hex(32)?));
     let token_sha256 = sha256_hex(token.as_bytes());
     let machines: Vec<MachineId> = spec.machines.into_iter().collect::<BTreeSet<_>>().into_iter().collect();
     let expires_at = now.saturating_add(spec.ttl_seconds);
