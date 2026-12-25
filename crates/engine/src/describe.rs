@@ -174,6 +174,7 @@ fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
         }
         "config.disk_controller" => return given(DiskBus::of(c).label(), c.disk_controller.label()),
         "config.network_card" => return given(network_card(c).1, c.network_card.label()),
+        "config.usb_devices" if !linux => return Here::Unused,
         _ if linux => return Here::Used,
         "config.display" if c.display.is_3d() => return Here::Refused,
         "config.network" if c.network == boxcraft_model::Network::Bridged => return Here::Refused,
@@ -406,6 +407,18 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "A share of this computer's GPU for a Windows 10 or 11 guest, through Hyper-V GPU partitioning. Windows hosts only.",
             Devices,
             false,
+        ),
+        row(
+            "config.usb_devices",
+            "USB devices",
+            if c.usb_devices.is_empty() {
+                "None".into()
+            } else {
+                c.usb_devices.iter().map(boxcraft_model::UsbDevice::display_name).collect::<Vec<_>>().join(", ")
+            },
+            "Host USB devices attached when this QEMU disk guest starts on Linux x86-64. Missing, blocked or already-held devices warn without stopping the start. Live attach and detach also work while the guest runs.",
+            Devices,
+            true,
         ),
         row(
             "config.autostart",
@@ -856,6 +869,7 @@ mod tests {
             "overcommit": true, "network_delay_ms": 20, "remote_display": {"port": 5901, "address": "0.0.0.0"},
             "notes": "n", "group": "g", "favorite": true, "autostart": true, "clock": "local",
             "keep_running_on_close": true, "host_sleep": "pause", "idle_pause_minutes": 15, "network_card": "pcnet", "guest_agent": false, "network": "nat",
+            "usb_devices": [{"vendor": "1050", "product": "0407", "label": "Key"}],
         }));
         let one_min = machine(json!({"idle_pause_minutes": 1}));
         let one_row = describe(&one_min).into_iter().find(|r| r.key == "config.idle_pause_minutes").unwrap();

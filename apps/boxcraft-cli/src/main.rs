@@ -13,11 +13,34 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::io::{IsTerminal, Read, Write};
 use zeroize::Zeroizing;
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Subcommand)]
 enum DeviceAction {
+    /// Connect the virtual network cable.
     Connect,
+    /// Disconnect the virtual network cable.
     Disconnect,
+    /// Request optical media ejection.
     Eject,
+    /// List saved USB passthrough rules, live attached USB devices, and detected host USB devices.
+    UsbList,
+    /// Save a host USB device rule (`vendor:product`, `vendor:product@bus-port`, or a `devices` ID) on a powered-off machine.
+    UsbAdd {
+        spec: String,
+        /// Optional human-readable label recorded with the rule.
+        #[arg(long)]
+        label: Option<String>,
+        /// Pin to the detected host device's bus and port when specifying a `devices` ID or `vendor:product`.
+        #[arg(long)]
+        pin_port: bool,
+    },
+    /// Remove a saved USB device rule from a powered-off machine.
+    UsbRemove { spec: String },
+    /// Clear all saved USB device rules from a powered-off machine.
+    UsbClear,
+    /// Hot-plug a host USB device into a running Linux QEMU disk guest via QMP (`device_add`).
+    UsbAttach { device: String },
+    /// Detach a host USB device from a running Linux QEMU disk guest via QMP (`device_del`).
+    UsbDetach { device: String },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -458,8 +481,12 @@ enum Command {
         #[arg(long, conflicts_with = "image")]
         clear: bool,
     },
-    /// Connect or disconnect the virtual cable, or request optical ejection.
-    Device { id: MachineId, action: DeviceAction },
+    /// Connect or disconnect the virtual cable, request optical ejection, or manage host USB passthrough devices.
+    Device {
+        id: MachineId,
+        #[command(subcommand)]
+        action: DeviceAction,
+    },
     /// Change the packet delay of a running Linux disk guest now, for this session only: packets are held and
     /// released together every MS milliseconds, 0 (off) to 1000. Save it with edit --network-delay-ms.
     NetworkDelay { id: MachineId, ms: u16 },
@@ -1221,6 +1248,7 @@ impl Options {
             guest_agent: self.guest_agent.or(current.guest_agent),
             rng: self.rng.unwrap_or(current.rng),
             gpu_partition: self.gpu_partition.unwrap_or(current.gpu_partition),
+            usb_devices: current.usb_devices,
         }
     }
 }
@@ -1627,7 +1655,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::Start { id, installer, usb, gpu, passphrase_stdin, disposable } => {
             let manager = open()?;
-            let devices = boxcraft_engine::Passthrough { usb, gpu };
+            let devices = boxcraft_engine::Passthrough { usb, gpu, held_usb: Vec::new() };
             let resumed = !disposable && manager.is_suspended(id);
             let session = if disposable {
                 manager.start_foreground_disposable(id, &devices)?
@@ -1637,6 +1665,10 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 manager.start_foreground(id, installer.as_deref(), &devices)?
             };
             let notice = session.notice();
+            let warnings = session.warnings().to_vec();
+            for warning in &warnings {
+                eprintln!("{warning}");
+            }
             // A Hyper-V guest ends with its session, so stay until VMConnect closes or it powers off.
             // QEMU for Windows cannot detach either: its guest ends with this command.
             if cfg!(target_os = "windows") {
@@ -1665,6 +1697,9 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             if let Some(notice) = notice {
                 eprintln!("{notice}");
                 result["notice"] = json!(notice);
+            }
+            if !warnings.is_empty() {
+                result["warnings"] = json!(warnings);
             }
             result
         }
@@ -1881,15 +1916,103 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             open()?.scroll(id, x, y, notches)?;
             json!({"id":id,"scrolled":[x, y],"dy":notches})
         }
-        Command::Device { id, action } => {
-            let control = match action {
-                DeviceAction::Connect => Control::Link(true),
-                DeviceAction::Disconnect => Control::Link(false),
-                DeviceAction::Eject => Control::Eject,
-            };
-            open()?.control(id, control.clone())?;
-            json!({"id":id,"requested":format!("{control:?}")})
-        }
+        Command::Device { id, action } => match action {
+            DeviceAction::Connect => {
+                open()?.control(id, Control::Link(true))?;
+                json!({"id":id,"requested":"Link(true)"})
+            }
+            DeviceAction::Disconnect => {
+                open()?.control(id, Control::Link(false))?;
+                json!({"id":id,"requested":"Link(false)"})
+            }
+            DeviceAction::Eject => {
+                open()?.control(id, Control::Eject)?;
+                json!({"id":id,"requested":"Eject"})
+            }
+            DeviceAction::UsbList => {
+                let manager = open()?;
+                let saved = manager.get(id)?.config.usb_devices.clone();
+                let attached = manager.attached_usb(id)?;
+                let available: Vec<_> = boxcraft_engine::devices().into_iter().filter(|d| !d.gpu).collect();
+                json!({"id": id, "saved": saved, "attached": attached, "available": available})
+            }
+            DeviceAction::UsbAdd { spec, label, pin_port } => {
+                let mut manager = open()?;
+                let mut rule: boxcraft_engine::UsbDevice = spec.parse()?;
+                let trimmed = spec.trim();
+                let exact_id_query = trimmed.split(':').count() == 4;
+                let detected: Vec<_> = boxcraft_engine::devices().into_iter().filter(|d| !d.gpu).collect();
+                let found = detected.iter().find(|d| d.id == trimmed).or_else(|| {
+                    (!exact_id_query).then(|| {
+                        detected.iter().find(|d| {
+                            d.vendor.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(&rule.vendor))
+                                && d.product.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&rule.product))
+                        })
+                    })?
+                });
+                if pin_port && rule.bus.is_none() {
+                    let dev = found.ok_or_else(|| {
+                        format!(
+                            "Could not find connected USB device {spec} to pin its bus and port. Supply vendor:product@bus-port explicitly."
+                        )
+                    })?;
+                    let (Some(bus), Some(port)) = (dev.bus, dev.port.clone()) else {
+                        return Err(
+                            format!("USB device {} does not expose a bus/port path on this host.", dev.id).into()
+                        );
+                    };
+                    rule.bus = Some(bus);
+                    rule.port = Some(port);
+                }
+                if let Some(custom_label) = label {
+                    rule.label = custom_label;
+                } else if let Some(dev) = found
+                    && !dev.label.is_empty()
+                {
+                    rule.label = dev
+                        .label
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(boxcraft_engine::UsbDevice::MAX_LABEL_CHARS)
+                        .collect::<String>()
+                        .trim()
+                        .to_owned();
+                }
+                let mut saved = manager.get(id)?.config.usb_devices.clone();
+                saved.push(rule.normalized());
+                manager.set_usb_devices(id, saved)?;
+                json!({"id": id, "saved": manager.get(id)?.config.usb_devices})
+            }
+            DeviceAction::UsbRemove { spec } => {
+                let mut manager = open()?;
+                let target: boxcraft_engine::UsbDevice = spec.parse()?;
+                let mut saved = manager.get(id)?.config.usb_devices.clone();
+                let before = saved.len();
+                saved.retain(|item| {
+                    !(item.vendor.eq_ignore_ascii_case(&target.vendor)
+                        && item.product.eq_ignore_ascii_case(&target.product)
+                        && (target.bus.is_none() || (item.bus == target.bus && item.port == target.port)))
+                });
+                if saved.len() == before {
+                    return Err(format!("Saved USB device {} was not found on this machine.", target.spec()).into());
+                }
+                manager.set_usb_devices(id, saved)?;
+                json!({"id": id, "saved": manager.get(id)?.config.usb_devices})
+            }
+            DeviceAction::UsbClear => {
+                let mut manager = open()?;
+                manager.set_usb_devices(id, Vec::new())?;
+                json!({"id": id, "saved": []})
+            }
+            DeviceAction::UsbAttach { device } => {
+                let attached = open()?.attach_usb(id, &device)?;
+                json!({"id": id, "attached": attached})
+            }
+            DeviceAction::UsbDetach { device } => {
+                let detached = open()?.detach_usb(id, &device)?;
+                json!({"id": id, "detached": detached})
+            }
+        },
         Command::NetworkDelay { id, ms } => {
             open()?.network_delay(id, ms)?;
             json!({"id":id,"network_delay_ms":ms})
@@ -2112,8 +2235,12 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::Live { id, iso, usb, gpu, emulate_with } => {
             let manager = open()?;
-            let session =
-                manager.live(id, &iso, &boxcraft_engine::Passthrough { usb, gpu }, emulate_with.as_deref())?;
+            let session = manager.live(
+                id,
+                &iso,
+                &boxcraft_engine::Passthrough { usb, gpu, held_usb: Vec::new() },
+                emulate_with.as_deref(),
+            )?;
             if (session.emulated() || session.hypervisor_qemu()) && cfg!(target_os = "macos") {
                 let how = if session.emulated() { "under software emulation" } else { "in QEMU on Apple's hypervisor" };
                 eprintln!(

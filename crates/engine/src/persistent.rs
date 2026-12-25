@@ -248,6 +248,97 @@ mod qemu {
             let busy = self.native_disk(id) && self.live_instance(id).is_none() && self.native_running(id).ok()?;
             self.disk_dir(id).ok().filter(|_| busy)
         }
+        /// Replace the saved host USB passthrough devices for a powered-off machine.
+        pub fn set_usb_devices(&mut self, id: MachineId, devices: Vec<crate::UsbDevice>) -> Result<(), crate::Error> {
+            let mut config = self.get(id)?.config.clone();
+            config.usb_devices = devices.into_iter().map(|d| d.normalized()).collect();
+            self.update(id, config)
+        }
+        /// Host USB devices held by other running QEMU guests in this library: `(device_id, machine_name)`.
+        pub(crate) fn held_usb_by_others(&self, exclude: MachineId) -> Vec<(String, String)> {
+            let mut held = Vec::new();
+            for machine in self.machines() {
+                if machine.id == exclude || machine.disk.is_none() {
+                    continue;
+                }
+                if let Ok(instance) = self.instance(machine.id)
+                    && let Ok(list) = instance.attached_usb()
+                {
+                    for item in list {
+                        held.push((item.device_id, machine.config.name.clone()));
+                    }
+                }
+            }
+            held
+        }
+        /// Host USB devices currently attached to a running QEMU disk guest.
+        pub fn attached_usb(&self, id: MachineId) -> Result<Vec<crate::AttachedUsb>, String> {
+            let _ = self.get(id).map_err(|e| e.to_string())?;
+            let Ok(instance) = self.instance(id) else {
+                return Ok(Vec::new());
+            };
+            instance.attached_usb()
+        }
+        /// Current running QEMU session token for binding asynchronous UI USB requests to one session.
+        pub fn usb_session_token(&self, id: MachineId) -> Option<MachineId> {
+            self.instance(id).ok().map(|instance| instance.token())
+        }
+        /// Attach a host USB device to a running QEMU disk guest on Linux x86-64 via QMP `device_add`.
+        pub fn attach_usb(&self, id: MachineId, query: &str) -> Result<crate::AttachedUsb, String> {
+            self.attach_usb_for_session(id, None, query)
+        }
+        /// Attach a host USB device only if `session` (when provided) still matches the active guest session.
+        pub fn attach_usb_for_session(
+            &self,
+            id: MachineId,
+            session: Option<MachineId>,
+            query: &str,
+        ) -> Result<crate::AttachedUsb, String> {
+            if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                return Err("Host USB passthrough for QEMU disk guests is offered on Linux x86-64 hosts only.".into());
+            }
+            let machine = self.get(id).map_err(|e| e.to_string())?;
+            let instance = self.instance(id)?;
+            if session.is_some_and(|expected| instance.token() != expected) {
+                return Err("This guest session ended before the USB attach request ran.".into());
+            }
+            let inventory = crate::devices();
+            let device = crate::match_host_usb(query, &inventory)?;
+            let held = self.held_usb_by_others(id);
+            if let Some((_, owner)) = held.iter().find(|(dev_id, _)| dev_id == &device.id) {
+                return Err(format!("USB device {} is already in use by {owner}.", device.id));
+            }
+            let saved_id = machine.config.usb_devices.iter().find_map(|rule| {
+                let ids_match = device.vendor.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(&rule.vendor))
+                    && device.product.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&rule.product));
+                let loc_match = match (rule.bus, &rule.port) {
+                    (Some(b), Some(p)) => device.bus == Some(b) && device.port.as_deref() == Some(p.as_str()),
+                    _ => true,
+                };
+                (ids_match && loc_match).then(|| rule.qdev_id())
+            });
+            instance.attach_usb(device, saved_id.as_deref())
+        }
+        /// Detach a host USB device from a running QEMU disk guest on Linux x86-64 via QMP `device_del`.
+        pub fn detach_usb(&self, id: MachineId, device_ref: &str) -> Result<crate::AttachedUsb, String> {
+            self.detach_usb_for_session(id, None, device_ref)
+        }
+        /// Detach a host USB device only if `session` (when provided) still matches the active guest session.
+        pub fn detach_usb_for_session(
+            &self,
+            id: MachineId,
+            session: Option<MachineId>,
+            device_ref: &str,
+        ) -> Result<crate::AttachedUsb, String> {
+            if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                return Err("Host USB passthrough for QEMU disk guests is offered on Linux x86-64 hosts only.".into());
+            }
+            let instance = self.instance(id)?;
+            if session.is_some_and(|expected| instance.token() != expected) {
+                return Err("This guest session ended before the USB detach request ran.".into());
+            }
+            instance.detach_usb(device_ref)
+        }
         pub fn activity(&self, id: MachineId) -> Result<crate::Activity, String> {
             self.instance(id)?.activity()
         }
@@ -916,6 +1007,8 @@ mod qemu {
             let overlays = storage::prepare_disposable(&lease).map_err(|e| e.to_string())?;
             let virtual_network =
                 (config.network == crate::Network::Named).then(|| self.network(&config.virtual_network)).flatten();
+            let mut with_held = devices.clone();
+            with_held.held_usb = self.held_usb_by_others(id);
             let result = managed::start_disposable(
                 Boot {
                     id,
@@ -927,7 +1020,7 @@ mod qemu {
                     forwards: &machine.forwards,
                     shares: &machine.shares,
                     efi: overlays.efi.as_ref(),
-                    devices,
+                    devices: &with_held,
                     optical: saved.as_deref(),
                     installer: false,
                     disc_prompt: false,
@@ -1044,6 +1137,8 @@ mod qemu {
                 (lease.dir.clone(), lease.image.clone(), lease.data.clone(), lease.efi.clone());
             let virtual_network =
                 (config.network == crate::Network::Named).then(|| self.network(&config.virtual_network)).flatten();
+            let mut with_held = devices.clone();
+            with_held.held_usb = self.held_usb_by_others(id);
             let plan = Boot {
                 id,
                 config,
@@ -1054,7 +1149,7 @@ mod qemu {
                 forwards: &machine.forwards,
                 shares: &machine.shares,
                 efi: efi.as_ref(),
-                devices,
+                devices: &with_held,
                 optical: optical.or(saved.as_deref()),
                 installer,
                 disc_prompt,
@@ -1305,6 +1400,40 @@ mod unsupported {
         Err("BoxCraft offers this on Linux x86-64 hosts only. On Windows and macOS, use the console of a running guest in the desktop.".into())
     }
     impl Manager {
+        pub fn set_usb_devices(&mut self, id: MachineId, devices: Vec<crate::UsbDevice>) -> Result<(), crate::Error> {
+            let mut config = self.get(id)?.config.clone();
+            config.usb_devices = devices.into_iter().map(|d| d.normalized()).collect();
+            self.update(id, config)
+        }
+        pub fn attached_usb(&self, id: MachineId) -> Result<Vec<crate::AttachedUsb>, String> {
+            let _ = self.get(id).map_err(|e| e.to_string())?;
+            Ok(Vec::new())
+        }
+        pub fn usb_session_token(&self, _: MachineId) -> Option<MachineId> {
+            None
+        }
+        pub fn attach_usb(&self, _: MachineId, _: &str) -> Result<crate::AttachedUsb, String> {
+            Err("Host USB passthrough for QEMU disk guests is offered on Linux x86-64 hosts only.".into())
+        }
+        pub fn attach_usb_for_session(
+            &self,
+            _: MachineId,
+            _: Option<MachineId>,
+            _: &str,
+        ) -> Result<crate::AttachedUsb, String> {
+            Err("Host USB passthrough for QEMU disk guests is offered on Linux x86-64 hosts only.".into())
+        }
+        pub fn detach_usb(&self, _: MachineId, _: &str) -> Result<crate::AttachedUsb, String> {
+            Err("Host USB passthrough for QEMU disk guests is offered on Linux x86-64 hosts only.".into())
+        }
+        pub fn detach_usb_for_session(
+            &self,
+            _: MachineId,
+            _: Option<MachineId>,
+            _: &str,
+        ) -> Result<crate::AttachedUsb, String> {
+            Err("Host USB passthrough for QEMU disk guests is offered on Linux x86-64 hosts only.".into())
+        }
         #[cfg(not(any(
             all(target_os = "macos", target_arch = "aarch64"),
             all(target_os = "windows", target_arch = "x86_64")

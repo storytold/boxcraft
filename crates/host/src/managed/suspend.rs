@@ -43,6 +43,9 @@ pub(super) struct Launch {
     pub(super) disc_prompt: bool,
     /// Why this session cannot be suspended, as the end of "because …".
     blocker: Option<String>,
+    /// True when the guest booted with passthrough PCI/USB devices in its launch command.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    boot_devices: bool,
 }
 
 /// Size and modification time of a file the guest writes.
@@ -116,6 +119,8 @@ pub fn seal(dir: &Path, files: &[&Path]) -> Result<(), String> {
     write(dir, META, &saved)
 }
 
+pub(super) const DEVICES_BLOCKER: &str = "it uses devices of this computer";
+
 /// The running session can no longer be reproduced by a start, for example after its floppy was
 /// swapped. `reason` ends the sentence "… cannot be suspended to disk because".
 pub fn block(dir: &Path, reason: &str) {
@@ -125,13 +130,27 @@ pub fn block(dir: &Path, reason: &str) {
     }
 }
 
+/// Restore suspend eligibility when the last hot-plugged USB device is detached from a guest that
+/// booted without passthrough devices and has no other suspend blocker (encryption, TPM, media change).
+pub fn unblock_hotplug_usb(dir: &Path) {
+    if let Ok(Some(mut launch)) = read::<Launch>(dir, LAUNCH)
+        && !launch.boot_devices
+        && launch.blocker.as_deref() == Some(DEVICES_BLOCKER)
+    {
+        launch.blocker = None;
+        let _ = write(dir, LAUNCH, &launch);
+    }
+}
+
 impl Launch {
     pub(super) fn new(plan: &Boot<'_>, run: &Instance, cmd: &Command) -> Self {
         let name = run.name();
+        let has_usb_host = cmd.get_args().any(|arg| arg.to_str().is_some_and(|s| s.starts_with("usb-host,")));
+        let boot_devices = !plan.devices.is_empty() || has_usb_host;
         let blocker = [
             (plan.setup.is_some(), "guided setup is running in it"),
             (plan.key.is_some(), "its disk is encrypted and the saved memory would not be"),
-            (!plan.devices.is_empty(), "it uses devices of this computer"),
+            (boot_devices, DEVICES_BLOCKER),
             (wants_tpm(plan), "its TPM keeps its state outside QEMU"),
         ]
         .iter()
@@ -146,6 +165,7 @@ impl Launch {
             installer: plan.installer,
             disc_prompt: plan.disc_prompt,
             blocker,
+            boot_devices,
         }
     }
 
@@ -374,7 +394,32 @@ fn launch(args: &[&str]) -> Launch {
         installer: false,
         disc_prompt: false,
         blocker: None,
+        boot_devices: false,
     }
+}
+
+#[test]
+fn hotplug_usb_unblock_restores_suspend_only_when_no_boot_devices_or_other_blocker() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = launch(&["qemu-system-x86_64"]);
+    write(dir.path(), LAUNCH, &base).unwrap();
+    block(dir.path(), DEVICES_BLOCKER);
+    assert_eq!(read::<Launch>(dir.path(), LAUNCH).unwrap().unwrap().blocker.as_deref(), Some(DEVICES_BLOCKER));
+    unblock_hotplug_usb(dir.path());
+    assert_eq!(read::<Launch>(dir.path(), LAUNCH).unwrap().unwrap().blocker, None);
+
+    // Boot-time devices keep suspend blocked even after detaching hot-plugged USB.
+    let with_boot = Launch { boot_devices: true, blocker: Some(DEVICES_BLOCKER.into()), ..base.clone() };
+    write(dir.path(), LAUNCH, &with_boot).unwrap();
+    unblock_hotplug_usb(dir.path());
+    assert_eq!(read::<Launch>(dir.path(), LAUNCH).unwrap().unwrap().blocker.as_deref(), Some(DEVICES_BLOCKER));
+
+    // Independent blockers (such as encryption) stay untouched.
+    let encrypted = Launch { blocker: Some("its disk is encrypted".into()), ..base };
+    write(dir.path(), LAUNCH, &encrypted).unwrap();
+    block(dir.path(), DEVICES_BLOCKER);
+    unblock_hotplug_usb(dir.path());
+    assert_eq!(read::<Launch>(dir.path(), LAUNCH).unwrap().unwrap().blocker.as_deref(), Some("its disk is encrypted"));
 }
 
 #[cfg(test)]

@@ -4,10 +4,12 @@ mod network;
 mod remote;
 mod share;
 pub mod tools;
+mod usb;
 pub use network::{Forward, Transport, VirtualNetwork, VirtualNetworkMode};
 pub use remote::RemoteDisplay;
 pub use share::Share;
 use std::collections::HashSet;
+pub use usb::UsbDevice;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -524,6 +526,9 @@ pub struct Definition {
     /// A partition of this computer's GPU for a Windows guest on a Windows host's Hyper-V. Left out while off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gpu_partition: bool,
+    /// Saved host USB passthrough rules attached when this QEMU disk guest starts on Linux x86-64.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usb_devices: Vec<UsbDevice>,
 }
 
 /// Parse a Linux-style host CPU list such as `0-3,6` into sorted, deduplicated logical CPU indices.
@@ -669,6 +674,7 @@ impl Default for Definition {
             guest_agent: None,
             rng: true,
             gpu_partition: false,
+            usb_devices: Vec::new(),
         }
     }
 }
@@ -756,6 +762,8 @@ pub enum Invalid {
     ForwardConflict(Transport, u16),
     #[error("{0}")]
     Share(&'static str),
+    #[error("{0}")]
+    UsbDevice(String),
     #[error("Missing or duplicate machine ID")]
     Identity,
     #[error("The library already contains 1024 machines")]
@@ -840,6 +848,7 @@ impl Definition {
         if let Some(remote) = &self.remote_display {
             remote.validate()?;
         }
+        UsbDevice::validate_all(&self.usb_devices)?;
         // The saved values, not the resolved ones: a library must validate the same on every host.
         // Secure Boot firmware needs Q35, which a 64-bit machine set to IDE leaves for the legacy PC.
         if !self.secure_boot.is_off()

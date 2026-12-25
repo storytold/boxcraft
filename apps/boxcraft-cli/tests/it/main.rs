@@ -1585,3 +1585,50 @@ fn named_virtual_networks_cli_lifecycle_and_qemu_preview() {
         serde_json::json!([])
     );
 }
+
+#[test]
+fn device_usb_rules_save_explain_and_refuse_invalid_or_stopped_hotplug() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("lab.json");
+    let run = |args: &[&str]| boxcraft().arg("--library").arg(&library).args(args).output().unwrap();
+
+    let created: Value = serde_json::from_slice(&run(&["create", "UsbLab"]).stdout).unwrap();
+    let id = created["id"].as_str().unwrap();
+
+    // Save USB rules by vendor:product and by bus/port.
+    let added = run(&["device", id, "usb-add", "1050:0407", "--label", "Security Key"]);
+    assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
+    let pinned = run(&["device", id, "usb-add", "1234:5678@1-2.1", "--label", "Serial Adapter"]);
+    assert!(pinned.status.success(), "{}", String::from_utf8_lossy(&pinned.stderr));
+
+    // Duplicate and malformed specs are refused.
+    assert!(!run(&["device", id, "usb-add", "1050:0407"]).status.success());
+    assert!(!run(&["device", id, "usb-add", "not-usb"]).status.success());
+
+    // `device usb-list` and `config --explain` both reflect the saved rules.
+    let listed: Value = serde_json::from_slice(&run(&["device", id, "usb-list"]).stdout).unwrap();
+    assert_eq!(listed["saved"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["attached"], serde_json::json!([]));
+
+    let explained: Value = serde_json::from_slice(&run(&["config", id, "--explain"]).stdout).unwrap();
+    assert!(
+        explained["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["setting"] == "config.usb_devices" && row["value"].as_str().unwrap().contains("1050:0407")),
+        "{explained}"
+    );
+
+    // Hot-plug attach/detach on a stopped guest is refused cleanly.
+    assert!(!run(&["device", id, "usb-attach", "1050:0407"]).status.success());
+    assert!(!run(&["device", id, "usb-detach", "1050:0407"]).status.success());
+
+    // Remove one rule, then clear the rest.
+    let removed = run(&["device", id, "usb-remove", "1050:0407"]);
+    assert!(removed.status.success(), "{}", String::from_utf8_lossy(&removed.stderr));
+    assert_eq!(serde_json::from_slice::<Value>(&removed.stdout).unwrap()["saved"].as_array().unwrap().len(), 1);
+    let cleared = run(&["device", id, "usb-clear"]);
+    assert!(cleared.status.success(), "{}", String::from_utf8_lossy(&cleared.stderr));
+    assert_eq!(serde_json::from_slice::<Value>(&cleared.stdout).unwrap()["saved"], serde_json::json!([]));
+}

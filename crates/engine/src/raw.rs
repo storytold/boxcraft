@@ -67,6 +67,7 @@ pub fn rule_setting(invalid: &Invalid) -> Option<&'static str> {
             "forwards"
         }
         Invalid::Share(_) => "shares",
+        Invalid::UsbDevice(_) => "config.usb_devices",
         Invalid::DataDisk(_) => "data_disks",
         Invalid::DiskIdentity | Invalid::Identity | Invalid::Full => return None,
     })
