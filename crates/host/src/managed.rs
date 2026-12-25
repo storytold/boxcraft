@@ -2401,24 +2401,49 @@ fn find_system_binary(name: &str) -> Option<PathBuf> {
         .and_then(|paths| std::env::split_paths(&paths).map(|dir| dir.join(name)).find(|candidate| candidate.is_file()))
 }
 
+/// Parse a kernel CPU list such as `0-511` or `0-3,6,256-300` without the 256-CPU affinity cap.
 #[cfg(any(test, target_os = "linux"))]
-fn parse_online_cpus(text: &str) -> Option<Vec<u16>> {
+fn parse_host_cpu_list(text: &str) -> Option<Vec<u16>> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
     }
-    boxcraft_model::parse_cpu_affinity(trimmed).ok().filter(|cpus| !cpus.is_empty())
+    let mut cpus = std::collections::BTreeSet::new();
+    for item in trimmed.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            return None;
+        }
+        if let Some((start, end)) = item.split_once('-') {
+            let start: u16 = start.trim().parse().ok()?;
+            let end: u16 = end.trim().parse().ok()?;
+            if start > end {
+                return None;
+            }
+            for cpu in start..=end {
+                cpus.insert(cpu);
+            }
+        } else {
+            let cpu: u16 = item.parse().ok()?;
+            cpus.insert(cpu);
+        }
+    }
+    (!cpus.is_empty()).then(|| cpus.into_iter().collect())
 }
 
 #[cfg(any(test, target_os = "linux"))]
 fn online_cpus_from(root: &Path) -> Option<Vec<u16>> {
-    fs::read_to_string(root.join("sys/devices/system/cpu/online"))
-        .ok()
-        .and_then(|text| parse_online_cpus(&text))
-        .or_else(|| {
-            let count = u16::try_from(crate::cpu_count()?).ok()?;
-            (count > 0).then(|| (0..count).collect())
-        })
+    fs::read_to_string(root.join("sys/devices/system/cpu/online")).ok().and_then(|text| parse_host_cpu_list(&text))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn parse_cpus_allowed_list(status: &str) -> Option<Vec<u16>> {
+    status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:")).and_then(parse_host_cpu_list)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn allowed_cpus_from(root: &Path) -> Option<Vec<u16>> {
+    fs::read_to_string(root.join("proc/self/status")).ok().and_then(|text| parse_cpus_allowed_list(&text))
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -2432,30 +2457,56 @@ fn check_affinity_against(affinity: &[u16], online: &[u16]) -> Result<(), String
     Ok(())
 }
 
-/// Check host support for saved CPU affinity and scheduling priority before starting QEMU.
-pub fn check_cpu_placement(cfg: &Definition) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    if !cfg.cpu_affinity.is_empty() {
-        if let Some(online) = online_cpus_from(Path::new("/")) {
+#[cfg(any(test, target_os = "linux"))]
+fn check_affinity_allowed(affinity: &[u16], allowed: &[u16]) -> Result<(), String> {
+    if let Some(&blocked) = affinity.iter().find(|cpu| !allowed.contains(cpu)) {
+        return Err(format!(
+            "Host CPU {blocked} is outside this process's allowed CPU set (allowed CPUs: {}). Update Host CPU affinity in Settings → System.",
+            boxcraft_model::format_cpu_affinity(allowed)
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+fn check_cpu_placement_with(cfg: &Definition, root: &Path, has_bin: impl Fn(&str) -> bool) -> Result<(), String> {
+    #[cfg(any(test, target_os = "linux"))]
+    if cfg!(target_os = "linux") && !cfg.cpu_affinity.is_empty() {
+        if let Some(online) = online_cpus_from(root) {
             check_affinity_against(&cfg.cpu_affinity, &online)?;
         }
-        if find_system_binary("taskset").is_none() {
+        if let Some(allowed) = allowed_cpus_from(root) {
+            check_affinity_allowed(&cfg.cpu_affinity, &allowed)?;
+        }
+        if !has_bin("taskset") {
             return Err(
                 "Host CPU affinity requires `taskset` (util-linux), which was not found on this host. Install util-linux or clear Host CPU affinity."
                     .into(),
             );
         }
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if !cfg.cpu_priority.is_normal() && find_system_binary("nice").is_none() {
+    #[cfg(not(any(test, target_os = "linux")))]
+    let _ = root;
+    if !cfg.cpu_priority.is_normal() && !has_bin("nice") {
         return Err(
             "CPU scheduling priority requires `nice`, which was not found on this host. Set CPU scheduling priority to Normal."
                 .into(),
         );
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let _ = cfg;
     Ok(())
+}
+
+/// Check host support for saved CPU affinity and scheduling priority before starting QEMU.
+pub fn check_cpu_placement(cfg: &Definition) -> Result<(), String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        check_cpu_placement_with(cfg, Path::new("/"), |name| find_system_binary(name).is_some())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = cfg;
+        Ok(())
+    }
 }
 
 /// Wrap `cmd` with unprivileged `nice` and/or `taskset` before `exec`, preserving working directory and env.
@@ -2549,16 +2600,28 @@ fn wrap_cpu_placement(cmd: Command, cfg: &Definition) -> Result<Command, String>
 fn cpu_placement_checks_online_cpus_and_wraps_commands_without_losing_env_or_cwd() {
     use boxcraft_model::CpuPriority;
 
-    assert_eq!(parse_online_cpus("0-3,6\n"), Some(vec![0, 1, 2, 3, 6]));
-    assert_eq!(parse_online_cpus(""), None);
+    assert_eq!(parse_host_cpu_list("0-3,6\n"), Some(vec![0, 1, 2, 3, 6]));
+    assert_eq!(parse_host_cpu_list("0-511\n").unwrap().len(), 512);
+    assert_eq!(parse_host_cpu_list(""), None);
+    assert_eq!(parse_host_cpu_list("5-2"), None);
+    assert_eq!(parse_cpus_allowed_list("Name:\tboxcraft\nCpus_allowed_list:\t0-1,4\n"), Some(vec![0, 1, 4]));
+
     let sysroot = tempfile::tempdir().unwrap();
     let cpu_dir = sysroot.path().join("sys/devices/system/cpu");
     fs::create_dir_all(&cpu_dir).unwrap();
-    fs::write(cpu_dir.join("online"), "0-3,6\n").unwrap();
-    assert_eq!(online_cpus_from(sysroot.path()), Some(vec![0, 1, 2, 3, 6]));
-    assert!(check_affinity_against(&[0, 2], &[0, 1, 2, 3]).is_ok());
+    fs::write(cpu_dir.join("online"), "0-3,6,256-300\n").unwrap();
+    let proc_dir = sysroot.path().join("proc/self");
+    fs::create_dir_all(&proc_dir).unwrap();
+    fs::write(proc_dir.join("status"), "Name:\tboxcraft\nCpus_allowed_list:\t0-2,300\n").unwrap();
+
+    let online = online_cpus_from(sysroot.path()).unwrap();
+    assert!(online.contains(&300));
+    assert_eq!(allowed_cpus_from(sysroot.path()), Some(vec![0, 1, 2, 300]));
+    assert!(check_affinity_against(&[0, 300], &online).is_ok());
     let err = check_affinity_against(&[0, 7], &[0, 1, 2, 3]).unwrap_err();
     assert!(err.contains("Host CPU 7") && err.contains("0-3"), "{err}");
+    let cpuset_err = check_affinity_allowed(&[0, 3], &[0, 1, 2, 300]).unwrap_err();
+    assert!(cpuset_err.contains("Host CPU 3") && cpuset_err.contains("allowed CPU set"), "{cpuset_err}");
 
     assert!(unsupported_priority(false, false, CpuPriority::Low).is_some());
     assert!(unsupported_priority(true, false, CpuPriority::Idle).is_none());
@@ -2608,20 +2671,32 @@ fn cpu_placement_checks_online_cpus_and_wraps_commands_without_losing_env_or_cwd
     let unchanged = build_cpu_placement_command(plain, None, None, CpuPriority::Normal, &[]);
     assert_eq!(unchanged.get_program(), "/usr/bin/qemu-system-x86_64");
 
-    // Empty sysroot falls back to cpu_count() cleanly.
+    // Empty sysroot does not fabricate fake CPU IDs from cpu_count().
     let empty_root = tempfile::tempdir().unwrap();
-    assert!(online_cpus_from(empty_root.path()).is_some_and(|cpus| !cpus.is_empty()));
+    assert_eq!(online_cpus_from(empty_root.path()), None);
+    assert_eq!(allowed_cpus_from(empty_root.path()), None);
 
-    // Host preflight and real wrapper helpers on Linux/macOS.
+    // Synthetic placement preflight checks (independent of test-host CPU count).
     assert!(check_cpu_placement(&Definition::default()).is_ok());
+    let low_only = Definition { cpu_priority: CpuPriority::Low, ..Default::default() };
+    assert!(check_cpu_placement_with(&low_only, sysroot.path(), |_| false).unwrap_err().contains("`nice`"));
+    assert!(check_cpu_placement_with(&low_only, sysroot.path(), |b| b == "nice").is_ok());
     #[cfg(target_os = "linux")]
     {
         assert!(find_system_binary("no-such-boxcraft-binary-xyz").is_none());
-        let bad_pin = Definition { cpu_affinity: vec![1023], ..Default::default() };
-        assert!(check_cpu_placement(&bad_pin).unwrap_err().contains("Host CPU 1023"));
+        let offline = Definition { cpu_affinity: vec![7], ..Default::default() };
+        assert!(check_cpu_placement_with(&offline, sysroot.path(), |_| true).unwrap_err().contains("Host CPU 7"));
+        let outside_cpuset = Definition { cpu_affinity: vec![3], ..Default::default() };
+        assert!(
+            check_cpu_placement_with(&outside_cpuset, sysroot.path(), |_| true)
+                .unwrap_err()
+                .contains("allowed CPU set")
+        );
+        let valid_high = Definition { cpu_affinity: vec![300], ..Default::default() };
+        assert!(check_cpu_placement_with(&valid_high, sysroot.path(), |_| false).unwrap_err().contains("`taskset`"));
+        assert!(check_cpu_placement_with(&valid_high, sysroot.path(), |b| b == "taskset").is_ok());
         let good_pin = Definition { cpu_priority: CpuPriority::Low, cpu_affinity: vec![0], ..Default::default() };
         if find_system_binary("nice").is_some() && find_system_binary("taskset").is_some() {
-            assert!(check_cpu_placement(&good_pin).is_ok());
             let wrapped = wrap_cpu_placement(Command::new("/usr/bin/qemu-system-x86_64"), &good_pin).unwrap();
             assert!(wrapped.get_program().to_string_lossy().ends_with("nice"));
         }

@@ -1868,7 +1868,9 @@ impl Editor {
                 architecture.firmware_refusal(firmware)
             });
         }
+        let cpus = self.cpus.clone();
         checked_field(ui, "Virtual CPUs", &mut self.cpus, "Count", &mut self.problem, Field::Cpus);
+        self.problem.edited(Field::Sockets, self.cpus != cpus);
         // Only QEMU reads the processor settings. Hyper-V and Apple guests get the count alone.
         if super::PERSISTENT_HOST {
             self.processor(ui);
@@ -1885,7 +1887,9 @@ impl Editor {
 
     fn processor(&mut self, ui: &mut Ui) {
         checked_field(ui, "Sockets", &mut self.sockets, "Count", &mut self.problem, Field::Sockets);
+        let threads = self.processor.threads;
         choices(ui, "Threads per core", &mut self.processor.threads, &[1, 2], |t| if t == 1 { "1" } else { "2" });
+        self.problem.edited(Field::Sockets, self.processor.threads != threads);
         let cores = match (self.cpus.trim().parse::<u16>(), self.sockets.trim().parse::<u16>()) {
             (Ok(cpus), Ok(sockets))
                 if sockets > 0

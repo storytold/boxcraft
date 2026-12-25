@@ -530,11 +530,10 @@ pub fn parse_cpu_affinity(spec: &str) -> Result<Vec<u16>, String> {
                     Definition::MAX_HOST_CPU
                 ));
             }
-            if cpus.len().saturating_add(usize::from(end - start) + 1) > Definition::MAX_CPU_AFFINITY {
-                return Err(format!("Choose at most {} host CPUs for affinity.", Definition::MAX_CPU_AFFINITY));
-            }
             for cpu in start..=end {
-                cpus.insert(cpu);
+                if cpus.insert(cpu) && cpus.len() > Definition::MAX_CPU_AFFINITY {
+                    return Err(format!("Choose at most {} host CPUs for affinity.", Definition::MAX_CPU_AFFINITY));
+                }
             }
         } else {
             let cpu: u16 = item
@@ -1644,5 +1643,15 @@ mod tests {
         assert_eq!(Auto.resolved(X86_64), Virtio);
         assert_eq!(Vga.resolved(X86_64), Vga);
         assert_eq!(Virtio.resolved(X86), Virtio);
+    }
+
+    #[test]
+    fn cpu_affinity_limit_counts_distinct_cpus_after_deduplication() {
+        let with_leading_dup = parse_cpu_affinity("0,0-255").unwrap();
+        let with_trailing_dup = parse_cpu_affinity("0-255,0").unwrap();
+        assert_eq!(with_leading_dup.len(), Definition::MAX_CPU_AFFINITY);
+        assert_eq!(with_leading_dup, with_trailing_dup);
+        assert!(parse_cpu_affinity("0-256").is_err());
+        assert!(parse_cpu_affinity("0-255,256").is_err());
     }
 }
