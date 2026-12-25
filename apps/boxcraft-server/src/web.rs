@@ -338,6 +338,12 @@ fn write_response(stream: &mut TcpStream, response: &Response, timeout: Duration
     }
 }
 
+/// The token of a `Bearer` authorization. The name of the scheme has no case (RFC 9110, section 11.1).
+fn bearer_token(value: &[u8]) -> Option<&[u8]> {
+    let (scheme, token) = value.split_at_checked(b"Bearer ".len())?;
+    scheme.eq_ignore_ascii_case(b"Bearer ").then_some(token)
+}
+
 fn host_matches_loopback(host: &str, port: u16) -> bool {
     let lower = host.to_ascii_lowercase();
     let suffix = format!(":{port}");
@@ -460,7 +466,7 @@ impl Server {
                         })
                         .transpose()?;
                     let bearer = header(&request, "authorization")?
-                        .and_then(|value| value.strip_prefix(b"Bearer "))
+                        .and_then(bearer_token)
                         .map(|sent| Zeroizing::new(sent.to_vec()));
                     if header(&request, "transfer-encoding")?.is_some() {
                         return Err(Response::error(400, "Send the body with Content-Length", None));
@@ -865,6 +871,18 @@ mod tests {
         let reply: Reply = serde_json::from_str(&resp).unwrap();
         assert_eq!(reply.version, PROTOCOL_VERSION);
         assert_eq!(reply.result.unwrap()["operations"]["power"], false);
+
+        // The name of the scheme has no case. The token has.
+        for (sent, expected) in [(format!("bearer {TOKEN}"), 200), (format!("Bearer {}", TOKEN.to_uppercase()), 401)] {
+            let (status, _, _) = exchange(
+                port,
+                &format!(
+                    "POST {RPC_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {sent}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            assert_eq!(status, expected, "{sent}");
+        }
 
         let power_body =
             serde_json::to_string(&Request::new(Operation::Power { id, action: Power::Shutdown, confirm: false }))
