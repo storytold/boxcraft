@@ -1249,16 +1249,25 @@ impl Editor {
     fn system_page(&mut self, ui: &mut Ui) {
         self.hardware(ui);
         // Every host checks free memory before starting a guest. Only a QEMU disk boot on Linux has
-        // the balloon, and only QEMU reads the clock.
+        // the balloon, and QEMU reads the hardware clock on Linux and on an Apple silicon Mac.
         if !super::PERSISTENT_HOST {
             ui.add_space(super::gaps(ui).section);
             super::section(ui, "Memory management");
             self.overcommit(ui);
+            if self.runs_on_qemu {
+                ui.add_space(super::gaps(ui).section);
+                self.clock_section(ui);
+            }
             ui.add_space(super::gaps(ui).section);
             caption(
                 ui,
                 &format!(
-                    "Sockets, the CPU model, nested virtualization, the memory balloon and the hardware clock are offered for QEMU disk guests on Linux x86-64. {ELSEWHERE}"
+                    "{} {ELSEWHERE}",
+                    if self.runs_on_qemu {
+                        "Sockets, the CPU model, nested virtualization and the memory balloon are offered for QEMU disk guests on Linux x86-64."
+                    } else {
+                        "Sockets, the CPU model, nested virtualization, the memory balloon and the hardware clock are offered for QEMU disk guests on Linux x86-64."
+                    }
                 ),
             );
             return;
@@ -1272,6 +1281,10 @@ impl Editor {
         );
         self.overcommit(ui);
         ui.add_space(14.);
+        self.clock_section(ui);
+    }
+
+    fn clock_section(&mut self, ui: &mut Ui) {
         super::section(ui, "Clock");
         choices(ui, "Hardware clock", &mut self.clock, Clock::ALL, Clock::label);
         caption(
@@ -1502,8 +1515,8 @@ impl Editor {
         }
         ui.add_space(super::gaps(ui).section);
         super::section(ui, "Guest agent");
-        // Only a QEMU disk guest has the channel.
-        if super::PERSISTENT_HOST {
+        // Only a QEMU disk guest has the channel, on Linux and on a Mac alike.
+        if super::PERSISTENT_HOST || self.runs_on_qemu {
             let before = self.guest_agent.unwrap_or_else(|| agent_by_default(self.guest.trim()));
             let mut on = before;
             Checkbox::new(Bind::bound(&mut on)).label("Add the guest agent channel").show(ui);
@@ -1517,7 +1530,9 @@ impl Editor {
         } else {
             caption(
                 ui,
-                &format!("The guest agent channel is offered for QEMU disk guests on Linux x86-64. {ELSEWHERE}"),
+                &format!(
+                    "The guest agent channel is offered for QEMU disk guests on Linux x86-64 and on an Apple silicon Mac. {ELSEWHERE}"
+                ),
             );
         }
         ui.add_space(14.);
@@ -3262,5 +3277,30 @@ mod tests {
         });
         fixture.room(egui::vec2(960., 760.)).settle();
         assert!(fixture.by_label("Disk capacity (GiB)").is_some(), "QEMU disk capacity must be editable");
+    }
+
+    #[test]
+    fn qemu_machines_offer_hardware_clock_and_guest_agent_controls_on_every_host() {
+        use super::{MachineId, Place};
+        use craft_ui::testing::Fixture;
+
+        let config = Definition { name: "Arm".into(), ..Default::default() };
+        let mut sys = Editor::new(Some(MachineId::new_v4()), config.clone());
+        sys.runs_on_qemu = true;
+        sys.open_on(Place::System);
+        let mut sys_fixture = Fixture::new(move |ui| {
+            let _ = sys.show(ui);
+        });
+        sys_fixture.room(egui::vec2(960., 760.)).settle();
+        assert!(sys_fixture.texts().iter().any(|run| run.text.contains("Hardware clock")));
+
+        let mut dev = Editor::new(Some(MachineId::new_v4()), config);
+        dev.runs_on_qemu = true;
+        dev.open_on(Place::Devices);
+        let mut dev_fixture = Fixture::new(move |ui| {
+            let _ = dev.show(ui);
+        });
+        dev_fixture.room(egui::vec2(960., 760.)).settle();
+        assert!(dev_fixture.by_label("Add the guest agent channel").is_some());
     }
 }
