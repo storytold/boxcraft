@@ -494,6 +494,26 @@ fn a_background_start_says_how_to_see_the_guest_again() {
     assert_ne!(background_started(true, true), background_started(false, true));
 }
 
+fn should_prompt_background_remote_display(
+    persistent_host: bool,
+    apple_managed_host: bool,
+    reconnect: bool,
+    selected: bool,
+    has_remote_display: bool,
+) -> bool {
+    (persistent_host || apple_managed_host) && reconnect && selected && has_remote_display
+}
+
+#[test]
+fn background_start_prompts_remote_display_password_on_linux_and_apple_silicon() {
+    assert!(should_prompt_background_remote_display(true, false, true, true, true));
+    assert!(should_prompt_background_remote_display(false, true, true, true, true));
+    assert!(!should_prompt_background_remote_display(false, false, true, true, true));
+    assert!(!should_prompt_background_remote_display(false, true, false, true, true));
+    assert!(!should_prompt_background_remote_display(false, true, true, false, true));
+    assert!(!should_prompt_background_remote_display(false, true, true, true, false));
+}
+
 impl Desktop {
     pub(super) fn busy(&self) -> bool {
         self.editor.is_some()
@@ -798,11 +818,14 @@ impl Desktop {
                     self.background.insert(id);
                     let reconnect = self.manager.can_reconnect(id);
                     // A saved remote display stays closed until its password is given for this session.
-                    if PERSISTENT_HOST
-                        && reconnect
-                        && self.selection == Some(id)
-                        && let Ok(machine) = self.manager.get(id)
-                        && machine.config.remote_display.is_some()
+                    if let Ok(machine) = self.manager.get(id)
+                        && should_prompt_background_remote_display(
+                            PERSISTENT_HOST,
+                            APPLE_MANAGED_HOST,
+                            reconnect,
+                            self.selection == Some(id),
+                            machine.config.remote_display.is_some(),
+                        )
                     {
                         self.page = Some(Page::RemoteDisplay(crate::remote_display::Page::new(machine, true, None)));
                     }
