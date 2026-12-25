@@ -2389,7 +2389,7 @@ fn unsupported_priority(
     })
 }
 
-#[cfg(any(test, unix))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn find_system_binary(name: &str) -> Option<PathBuf> {
     for dir in ["/usr/bin", "/bin"] {
         let candidate = Path::new(dir).join(name);
@@ -2551,6 +2551,11 @@ fn cpu_placement_checks_online_cpus_and_wraps_commands_without_losing_env_or_cwd
 
     assert_eq!(parse_online_cpus("0-3,6\n"), Some(vec![0, 1, 2, 3, 6]));
     assert_eq!(parse_online_cpus(""), None);
+    let sysroot = tempfile::tempdir().unwrap();
+    let cpu_dir = sysroot.path().join("sys/devices/system/cpu");
+    fs::create_dir_all(&cpu_dir).unwrap();
+    fs::write(cpu_dir.join("online"), "0-3,6\n").unwrap();
+    assert_eq!(online_cpus_from(sysroot.path()), Some(vec![0, 1, 2, 3, 6]));
     assert!(check_affinity_against(&[0, 2], &[0, 1, 2, 3]).is_ok());
     let err = check_affinity_against(&[0, 7], &[0, 1, 2, 3]).unwrap_err();
     assert!(err.contains("Host CPU 7") && err.contains("0-3"), "{err}");
