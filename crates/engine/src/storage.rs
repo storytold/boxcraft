@@ -667,10 +667,7 @@ impl Manager {
             all(target_os = "macos", target_arch = "aarch64")
         ))]
         {
-            self.not_suspended(id)?;
-            if self.machine_state(id)? != "off" {
-                return Err("Shut down the machine before adding a disk".into());
-            }
+            self.stopped(id, "Shut down the machine before adding a disk")?;
             if let Some(reason) = self.disk_space_shortfall(gib) {
                 return Err(reason);
             }
@@ -696,10 +693,7 @@ impl Manager {
         if machine.data_disks.len() == before {
             return Err(format!("This machine has no data disk {disk}"));
         }
-        self.not_suspended(id)?;
-        if self.machine_state(id)? != "off" {
-            return Err("Shut down the machine before removing a disk".into());
-        }
+        self.stopped(id, "Shut down the machine before removing a disk")?;
         let lease = self.lease(id)?;
         lease.ensure_data_disk_removable(disk).map_err(|e| e.to_string())?;
         let image = storage::data_image(&lease.dir, disk);
@@ -1019,10 +1013,7 @@ impl Manager {
         let disk = disk.clone();
         #[cfg(qemu_host)]
         {
-            self.not_suspended(id)?;
-            if self.machine_state(id)? != "off" {
-                return Err("Shut down the machine before resizing its disk".into());
-            }
+            self.stopped(id, "Shut down the machine before resizing its disk")?;
             storage::grow(&self.path, &self.library, &next, id).map_err(|e| e.to_string())?;
             self.library = next;
             Ok(disk)
@@ -1080,10 +1071,7 @@ impl Manager {
         mode: boxcraft_model::SecureBoot,
         confirmed: bool,
     ) -> Result<(), String> {
-        self.not_suspended(id)?;
-        if self.machine_state(id)? != "off" {
-            return Err("Shut down the machine before changing Secure Boot".into());
-        }
+        self.stopped(id, "Shut down the machine before changing Secure Boot")?;
         // An interrupted change left the disk ahead of the definition. Finishing it replaces nothing.
         if self.lease(id)?.secure_boot != mode && !confirmed {
             return Err(format!("{SECURE_BOOT_CHANGE} Confirm to continue."));
@@ -1137,10 +1125,7 @@ impl Manager {
     pub fn set_disk_passphrase(&self, id: MachineId, old: Option<&str>, new: Option<&str>) -> Result<(), String> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            self.not_suspended(id)?;
-            if self.machine_state(id)? != "off" {
-                return Err("Shut down the machine before changing its disk encryption".into());
-            }
+            self.stopped(id, "Shut down the machine before changing its disk encryption")?;
             // The lease check also refuses a library that changed since it was loaded.
             drop(self.lease(id)?);
             storage::recrypt(&self.path, self.get(id).map_err(|e| e.to_string())?, old, new).map_err(|e| e.to_string())
@@ -1282,12 +1267,12 @@ impl Manager {
         Ok(Some(lease))
     }
 
-    /// Refuse with `refusal` unless the guest is powered off, before any disk tool opens its image. A
-    /// running guest counts even when it gives no status, as while another client holds its command channel.
-    #[cfg(qemu_host)]
+    /// Refuse with `refusal` unless the guest is stopped (`off` or `interrupted`), before any disk tool
+    /// opens its image. A running, paused, or suspended guest is refused; an interrupted guest whose
+    /// QEMU process already exited is stopped and can still be exported, resized, or edited.
     pub(super) fn stopped(&self, id: MachineId, refusal: &str) -> Result<(), String> {
         self.not_suspended(id)?;
-        if self.is_running(id) || self.machine_state(id)? != "off" {
+        if self.is_running(id) || !matches!(self.machine_state(id)?.as_str(), "off" | "interrupted") {
             return Err(refusal.into());
         }
         Ok(())
@@ -1934,5 +1919,50 @@ mod tests {
         assert_eq!(manager.get(id).unwrap().config.cpus, 1);
         assert!(!folder.join("restored-meta.json").exists());
         assert_eq!(manager.snapshots(id).unwrap(), ["one"]);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn interrupted_qemu_machine_allows_stopped_disk_operations_while_suspended_stays_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lab.json");
+        let mut manager = Manager::open(Some(path)).unwrap();
+        let id = manager.create(Definition { name: "Crashed".into(), disk_gib: 1, ..Default::default() }).unwrap();
+        manager.allocate_disk(id).unwrap();
+        let folder = manager.disk_dir(id).unwrap();
+        // Simulate a crashed QEMU: runtime.json + stale qemu.pid with no running QEMU process.
+        std::fs::write(
+            folder.join("runtime.json"),
+            serde_json::json!({
+                "id": id,
+                "token": crate::MachineId::new_v4(),
+                "guided": false,
+                "optical": false,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(folder.join("qemu.pid"), std::process::id().to_string()).unwrap();
+        assert_eq!(manager.machine_state(id).unwrap(), "interrupted");
+        assert!(!manager.is_running(id));
+
+        // Stopped disk operations succeed while state is interrupted.
+        manager.stopped(id, "Shut down the machine first").unwrap();
+        let added = manager.add_data_disk(id, 1).unwrap();
+        manager.resize_disk(id, 2).unwrap();
+        manager.export_disk(id, &dir.path().join("crashed.vdi"), Default::default()).unwrap();
+        manager.export_archive(id, &dir.path().join("crashed.boxcraft"), Default::default()).unwrap();
+        manager.remove_data_disk(id, added.id).unwrap();
+        manager
+            .export_appliance(id, &dir.path().join("crashed.ova"), crate::ApplianceExport::Ova, Default::default())
+            .unwrap();
+
+        // Control: a suspended machine must still be refused by every stopped operation.
+        std::fs::write(folder.join("suspend.state"), b"saved").unwrap();
+        std::fs::write(folder.join("suspend.json"), b"{}").unwrap();
+        assert!(manager.stopped(id, "Shut down the machine first").is_err());
+        assert!(manager.resize_disk(id, 3).is_err());
+        assert!(manager.add_data_disk(id, 1).is_err());
+        assert!(manager.export_disk(id, &dir.path().join("blocked.vdi"), Default::default()).is_err());
     }
 }

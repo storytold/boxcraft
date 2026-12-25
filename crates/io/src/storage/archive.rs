@@ -468,9 +468,8 @@ pub(super) fn export_archive(
     if !absent(&destination)? {
         return Err(Error::Disk("The requested archive destination already exists".into()));
     }
-    if !absent(&lease.dir.join("qemu.pid"))? {
-        return Err(Error::Disk("Confirm the VM has shut down normally before exporting its archive".into()));
-    }
+    // The caller holds this disk's exclusive lease and verifies no running, paused, or suspended
+    // QEMU process uses it; a stale qemu.pid left after a crash (`interrupted`) must not block export.
     platform::recheck(lease)?;
 
     // Validate QCOW2 v3 standalone header and integrity on system disk and every data disk.
