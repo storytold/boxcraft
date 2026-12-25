@@ -38,13 +38,17 @@ impl UsbPanel {
     /// Render the inline host USB attach/detach panel; returns `true` when the user closes it.
     fn show(&mut self, ui: &mut Ui) -> bool {
         let mut close = false;
+        let busy = self.in_flight.is_some() || self.pending.is_some();
         ui.horizontal_wrapped(|ui| {
             Text::new("Host USB devices").show(ui);
-            if action(ui, "Refresh", "refresh", Variant::GHOST) {
+            if Button::new("Refresh").variant(Variant::GHOST).enabled(!busy).show(ui).clicked() {
                 self.pending = Some(UsbAction::Refresh);
             }
             if action(ui, "Close", "x_circle", Variant::GHOST) {
                 close = true;
+            }
+            if busy {
+                caption(ui, "Updating USB devices…");
             }
         });
         if !self.attached.is_empty() {
@@ -52,7 +56,12 @@ impl UsbPanel {
                 caption(ui, "Attached:");
                 for dev in &self.attached {
                     let name = if dev.label.trim().is_empty() { dev.device_id.as_str() } else { dev.label.trim() };
-                    if Button::new(format!("Detach {name}")).variant(Variant::SECONDARY).show(ui).clicked() {
+                    if Button::new(format!("Detach {name}"))
+                        .variant(Variant::SECONDARY)
+                        .enabled(!busy)
+                        .show(ui)
+                        .clicked()
+                    {
                         self.pending = Some(UsbAction::Detach(dev.id.clone()));
                     }
                 }
@@ -68,7 +77,12 @@ impl UsbPanel {
                     let name = if dev.label.trim().is_empty() { dev.id.as_str() } else { dev.label.trim() };
                     if let Some(reason) = &dev.blocked {
                         caption(ui, &format!("{name}: {reason}"));
-                    } else if Button::new(format!("Attach {name}")).variant(Variant::SECONDARY).show(ui).clicked() {
+                    } else if Button::new(format!("Attach {name}"))
+                        .variant(Variant::SECONDARY)
+                        .enabled(!busy)
+                        .show(ui)
+                        .clicked()
+                    {
                         self.pending = Some(UsbAction::Attach(dev.id.clone()));
                     }
                 }
@@ -130,6 +144,8 @@ pub(super) struct Running {
     traffic: (Option<bool>, Option<boxcraft_engine::TrafficCapture>, Option<Instant>),
     /// Inline host USB hotplug/detach panel opened from Devices → USB devices….
     usb_panel: Option<UsbPanel>,
+    /// Running QEMU session token captured before spawning asynchronous USB actions.
+    usb_session_token: Option<MachineId>,
     /// The last text the guest copied, kept until the user copies it to the host.
     guest_text: Option<String>,
     /// What automatic clipboard sync has shared, refused and failed to offer.
@@ -499,6 +515,7 @@ impl Running {
             stopping: None,
             traffic: (None, None, None),
             usb_panel: None,
+            usb_session_token: None,
             exit_after_stop: false,
             info: String::new(),
             startup_warnings,
@@ -553,7 +570,10 @@ impl Running {
         }
     }
     /// Poll any completed USB worker and dispatch the next pending USB attach, detach or refresh off the UI thread.
-    pub fn sync_usb(&mut self, ctx: &Context, library: &Path) {
+    pub fn sync_usb(&mut self, ctx: &Context, manager: &Manager) {
+        if self.usb_session_token.is_none() {
+            self.usb_session_token = manager.usb_session_token(self.id);
+        }
         let Some(panel) = &mut self.usb_panel else { return };
         if let Some(rx) = &panel.in_flight {
             match rx.try_recv() {
@@ -573,20 +593,20 @@ impl Running {
         }
         let Some(req) = panel.pending.take() else { return };
         let (tx, rx) = mpsc::channel();
-        let (library, id, wake) = (library.to_owned(), self.id, ctx.clone());
+        let (library, id, token, wake) = (manager.path().to_owned(), self.id, self.usb_session_token, ctx.clone());
         std::thread::spawn(move || {
             let result = match Manager::open(Some(library)) {
                 Ok(manager) => {
                     let info = match req {
                         UsbAction::Refresh => None,
-                        UsbAction::Attach(dev_id) => Some(match manager.attach_usb(id, &dev_id) {
+                        UsbAction::Attach(dev_id) => Some(match manager.attach_usb_for_session(id, token, &dev_id) {
                             Ok(attached) => {
                                 let name = if attached.label.is_empty() { attached.device_id } else { attached.label };
                                 format!("Attached USB device {name}.")
                             }
                             Err(error) => error,
                         }),
-                        UsbAction::Detach(qdev_id) => Some(match manager.detach_usb(id, &qdev_id) {
+                        UsbAction::Detach(qdev_id) => Some(match manager.detach_usb_for_session(id, token, &qdev_id) {
                             Ok(removed) => {
                                 let name = if removed.label.is_empty() { removed.device_id } else { removed.label };
                                 format!("Detached USB device {name}.")
@@ -4390,7 +4410,14 @@ fn console_usb_panel_queues_attach_detach_and_refresh_actions() {
     fixture.settle();
     assert_eq!(panel.borrow().pending, Some(UsbAction::Detach("usb-1050-0407".into())));
 
+    // While a USB action is pending, operation buttons stay disabled so clicks cannot overwrite it.
+    let attach_busy = fixture.by_label("Attach Serial Dongle").expect("attach button while busy");
+    assert!(fixture.tree().is_disabled_key(attach_busy.node));
+    panel.borrow_mut().pending = None;
+    fixture.settle();
+
     let attach = fixture.by_label("Attach Serial Dongle").expect("attach button");
+    assert!(!fixture.tree().is_disabled_key(attach.node));
     fixture.click(&attach);
     fixture.settle();
     assert_eq!(panel.borrow().pending, Some(UsbAction::Attach("1:5:1234:5678".into())));

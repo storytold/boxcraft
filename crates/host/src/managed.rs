@@ -861,6 +861,10 @@ impl Instance {
         execute(&mut stream, value).map_err(channel)?;
         Ok(())
     }
+    /// Unique token identifying this live QEMU session instance.
+    pub fn token(&self) -> MachineId {
+        self.token
+    }
     fn effective_usb_bus(&self) -> &str {
         if self.usb_bus.is_empty() { "pointer.0" } else { &self.usb_bus }
     }
@@ -950,9 +954,14 @@ impl Instance {
         };
         tracked.push(attached.clone());
         if let Err(err) = write_usb_state(&self.dir, &tracked) {
-            // Roll back the QEMU attachment if tracking persistence failed so no orphaned device remains.
-            let _ = execute(&mut stream, json!({"execute": "device_del", "arguments": {"id": attached.id}}));
-            return Err(format!("Could not record attached USB device ({err}); detached it from the guest."));
+            // Roll back the QEMU attachment if tracking persistence failed, and report honestly if rollback also fails.
+            return match execute(&mut stream, json!({"execute": "device_del", "arguments": {"id": attached.id}})) {
+                Ok(_) => Err(format!("Could not record attached USB device ({err}); detached it from the guest.")),
+                Err(del_err) => Err(format!(
+                    "Could not record attached USB device ({err}), and rollback detach also failed ({}); the device may remain attached until the guest powers off.",
+                    channel(del_err)
+                )),
+            };
         }
         suspend::block(&self.dir, suspend::DEVICES_BLOCKER);
         let name = if attached.label.is_empty() { attached.device_id.as_str() } else { attached.label.as_str() };
@@ -6797,6 +6806,7 @@ fn qmp_usb_attach_list_and_detach_and_boot_args_work_on_disk_guests() {
         disc_prompt: false,
         floppy: None,
         setup: None,
+        virtual_network: None,
     };
     let (attached, warnings) = resolve_boot_usb(&plan, std::slice::from_ref(&ready_dev), true).unwrap();
     assert_eq!(attached.len(), 1);

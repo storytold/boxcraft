@@ -279,13 +279,29 @@ mod qemu {
             };
             instance.attached_usb()
         }
+        /// Current running QEMU session token for binding asynchronous UI USB requests to one session.
+        pub fn usb_session_token(&self, id: MachineId) -> Option<MachineId> {
+            self.instance(id).ok().map(|instance| instance.token())
+        }
         /// Attach a host USB device to a running QEMU disk guest on Linux x86-64 via QMP `device_add`.
         pub fn attach_usb(&self, id: MachineId, query: &str) -> Result<crate::AttachedUsb, String> {
+            self.attach_usb_for_session(id, None, query)
+        }
+        /// Attach a host USB device only if `session` (when provided) still matches the active guest session.
+        pub fn attach_usb_for_session(
+            &self,
+            id: MachineId,
+            session: Option<MachineId>,
+            query: &str,
+        ) -> Result<crate::AttachedUsb, String> {
             if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
                 return Err("Host USB passthrough for QEMU disk guests is offered on Linux x86-64 hosts only.".into());
             }
             let machine = self.get(id).map_err(|e| e.to_string())?;
             let instance = self.instance(id)?;
+            if session.is_some_and(|expected| instance.token() != expected) {
+                return Err("This guest session ended before the USB attach request ran.".into());
+            }
             let inventory = crate::devices();
             let device = crate::match_host_usb(query, &inventory)?;
             let held = self.held_usb_by_others(id);
@@ -305,10 +321,23 @@ mod qemu {
         }
         /// Detach a host USB device from a running QEMU disk guest on Linux x86-64 via QMP `device_del`.
         pub fn detach_usb(&self, id: MachineId, device_ref: &str) -> Result<crate::AttachedUsb, String> {
+            self.detach_usb_for_session(id, None, device_ref)
+        }
+        /// Detach a host USB device only if `session` (when provided) still matches the active guest session.
+        pub fn detach_usb_for_session(
+            &self,
+            id: MachineId,
+            session: Option<MachineId>,
+            device_ref: &str,
+        ) -> Result<crate::AttachedUsb, String> {
             if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
                 return Err("Host USB passthrough for QEMU disk guests is offered on Linux x86-64 hosts only.".into());
             }
-            self.instance(id)?.detach_usb(device_ref)
+            let instance = self.instance(id)?;
+            if session.is_some_and(|expected| instance.token() != expected) {
+                return Err("This guest session ended before the USB detach request ran.".into());
+            }
+            instance.detach_usb(device_ref)
         }
         pub fn activity(&self, id: MachineId) -> Result<crate::Activity, String> {
             self.instance(id)?.activity()
@@ -1380,10 +1409,29 @@ mod unsupported {
             let _ = self.get(id).map_err(|e| e.to_string())?;
             Ok(Vec::new())
         }
+        pub fn usb_session_token(&self, _: MachineId) -> Option<MachineId> {
+            None
+        }
         pub fn attach_usb(&self, _: MachineId, _: &str) -> Result<crate::AttachedUsb, String> {
             Err("Host USB passthrough for QEMU disk guests is offered on Linux x86-64 hosts only.".into())
         }
+        pub fn attach_usb_for_session(
+            &self,
+            _: MachineId,
+            _: Option<MachineId>,
+            _: &str,
+        ) -> Result<crate::AttachedUsb, String> {
+            Err("Host USB passthrough for QEMU disk guests is offered on Linux x86-64 hosts only.".into())
+        }
         pub fn detach_usb(&self, _: MachineId, _: &str) -> Result<crate::AttachedUsb, String> {
+            Err("Host USB passthrough for QEMU disk guests is offered on Linux x86-64 hosts only.".into())
+        }
+        pub fn detach_usb_for_session(
+            &self,
+            _: MachineId,
+            _: Option<MachineId>,
+            _: &str,
+        ) -> Result<crate::AttachedUsb, String> {
             Err("Host USB passthrough for QEMU disk guests is offered on Linux x86-64 hosts only.".into())
         }
         #[cfg(not(any(

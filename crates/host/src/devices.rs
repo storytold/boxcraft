@@ -134,7 +134,10 @@ pub fn resolve_saved_usb(
     let mut attached = Vec::new();
     let mut warnings = Vec::new();
     let mut claimed: HashSet<String> = already_claimed.iter().cloned().collect();
-    for rule in saved {
+    // Resolve port-pinned rules before broad vendor:product rules so a broad rule never steals a pinned unit.
+    let mut ordered: Vec<&UsbDevice> = saved.iter().collect();
+    ordered.sort_by_key(|r| r.bus.is_none() || r.port.is_none());
+    for rule in ordered {
         let candidates: Vec<&Device> = inventory.iter().filter(|d| device_matches_rule(d, rule)).collect();
         if candidates.is_empty() {
             warnings.push(format!("USB device {} is not connected; started without it.", rule.display_name()));
@@ -1522,5 +1525,38 @@ mod sysfs_tests {
                 gpu.warnings
             );
         }
+    }
+
+    #[test]
+    fn resolve_saved_usb_assigns_pinned_rules_before_broad_rules_on_identical_devices() {
+        let dev = |addr: u8, port: &str| Device {
+            id: format!("1:{addr}:1050:0407"),
+            label: format!("Key {port}"),
+            gpu: false,
+            bus: Some(1),
+            port: Some(port.into()),
+            vendor: Some("1050".into()),
+            product: Some("0407".into()),
+            blocked: None,
+            steps: Vec::new(),
+            warnings: Vec::new(),
+            guide: Vec::new(),
+        };
+        let inventory = vec![dev(4, "1.1"), dev(5, "1.2")];
+        // Broad rule saved first, pinned rule for port 1.1 saved second.
+        let broad =
+            UsbDevice { vendor: "1050".into(), product: "0407".into(), bus: None, port: None, label: "Any".into() };
+        let pinned = UsbDevice {
+            vendor: "1050".into(),
+            product: "0407".into(),
+            bus: Some(1),
+            port: Some("1.1".into()),
+            label: "Pinned".into(),
+        };
+        let (attached, warnings) = resolve_saved_usb(&[broad, pinned], &inventory, &[], &[]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(attached.len(), 2);
+        assert!(attached.iter().any(|a| a.device_id == "1:4:1050:0407" && a.label == "Pinned"));
+        assert!(attached.iter().any(|a| a.device_id == "1:5:1050:0407" && a.label == "Any"));
     }
 }

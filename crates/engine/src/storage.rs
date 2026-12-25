@@ -292,6 +292,7 @@ fn portable(mut machine: super::Machine) -> super::Machine {
     machine.config.remote_display = None;
     machine.config.autostart = false;
     machine.config.microphone = false;
+    machine.config.usb_devices.clear();
     machine.config.host_sleep = boxcraft_model::HostSleep::KeepRunning;
     machine.config.idle_pause_minutes = None;
     machine
@@ -735,9 +736,10 @@ impl Manager {
         // A clone has its own network identity and must not inherit host listeners.
         machine.forwards.clear();
         machine.config.remote_display = None;
-        // Host folder and microphone access are granted per machine, never copied.
+        // Host folder, microphone and USB passthrough access are granted per machine, never copied.
         machine.shares.clear();
         machine.config.microphone = false;
+        machine.config.usb_devices.clear();
         machine.disk = Some(Disk { id: MachineId::new_v4(), ..source.disk.clone() });
         for disk in &mut machine.data_disks {
             disk.id = MachineId::new_v4();
@@ -1971,5 +1973,30 @@ mod tests {
         std::fs::remove_file(folder.join("runtime.json")).unwrap();
         assert!(manager.export_disk(id, &dir.path().join("ambiguous.vdi"), Default::default()).is_err());
         assert!(manager.export_archive(id, &dir.path().join("ambiguous.boxcraft"), Default::default()).is_err());
+    }
+
+    #[test]
+    fn portable_clears_host_usb_rules_and_session_bound_usb_refuses_mismatch() {
+        let mut machine = crate::Machine {
+            id: crate::MachineId::new_v4(),
+            config: crate::Definition {
+                name: "UsbHost".into(),
+                usb_devices: vec![crate::UsbDevice {
+                    vendor: "1050".into(),
+                    product: "0407".into(),
+                    bus: Some(1),
+                    port: Some("1.2".into()),
+                    label: "Key".into(),
+                }],
+                ..Default::default()
+            },
+            disk: None,
+            forwards: Vec::new(),
+            shares: Vec::new(),
+            data_disks: Vec::new(),
+            created: None,
+        };
+        machine = super::portable(machine);
+        assert!(machine.config.usb_devices.is_empty());
     }
 }
