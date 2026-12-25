@@ -29,15 +29,51 @@ pub(crate) struct Descriptor {
     pub declared: super::Declared,
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub(super) fn basename(name: &str) -> Result<&str, Error> {
-    if name.len() <= 100
-        && name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && !name.ends_with(' ')
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._- ".contains(&b))
+    if name.is_empty()
+        || name.len() > 255
+        || name.starts_with('.')
+        || name.starts_with('-')
+        || name.ends_with('.')
+        || name.chars().next().is_some_and(char::is_whitespace)
+        || name.chars().last().is_some_and(char::is_whitespace)
+        || is_windows_reserved_name(name)
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '%' | '*' | '?' | '"' | '<' | '>' | '|'))
     {
-        Ok(name)
-    } else {
         Err(BAD_NAME)
+    } else {
+        Ok(name)
     }
 }
 
@@ -254,5 +290,49 @@ mod tests {
         symlink_nvram.extend(member("Lab.nvram", b'2', &[]));
         symlink_nvram.extend([0; 1024]);
         assert!(ova(&mut Cursor::new(symlink_nvram)).is_err());
+    }
+
+    #[test]
+    fn basename_accepts_ordinary_local_and_uuid_filenames_while_rejecting_paths_urls_and_reserved_names() {
+        for good in [
+            "machine.raw",
+            "Debian(1).vmdk",
+            "_lab.vmdk",
+            "Büro.vdi",
+            "Win10 Clone (1).vdi",
+            "{98c2bac9-1234-4567-89ab-cdef01234567}.vdi",
+            "disk[0]+backup.vhd",
+        ] {
+            assert_eq!(basename(good).unwrap(), good, "{good}");
+        }
+        let too_long = "a".repeat(256);
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden.vdi",
+            "-flag.vmdk",
+            "disk.vdi ",
+            " disk.vdi",
+            "disk.vdi.",
+            "../disk.raw",
+            "/abs.raw",
+            "a/b.raw",
+            "a\\b.raw",
+            "https://example.org/a.raw",
+            "C:disk.vmdk",
+            "%2e%2e.raw",
+            "bad\0.vdi",
+            "bad\n.vdi",
+            "bad*.vdi",
+            "bad?.vdi",
+            "bad\"quote.vmdk",
+            "CON.vmdk",
+            "nul.vdi",
+            "LPT1",
+            too_long.as_str(),
+        ] {
+            assert!(basename(bad).is_err(), "{bad:?}");
+        }
     }
 }
