@@ -3862,11 +3862,13 @@ fn parse_ps_rss_bytes(text: &str) -> Option<u64> {
 /// Resident host memory of the checked QEMU process, in bytes.
 fn host_rss_bytes(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
-    return linux_host_rss(Path::new("/proc"), pid);
+    {
+        linux_host_rss(Path::new("/proc"), pid)
+    }
     #[cfg(target_os = "macos")]
     {
         let out = Command::new("/bin/ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().ok()?;
-        return out.status.success().then(|| parse_ps_rss_bytes(&String::from_utf8_lossy(&out.stdout)))?;
+        out.status.success().then(|| parse_ps_rss_bytes(&String::from_utf8_lossy(&out.stdout)))?
     }
     #[cfg(target_os = "windows")]
     {
@@ -3882,7 +3884,7 @@ fn host_rss_bytes(pid: u32) -> Option<u64> {
         if !process.name().to_string_lossy().to_ascii_lowercase().starts_with("qemu-system-") {
             return None;
         }
-        return Some(process.memory()).filter(|&bytes| bytes > 0);
+        Some(process.memory()).filter(|&bytes| bytes > 0)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
