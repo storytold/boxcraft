@@ -156,10 +156,16 @@ fn expected(md: &fs::Metadata, socket: bool, _: &Path) -> io::Result<bool> {
 }
 
 fn lock(dir: &Path, name: &str) -> Result<File, String> {
+    lock_with(dir, name, true)
+}
+
+fn lock_with(dir: &Path, name: &str, create: bool) -> Result<File, String> {
     let mut options = File::options();
-    options.write(true).create(true).truncate(false);
+    options.write(true).create(create).truncate(false);
     #[cfg(unix)]
-    options.mode(0o600);
+    if create {
+        options.mode(0o600);
+    }
     let file = options.open(checked_path(dir, name, false).map_err(text)?).map_err(text)?;
     // A periodic activity sample should not make a simultaneous power request fail.
     // Only wait for the short command channel, never the interactive console.
@@ -748,18 +754,18 @@ impl Instance {
         Ok(())
     }
     pub fn activity(&self) -> Result<crate::Activity, String> {
-        self.activity_inner(true)
+        self.activity_inner(true, true)
     }
     /// Read live activity counters only while this session is running and serving its command
-    /// socket, without recording troubleshooting log lines on channel errors.
+    /// socket with an existing command lock, without creating files or writing log lines.
     pub fn peek_activity(&self) -> Result<crate::Activity, String> {
         if !self.running() || !self.dir.join("commands").exists() {
             return Err("Machine is not running".into());
         }
-        self.activity_inner(false)
+        self.activity_inner(false, false)
     }
-    fn activity_inner(&self, log_errors: bool) -> Result<crate::Activity, String> {
-        let _lock = lock(&self.dir, "command.lock")?;
+    fn activity_inner(&self, create_lock: bool, log_errors: bool) -> Result<crate::Activity, String> {
+        let _lock = lock_with(&self.dir, "command.lock", create_lock)?;
         let mut stream =
             self.monitor("commands").map_err(|e| if log_errors { self.unanswered(e) } else { channel(e) })?;
         let mut query = |name| request(&mut stream, name).map_err(channel);

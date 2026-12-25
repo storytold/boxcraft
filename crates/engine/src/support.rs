@@ -374,7 +374,7 @@ mod tests {
                     "optical": false,
                     "floppy": false,
                     "network": false,
-                    "clipboard": "Off",
+                    "clipboard": boxcraft_model::Clipboard::default(),
                     "live": false,
                     "disposable": false,
                     "emulated": false,
@@ -383,6 +383,11 @@ mod tests {
                 .to_string(),
             )
             .unwrap();
+            #[cfg(qemu_host)]
+            assert!(
+                boxcraft_host::managed::Instance::load(&dir, id).is_ok(),
+                "stopped runtime.json fixture must load cleanly so peek_activity is exercised"
+            );
             true
         });
 
