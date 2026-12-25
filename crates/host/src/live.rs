@@ -938,6 +938,7 @@ fn prepare(
         _ => return Err("KVM is unavailable".into()),
     }
     nested_allowed(config)?;
+    crate::cpu::check_cpu_model(config, false, true)?;
     let gl = crate::gl::launch_args(config)?;
     let mut cmd = command_with(
         boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuX86_64),
@@ -1067,13 +1068,37 @@ pub(crate) fn nested_allowed(config: &Definition) -> Result<(), String> {
 /// Untouched processor settings give the arguments used before the settings existed.
 #[cfg(qemu_host)]
 pub(crate) fn processor_args(config: &Definition, extension: Option<&str>) -> (String, String) {
-    let processor = config.processor;
-    let mut cpu = String::from(match processor.model {
-        boxcraft_model::CpuModel::Host => "host",
-        boxcraft_model::CpuModel::Baseline => "Nehalem",
-    });
+    let needs_probe =
+        matches!(config.processor.model, boxcraft_model::CpuModel::HostModel | boxcraft_model::CpuModel::Named(_))
+            || config.processor.mitigations;
+    let report = if needs_probe { Some(crate::cpu::probe()) } else { None };
+    processor_args_with_report(config, extension, report)
+}
+
+#[cfg(qemu_host)]
+pub(crate) fn processor_args_with_report(
+    config: &Definition,
+    extension: Option<&str>,
+    report: Option<&crate::cpu::HostCpuReport>,
+) -> (String, String) {
+    let processor = &config.processor;
+    let mut cpu = match &processor.model {
+        boxcraft_model::CpuModel::Host => "host".to_owned(),
+        boxcraft_model::CpuModel::Baseline => "Nehalem".to_owned(),
+        boxcraft_model::CpuModel::HostModel => {
+            report.and_then(|r| r.host_model.clone()).unwrap_or_else(|| "host".to_owned())
+        }
+        boxcraft_model::CpuModel::Named(name) => name.clone(),
+    };
     if config.architecture.resolved() == Architecture::X86 {
         cpu.push_str(",-lm");
+    }
+    if processor.mitigations
+        && let Some(report) = report
+    {
+        for flag in crate::cpu::resolve_mitigations(config, report, false) {
+            cpu.push_str(&format!(",+{flag}"));
+        }
     }
     if let (Some(on), Some(flag)) = (processor.nested, extension) {
         cpu.push_str(&format!(",{flag}={}", if on { "on" } else { "off" }));
@@ -1097,19 +1122,53 @@ fn processor_settings_pick_the_qemu_cpu_and_topology() {
     let (x64, x86) = (Architecture::X86_64, Architecture::X86);
     let untouched = Processor::default();
     for extension in [None, Some("vmx")] {
-        assert_eq!(args(x64, untouched, extension), ("host".into(), "4".into()));
-        assert_eq!(args(x86, untouched, extension), ("host,-lm".into(), "4".into()));
+        assert_eq!(args(x64, untouched.clone(), extension), ("host".into(), "4".into()));
+        assert_eq!(args(x86, untouched.clone(), extension), ("host,-lm".into(), "4".into()));
     }
-    let split = Processor { sockets: 2, threads: 1, nested: Some(true), model: CpuModel::Baseline };
+    let split = Processor { sockets: 2, threads: 1, nested: Some(true), model: CpuModel::Baseline, mitigations: false };
     assert_eq!(args(x64, split, Some("svm")), ("Nehalem,svm=on".into(), "4,sockets=2,cores=2,threads=1".into()));
-    let smt = Processor { sockets: 1, threads: 2, ..untouched };
+    let smt = Processor { sockets: 1, threads: 2, ..untouched.clone() };
     assert_eq!(args(x64, smt, None).1, "4,sockets=1,cores=2,threads=2");
-    let both = Processor { sockets: 2, threads: 2, ..untouched };
+    let both = Processor { sockets: 2, threads: 2, ..untouched.clone() };
     assert_eq!(args(x64, both, None).1, "4,sockets=2,cores=1,threads=2");
-    let hidden = Processor { nested: Some(false), ..untouched };
-    assert_eq!(args(x86, hidden, Some("vmx")).0, "host,-lm,vmx=off");
+    let hidden = Processor { nested: Some(false), ..untouched.clone() };
+    assert_eq!(args(x86, hidden.clone(), Some("vmx")).0, "host,-lm,vmx=off");
     // Without a usable extension there is nothing to hide, and asking for it is refused before launch.
     assert_eq!(args(x64, hidden, None).0, "host");
+
+    let report = crate::cpu::HostCpuReport {
+        supported: true,
+        accel: Some("kvm".into()),
+        host_model: Some("Skylake-Client-v4".into()),
+        host_mitigations: vec!["spec-ctrl".into(), "ssbd".into(), "md-clear".into()],
+        models: vec![],
+        note: None,
+    };
+    let host_model_cfg = Definition {
+        cpus: 2,
+        architecture: x64,
+        processor: Processor { model: CpuModel::HostModel, mitigations: true, ..Default::default() },
+        ..Default::default()
+    };
+    assert_eq!(
+        processor_args_with_report(&host_model_cfg, Some("vmx"), Some(&report)),
+        ("Skylake-Client-v4,+spec-ctrl,+ssbd,+md-clear".into(), "2".into())
+    );
+    let named_cfg = Definition {
+        cpus: 2,
+        architecture: x64,
+        processor: Processor {
+            model: CpuModel::Named("Nehalem-v2".into()),
+            mitigations: true,
+            nested: Some(true),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        processor_args_with_report(&named_cfg, Some("vmx"), Some(&report)),
+        ("Nehalem-v2,+spec-ctrl,+ssbd,+md-clear,vmx=on".into(), "2".into())
+    );
 }
 
 /// QEMU's device for the machine's display setting. Only virtio-vga takes a display size from the console.

@@ -2480,6 +2480,7 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
     }
     crate::secure_boot_available(cfg.secure_boot, cfg.architecture)?;
     super::live::nested_allowed(cfg)?;
+    crate::cpu::check_cpu_model(cfg, crate::emulates(cfg), true)?;
     if !guided {
         check_cpu_placement(cfg)?;
     }
@@ -2859,9 +2860,7 @@ fn accelerated(cfg: &Definition) -> (Command, &'static str, String, String) {
         match cfg.architecture.resolved() {
             Architecture::Aarch64 => (tools::command(Tool::QemuAarch64), "hvf", "host".into(), cfg.cpus.to_string()),
             Architecture::X86 => (tools::command(Tool::QemuX86_64), "tcg", "qemu32".into(), smp),
-            _ => {
-                (tools::command(Tool::QemuX86_64), "tcg", super::emulation::x86_64_cpu(cfg.processor.model).into(), smp)
-            }
+            _ => (tools::command(Tool::QemuX86_64), "tcg", super::emulation::x86_64_cpu(&cfg.processor.model), smp),
         }
     };
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -3245,6 +3244,16 @@ pub fn unsupported(cfg: &Definition) -> Vec<(&'static str, String)> {
     if cfg.watchdog && cfg.architecture.resolved() == Architecture::Aarch64 {
         refused.push(("watchdog", boxcraft_model::Invalid::WatchdogArchitecture.to_string()));
     }
+    if cfg.machine_type != boxcraft_model::MachineType::Auto && cfg.architecture.resolved() == Architecture::Aarch64 {
+        refused.push((
+            "machine_type",
+            "Machine type i440FX or Q35 is for x86-64 QEMU disk guests. Leave Machine type on Automatic for an Arm64 machine."
+                .into(),
+        ));
+    }
+    if let Err(why) = crate::cpu::check_cpu_model(cfg, crate::emulates(cfg), false) {
+        refused.push(("processor.model", why));
+    }
     if cfg.tpm
         && let Err(why) = crate::tpm_offered(cfg.architecture)
     {
@@ -3361,13 +3370,20 @@ impl DiskBus {
             Self::Nvme
         } else if cfg.architecture.resolved() == Architecture::Aarch64 {
             Self::VirtioBlock
-        } else if cfg.legacy_pc() {
+        } else if cfg.architecture.resolved() == Architecture::X86 {
             Self::Ide
         } else {
             match cfg.disk_controller {
                 DiskController::Virtio => Self::VirtioBlock,
                 DiskController::Nvme => Self::Nvme,
-                DiskController::Sata | DiskController::Ide => Self::Sata,
+                DiskController::Ide => Self::Ide,
+                DiskController::Sata => {
+                    if cfg.legacy_pc() {
+                        Self::Ide
+                    } else {
+                        Self::Sata
+                    }
+                }
             }
         }
     }
@@ -3754,8 +3770,8 @@ fn command_with_backing(
     let (pc, first) = (!arm, !run.floppy && !(plan.optical.is_some() && plan.installer));
     cmd.arg("-blockdev").arg(system.to_string()).arg("-device").arg(bus.system(pc, first, optical_first));
     // Q35 has six one-drive ports and the optical drives use ports 2 and 3. A legacy PC has two
-    // two-drive channels, and the optical drives fill the second.
-    let slots: &[(u8, u8)] = if ide { &[(0, 1)] } else { &[(1, 0), (4, 0), (5, 0)] };
+    // two-drive IDE channels, and the optical drives fill the second. VirtIO and NVMe use PCI slots.
+    let slots: &[(u8, u8)] = if bus == DiskBus::Ide { &[(0, 1)] } else { &[(1, 0), (4, 0), (5, 0)] };
     if plan.data.len() > slots.len() {
         return Err("This machine has more data disks than free drive slots".into());
     }

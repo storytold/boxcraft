@@ -2,6 +2,7 @@
 use serde::Serialize;
 pub mod bridge;
 mod console;
+pub mod cpu;
 mod devices;
 mod emulation;
 mod gl;
@@ -23,6 +24,7 @@ pub use console::{
     Console, Control, DirtyRect, DisplayMetrics, Frame, FramePatch, Notice, Paste, SurfaceUpdate, clipboard_text_limit,
     clipboard_text_too_large,
 };
+pub use cpu::{CpuDefinition, HostCpuReport, probe as cpu_models};
 pub use devices::{
     Device, Gpu, GpuReadiness, GroupMember, HostSetup, NOT_CHECKED_ON_HARDWARE, Passthrough, SetupStep, devices,
     gpu_readiness,

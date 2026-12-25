@@ -305,6 +305,7 @@ impl LibraryTools {
                     .collect();
                 json!({"networks": networks})
             }
+            "list_cpu_models" => json!(boxcraft_engine::cpu_models()),
             "plan_installer" => {
                 let iso = file("iso", Access::Read)?;
                 let plan = plan_install(&iso)?;
@@ -592,7 +593,7 @@ impl LibraryTools {
                 };
                 for (key, value) in args.as_object().ok_or("Expected machine settings")? {
                     if key != "iso" {
-                        config[key] = value.clone();
+                        apply_setting(&mut config, key, value);
                     }
                 }
                 let mut manager = open()?;
@@ -612,7 +613,7 @@ impl LibraryTools {
                 for (key, value) in args.as_object().ok_or("Expected machine settings")? {
                     match key.as_str() {
                         "id" => {}
-                        key if schema::EDITABLE.contains(&key) => config[key] = value.clone(),
+                        key if schema::EDITABLE.contains(&key) => apply_setting(&mut config, key, value),
                         _ => return Err(format!("{key} cannot be changed with edit_machine").into()),
                     }
                 }
@@ -990,6 +991,29 @@ fn install(
         done["virtio_drivers"] = json!(started.virtio_drivers);
     }
     Ok(done)
+}
+
+/// Apply one flat MCP setting onto the serialized `Definition` JSON object.
+fn apply_setting(config: &mut Value, key: &str, value: &Value) {
+    match key {
+        "cpu_model" => {
+            let proc = config
+                .as_object_mut()
+                .and_then(|obj| obj.entry("processor").or_insert_with(|| json!({})).as_object_mut());
+            if let Some(proc) = proc {
+                proc.insert("model".into(), value.clone());
+            }
+        }
+        "cpu_mitigations" => {
+            let proc = config
+                .as_object_mut()
+                .and_then(|obj| obj.entry("processor").or_insert_with(|| json!({})).as_object_mut());
+            if let Some(proc) = proc {
+                proc.insert("mitigations".into(), value.clone());
+            }
+        }
+        _ => config[key] = value.clone(),
+    }
 }
 
 fn windows_qemu_session_notice(is_windows: bool, engine: Option<boxcraft_engine::DiskEngine>) -> Option<&'static str> {
