@@ -579,6 +579,8 @@ impl Editor {
     }
 
     pub fn suggest(&mut self, iso: PathBuf, plan: SetupPlan) {
+        self.macos = None;
+        self.macos_job = None;
         let old = &self.suggested;
         let next = plan.config;
         // Switching installers updates untouched defaults, preserving overrides.
@@ -3194,5 +3196,54 @@ mod tests {
         assert_eq!(super::idle_pause_label(Some(60)), "60 min");
         assert_eq!(super::idle_pause_label(Some(120)), "2 hours");
         assert_eq!(super::idle_pause_label(Some(45)), "Custom");
+    }
+
+    #[test]
+    fn choosing_an_iso_after_macos_clears_macos_plan_and_restores_iso_actions() {
+        use boxcraft_engine::{Architecture, Firmware, SetupPlan};
+        use craft_ui::testing::Fixture;
+
+        let mut editor = Editor::new(None, Definition::default());
+        let macos_image = boxcraft_engine::RestoreImage {
+            url: "https://example.invalid/restore.ipsw".into(),
+            version: "27.3.1".into(),
+            build: "27D1".into(),
+            supported: true,
+            cpus: 2,
+            memory: 4096 * 1024 * 1024,
+        };
+        editor.suggest_macos(crate::macos::MacosPlan { image: macos_image, size: None, ipsw: None });
+        assert!(editor.macos.is_some());
+
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("debian-13-arm64.iso");
+        std::fs::write(&iso, b"iso").unwrap();
+        let plan = SetupPlan {
+            config: Definition {
+                name: "Debian".into(),
+                guest: "Debian".into(),
+                cpus: 2,
+                memory_mib: 2048,
+                disk_gib: 30,
+                architecture: Architecture::Aarch64,
+                firmware: Firmware::Uefi,
+                ..Default::default()
+            },
+            volume: None,
+            source: "Recognised from its file name",
+            architecture: Some("aarch64"),
+            boot: None,
+            guidance: "Review these suggestions.",
+        };
+        editor.suggest(iso.clone(), plan);
+        assert!(editor.macos.is_none());
+        assert_eq!(editor.iso.as_deref(), Some(iso.as_path()));
+
+        let mut fixture = Fixture::new(move |ui| {
+            let _ = editor.show(ui);
+        });
+        fixture.room(egui::vec2(960., 760.)).settle();
+        let texts: Vec<String> = fixture.texts().iter().map(|run| run.text.clone()).collect();
+        assert!(!texts.iter().any(|t| t.contains("Set this machine's guest OS to macOS first")), "{texts:?}");
     }
 }
