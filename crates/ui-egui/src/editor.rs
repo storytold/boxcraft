@@ -964,6 +964,15 @@ impl Editor {
             if super::DISK_NETWORK_HOST {
                 self.network_choices(ui);
             }
+            if self.tpm || self.suggested.tpm {
+                ui.add_space(super::gaps(ui).section);
+                self.tpm_section(ui);
+            }
+            if !self.secure_boot.is_off() || !self.suggested.secure_boot.is_off() {
+                ui.add_space(super::gaps(ui).section);
+                super::section(ui, "Secure Boot");
+                self.secure_boot(ui);
+            }
         } else {
             let mut resources = format!(
                 "{} {}   ·   {} MiB memory",
@@ -1088,8 +1097,12 @@ impl Editor {
             ui,
             "Off by default. Applies at the next start from disk. Its keys stay unencrypted in the machine folder. Removing the machine and choosing to delete its files deletes the keys for good. While it is on, snapshots and exports are refused, and a clone starts with a new, empty TPM.",
         );
-        if let Some(reason) = self.tpm_missing.as_ref().filter(|_| self.tpm) {
-            caption(ui, reason);
+        if let Some(reason) = self
+            .tpm
+            .then(|| boxcraft_engine::tpm_offered(self.architecture).err().or_else(|| self.tpm_missing.clone()))
+            .flatten()
+        {
+            caption(ui, &reason);
         }
     }
 
@@ -1857,7 +1870,14 @@ impl Editor {
             || self.architecture == Architecture::X86
             || self.disk_controller == DiskController::Ide
         {
-            caption(ui, "Secure Boot needs UEFI firmware on a 64-bit machine with a disk controller other than IDE.");
+            const REASON: &str =
+                "Secure Boot needs UEFI firmware on a 64-bit machine with a disk controller other than IDE.";
+            if !self.secure_boot.is_off() {
+                choices_where(ui, "Secure Boot", &mut self.secure_boot, SecureBoot::ALL, SecureBoot::label, |mode| {
+                    (!mode.is_off()).then_some(REASON)
+                });
+            }
+            caption(ui, REASON);
             beside(ui, &self.problem, Field::SecureBoot);
             return;
         }
@@ -3316,5 +3336,82 @@ mod tests {
         dev_off_fixture.room(egui::vec2(960., 400.)).settle();
         assert!(dev_off_fixture.by_label("Add the guest agent channel").is_none());
         assert!(dev_off_fixture.texts().iter().any(|run| run.text.contains("Apple silicon Mac")));
+    }
+
+    #[test]
+    fn new_machine_exposes_suggested_tpm_and_secure_boot_controls_so_they_can_be_turned_off() {
+        use boxcraft_engine::{Architecture, Firmware, SecureBoot, SetupPlan};
+        use craft_ui::testing::Fixture;
+        use std::{cell::RefCell, rc::Rc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("Win11_25H2_English_x64.iso");
+        std::fs::write(&iso, b"iso").unwrap();
+        let win11 = || SetupPlan {
+            config: Definition {
+                name: "Windows 11".into(),
+                guest: "Windows 11".into(),
+                cpus: 2,
+                memory_mib: 4096,
+                disk_gib: 64,
+                architecture: Architecture::X86_64,
+                firmware: Firmware::Uefi,
+                tpm: true,
+                secure_boot: SecureBoot::Capable,
+                ..Default::default()
+            },
+            volume: None,
+            source: "Recognised from its file name",
+            architecture: Some("x86_64"),
+            boot: None,
+            guidance: "Review these suggestions.",
+        };
+
+        // Untouched suggestions keep TPM and Secure Boot on.
+        let mut untouched = Editor::new(None, Definition::default());
+        untouched.suggest(iso.clone(), win11());
+        let untouched_def = untouched.definition().unwrap();
+        assert!(untouched_def.tpm);
+        assert_eq!(untouched_def.secure_boot, SecureBoot::Capable);
+
+        // Opening Customize hardware and switching to BIOS still offers controls to turn both off.
+        let editor = Rc::new(RefCell::new(Editor::new(None, Definition::default())));
+        editor.borrow_mut().suggest(iso, win11());
+        editor.borrow_mut().expanded = true;
+        editor.borrow_mut().firmware = Firmware::Bios;
+        assert!(editor.borrow().definition().is_err());
+
+        let state = editor.clone();
+        let mut fixture = Fixture::new(move |ui| {
+            let _ = state.borrow_mut().show(ui);
+        });
+        fixture.room(egui::vec2(960., 1400.)).settle();
+        let click_by_name = |fixture: &mut Fixture, name: &str| {
+            let tree = fixture.tree();
+            let key = tree
+                .keys()
+                .into_iter()
+                .find(|key| tree.name_of(*key) == Some(name))
+                .unwrap_or_else(|| panic!("missing control {name:?}"));
+            fixture.click(&fixture.target(key).unwrap());
+            fixture.settle();
+        };
+        click_by_name(&mut fixture, "Add a TPM 2.0 device");
+        click_by_name(&mut fixture, "Off");
+
+        let created = editor.borrow().definition().unwrap();
+        assert!(!created.tpm);
+        assert_eq!(created.secure_boot, SecureBoot::Off);
+        assert_eq!(created.firmware, Firmware::Bios);
+
+        // A blank New machine without suggested TPM or Secure Boot does not show those controls.
+        let mut blank = Editor::new(None, Definition::default());
+        blank.expanded = true;
+        let mut blank_fixture = Fixture::new(move |ui| {
+            let _ = blank.show(ui);
+        });
+        blank_fixture.room(egui::vec2(960., 1200.)).settle();
+        let tree = blank_fixture.tree();
+        assert!(tree.keys().into_iter().all(|key| tree.name_of(key) != Some("Add a TPM 2.0 device")));
     }
 }
