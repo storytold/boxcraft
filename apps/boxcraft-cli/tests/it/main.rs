@@ -370,7 +370,7 @@ fn forwards_and_shares_are_refused_where_no_backend_applies_them() {
 #[test]
 fn a_closed_output_pipe_ends_the_cli_without_a_panic_or_message() {
     let dir = tempfile::tempdir().unwrap();
-    for command in [&["catalog"][..], &["list"], &["credits"]] {
+    for command in [&["catalog"][..], &["list"], &["credits"], &["gpu-readiness", "--steps"]] {
         // The reader is gone before the CLI starts, so its first write to stdout fails.
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);

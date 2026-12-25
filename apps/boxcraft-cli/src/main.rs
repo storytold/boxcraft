@@ -2102,7 +2102,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Devices => json!(boxcraft_engine::devices()),
         Command::GpuReadiness { steps: false } => json!(boxcraft_engine::gpu_readiness()),
         Command::GpuReadiness { steps: true } => {
-            print!("{}", passthrough_steps(&boxcraft_engine::gpu_readiness()));
+            emit(&passthrough_steps(&boxcraft_engine::gpu_readiness()))?;
             return Ok(None);
         }
         Command::Readiness3d => json!(boxcraft_engine::readiness_3d(true)),
