@@ -91,6 +91,24 @@ pub struct Activity {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod vnc_probe;
 
+/// Capabilities advertised as enabled by a responding QEMU guest agent (`guest-info`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct GuestAgentCapabilities {
+    pub file_transfer: bool,
+    pub exec: bool,
+    pub time_sync: bool,
+    pub shutdown: bool,
+}
+
+/// Path-free, hostname-free guest agent version and capability status returned by `guest-info`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct GuestAgentStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<GuestAgentCapabilities>,
+}
+
 /// What the QEMU guest agent or Hyper-V's key-value daemon in a running guest reports. The guest writes every field.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct GuestInfo {
@@ -98,6 +116,12 @@ pub struct GuestInfo {
     pub hostname: String,
     /// Without loopback and link-local addresses.
     pub addresses: Vec<String>,
+    /// Version string reported by `qemu-guest-agent`'s `guest-info`, when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
+    /// Enabled capabilities reported by `qemu-guest-agent`'s `guest-info`, when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_capabilities: Option<GuestAgentCapabilities>,
 }
 
 /// One finished guest command. Each output stream holds at most 1 MiB.

@@ -2,11 +2,36 @@
 use super::*;
 use boxcraft_engine::{GUEST_PACKAGES, GUEST_TOOLS_SCOPE, NO_GUEST_AGENT, guest_tools};
 
+fn format_agent_status(info: &boxcraft_engine::GuestInfo) -> String {
+    match info.agent_version.as_deref() {
+        Some(version) => format!("Detected (v{version})"),
+        None => "Detected".to_owned(),
+    }
+}
+
+fn format_agent_capabilities(caps: boxcraft_engine::GuestAgentCapabilities) -> String {
+    let entries = [
+        (caps.file_transfer, "Files"),
+        (caps.exec, "Commands"),
+        (caps.time_sync, "Time sync"),
+        (caps.shutdown, "Shutdown"),
+    ];
+    let enabled: Vec<_> = entries.iter().filter(|(on, _)| *on).map(|(_, label)| *label).collect();
+    let disabled: Vec<_> = entries.iter().filter(|(on, _)| !*on).map(|(_, label)| *label).collect();
+    match (enabled.is_empty(), disabled.is_empty()) {
+        (false, true) => enabled.join(", "),
+        (false, false) => format!("{} — disabled in guest: {}", enabled.join(", "), disabled.join(", ")),
+        (true, false) => format!("None enabled — disabled in guest: {}", disabled.join(", ")),
+        (true, true) => String::new(),
+    }
+}
+
 /// The rows for a running guest. A session without an agent channel, or a busy channel, shows none.
 fn agent_rows(agent: Option<&activity::Guest>) -> Vec<(&'static str, String)> {
     match agent {
         Some(Ok(info)) => [
-            ("Guest agent", "Detected".to_owned()),
+            ("Guest agent", format_agent_status(info)),
+            ("Agent capabilities", info.agent_capabilities.map(format_agent_capabilities).unwrap_or_default()),
             ("Reported OS", info.os.clone()),
             ("Hostname", info.hostname.clone()),
             ("IP addresses", info.addresses.join(", ")),
@@ -64,6 +89,7 @@ fn only_a_silent_agent_is_called_not_answering() {
         os: "Test 1".into(),
         hostname: String::new(),
         addresses: vec!["10.0.2.15".into()],
+        ..Default::default()
     };
     assert_eq!(
         agent_rows(Some(&Ok(info))),
@@ -72,6 +98,41 @@ fn only_a_silent_agent_is_called_not_answering() {
             ("Reported OS", "Test 1".into()),
             ("IP addresses", "10.0.2.15".into())
         ]
+    );
+    let versioned = boxcraft_engine::GuestInfo {
+        os: "Rocky Linux 10".into(),
+        hostname: "lab".into(),
+        addresses: vec!["10.0.2.15".into()],
+        agent_version: Some("9.1.0".into()),
+        agent_capabilities: Some(boxcraft_engine::GuestAgentCapabilities {
+            file_transfer: false,
+            exec: false,
+            time_sync: true,
+            shutdown: true,
+        }),
+    };
+    assert_eq!(
+        agent_rows(Some(&Ok(versioned))),
+        [
+            ("Guest agent", "Detected (v9.1.0)".to_owned()),
+            ("Agent capabilities", "Time sync, Shutdown — disabled in guest: Files, Commands".to_owned()),
+            ("Reported OS", "Rocky Linux 10".into()),
+            ("Hostname", "lab".into()),
+            ("IP addresses", "10.0.2.15".into()),
+        ]
+    );
+    assert_eq!(
+        format_agent_capabilities(boxcraft_engine::GuestAgentCapabilities {
+            file_transfer: true,
+            exec: true,
+            time_sync: true,
+            shutdown: true,
+        }),
+        "Files, Commands, Time sync, Shutdown"
+    );
+    assert_eq!(
+        format_agent_capabilities(boxcraft_engine::GuestAgentCapabilities::default()),
+        "None enabled — disabled in guest: Files, Commands, Time sync, Shutdown"
     );
     assert_eq!(agent_rows(Some(&Err(NO_GUEST_AGENT.into()))), [("Guest agent", "Not answering".to_owned())]);
     assert!(agent_rows(Some(&Err("This session has no guest agent channel.".into()))).is_empty());

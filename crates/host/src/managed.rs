@@ -964,10 +964,25 @@ impl Instance {
         let Ok(mut stream) = self.monitor("commands") else { return false };
         request(&mut stream, "query-chardev").is_ok_and(|devices| agent_port(&devices))
     }
-    /// Asks the guest agent for the guest's OS, hostname and addresses. An answer also proves the agent runs.
+    /// Asks the guest agent for the guest's OS, hostname, addresses, version, and capabilities.
+    /// An answer also proves the agent runs.
     pub fn guest_info(&self) -> Result<crate::GuestInfo, String> {
         let (_lock, mut stream) = self.agent_channel()?;
         info(&mut stream)
+    }
+    /// Probes only the path-free, hostname-free guest agent version and capabilities of an actively
+    /// running QEMU guest, using a short bounded timeout so a silent guest never stalls diagnostics.
+    pub fn peek_guest_agent(&self) -> Option<crate::GuestAgentStatus> {
+        if !self.running() || !self.dir.join("agent").exists() {
+            return None;
+        }
+        let _lock = lock_with(&self.dir, "agent.lock", true).ok()?;
+        let stream = socket(&self.dir, "agent").ok()?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        let mut reader = BufReader::new(stream);
+        let status = agent_status(&mut reader).ok()?;
+        (status.version.is_some() || status.capabilities.is_some()).then_some(status)
     }
     /// Copies one guest file of up to 64 MiB to a new host path through the QEMU guest agent.
     pub fn fetch_file(&self, guest: &str, dest: &Path) -> Result<u64, String> {
@@ -1237,6 +1252,42 @@ fn sync(stream: &mut Monitor) -> Result<(), String> {
     if answered { Ok(()) } else { Err(NO_AGENT.into()) }
 }
 
+fn parse_guest_agent_info(value: &Value) -> crate::GuestAgentStatus {
+    let version = value["version"]
+        .as_str()
+        .map(|s| s.chars().filter(|c| !c.is_control()).take(64).collect::<String>())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let capabilities = value["supported_commands"].as_array().map(|commands| {
+        let mut enabled = std::collections::HashSet::new();
+        for entry in commands.iter().take(512) {
+            if entry["enabled"].as_bool() == Some(true)
+                && let Some(name) = entry["name"].as_str()
+            {
+                enabled.insert(name);
+            }
+        }
+        crate::GuestAgentCapabilities {
+            file_transfer: ["guest-file-open", "guest-file-read", "guest-file-write", "guest-file-close"]
+                .into_iter()
+                .all(|cmd| enabled.contains(cmd)),
+            exec: enabled.contains("guest-exec") && enabled.contains("guest-exec-status"),
+            time_sync: enabled.contains("guest-set-time"),
+            shutdown: enabled.contains("guest-shutdown"),
+        }
+    });
+    crate::GuestAgentStatus { version, capabilities }
+}
+
+fn agent_status(stream: &mut Monitor) -> Result<crate::GuestAgentStatus, String> {
+    sync(stream)?;
+    let answer = match agent(stream, "guest-info", json!({})) {
+        Err(silent) if silent == NO_AGENT => return Err(silent),
+        answer => answer.unwrap_or_default(),
+    };
+    Ok(parse_guest_agent_info(&answer))
+}
+
 fn info(stream: &mut Monitor) -> Result<crate::GuestInfo, String> {
     sync(stream)?;
     // An agent may lack or block any one of these, which leaves that field empty.
@@ -1263,7 +1314,14 @@ fn info(stream: &mut Monitor) -> Result<crate::GuestInfo, String> {
         .take(16)
         .map(|ip| ip.to_string())
         .collect();
-    Ok(crate::GuestInfo { os, hostname, addresses })
+    let status = parse_guest_agent_info(&ask(stream, "guest-info")?);
+    Ok(crate::GuestInfo {
+        os,
+        hostname,
+        addresses,
+        agent_version: status.version,
+        agent_capabilities: status.capabilities,
+    })
 }
 
 #[cfg(test)]
@@ -1777,6 +1835,19 @@ fn guest_information_a_guest_file_and_a_command_come_back_through_the_agent() {
             let args = &call["arguments"];
             let answer = match call["execute"].as_str().unwrap() {
                 "guest-sync" => json!({"return":args["id"]}),
+                "guest-info" => json!({"return":{
+                    "version":"9.1.0\u{7}",
+                    "supported_commands":[
+                        {"name":"guest-file-open","enabled":true},
+                        {"name":"guest-file-read","enabled":true},
+                        {"name":"guest-file-write","enabled":true},
+                        {"name":"guest-file-close","enabled":true},
+                        {"name":"guest-exec","enabled":true},
+                        {"name":"guest-exec-status","enabled":true},
+                        {"name":"guest-set-time","enabled":true},
+                        {"name":"guest-shutdown","enabled":false}
+                    ]
+                }}),
                 "guest-get-osinfo" => json!({"return":{"pretty-name":"Test\u{7} Linux 1","name":"ignored"}}),
                 "guest-get-host-name" => json!({"error":{"class":"CommandNotFound","desc":"blocked"}}),
                 "guest-network-get-interfaces" => json!({"return":[
@@ -1808,6 +1879,32 @@ fn guest_information_a_guest_file_and_a_command_come_back_through_the_agent() {
     let seen = info(&mut host).unwrap();
     assert_eq!((seen.os.as_str(), seen.hostname.as_str()), ("Test Linux 1", ""));
     assert_eq!(seen.addresses, ["10.0.2.15", "fec0::5054:ff:fe12:3456"]);
+    assert_eq!(seen.agent_version.as_deref(), Some("9.1.0"));
+    assert_eq!(
+        seen.agent_capabilities,
+        Some(crate::GuestAgentCapabilities { file_transfer: true, exec: true, time_sync: true, shutdown: false })
+    );
+    let status = agent_status(&mut host).unwrap();
+    assert_eq!(status.version.as_deref(), Some("9.1.0"));
+    assert_eq!(status.capabilities, seen.agent_capabilities);
+
+    // Partial or blocked guest-info responses leave missing fields absent without inventing false flags.
+    let empty = parse_guest_agent_info(&json!({}));
+    assert_eq!(empty, crate::GuestAgentStatus { version: None, capabilities: None });
+    let policy_restricted = parse_guest_agent_info(&json!({
+        "version": "  8.2.0  ",
+        "supported_commands": [
+            {"name": "guest-file-open", "enabled": false},
+            {"name": "guest-exec", "enabled": false},
+            {"name": "guest-set-time", "enabled": true},
+            {"name": "guest-shutdown", "enabled": true}
+        ]
+    }));
+    assert_eq!(policy_restricted.version.as_deref(), Some("8.2.0"));
+    assert_eq!(
+        policy_restricted.capabilities,
+        Some(crate::GuestAgentCapabilities { file_transfer: false, exec: false, time_sync: true, shutdown: true })
+    );
     assert_eq!(fetch(&mut host, "/etc/hostname").unwrap(), b"abcabc");
     assert_eq!(fetch(&mut host, "/missing").unwrap_err(), "Guest agent: no such file");
     let done = exec(&mut host, &["/bin/false".into(), "x".into()], Duration::from_secs(5)).unwrap();
