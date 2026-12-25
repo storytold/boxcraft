@@ -69,20 +69,23 @@ impl Manager {
             return Err(Error::ManagedDisk(format!("Virtual network {existing_name} was not found")));
         };
         let canonical = self.library.networks[index].name.clone();
-        let attached: Vec<(MachineId, String)> =
+        let mut attached: Vec<(MachineId, String)> =
             self.network_machines(&canonical).into_iter().map(|m| (m.id, m.config.name.clone())).collect();
+        attached.sort_by_key(|(id, _)| *id);
         if let Some((_, running_name)) = attached.iter().find(|(id, _)| self.is_running(*id)) {
             return Err(Error::ManagedDisk(format!(
                 "Power off {running_name} before editing virtual network {canonical}"
             )));
         }
+        let mut _leases = Vec::with_capacity(attached.len());
+        for (id, _) in &attached {
+            _leases.push(self.edit_guard(*id)?);
+        }
         let mut next = self.library.clone();
         next.networks[index] = updated.clone();
         if !canonical.eq_ignore_ascii_case(&updated.name) || canonical != updated.name {
             for machine in &mut next.machines {
-                if machine.config.network == Network::Named
-                    && machine.config.virtual_network.eq_ignore_ascii_case(&canonical)
-                {
+                if machine.config.virtual_network.eq_ignore_ascii_case(&canonical) {
                     machine.config.virtual_network = updated.name.clone();
                 }
             }
@@ -97,13 +100,18 @@ impl Manager {
             return Err(Error::ManagedDisk(format!("Virtual network {name} was not found")));
         };
         let canonical = self.library.networks[index].name.clone();
+        let mut _leases = Vec::new();
         if !active {
-            let attached: Vec<(MachineId, String)> =
+            let mut attached: Vec<(MachineId, String)> =
                 self.network_machines(&canonical).into_iter().map(|m| (m.id, m.config.name.clone())).collect();
+            attached.sort_by_key(|(id, _)| *id);
             if let Some((_, running_name)) = attached.iter().find(|(id, _)| self.is_running(*id)) {
                 return Err(Error::ManagedDisk(format!(
                     "Power off {running_name} before stopping virtual network {canonical}"
                 )));
+            }
+            for (id, _) in &attached {
+                _leases.push(self.edit_guard(*id)?);
             }
         }
         let mut next = self.library.clone();
@@ -426,10 +434,49 @@ mod tests {
             .unwrap();
         assert!(manager.delete_network("lab-a").unwrap_err().to_string().contains("Web"));
 
+        let retained_vm = manager
+            .create(Definition {
+                name: "Standby".into(),
+                network: Network::Nat,
+                virtual_network: "lab-a".into(),
+                ..Default::default()
+            })
+            .unwrap();
         let renamed = VirtualNetwork { name: "subnet-a".into(), ..lab_a };
         manager.update_network("lab-a", renamed).unwrap();
         manager.reload().unwrap();
         assert_eq!(manager.get(vm).unwrap().config.virtual_network, "subnet-a");
+        assert_eq!(manager.get(retained_vm).unwrap().config.virtual_network, "subnet-a");
+
+        // Concurrent writers creating non-overlapping networks both survive conflict rebase.
+        let mut peer_a = Manager::open(Some(path.clone())).unwrap();
+        let mut peer_b = Manager::open(Some(path.clone())).unwrap();
+        peer_a
+            .create_network(VirtualNetwork {
+                name: "peer-a".into(),
+                mode: VirtualNetworkMode::Nat,
+                ipv4_subnet: Some("192.168.210.0/24".into()),
+                dhcp_start: None,
+                ipv6_subnet: None,
+                dns_domain: None,
+                active: true,
+            })
+            .unwrap();
+        peer_b
+            .create_network(VirtualNetwork {
+                name: "peer-b".into(),
+                mode: VirtualNetworkMode::Isolated,
+                ipv4_subnet: Some("192.168.220.0/24".into()),
+                dhcp_start: None,
+                ipv6_subnet: None,
+                dns_domain: None,
+                active: true,
+            })
+            .unwrap();
+        manager.reload().unwrap();
+        assert!(manager.network("peer-a").is_some() && manager.network("peer-b").is_some());
+        manager.delete_network("peer-a").unwrap();
+        manager.delete_network("peer-b").unwrap();
 
         assert!(!manager.set_network_active("subnet-a", false).unwrap().active);
         assert!(manager.set_network_active("subnet-a", true).unwrap().active);

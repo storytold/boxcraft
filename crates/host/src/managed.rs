@@ -4760,6 +4760,11 @@ fn named_user_net(
     }
     if let Some(start) = &net.dhcp_start {
         options.push_str(&format!(",dhcpstart={start}"));
+    } else if let Ok(Some((bits, prefix))) = net.ipv4_cidr()
+        && prefix >= 28
+    {
+        // QEMU's default `.15` offset lands on the broadcast address of a `/28` subnet; start at `.4`.
+        options.push_str(&format!(",dhcpstart={}", std::net::Ipv4Addr::from(bits + 4)));
     }
     if let Some(v6) = &net.ipv6_subnet {
         options.push_str(&format!(",ipv6=on,ipv6-net={v6}"));
@@ -4894,6 +4899,19 @@ fn forwarding_only_listens_on_loopback() {
     assert_eq!(
         named_user_net(&vnet_nat, &[], true).unwrap(),
         "user,id=nat0,restrict=on,ipv4=on,net=192.168.100.0/24,dhcpstart=192.168.100.15,ipv6=on,ipv6-net=fd00:100::/64,dnssearch=lab.internal,domainname=lab.internal"
+    );
+    let slash28 = boxcraft_model::VirtualNetwork {
+        name: "tiny".into(),
+        mode: boxcraft_model::VirtualNetworkMode::Nat,
+        ipv4_subnet: Some("192.168.100.128/28".into()),
+        dhcp_start: None,
+        ipv6_subnet: None,
+        dns_domain: None,
+        active: true,
+    };
+    assert_eq!(
+        named_user_net(&slash28, &[], false).unwrap(),
+        "user,id=nat0,ipv4=on,net=192.168.100.128/28,dhcpstart=192.168.100.132"
     );
     let stopped_cfg = Definition {
         name: "Lab".into(),

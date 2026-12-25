@@ -1537,8 +1537,10 @@ fn named_virtual_networks_cli_lifecycle_and_qemu_preview() {
             .any(|row| row["setting"] == "config.virtual_network" && row["value"] == "lab-a"),
         "{explained}"
     );
-    let preview = run(&["config", id, "--qemu"]);
-    if preview.status.success() {
+    let allocated = run(&["disk", "allocate", id, "--engine", "qemu"]);
+    if allocated.status.success() {
+        let preview = run(&["config", id, "--qemu"]);
+        assert!(preview.status.success(), "{}", String::from_utf8_lossy(&preview.stderr));
         let cmd = String::from_utf8_lossy(&preview.stdout);
         assert!(cmd.contains("net=192.168.100.0/24"), "{cmd}");
         assert!(cmd.contains("dhcpstart=192.168.100.20"), "{cmd}");

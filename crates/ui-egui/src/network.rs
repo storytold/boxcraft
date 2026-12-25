@@ -71,13 +71,24 @@ impl Rules {
         self.rows.iter().enumerate().map(|(n, row)| row.read().map_err(|e| format!("Rule {}. {e}", n + 1))).collect()
     }
 
-    pub fn show(&mut self, ui: &mut Ui, machine: &Machine) -> Response {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        machine: &Machine,
+        named_mode: Option<boxcraft_engine::VirtualNetworkMode>,
+    ) -> Response {
         heading(ui, &format!("Port forwarding   ·   {}", machine.config.name));
         caption(
             ui,
             "Only this computer can reach the guest through these ports. Live ISO and guided setup never use them.",
         );
-        if !matches!(machine.config.network, Network::Nat | Network::HostOnly | Network::Named) {
+        let forwards_active = matches!(machine.config.network, Network::Nat | Network::HostOnly)
+            || (machine.config.network == Network::Named
+                && matches!(
+                    named_mode,
+                    Some(boxcraft_engine::VirtualNetworkMode::Nat | boxcraft_engine::VirtualNetworkMode::Isolated)
+                ));
+        if !forwards_active {
             Text::new(
                 "Rules are inactive. Choose NAT, Host-only or a Named NAT/Isolated network in Settings to enable them on the next disk boot.",
             )

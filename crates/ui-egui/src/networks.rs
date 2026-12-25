@@ -15,7 +15,7 @@ use egui::Ui;
 pub(super) enum Event {
     Close,
     GoTo(MachineId),
-    Said(String),
+    Said { text: String, renamed: Option<(String, String)> },
 }
 
 pub(super) struct Page {
@@ -81,7 +81,7 @@ impl Page {
             mode: self.mode,
             ipv4_subnet: opt(&self.ipv4),
             dhcp_start: (!internal).then(|| opt(&self.dhcp_start)).flatten(),
-            ipv6_subnet: (!internal).then(|| opt(&self.ipv6)).flatten(),
+            ipv6_subnet: opt(&self.ipv6),
             dns_domain: (!internal).then(|| opt(&self.dns_domain)).flatten(),
             active,
         }
@@ -158,7 +158,10 @@ impl Page {
                     Ok(updated) => {
                         self.error.clear();
                         let state = if updated.active { "started" } else { "stopped" };
-                        *event = Some(Event::Said(format!("Virtual network {} {state}.", updated.name)));
+                        *event = Some(Event::Said {
+                            text: format!("Virtual network {} {state}.", updated.name),
+                            renamed: None,
+                        });
                     }
                     Err(error) => self.error = error.to_string(),
                 }
@@ -201,7 +204,8 @@ impl Page {
                         }
                         self.confirm_delete = None;
                         self.error.clear();
-                        *event = Some(Event::Said(format!("Deleted virtual network {}.", net.name)));
+                        *event =
+                            Some(Event::Said { text: format!("Deleted virtual network {}.", net.name), renamed: None });
                     }
                     Err(error) => {
                         self.confirm_delete = None;
@@ -262,13 +266,20 @@ impl Page {
                         .sizing(Sizing::Fill)
                         .show(ui)
                 });
-                Field::new("IPv6 subnet (optional)").show(ui, |ui, _| {
-                    TextField::new("IPv6 subnet (optional)", Bind::bound(&mut self.ipv6))
-                        .id_salt("vnet_ipv6")
-                        .placeholder("fd00:100::/64")
-                        .sizing(Sizing::Fill)
-                        .show(ui)
-                });
+            }
+            let ipv6_label = if self.mode == VirtualNetworkMode::Internal {
+                "IPv6 subnet (optional label)"
+            } else {
+                "IPv6 subnet (optional)"
+            };
+            Field::new(ipv6_label).show(ui, |ui, _| {
+                TextField::new(ipv6_label, Bind::bound(&mut self.ipv6))
+                    .id_salt("vnet_ipv6")
+                    .placeholder("fd00:100::/64")
+                    .sizing(Sizing::Fill)
+                    .show(ui)
+            });
+            if self.mode != VirtualNetworkMode::Internal {
                 Field::new("DNS domain (optional)").show(ui, |ui, _| {
                     TextField::new("DNS domain (optional)", Bind::bound(&mut self.dns_domain))
                         .id_salt("vnet_dns")
@@ -287,17 +298,21 @@ impl Page {
         ui.horizontal_wrapped(|ui| {
             let submit = if self.editing.is_some() { "Save network" } else { "Create network" };
             if action(ui, submit, "check", Variant::PRIMARY) {
-                let result = if let Some(original) = self.editing.clone() {
-                    let active = manager.network(&original).is_none_or(|net| net.active);
-                    manager.update_network(&original, self.form_network(active))
+                let original = self.editing.clone();
+                let result = if let Some(ref original) = original {
+                    let active = manager.network(original).is_none_or(|net| net.active);
+                    manager.update_network(original, self.form_network(active))
                 } else {
                     manager.create_network(self.form_network(true))
                 };
                 match result {
                     Ok(saved) => {
-                        let verb = if self.editing.is_some() { "Saved" } else { "Created" };
+                        let verb = if original.is_some() { "Saved" } else { "Created" };
+                        let renamed = original
+                            .filter(|prev| !prev.eq_ignore_ascii_case(&saved.name) || prev != &saved.name)
+                            .map(|prev| (prev, saved.name.clone()));
                         self.reset_form();
-                        *event = Some(Event::Said(format!("{verb} virtual network {}.", saved.name)));
+                        *event = Some(Event::Said { text: format!("{verb} virtual network {}.", saved.name), renamed });
                     }
                     Err(error) => self.error = error.to_string(),
                 }
@@ -363,26 +378,24 @@ impl crate::Desktop {
         match page.show(ui, &mut self.manager) {
             Some(Event::Close) => {
                 self.networks = None;
-                self.sync_editor_networks();
+                self.sync_editor_networks(None);
             }
             Some(Event::GoTo(id)) => self.select(Some(id)),
-            Some(Event::Said(text)) => {
+            Some(Event::Said { text, renamed }) => {
                 self.message = text;
-                self.sync_editor_networks();
+                self.sync_editor_networks(renamed.as_ref().map(|(a, b)| (a.as_str(), b.as_str())));
             }
             None => {}
         }
     }
 
     /// Refresh the open machine editor's view of library networks after creating, editing, renaming or deleting one.
-    pub(super) fn sync_editor_networks(&mut self) {
+    pub(super) fn sync_editor_networks(&mut self, renamed: Option<(&str, &str)>) {
         let networks = self.manager.networks().to_vec();
         if let Some(editor) = &mut self.editor {
             editor.virtual_networks = networks;
-            if let Some(id) = editor.id
-                && let Ok(machine) = self.manager.get(id)
-            {
-                editor.sync_virtual_network(&machine.config.virtual_network);
+            if let Some((previous, current)) = renamed {
+                editor.rename_virtual_network(previous, current);
             }
         }
     }
@@ -460,7 +473,21 @@ mod tests {
         assert!(manager.borrow().network("subnet-a").is_some());
         assert_eq!(manager.borrow().get(id).unwrap().config.virtual_network, "subnet-a");
 
-        // Exercise Edit -> Cancel edit and switching to Internal mode (which hides DHCP/IPv6/DNS fields).
+        // Internal networks preserve stored IPv6 subnets on edit.
+        let internal_v6 = VirtualNetwork {
+            name: "seg-v6".into(),
+            mode: VirtualNetworkMode::Internal,
+            ipv4_subnet: Some("10.55.0.0/24".into()),
+            dhcp_start: None,
+            ipv6_subnet: Some("fd00:55::/64".into()),
+            dns_domain: None,
+            active: true,
+        };
+        page.borrow_mut().load_for_edit(&internal_v6);
+        assert_eq!(page.borrow().form_network(true).ipv6_subnet.as_deref(), Some("fd00:55::/64"));
+        page.borrow_mut().reset_form();
+
+        // Exercise Edit -> Cancel edit and switching to Internal mode (which hides DHCP/DNS fields).
         let edit_btn = fixture.by_label("Edit").expect("Edit button");
         fixture.click(&edit_btn);
         fixture.settle();

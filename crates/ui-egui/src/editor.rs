@@ -554,11 +554,11 @@ impl Editor {
         }
     }
 
-    /// Keep the selected named network in sync when renamed from the Virtual networks page.
-    pub(super) fn sync_virtual_network(&mut self, name: &str) {
-        if self.network == Network::Named {
+    /// Keep the selected named network in sync when that network is renamed from the Virtual networks page.
+    pub(super) fn rename_virtual_network(&mut self, previous: &str, renamed: &str) {
+        if self.virtual_network.eq_ignore_ascii_case(previous) {
             self.virtual_network.clear();
-            self.virtual_network.push_str(name);
+            self.virtual_network.push_str(renamed);
         }
     }
 
@@ -2259,7 +2259,7 @@ impl Editor {
             ui.horizontal_wrapped(|ui| {
                 field_label(ui, "Virtual network");
                 for net in &self.virtual_networks {
-                    let chosen = self.virtual_network == net.name;
+                    let chosen = self.virtual_network.eq_ignore_ascii_case(&net.name);
                     let label = if net.active {
                         format!("{} ({})", net.name, net.mode.label())
                     } else {
@@ -2280,7 +2280,7 @@ impl Editor {
         let saved = self.virtual_network.trim();
         if saved.is_empty() {
             caption(ui, "Choose a named virtual network. A guest set to Named network without one does not start.");
-        } else if let Some(net) = self.virtual_networks.iter().find(|net| net.name == saved) {
+        } else if let Some(net) = self.virtual_networks.iter().find(|net| net.name.eq_ignore_ascii_case(saved)) {
             caption(ui, &crate::networks::network_summary(net));
             if !net.active {
                 caption(ui, &format!("{saved} is stopped. Start it in Virtual networks before starting this guest."));

@@ -334,26 +334,47 @@ fn firmware_change(saved: Option<&Definition>, next: &Definition) -> Result<(), 
 }
 
 /// The change from `previous` to `next` applied to `fresh`, the library another writer saved meanwhile.
-/// None when both changed the same machine, or when the change set a machine to what the stale copy already
-/// had: nothing then says which machine it was for.
+/// None when both changed the same machine or virtual network, when the merged result fails library
+/// validation (such as overlapping subnets or dangling network references), or when `previous == next`.
 fn rebase(previous: &Library, next: &Library, fresh: &Library) -> Option<Library> {
     if previous == next {
         return None;
     }
-    let find = |library: &Library, id| library.machines.iter().position(|m: &Machine| m.id == id);
+    let find_machine = |library: &Library, id| library.machines.iter().position(|m: &Machine| m.id == id);
+    let find_network = |library: &Library, name: &str| {
+        library.networks.iter().position(|n: &VirtualNetwork| n.name.eq_ignore_ascii_case(name))
+    };
     let mut merged = fresh.clone();
     for old in &previous.machines {
-        let new = find(next, old.id).map(|at| &next.machines[at]);
+        let new = find_machine(next, old.id).map(|at| &next.machines[at]);
         if new == Some(old) {
             continue;
         }
-        let at = find(&merged, old.id).filter(|&at| merged.machines[at] == *old)?;
+        let at = find_machine(&merged, old.id).filter(|&at| merged.machines[at] == *old)?;
         match new {
             Some(new) => merged.machines[at] = new.clone(),
             None => drop(merged.machines.remove(at)),
         }
     }
-    merged.machines.extend(next.machines.iter().filter(|m| find(previous, m.id).is_none()).cloned());
+    merged.machines.extend(next.machines.iter().filter(|m| find_machine(previous, m.id).is_none()).cloned());
+    for old in &previous.networks {
+        let new = find_network(next, &old.name).map(|at| &next.networks[at]);
+        if new == Some(old) {
+            continue;
+        }
+        let at = find_network(&merged, &old.name).filter(|&at| merged.networks[at] == *old)?;
+        match new {
+            Some(new) => merged.networks[at] = new.clone(),
+            None => drop(merged.networks.remove(at)),
+        }
+    }
+    for added in next.networks.iter().filter(|n| find_network(previous, &n.name).is_none()) {
+        if find_network(&merged, &added.name).is_some() {
+            return None;
+        }
+        merged.networks.push(added.clone());
+    }
+    merged.validate().ok()?;
     Some(merged)
 }
 

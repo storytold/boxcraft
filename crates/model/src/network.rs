@@ -237,12 +237,14 @@ fn validate_dhcp_start(start: &str, net: u32, prefix: u8) -> Result<(), Invalid>
             Ipv4Addr::from(net)
         )));
     }
-    let offset = bits.saturating_sub(net);
-    if bits == broadcast || matches!(offset, 0 | 2 | 3) {
+    // Match QEMU SLIRP's default gateway (`net | (0x0202 & ~mask)`) and DNS (`net | (0x0203 & ~mask)`).
+    let gateway = net | (0x0202 & !mask);
+    let dns = net | (0x0203 & !mask);
+    if bits == net || bits == broadcast || bits == gateway || bits == dns {
         return Err(Invalid::VirtualNetwork(format!(
             "DHCP start {start} conflicts with the network, broadcast, gateway ({}) or DNS ({}) address",
-            Ipv4Addr::from(net + 2),
-            Ipv4Addr::from(net + 3),
+            Ipv4Addr::from(gateway),
+            Ipv4Addr::from(dns),
         )));
     }
     Ok(())
@@ -482,6 +484,21 @@ mod tests {
             let bad = VirtualNetwork { dhcp_start: Some(bad_dhcp.into()), ..lab_a.clone() };
             assert!(bad.validate().is_err(), "accepted bad dhcp_start {bad_dhcp}");
         }
+        // Wider subnets (/16) reserve QEMU SLIRP's 0x0202 gateway and 0x0203 DNS addresses.
+        let wide = VirtualNetwork {
+            name: "wide".into(),
+            mode: VirtualNetworkMode::Nat,
+            ipv4_subnet: Some("192.168.0.0/16".into()),
+            dhcp_start: None,
+            ipv6_subnet: None,
+            dns_domain: None,
+            active: true,
+        };
+        for reserved in ["192.168.0.0", "192.168.2.2", "192.168.2.3", "192.168.255.255"] {
+            let bad = VirtualNetwork { dhcp_start: Some(reserved.into()), ..wide.clone() };
+            assert!(bad.validate().is_err(), "accepted QEMU-reserved {reserved} in /16");
+        }
+        assert!(VirtualNetwork { dhcp_start: Some("192.168.2.15".into()), ..wide }.validate().is_ok());
 
         for bad in [
             VirtualNetwork { name: "bad,name".into(), ..lab_a.clone() },
