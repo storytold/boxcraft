@@ -89,14 +89,24 @@ impl Target {
             Kind::Disk => manager.export_disk(id, &self.path, self.options)?,
         };
         // The page listed what is left out in full. The status line repeats it in short.
-        let config = &manager.get(id).map_err(|error| error.to_string())?.config;
-        let mut left =
-            vec![if self.kind == Kind::Disk { "machine settings, snapshots" } else { "snapshots, network settings" }];
+        let machine = manager.get(id).map_err(|error| error.to_string())?;
+        let config = &machine.config;
+        let mut left = vec![
+            if self.kind == Kind::Disk { "machine settings, snapshots" } else { "snapshots, network settings" }
+                .to_owned(),
+        ];
+        if self.kind == Kind::Disk && !machine.data_disks.is_empty() {
+            left.push(if machine.data_disks.len() == 1 {
+                "1 attached data disk".into()
+            } else {
+                format!("{} attached data disks", machine.data_disks.len())
+            });
+        }
         if config.firmware == Firmware::Uefi {
-            left.push("the UEFI variables (a copy starts through the fallback loader on the disk only)");
+            left.push("the UEFI variables (a copy starts through the fallback loader on the disk only)".into());
         }
         if config.tpm {
-            left.push("the TPM and its state");
+            left.push("the TPM and its state".into());
         }
         Ok(format!(
             "{} exported as {} to {}. Not in it: {}.",
@@ -169,7 +179,7 @@ impl Form {
             ),
             (".ova", "An appliance in one file: the disk, the architecture, the firmware and the basic hardware."),
             (".ovf", "The same appliance as a new folder holding the descriptor and its disk file."),
-            (".vdi  .vhd  .vmdk", "The disk alone, for a machine you set up yourself in the other program."),
+            (".vdi  .vhd  .vmdk", "The system disk alone, for a machine you set up yourself in the other program."),
         ] {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
@@ -181,7 +191,7 @@ impl Form {
         }
         caption(
             ui,
-            "Encrypted disks are refused. Machines with attached data disks can be exported as a .boxcraft archive (OVA/OVF holds one disk only).",
+            "Encrypted disks are refused. Machines with attached data disks can be exported as a .boxcraft archive (OVA/OVF holds one disk only; bare disk files write the system disk only).",
         );
         ui.add_space(12.);
         // The engine's own account of this machine, for the format chosen so far.
@@ -190,7 +200,7 @@ impl Form {
         let (carried, left) = if is_archive {
             archive_export_notes(&machine.config, machine.data_disks.len(), self.include_uefi_vars)
         } else {
-            export_notes(&machine.config, appliance)
+            export_notes(&machine.config, machine.data_disks.len(), appliance)
         };
         section(
             ui,
@@ -407,6 +417,58 @@ mod tests {
             let out = dir.path().join("ready.boxcraft");
             let msg = Target::choose(out.clone()).unwrap().run(&manager, id).unwrap();
             assert!(msg.contains("Portable archive exported to") && out.is_file(), "{msg}");
+        }
+    }
+
+    #[test]
+    fn disk_export_form_and_result_name_omitted_data_disks() {
+        use boxcraft_engine::DataDisk;
+        use craft_ui::testing::Fixture;
+        use std::{cell::RefCell, rc::Rc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let vdi_path = dir.path().join("Lab.vdi");
+        let machine = Machine {
+            id: MachineId::new_v4(),
+            config: Definition { name: "Lab".into(), firmware: Firmware::Bios, ..Default::default() },
+            disk: None,
+            data_disks: vec![DataDisk { id: MachineId::new_v4(), gib: 2 }],
+            forwards: Vec::new(),
+            shares: Vec::new(),
+            created: None,
+        };
+        let mut form = Form::default();
+        form.chosen(vdi_path);
+        let state = Rc::new(RefCell::new(form));
+        let s_ref = Rc::clone(&state);
+        let mut fixture = Fixture::new(move |ui| {
+            let _ = s_ref.borrow_mut().show(ui, &machine, Some(DiskEngine::Qemu));
+        });
+        fixture.room(egui::vec2(960., 760.)).settle();
+        let tree = fixture.tree();
+        let texts: Vec<&str> = tree.keys().into_iter().filter_map(|k| tree.name_of(k)).collect();
+        assert!(texts.iter().any(|t| t.contains("1 attached data disk")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("A machine with data disks or an encrypted disk is refused")));
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if std::process::Command::new("qemu-img").arg("--version").output().is_ok() {
+            let lib = dir.path().join("lab.json");
+            let mut manager = Manager::open(Some(lib)).unwrap();
+            let id = manager
+                .create(Definition {
+                    name: "DataLab".into(),
+                    cpus: 1,
+                    memory_mib: 512,
+                    disk_gib: 1,
+                    firmware: Firmware::Bios,
+                    ..Default::default()
+                })
+                .unwrap();
+            manager.allocate_disk_on(id, boxcraft_engine::EngineChoice::Qemu).unwrap();
+            manager.add_data_disk(id, 2).unwrap();
+            let out = dir.path().join("datalab.vdi");
+            let msg = Target::choose(out.clone()).unwrap().run(&manager, id).unwrap();
+            assert!(msg.contains("1 attached data disk") && out.is_file(), "{msg}");
         }
     }
 }

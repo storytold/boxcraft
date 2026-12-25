@@ -42,7 +42,7 @@ pub fn uefi_variables_note(architecture: Architecture) -> String {
 
 /// What an appliance (`appliance`) or a bare disk export of this machine holds and leaves out.
 /// The export itself reports the same sentences.
-pub fn export_notes(config: &Definition, appliance: bool) -> (Vec<String>, Vec<String>) {
+pub fn export_notes(config: &Definition, data_disks: usize, appliance: bool) -> (Vec<String>, Vec<String>) {
     let mut carried =
         vec!["The current contents of the system disk, compared with the source sector by sector.".into()];
     let mut left = Vec::new();
@@ -63,6 +63,11 @@ pub fn export_notes(config: &Definition, appliance: bool) -> (Vec<String>, Vec<S
     } else {
         left.push("The machine's settings: a disk file records none. Whoever imports it has to name the architecture, the firmware and, for a machine whose devices follow its guest label, the label.".into());
         left.push("Snapshots.".into());
+        if data_disks == 1 {
+            left.push("1 attached data disk: a bare disk export writes the system disk only.".into());
+        } else if data_disks > 1 {
+            left.push(format!("{data_disks} attached data disks: a bare disk export writes the system disk only."));
+        }
     }
     if config.firmware == Firmware::Uefi {
         left.push(uefi_variables_note(config.architecture));
@@ -146,7 +151,8 @@ impl Manager {
         self.without_encryption(id, "A disk export")?;
         self.stopped(id, "Shut down the machine before exporting its disk")?;
         let lease = self.lease(id)?;
-        let (carried, not_carried) = export_notes(&self.get(id).map_err(|e| e.to_string())?.config, false);
+        let machine = self.get(id).map_err(|e| e.to_string())?;
+        let (carried, not_carried) = export_notes(&machine.config, machine.data_disks.len(), false);
         let export = lease.export_disk(destination).map_err(|err| err.to_string())?;
         Ok(Exported { path: export.image, format: export.format, carried, not_carried })
     }
@@ -169,7 +175,7 @@ impl Manager {
         if !machine.data_disks.is_empty() {
             return Err("Appliance export holds one disk. A machine with data disks cannot be exported.".into());
         }
-        let (carried, not_carried) = export_notes(&machine.config, true);
+        let (carried, not_carried) = export_notes(&machine.config, 0, true);
         let path =
             lease.export_appliance(&machine.config, destination, mode, tpm_left_out).map_err(|e| e.to_string())?;
         let format = if mode == ApplianceExport::Ova { "ova" } else { "ovf" };
@@ -328,17 +334,20 @@ mod tests {
     #[test]
     fn the_notes_name_the_fallback_loader_and_what_a_guest_loses_without_its_tpm() {
         let config = windows_on_arm();
-        let (carried, left) = export_notes(&config, true);
+        let (carried, left) = export_notes(&config, 0, true);
         let all = left.join("\n");
         assert!(carried.iter().any(|line| line.contains("Arm64") && line.contains("UEFI")), "{carried:?}");
         assert!(all.contains(r"\EFI\BOOT\BOOTAA64.EFI") && all.contains("has not looked"), "{all}");
         assert!(all.contains("TPM off") && all.contains("BitLocker") && all.contains("Windows Hello"), "{all}");
         // A BIOS machine without a TPM is told about neither, and an x86-64 UEFI one about its own loader.
         let bios = Definition { firmware: Firmware::Bios, architecture: Architecture::X86_64, tpm: false, ..config };
-        let plain = export_notes(&bios, true).1.join("\n");
+        let plain = export_notes(&bios, 0, true).1.join("\n");
         assert!(!plain.contains("TPM") && !plain.contains("UEFI"), "{plain}");
         let pc = Definition { firmware: Firmware::Uefi, ..bios };
-        assert!(export_notes(&pc, false).1.join("\n").contains(r"\EFI\BOOT\BOOTX64.EFI"));
+        assert!(export_notes(&pc, 0, false).1.join("\n").contains(r"\EFI\BOOT\BOOTX64.EFI"));
+        assert!(!export_notes(&pc, 0, false).1.join("\n").contains("data disk"));
+        assert!(export_notes(&pc, 1, false).1.join("\n").contains("1 attached data disk"));
+        assert!(export_notes(&pc, 2, false).1.join("\n").contains("2 attached data disks"));
 
         let (arch_carried, arch_left) = archive_export_notes(&windows_on_arm(), 2, false);
         assert!(arch_carried.iter().any(|l| l.contains("2 attached data disks") && l.contains("snapshot tree")));

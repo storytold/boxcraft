@@ -487,7 +487,7 @@ enum Command {
         #[arg(long)]
         with_snapshots: bool,
     },
-    /// Export a stopped QEMU disk as VDI, VHD or VMDK, selected by the filename extension. The result
+    /// Export a stopped QEMU system disk as VDI, VHD or VMDK, selected by the filename extension. The result
     /// lists what the file holds and what it leaves out.
     ExportDisk {
         id: MachineId,
