@@ -16,6 +16,8 @@ pub struct LiveSession {
     pub(crate) hypervisor: bool,
     /// Something about this start the guest cannot report itself, such as NAT that will not answer DNS.
     pub(crate) notice: Option<&'static str>,
+    /// Non-fatal warnings from start (for example a saved USB device that was disconnected or held by another guest).
+    pub(crate) warnings: Vec<String>,
     /// The exclusive lease on a managed Hyper-V disk, held for as long as this session.
     #[cfg(target_os = "windows")]
     pub(crate) _disk_lock: Option<std::fs::File>,
@@ -144,6 +146,7 @@ impl LiveSession {
             emulated: false,
             hypervisor: false,
             notice: None,
+            warnings: Vec::new(),
             #[cfg(target_os = "windows")]
             _disk_lock: None,
             #[cfg(target_os = "windows")]
@@ -153,6 +156,10 @@ impl LiveSession {
     /// Something about this start that the user should act on while the guest runs.
     pub fn notice(&self) -> Option<&'static str> {
         self.notice
+    }
+    /// Non-fatal warnings recorded while starting this session (for example skipped saved USB devices).
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
     /// Changes outlive the session on a virtual disk.
     pub fn has_disk(&self) -> bool {
@@ -621,6 +628,7 @@ pub fn boot_hyperv_disk(
             emulated: false,
             hypervisor: false,
             notice: None,
+            warnings: Vec::new(),
             _disk_lock: Some(lock),
             hyperv_disk: Some(disk),
         });
@@ -643,6 +651,7 @@ pub fn boot_hyperv_disk(
         emulated: false,
         hypervisor: false,
         notice: None,
+        warnings: Vec::new(),
         _disk_lock: Some(lock),
         hyperv_disk: None,
     })
@@ -660,6 +669,7 @@ pub fn reconnect_hyperv(image: &Path, nat: bool) -> Result<LiveSession, String> 
         emulated: false,
         hypervisor: false,
         notice: None,
+        warnings: Vec::new(),
         _disk_lock: None,
         hyperv_disk: None,
     })
@@ -1273,7 +1283,7 @@ fn live_fs_policy_scopes_iso_session_dir_and_skips_3d_or_passthrough() {
         &Passthrough::default(),
     )
     .unwrap();
-    let with_usb = Passthrough { usb: Some("1:2:0001:0002".into()), gpu: None };
+    let with_usb = Passthrough { usb: Some("1:2:0001:0002".into()), gpu: None, held_usb: Vec::new() };
     assert!(
         live_fs_policy(OsStr::new("/usr/bin/qemu-system-x86_64"), None, &iso, &base, Firmware::Bios, &with_usb)
             .is_none()

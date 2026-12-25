@@ -128,10 +128,11 @@ pub fn block(dir: &Path, reason: &str) {
 impl Launch {
     pub(super) fn new(plan: &Boot<'_>, run: &Instance, cmd: &Command) -> Self {
         let name = run.name();
+        let has_usb_host = cmd.get_args().any(|arg| arg.to_str().is_some_and(|s| s.starts_with("usb-host,")));
         let blocker = [
             (plan.setup.is_some(), "guided setup is running in it"),
             (plan.key.is_some(), "its disk is encrypted and the saved memory would not be"),
-            (!plan.devices.is_empty(), "it uses devices of this computer"),
+            (!plan.devices.is_empty() || has_usb_host, "it uses devices of this computer"),
             (wants_tpm(plan), "its TPM keeps its state outside QEMU"),
         ]
         .iter()

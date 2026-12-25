@@ -1385,6 +1385,7 @@ impl Desktop {
             let view = self.views.entry(running.id).or_default();
             if PERSISTENT_HOST {
                 running.sync_traffic(&self.manager);
+                running.sync_usb(&self.manager);
             }
             // Hardware settings stay as they are while the guest runs, so this is read once. The engine says
             // which hosts give a QEMU disk guest its serial port.

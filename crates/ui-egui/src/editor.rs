@@ -375,6 +375,10 @@ pub struct Editor {
     gpu_partition: bool,
     /// What Hyper-V reports about GPU partitioning, read once when the settings open on Windows.
     gpu_report: Option<boxcraft_engine::gpu_partition::GpuPartitioning>,
+    /// Saved host USB passthrough rules attached at disk start on Linux x86-64.
+    usb_devices: Vec<boxcraft_engine::UsbDevice>,
+    /// Detected host USB devices populated when the user scans on Settings → Devices.
+    host_usb: Option<Vec<boxcraft_engine::Device>>,
 }
 
 pub enum Event {
@@ -501,6 +505,8 @@ impl Editor {
             rng: config.rng,
             gpu_partition: config.gpu_partition,
             gpu_report: super::HYPERV_MANAGED_HOST.then(boxcraft_engine::gpu_partition::host_report),
+            usb_devices: config.usb_devices,
+            host_usb: None,
             keep_running_on_close: config.keep_running_on_close,
             host_sleep: config.host_sleep,
             idle_pause_minutes: config.idle_pause_minutes,
@@ -777,6 +783,7 @@ impl Editor {
             guest_agent: self.guest_agent.filter(|&on| on != agent_by_default(self.guest.trim())),
             rng: self.rng,
             gpu_partition: self.gpu_partition,
+            usb_devices: self.usb_devices.clone(),
         };
         definition.validate().map_err(|invalid| Refused {
             field: boxcraft_engine::rule_setting(&invalid).and_then(Field::of),
@@ -1584,18 +1591,139 @@ impl Editor {
             caption(ui, &format!("The random number generator is offered for QEMU disk guests. {ELSEWHERE}"));
         }
         ui.add_space(14.);
-        super::section(ui, "USB and GPU devices of this computer");
+        self.usb_devices_section(ui, super::PERSISTENT_HOST);
+        ui.add_space(super::gaps(ui).section);
+        super::section(ui, "GPU passthrough");
         caption(
             ui,
             if super::PERSISTENT_HOST {
-                "Handing a USB device or a GPU of this computer to the guest is chosen for one start at a time and is never saved: choose USB & GPU on the machine overview before starting from disk. Under each GPU it lists the host preparation for this computer, step by step, with the commands to run yourself."
+                "Handing a spare GPU of this computer to the guest is chosen for one start at a time and is never saved: choose USB & GPU on the machine overview before starting from disk. Under each GPU it lists the host preparation for this computer, step by step, with the commands to run yourself."
             } else {
-                "Handing a USB device or a GPU of this computer to the guest is offered for QEMU disk guests on Linux x86-64. There, USB & GPU on the machine overview and boxcraft-cli gpu-readiness --steps guide the host preparation."
+                "Handing a spare GPU of this computer to the guest is offered for QEMU disk guests on Linux x86-64. There, USB & GPU on the machine overview and boxcraft-cli gpu-readiness --steps guide the host preparation."
             },
         );
         ui.add_space(super::gaps(ui).section);
         super::section(ui, "GPU partition");
         self.gpu_partition_section(ui);
+    }
+
+    fn usb_devices_section(&mut self, ui: &mut Ui, offered: bool) {
+        use boxcraft_engine::UsbDevice;
+        super::section(ui, "USB devices");
+        if !offered {
+            if !self.usb_devices.is_empty() {
+                let names = self.usb_devices.iter().map(UsbDevice::display_name).collect::<Vec<_>>().join(", ");
+                readout(ui, "Saved USB devices", &names);
+            }
+            caption(
+                ui,
+                &format!(
+                    "Saved USB passthrough devices and live USB hot-plugging are offered for QEMU disk guests on Linux x86-64. {ELSEWHERE}"
+                ),
+            );
+            return;
+        }
+        caption(
+            ui,
+            "Saved host USB devices attach when this guest starts from disk. A missing, blocked or already-held device warns without failing the start. While the guest runs, use Devices → USB devices… in its console or boxcraft-cli device to attach or detach devices.",
+        );
+        if self.usb_devices.is_empty() {
+            caption(ui, "No saved USB devices.");
+        } else {
+            let mut remove = None;
+            for (index, saved) in self.usb_devices.iter().enumerate() {
+                ui.push_id(index, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        Text::new(saved.display_name()).show(ui);
+                        if !self.running && action(ui, "Remove", "trash", Variant::GHOST) {
+                            remove = Some(index);
+                        }
+                    });
+                });
+            }
+            if let Some(index) = remove {
+                self.usb_devices.remove(index);
+            }
+        }
+        if self.running {
+            return;
+        }
+        ui.add_space(super::gaps(ui).inline);
+        if action(ui, "Scan host USB devices", "refresh", Variant::SECONDARY) {
+            self.host_usb = Some(boxcraft_engine::devices().into_iter().filter(|d| !d.gpu).collect());
+        }
+        let Some(host_usb) = self.host_usb.clone() else {
+            return;
+        };
+        if host_usb.is_empty() {
+            caption(ui, "No host USB devices detected.");
+            return;
+        }
+        let at_limit = self.usb_devices.len() >= UsbDevice::MAX_PER_MACHINE;
+        for dev in &host_usb {
+            let (Some(vendor), Some(product)) = (&dev.vendor, &dev.product) else { continue };
+            let title = if dev.label.trim().is_empty() {
+                format!("{vendor}:{product}")
+            } else {
+                format!("{} ({vendor}:{product})", dev.label.trim())
+            };
+            ui.push_id(&dev.id, |ui| {
+                if let Some(reason) = &dev.blocked {
+                    caption(ui, &format!("{title} — {reason}"));
+                    return;
+                }
+                let by_id = UsbDevice {
+                    vendor: vendor.clone(),
+                    product: product.clone(),
+                    bus: None,
+                    port: None,
+                    label: dev.label.clone(),
+                };
+                let by_port = dev.bus.zip(dev.port.clone()).map(|(bus, port)| UsbDevice {
+                    vendor: vendor.clone(),
+                    product: product.clone(),
+                    bus: Some(bus),
+                    port: Some(port),
+                    label: dev.label.clone(),
+                });
+                ui.horizontal_wrapped(|ui| {
+                    Text::new(title).show(ui);
+                    let id_saved = self.usb_devices.iter().any(|u| {
+                        u.vendor.eq_ignore_ascii_case(&by_id.vendor)
+                            && u.product.eq_ignore_ascii_case(&by_id.product)
+                            && u.bus.is_none()
+                    });
+                    if Button::new("Save (vendor:product)")
+                        .variant(Variant::SECONDARY)
+                        .enabled(!at_limit && !id_saved)
+                        .show(ui)
+                        .clicked()
+                    {
+                        self.usb_devices.push(by_id);
+                    }
+                    if let Some(pinned) = by_port {
+                        let port_saved = self.usb_devices.iter().any(|u| {
+                            u.vendor.eq_ignore_ascii_case(&pinned.vendor)
+                                && u.product.eq_ignore_ascii_case(&pinned.product)
+                                && u.bus == pinned.bus
+                                && u.port == pinned.port
+                        });
+                        if Button::new(format!(
+                            "Save (port {}-{})",
+                            pinned.bus.unwrap(),
+                            pinned.port.as_deref().unwrap_or("")
+                        ))
+                        .variant(Variant::SECONDARY)
+                        .enabled(!at_limit && !port_saved)
+                        .show(ui)
+                        .clicked()
+                        {
+                            self.usb_devices.push(pinned);
+                        }
+                    }
+                });
+            });
+        }
     }
 
     /// Hyper-V GPU partitioning: a share of this computer's GPU for a Windows guest, saved with the machine.
@@ -3605,5 +3733,72 @@ mod tests {
         editor.borrow_mut().network = Network::Nat;
         let nat = editor.borrow().checked().expect("valid NAT definition");
         assert!(nat.virtual_network.is_empty());
+    }
+
+    #[test]
+    fn usb_devices_settings_save_by_id_or_port_show_permissions_and_remove() {
+        use super::MachineId;
+        use boxcraft_engine::Device;
+        use craft_ui::testing::Fixture;
+        use std::{cell::RefCell, rc::Rc};
+
+        let editor = Rc::new(RefCell::new(Editor::new(
+            Some(MachineId::new_v4()),
+            Definition { name: "Lab".into(), ..Default::default() },
+        )));
+        editor.borrow_mut().host_usb = Some(vec![
+            Device {
+                id: "1:4:1050:0407".into(),
+                label: "Security Key".into(),
+                gpu: false,
+                bus: Some(1),
+                port: Some("1.2".into()),
+                vendor: Some("1050".into()),
+                product: Some("0407".into()),
+                blocked: None,
+                steps: Vec::new(),
+                warnings: Vec::new(),
+                guide: Vec::new(),
+            },
+            Device {
+                id: "1:5:046d:c52b".into(),
+                label: "Keyboard".into(),
+                gpu: false,
+                bus: Some(1),
+                port: Some("2".into()),
+                vendor: Some("046d".into()),
+                product: Some("c52b".into()),
+                blocked: Some("Input, storage and hub interfaces are protected".into()),
+                steps: Vec::new(),
+                warnings: Vec::new(),
+                guide: Vec::new(),
+            },
+        ]);
+        let state = Rc::clone(&editor);
+        let mut fixture = Fixture::new(move |ui| state.borrow_mut().usb_devices_section(ui, true));
+        fixture.room(egui::vec2(960., 600.)).settle();
+        assert!(fixture.texts().iter().any(|r| r.text.contains("protected")));
+
+        let save_id = fixture.by_label("Save (vendor:product)").expect("save by id");
+        fixture.click(&save_id);
+        fixture.settle();
+        let save_port = fixture.by_label("Save (port 1-1.2)").expect("save by port");
+        fixture.click(&save_port);
+        fixture.settle();
+        let saved = editor.borrow().checked().unwrap();
+        assert_eq!(saved.usb_devices.len(), 2);
+        assert_eq!(saved.usb_devices[0].spec(), "1050:0407");
+        assert_eq!(saved.usb_devices[1].spec(), "1050:0407@1-1.2");
+
+        // Remove the first entry and verify the non-Linux read-only view displays the remaining one.
+        let remove = fixture.by_label("Remove").expect("remove button");
+        fixture.click(&remove);
+        fixture.settle();
+        assert_eq!(editor.borrow().usb_devices.len(), 1);
+
+        let mut non_linux = Editor::new(Some(MachineId::new_v4()), editor.borrow().checked().unwrap());
+        let mut ro_fixture = Fixture::new(move |ui| non_linux.usb_devices_section(ui, false));
+        ro_fixture.room(egui::vec2(960., 400.)).settle();
+        assert!(ro_fixture.texts().iter().any(|r| r.text.contains("1050:0407@1-1.2")));
     }
 }

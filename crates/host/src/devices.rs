@@ -1,10 +1,20 @@
-//! Explicit one-session assignments. Never bind a PCI device or change permissions.
-use serde::Serialize;
+//! Explicit one-session assignments and saved host USB resolution. Never bind a PCI device or change permissions.
+use boxcraft_model::UsbDevice;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct Device {
     pub id: String,
     pub label: String,
     pub gpu: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bus: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub product: Option<String>,
     pub blocked: Option<String>,
     /// What the owner still has to do by hand, in order. BoxCraft never runs these.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -17,10 +27,29 @@ pub struct Device {
     pub guide: Vec<SetupStep>,
 }
 
+/// A host USB device currently attached to a running QEMU disk guest.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AttachedUsb {
+    /// QEMU qdev ID used with QMP `device_add` / `device_del` (for example `usb-046d-c52b`).
+    pub id: String,
+    /// Host device ID (`bus:addr:vendor:product`) as reported by [`devices`].
+    pub device_id: String,
+    pub vendor: String,
+    pub product: String,
+    pub bus: u16,
+    pub addr: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+}
+
 #[derive(Default, Debug, Clone)]
 pub struct Passthrough {
     pub usb: Option<String>,
     pub gpu: Option<String>,
+    /// Host USB device IDs already held by other running guests in the library: `(device_id, owner_name)`.
+    pub held_usb: Vec<(String, String)>,
 }
 
 impl Passthrough {
@@ -42,31 +71,152 @@ impl Passthrough {
     }
 }
 
+/// Parse `bus:addr:vendor:product` from a host USB [`Device::id`].
+pub fn parse_usb_device_id(id: &str) -> Result<(u16, u16, String, String), String> {
+    let parts: Vec<_> = id.split(':').collect();
+    let [bus, addr, vendor, product] = parts[..] else { return Err("Invalid USB selection".into()) };
+    let bus: u16 = bus.parse().map_err(|_| "Invalid USB bus number".to_owned())?;
+    let addr: u16 = addr.parse().map_err(|_| "Invalid USB device address".to_owned())?;
+    if ![vendor, product].iter().all(|s| s.len() == 4 && s.bytes().all(|c| c.is_ascii_hexdigit())) {
+        return Err("Invalid USB vendor/product ID".into());
+    }
+    Ok((bus, addr, vendor.to_ascii_lowercase(), product.to_ascii_lowercase()))
+}
+
+fn device_matches_rule(device: &Device, rule: &UsbDevice) -> bool {
+    if device.gpu {
+        return false;
+    }
+    let matches_ids = device.vendor.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(&rule.vendor))
+        && device.product.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&rule.product));
+    if !matches_ids {
+        return false;
+    }
+    match (rule.bus, &rule.port) {
+        (Some(bus), Some(port)) => device.bus == Some(bus) && device.port.as_deref() == Some(port.as_str()),
+        _ => true,
+    }
+}
+
+/// Match a user-supplied USB query (`bus:addr:vid:pid`, `vid:pid`, or `vid:pid@bus-port`) against host inventory,
+/// preserving any protection or permission explanation.
+pub fn match_host_usb<'a>(query: &str, inventory: &'a [Device]) -> Result<&'a Device, String> {
+    let trimmed = query.trim();
+    if let Some(exact) = inventory.iter().find(|d| !d.gpu && d.id == trimmed) {
+        if let Some(reason) = &exact.blocked {
+            return Err(reason.clone());
+        }
+        return Ok(exact);
+    }
+    let parsed: UsbDevice = trimmed.parse()?;
+    let matches: Vec<&Device> = inventory.iter().filter(|d| device_matches_rule(d, &parsed)).collect();
+    if matches.is_empty() {
+        return Err(format!("USB device {trimmed} is unavailable. Refresh the hardware list."));
+    }
+    if let Some(ready) = matches.iter().copied().find(|d| d.blocked.is_none()) {
+        return Ok(ready);
+    }
+    Err(matches[0].blocked.clone().unwrap_or_else(|| "Device unavailable. Refresh the hardware list.".into()))
+}
+
+/// Resolve saved USB device rules against current host inventory and sibling running guests.
+/// Missing, blocked or already-held devices become warnings instead of refusing to start the guest.
+pub fn resolve_saved_usb(
+    saved: &[UsbDevice],
+    inventory: &[Device],
+    held_by_others: &[(String, String)],
+    already_claimed: &[String],
+) -> (Vec<AttachedUsb>, Vec<String>) {
+    let mut attached = Vec::new();
+    let mut warnings = Vec::new();
+    let mut claimed: HashSet<String> = already_claimed.iter().cloned().collect();
+    for rule in saved {
+        let candidates: Vec<&Device> = inventory.iter().filter(|d| device_matches_rule(d, rule)).collect();
+        if candidates.is_empty() {
+            warnings.push(format!("USB device {} is not connected; started without it.", rule.display_name()));
+            continue;
+        }
+        let held_owner =
+            |id: &str| held_by_others.iter().find(|(dev_id, _)| dev_id == id).map(|(_, owner)| owner.as_str());
+        let chosen = candidates
+            .iter()
+            .copied()
+            .find(|d| d.blocked.is_none() && held_owner(&d.id).is_none() && !claimed.contains(&d.id))
+            .or_else(|| candidates.iter().copied().find(|d| !claimed.contains(&d.id)))
+            .unwrap_or(candidates[0]);
+        if claimed.contains(&chosen.id) {
+            warnings.push(format!(
+                "USB device {} matched a device already attached to this guest; started without a duplicate.",
+                rule.display_name()
+            ));
+            continue;
+        }
+        if let Some(owner) = held_owner(&chosen.id) {
+            warnings
+                .push(format!("USB device {} is already in use by {owner}; started without it.", rule.display_name()));
+            continue;
+        }
+        if let Some(reason) = &chosen.blocked {
+            warnings.push(format!("USB device {} was skipped: {reason}.", rule.display_name()));
+            continue;
+        }
+        let Ok((bus, addr, vendor, product)) = parse_usb_device_id(&chosen.id) else {
+            warnings.push(format!(
+                "USB device {} has an unrecognized host address; started without it.",
+                rule.display_name()
+            ));
+            continue;
+        };
+        claimed.insert(chosen.id.clone());
+        let label = if rule.label.trim().is_empty() { chosen.label.clone() } else { rule.label.trim().to_owned() };
+        attached.push(AttachedUsb {
+            id: rule.qdev_id(),
+            device_id: chosen.id.clone(),
+            vendor,
+            product,
+            bus,
+            addr,
+            port: chosen.port.clone(),
+            label,
+        });
+    }
+    (attached, warnings)
+}
+
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub fn devices() -> Vec<Device> {
     Vec::new()
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub fn devices() -> Vec<Device> {
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+pub(crate) fn usb_devices_at(
+    root: &std::path::Path,
+    sandboxed: bool,
+    check_rw: impl Fn(&std::path::Path) -> Result<(), std::io::Error>,
+) -> Vec<Device> {
     use std::fs;
     use std::path::Path;
     fn value(path: &Path, key: &str) -> String {
         fs::read_to_string(path.join(key)).unwrap_or_default().trim().to_owned()
     }
     let mut list = Vec::new();
-    let usb = Path::new("/sys/bus/usb/devices");
+    let usb = root.join("sys/bus/usb/devices");
     for item in fs::read_dir(usb).into_iter().flatten().flatten() {
         let path = item.path();
         let Ok(bus) = value(&path, "busnum").parse::<u16>() else { continue };
         let Ok(addr) = value(&path, "devnum").parse::<u16>() else { continue };
-        let vid = value(&path, "idVendor");
-        let pid = value(&path, "idProduct");
+        let vid = value(&path, "idVendor").to_ascii_lowercase();
+        let pid = value(&path, "idProduct").to_ascii_lowercase();
         if ![&vid, &pid].iter().all(|id| id.len() == 4 && id.bytes().all(|c| c.is_ascii_hexdigit()))
             || value(&path, "bDeviceClass") == "09"
         {
             continue;
         }
+        let devpath = value(&path, "devpath");
+        let port = (!devpath.is_empty()
+            && devpath.len() <= UsbDevice::MAX_PORT_CHARS
+            && devpath.split('.').all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit())))
+        .then_some(devpath);
         let interfaces: Vec<_> = fs::read_dir(&path)
             .into_iter()
             .flatten()
@@ -75,6 +225,8 @@ pub fn devices() -> Vec<Device> {
             .map(|e| value(&e.path(), "bInterfaceClass"))
             .collect();
         let expected = value(&path, "bNumInterfaces").parse::<usize>().ok();
+        let dev_rel = format!("dev/bus/usb/{bus:03}/{addr:03}");
+        let dev_node = root.join(&dev_rel);
         let blocked = if interfaces.is_empty()
             || Some(interfaces.len()) != expected
             || interfaces.iter().any(|c| c.len() != 2)
@@ -82,12 +234,20 @@ pub fn devices() -> Vec<Device> {
             Some("Unable to verify USB interfaces".into())
         } else if interfaces.iter().any(|c| matches!(c.as_str(), "03" | "08" | "09")) {
             Some("Input, storage and hub interfaces are protected".into())
-        } else if !Path::new(&format!("/dev/bus/usb/{bus:03}/{addr:03}")).exists() {
-            Some(if boxcraft_model::tools::sandboxed() {
+        } else if !dev_node.exists() {
+            Some(if sandboxed {
                 "The Flatpak sandbox hides USB devices (/dev/bus/usb). Use BoxCraft outside Flatpak for USB passthrough"
                     .into()
             } else {
                 "USB node unavailable".into()
+            })
+        } else if let Err(err) = check_rw(&dev_node) {
+            Some(if err.kind() == std::io::ErrorKind::PermissionDenied {
+                format!(
+                    "Permission denied on /{dev_rel}. Add a udev rule or grant this user read/write access to that USB device node"
+                )
+            } else {
+                format!("Cannot open /{dev_rel}: {err}")
             })
         } else {
             None
@@ -96,12 +256,25 @@ pub fn devices() -> Vec<Device> {
             id: format!("{bus}:{addr}:{vid}:{pid}"),
             label: value(&path, "product"),
             gpu: false,
+            bus: Some(bus),
+            port,
+            vendor: Some(vid),
+            product: Some(pid),
             blocked,
             steps: Vec::new(),
             warnings: Vec::new(),
             guide: Vec::new(),
         });
     }
+    list
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn devices() -> Vec<Device> {
+    use std::path::Path;
+    let mut list = usb_devices_at(Path::new("/"), boxcraft_model::tools::sandboxed(), |node| {
+        std::fs::OpenOptions::new().read(true).write(true).open(node).map(|_| ())
+    });
     for gpu in gpu_readiness_at(Path::new("/")).gpus {
         let mut label = gpu.name.clone().unwrap_or_else(|| format!("GPU {} {}", gpu.vendor, gpu.device));
         // The whole group leaves the host with the GPU, so name the other functions before the choice.
@@ -112,6 +285,10 @@ pub fn devices() -> Vec<Device> {
             id: gpu.address,
             label,
             gpu: true,
+            bus: None,
+            port: None,
+            vendor: None,
+            product: None,
             blocked: gpu.blocked,
             steps: gpu.steps,
             warnings: gpu.warnings,
@@ -892,18 +1069,100 @@ fn guide(
 
 #[test]
 fn unknown_or_protected_devices_are_refused() {
-    let usb = Passthrough { usb: Some("3:7:aaaa:0001".into()), gpu: None };
+    let usb = Passthrough { usb: Some("3:7:aaaa:0001".into()), gpu: None, held_usb: Vec::new() };
     assert!(usb.validate(&[]).is_err());
     let item = Device {
         id: usb.usb.clone().unwrap(),
         label: "keyboard".into(),
         gpu: false,
+        bus: Some(3),
+        port: Some("1.2".into()),
+        vendor: Some("aaaa".into()),
+        product: Some("0001".into()),
         blocked: Some("protected".into()),
         steps: Vec::new(),
         warnings: Vec::new(),
         guide: Vec::new(),
     };
     assert!(usb.validate(&[item]).is_err());
+}
+
+#[test]
+fn usb_discovery_and_saved_resolution_preserve_permissions_and_warn_without_failing() {
+    let root = tempfile::tempdir().unwrap();
+    let add_usb = |dir_name: &str,
+                   bus: &str,
+                   dev: &str,
+                   vid: &str,
+                   pid: &str,
+                   devpath: &str,
+                   if_class: &str,
+                   product: &str,
+                   make_node: bool| {
+        let d = root.path().join("sys/bus/usb/devices").join(dir_name);
+        std::fs::create_dir_all(d.join(format!("{dir_name}:1.0"))).unwrap();
+        std::fs::write(d.join("busnum"), bus).unwrap();
+        std::fs::write(d.join("devnum"), dev).unwrap();
+        std::fs::write(d.join("idVendor"), vid).unwrap();
+        std::fs::write(d.join("idProduct"), pid).unwrap();
+        std::fs::write(d.join("devpath"), devpath).unwrap();
+        std::fs::write(d.join("bDeviceClass"), "00").unwrap();
+        std::fs::write(d.join("bNumInterfaces"), "1").unwrap();
+        std::fs::write(d.join("product"), product).unwrap();
+        std::fs::write(d.join(format!("{dir_name}:1.0/bInterfaceClass")), if_class).unwrap();
+        if make_node {
+            let node = root.path().join(format!(
+                "dev/bus/usb/{:03}/{:03}",
+                bus.parse::<u16>().unwrap(),
+                dev.parse::<u16>().unwrap()
+            ));
+            std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+            std::fs::write(node, b"").unwrap();
+        }
+    };
+    // 1. Eligible vendor-specific device (0xff), 2. Denied permission device, 3. Protected HID (03), 4. Missing node.
+    add_usb("1-1.2", "1", "4", "1050", "0407", "1.2", "0b", "Smart Card Reader", true);
+    add_usb("1-1.3", "1", "5", "1234", "5678", "1.3", "ff", "Locked Probe", true);
+    add_usb("1-2", "1", "6", "046d", "c52b", "2", "03", "Keyboard", true);
+    add_usb("2-1", "2", "2", "cafe", "babe", "1", "ff", "Sandbox Hidden", false);
+
+    let inv = usb_devices_at(root.path(), true, |node| {
+        if node.to_string_lossy().ends_with("001/005") {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(inv.len(), 4);
+    assert!(match_host_usb("1050:0407@1-1.2", &inv).is_ok());
+    assert!(match_host_usb("1234:5678", &inv).unwrap_err().contains("Permission denied on /dev/bus/usb/001/005"));
+    assert!(match_host_usb("046d:c52b", &inv).unwrap_err().contains("protected"));
+    assert!(match_host_usb("cafe:babe", &inv).unwrap_err().contains("Flatpak sandbox"));
+
+    // Resolve saved devices: ready device attaches, missing/blocked/held warn without failing.
+    let saved = vec![
+        UsbDevice {
+            vendor: "1050".into(),
+            product: "0407".into(),
+            bus: Some(1),
+            port: Some("1.2".into()),
+            label: "Reader".into(),
+        },
+        UsbDevice { vendor: "1234".into(), product: "5678".into(), bus: None, port: None, label: "Probe".into() },
+        UsbDevice { vendor: "dead".into(), product: "beef".into(), bus: None, port: None, label: "Unplugged".into() },
+    ];
+    let (attached, warnings) = resolve_saved_usb(&saved, &inv, &[], &[]);
+    assert_eq!(attached.len(), 1);
+    assert_eq!(attached[0].id, "usb-1050-0407-b1-1_2");
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings[0].contains("Permission denied"), "{warnings:?}");
+    assert!(warnings[1].contains("not connected"), "{warnings:?}");
+
+    // When held by another guest, warn instead of attaching.
+    let (attached_held, warnings_held) =
+        resolve_saved_usb(&saved[..1], &inv, &[("1:4:1050:0407".into(), "OtherVM".into())], &[]);
+    assert!(attached_held.is_empty());
+    assert!(warnings_held[0].contains("already in use by OtherVM"), "{warnings_held:?}");
 }
 
 // The trees are synthetic, so these run on every Unix host that builds the QEMU launcher.
@@ -1067,7 +1326,7 @@ mod sysfs_tests {
         function(root.path(), GPU, "0x030000", Some("0"), Some("vfio-pci"), Some("17"));
         function(root.path(), AUDIO, "0x040300", None, Some("vfio-pci"), Some("17"));
         let mut cmd = std::process::Command::new("qemu");
-        let devices = Passthrough { usb: None, gpu: Some(GPU.into()) };
+        let devices = Passthrough { usb: None, gpu: Some(GPU.into()), held_usb: Vec::new() };
         crate::live::add_devices_at(root.path(), &mut cmd, &devices).unwrap();
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args, ["-device", "vfio-pci,host=0000:01:00.0", "-device", "vfio-pci,host=0000:01:00.1"]);

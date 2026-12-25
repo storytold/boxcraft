@@ -10,6 +10,67 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum UsbAction {
+    Refresh,
+    Attach(String),
+    Detach(String),
+}
+
+struct UsbPanel {
+    attached: Vec<boxcraft_engine::AttachedUsb>,
+    host: Vec<boxcraft_engine::Device>,
+    pending: Option<UsbAction>,
+}
+
+impl UsbPanel {
+    fn refreshing() -> Self {
+        Self { attached: Vec::new(), host: Vec::new(), pending: Some(UsbAction::Refresh) }
+    }
+
+    /// Render the inline host USB attach/detach panel; returns `true` when the user closes it.
+    fn show(&mut self, ui: &mut Ui) -> bool {
+        let mut close = false;
+        ui.horizontal_wrapped(|ui| {
+            Text::new("Host USB devices").show(ui);
+            if action(ui, "Refresh", "refresh", Variant::GHOST) {
+                self.pending = Some(UsbAction::Refresh);
+            }
+            if action(ui, "Close", "x_circle", Variant::GHOST) {
+                close = true;
+            }
+        });
+        if !self.attached.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                caption(ui, "Attached:");
+                for dev in &self.attached {
+                    let name = if dev.label.trim().is_empty() { dev.device_id.as_str() } else { dev.label.trim() };
+                    if Button::new(format!("Detach {name}")).variant(Variant::SECONDARY).show(ui).clicked() {
+                        self.pending = Some(UsbAction::Detach(dev.id.clone()));
+                    }
+                }
+            });
+        }
+        let available: Vec<&boxcraft_engine::Device> =
+            self.host.iter().filter(|dev| !self.attached.iter().any(|a| a.device_id == dev.id)).collect();
+        if available.is_empty() && self.attached.is_empty() {
+            caption(ui, "No host USB devices detected.");
+        } else if !available.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for dev in available {
+                    let name = if dev.label.trim().is_empty() { dev.id.as_str() } else { dev.label.trim() };
+                    if let Some(reason) = &dev.blocked {
+                        caption(ui, &format!("{name}: {reason}"));
+                    } else if Button::new(format!("Attach {name}")).variant(Variant::SECONDARY).show(ui).clicked() {
+                        self.pending = Some(UsbAction::Attach(dev.id.clone()));
+                    }
+                }
+            });
+        }
+        close
+    }
+}
+
 pub(super) struct Running {
     pub id: MachineId,
     pub name: String,
@@ -58,6 +119,8 @@ pub(super) struct Running {
     /// A Devices menu request to start or stop a traffic capture, the capture now recording
     /// and when the captures folder was last read.
     traffic: (Option<bool>, Option<boxcraft_engine::TrafficCapture>, Option<Instant>),
+    /// Inline host USB hotplug/detach panel opened from Devices → USB devices….
+    usb_panel: Option<UsbPanel>,
     /// The last text the guest copied, kept until the user copies it to the host.
     guest_text: Option<String>,
     /// What automatic clipboard sync has shared, refused and failed to offer.
@@ -395,6 +458,7 @@ fn console_resume_syncs_clock_on_linux_and_apple_silicon_qemu_sessions() {
 impl Running {
     pub fn new(id: MachineId, name: String, session: LiveSession) -> Self {
         let visible = session.console().is_some();
+        let info = session.warnings().join(" ");
         let now = Instant::now();
         Self {
             id,
@@ -425,8 +489,9 @@ impl Running {
             closing: false,
             stopping: None,
             traffic: (None, None, None),
+            usb_panel: None,
             exit_after_stop: false,
-            info: String::new(),
+            info,
             floppy_request: None,
             fetch_request: None,
             suspend_request: false,
@@ -476,6 +541,30 @@ impl Running {
             self.traffic.2 = Some(Instant::now());
             self.traffic.1 = manager.captures(self.id).ok().and_then(|all| all.into_iter().find(|c| c.recording));
         }
+    }
+    /// Carry out a pending USB attach, detach or refresh action requested from the console's USB bar.
+    pub fn sync_usb(&mut self, manager: &Manager) {
+        let Some(panel) = &mut self.usb_panel else { return };
+        let Some(req) = panel.pending.take() else { return };
+        match req {
+            UsbAction::Refresh => {}
+            UsbAction::Attach(dev_id) => match manager.attach_usb(self.id, &dev_id) {
+                Ok(attached) => {
+                    let name = if attached.label.is_empty() { attached.device_id } else { attached.label };
+                    self.info = format!("Attached USB device {name}.");
+                }
+                Err(error) => self.info = error,
+            },
+            UsbAction::Detach(qdev_id) => match manager.detach_usb(self.id, &qdev_id) {
+                Ok(removed) => {
+                    let name = if removed.label.is_empty() { removed.device_id } else { removed.label };
+                    self.info = format!("Detached USB device {name}.");
+                }
+                Err(error) => self.info = error,
+            },
+        }
+        panel.attached = manager.attached_usb(self.id).unwrap_or_default();
+        panel.host = boxcraft_engine::devices().into_iter().filter(|d| !d.gpu).collect();
     }
     pub fn status(&self) -> &'static str {
         self.status
@@ -1336,6 +1425,14 @@ impl Running {
         }
     }
 
+    /// Inline host USB hotplug/detach bar opened from Devices → USB devices….
+    fn usb_bar(&mut self, ui: &mut Ui) {
+        let Some(panel) = &mut self.usb_panel else { return };
+        if panel.show(ui) {
+            self.usb_panel = None;
+        }
+    }
+
     /// Confirm long or multi-line text, then show progress with a way to stop.
     fn typing_prompt(&mut self, ui: &mut Ui) {
         let Some(typing) = &mut self.typing else { return };
@@ -1427,6 +1524,14 @@ impl Running {
             Choice::Floppy(change) => self.floppy_request = Some(change),
             Choice::Network(on) => self.send(Control::Link(on)),
             Choice::Traffic(start) => self.traffic.0 = Some(start),
+            Choice::UsbDevices => {
+                self.release();
+                if self.usb_panel.is_some() {
+                    self.usb_panel = None;
+                } else {
+                    self.usb_panel = Some(UsbPanel::refreshing());
+                }
+            }
             Choice::Keys(keys) if self.pressed.is_empty() => {
                 for (sym, down) in viewer::sequence(keys) {
                     if !self.key(sym, down) {
@@ -1597,6 +1702,7 @@ impl Running {
             // Only a QEMU disk guest with an adapter has traffic to record.
             traffic: (PERSISTENT_HOST && persistent && disk && self.session.has_network())
                 .then_some(self.traffic.1.is_some()),
+            usb_hotplug: PERSISTENT_HOST && persistent && disk && !self.session.installing(),
             paste: self.session.clipboard().to_guest,
             copy: self.session.clipboard().to_host,
             copied: self.guest_text.is_some(),
@@ -1740,6 +1846,8 @@ impl Running {
                     self.transfer_prompt(ui, library);
                 } else if self.typing.is_some() {
                     self.typing_prompt(ui);
+                } else if self.usb_panel.is_some() {
+                    self.usb_bar(ui);
                 } else {
                     if let Some(cmd) = commands::toolbar(ui, options) {
                         command = Some(cmd);
@@ -4155,4 +4263,90 @@ fn idle_pause_pauses_after_timeout_wakes_on_use_and_respects_manual_pauses() {
     assert!(matches!(idle.pause_command(t0 + Duration::from_secs(91 * 60), "Paused"), Control::Resume));
     assert!(!idle.is_auto_paused());
     assert!(matches!(idle.pause_command(t0 + Duration::from_secs(92 * 60), "Running"), Control::Pause));
+}
+
+#[test]
+fn console_usb_panel_queues_attach_detach_and_refresh_actions() {
+    use craft_ui::testing::Fixture;
+    use std::{cell::RefCell, rc::Rc};
+
+    let panel = Rc::new(RefCell::new(UsbPanel {
+        attached: vec![boxcraft_engine::AttachedUsb {
+            id: "usb-1050-0407".into(),
+            device_id: "1:4:1050:0407".into(),
+            vendor: "1050".into(),
+            product: "0407".into(),
+            bus: 1,
+            addr: 4,
+            port: Some("1.2".into()),
+            label: "Security Key".into(),
+        }],
+        host: vec![
+            boxcraft_engine::Device {
+                id: "1:4:1050:0407".into(),
+                label: "Security Key".into(),
+                gpu: false,
+                bus: Some(1),
+                port: Some("1.2".into()),
+                vendor: Some("1050".into()),
+                product: Some("0407".into()),
+                blocked: None,
+                steps: Vec::new(),
+                warnings: Vec::new(),
+                guide: Vec::new(),
+            },
+            boxcraft_engine::Device {
+                id: "1:5:1234:5678".into(),
+                label: "Serial Dongle".into(),
+                gpu: false,
+                bus: Some(1),
+                port: Some("1.3".into()),
+                vendor: Some("1234".into()),
+                product: Some("5678".into()),
+                blocked: None,
+                steps: Vec::new(),
+                warnings: Vec::new(),
+                guide: Vec::new(),
+            },
+            boxcraft_engine::Device {
+                id: "1:6:046d:c52b".into(),
+                label: "Keyboard".into(),
+                gpu: false,
+                bus: Some(1),
+                port: Some("2".into()),
+                vendor: Some("046d".into()),
+                product: Some("c52b".into()),
+                blocked: Some("Input, storage and hub interfaces are protected".into()),
+                steps: Vec::new(),
+                warnings: Vec::new(),
+                guide: Vec::new(),
+            },
+        ],
+        pending: None,
+    }));
+    let closed = Rc::new(RefCell::new(false));
+    let p = Rc::clone(&panel);
+    let c = Rc::clone(&closed);
+    let mut fixture = Fixture::new(move |ui| {
+        if p.borrow_mut().show(ui) {
+            *c.borrow_mut() = true;
+        }
+    });
+    fixture.room(egui::vec2(960., 400.)).settle();
+    assert!(fixture.texts().iter().any(|r| r.text.contains("protected")));
+
+    let detach = fixture.by_label("Detach Security Key").expect("detach button");
+    fixture.click(&detach);
+    fixture.settle();
+    assert_eq!(panel.borrow().pending, Some(UsbAction::Detach("usb-1050-0407".into())));
+
+    let attach = fixture.by_label("Attach Serial Dongle").expect("attach button");
+    fixture.click(&attach);
+    fixture.settle();
+    assert_eq!(panel.borrow().pending, Some(UsbAction::Attach("1:5:1234:5678".into())));
+
+    let close = fixture.by_label("Close").expect("close button");
+    fixture.click(&close);
+    fixture.settle();
+    assert!(*closed.borrow());
 }
