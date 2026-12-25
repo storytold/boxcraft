@@ -34,6 +34,8 @@ pub(super) enum Choice {
     Memory(u32),
     Paste,
     Copy,
+    /// Prompt for a POSIX guest path and save dialog destination to copy a file from the guest.
+    FetchFile,
     TypeText,
     Monitor(usize),
     /// Turn sending pointer movement instead of positions on or off.
@@ -152,7 +154,14 @@ impl View {
             }
         }
         let mut menus = vec![("&Console", console.collect()), ("Keys", keys), ("View", view)];
-        if options.optical || options.floppy || options.network || options.balloon || options.paste || options.copy {
+        if options.optical
+            || options.floppy
+            || options.network
+            || options.balloon
+            || options.paste
+            || options.copy
+            || options.fetch_file
+        {
             let mut devices = Vec::new();
             if options.optical {
                 devices.push(Entry::new("boxcraft.devices.eject", "Eject installer ISO", Choice::Eject, live));
@@ -220,6 +229,14 @@ impl View {
                     "Copy guest clipboard text to host",
                     Choice::Copy,
                     enabled,
+                ));
+            }
+            if options.fetch_file {
+                devices.push(Entry::new(
+                    "boxcraft.devices.fetch-file",
+                    "Copy file from guest…",
+                    Choice::FetchFile,
+                    live && !options.transfer_busy,
                 ));
             }
             menus.push(("Devices", devices));
@@ -422,6 +439,27 @@ mod tests {
         assert!(view.follow());
         assert_eq!(draw(&mut view, ConsoleScaling::FullScreenOnly, false).size(), pixels);
         assert!(!view.follow());
+    }
+
+    #[test]
+    fn fetch_file_menu_item_tracks_availability_and_busy_transfers() {
+        let view = View::default();
+        let entry = |options: Options| {
+            view.entries(options)
+                .into_iter()
+                .flat_map(|(_, items)| items)
+                .find(|entry| entry.id == "boxcraft.devices.fetch-file")
+        };
+        assert!(entry(Options { active: true, fetch_file: false, ..Default::default() }).is_none());
+        let active = entry(Options { active: true, fetch_file: true, ..Default::default() }).unwrap();
+        assert!(active.enabled);
+        let paused = entry(Options { active: false, fetch_file: true, ..Default::default() }).unwrap();
+        assert!(!paused.enabled);
+        let blocked = entry(Options { active: true, blocked: true, fetch_file: true, ..Default::default() }).unwrap();
+        assert!(!blocked.enabled);
+        let busy =
+            entry(Options { active: true, fetch_file: true, transfer_busy: true, ..Default::default() }).unwrap();
+        assert!(!busy.enabled);
     }
 
     #[test]

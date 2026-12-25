@@ -6,7 +6,7 @@ use craft_ui::display::Elide;
 use egui::{Color32, Event as Input, Key, TextureHandle, TextureOptions, ViewportCommand};
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
@@ -45,6 +45,9 @@ pub(super) struct Running {
     info: String,
     /// A floppy change (true) or eject chosen in the Devices menu, for the desktop to carry out.
     pub floppy_request: Option<bool>,
+    /// Devices → Copy file from guest… validated a guest path and asks the desktop for a Save dialog.
+    /// Carries `(guest_path, suggested_file_name)`.
+    pub fetch_request: Option<(String, String)>,
     /// Console → Suspend was chosen, for the desktop to carry out through the engine.
     pub suspend_request: bool,
     /// A Devices menu request to start or stop a traffic capture, the capture now recording
@@ -102,7 +105,8 @@ pub(super) struct Running {
     was_focused: bool,
     // Requested guest size, when it last changed, and once sent whether a mismatch was reported.
     resize: Option<((u16, u16), Instant, Option<bool>)>,
-    transfer: Option<(PathBuf, String)>,
+    transfer: Option<TransferPrompt>,
+    active_transfer: Option<ActiveTransfer>,
     sending: Option<mpsc::Receiver<String>>,
     /// A resume was seen and the guest clock has not been set from the host yet.
     sync_time: bool,
@@ -118,6 +122,31 @@ pub(super) struct Running {
     pub serial_socket: Option<bool>,
     /// The serial terminal, and whether it shows instead of the display.
     serial: crate::terminal::SerialView,
+}
+
+/// Whether a dropped host path is a single file or a directory tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransferKind {
+    File,
+    Directory,
+}
+
+/// An inline file-transfer prompt waiting for user confirmation in the console header.
+enum TransferPrompt {
+    /// A dropped host file or directory waiting for the target path inside the guest.
+    Send { source: PathBuf, guest_path: String, kind: TransferKind },
+    /// Devices → Copy file from guest… waiting for the POSIX path inside the guest.
+    Fetch { guest_path: String },
+}
+
+/// A running file or directory transfer with live byte progress and cancellation.
+struct ActiveTransfer {
+    label: String,
+    done: Arc<AtomicU64>,
+    total: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+    cancelling: bool,
+    finished: mpsc::Receiver<String>,
 }
 
 /// Host clipboard text on its way to the guest as key presses.
@@ -229,9 +258,11 @@ impl Running {
             exit_after_stop: false,
             info: String::new(),
             floppy_request: None,
+            fetch_request: None,
             suspend_request: false,
             resize: None,
             transfer: None,
+            active_transfer: None,
             sending: None,
             typing: None,
             guest_text: None,
@@ -899,6 +930,9 @@ impl Running {
                 }
             }
         }
+        if let Some(message) = poll_active_transfer(&mut self.active_transfer) {
+            self.info = message;
+        }
         if let Some(typing) = &mut self.typing
             && let Some(sent) = typing.sent
         {
@@ -1038,42 +1072,61 @@ impl Running {
         }
     }
 
+    /// Begin copying one guest file to a chosen new host path with live progress and cancellation.
+    pub fn start_fetch_file(&mut self, library: &Path, guest_path: String, dest: PathBuf, ctx: &Context) {
+        if self.active_transfer.is_some() || self.sending.is_some() {
+            self.info = "Wait for the current transfer to finish first.".into();
+            return;
+        }
+        let (library, id) = (library.to_owned(), self.id);
+        let label = format!("Copying {guest_path} from guest");
+        self.active_transfer = Some(spawn_transfer_worker(label, ctx, move |progress| {
+            run_fetch_transfer(library, id, &guest_path, &dest, progress)
+        }));
+        self.info.clear();
+    }
+
     fn transfer_prompt(&mut self, ui: &mut Ui, library: &Path) {
-        let Some((path, dest)) = &mut self.transfer else { return };
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let needs = if cfg!(target_os = "windows") {
-            "The guest must run Hyper-V's file copy daemon, and the file keeps its name."
-        } else {
-            "The guest must run qemu-guest-agent."
-        };
-        Text::new(format!("Send {name} to a new path in the guest. {needs}")).show(ui);
-        let (mut send, mut cancel) = (false, false);
-        ui.horizontal(|ui| {
-            TextField::new("Guest path", Bind::bound(dest)).placeholder("Guest path").show(ui);
-            send = action(ui, "Send file", "check", Variant::PRIMARY);
-            cancel = action(ui, "Cancel", "x_circle", Variant::SECONDARY);
-        });
-        if send
-            && cfg!(target_os = "windows")
-            && let Some((path, dest)) = self.transfer.take()
-        {
-            // Hyper-V copies through the console's own helper, which reports the outcome as a notice.
-            let sent = self.session.console().map_or(Ok(()), |console| console.send_file(&path, &dest));
-            self.info = sent.map_or_else(|e| e, |()| "Sending the file to the guest…".into());
-        } else if send && let Some((path, dest)) = self.transfer.take() {
-            let (sender, done) = mpsc::channel();
-            let (library, id, ctx) = (library.to_owned(), self.id, ui.ctx().clone());
-            std::thread::spawn(move || {
-                let result = Manager::open(Some(library))
-                    .map_err(|e| e.to_string())
-                    .and_then(|manager| manager.send_file(id, &path, &dest));
-                let _ = sender.send(result.map_or_else(|e| e, |bytes| format!("Sent {bytes} bytes to {dest}")));
-                ctx.request_repaint();
-            });
-            self.sending = Some(done);
-            self.info = "Sending the file to the guest…".into();
-        } else if cancel {
-            self.transfer = None;
+        let Some(prompt) = &mut self.transfer else { return };
+        match draw_transfer_prompt_ui(ui, prompt, cfg!(target_os = "windows")) {
+            PromptAction::None => {}
+            PromptAction::Cancel => self.transfer = None,
+            PromptAction::Confirm => match self.transfer.take() {
+                Some(TransferPrompt::Send { source, guest_path, kind }) => {
+                    if cfg!(target_os = "windows") {
+                        // Hyper-V copies through the console's own helper, which reports the outcome as a notice.
+                        let sent =
+                            self.session.console().map_or(Ok(()), |console| console.send_file(&source, &guest_path));
+                        self.info = sent.map_or_else(|e| e, |()| "Sending the file to the guest…".into());
+                    } else {
+                        let name = source.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        let label = transfer_label(&name, &guest_path, kind);
+                        let (library, id) = (library.to_owned(), self.id);
+                        self.active_transfer = Some(spawn_transfer_worker(label, ui.ctx(), move |progress| {
+                            run_send_transfer(library, id, &source, &name, &guest_path, kind, progress)
+                        }));
+                        self.info.clear();
+                    }
+                }
+                Some(TransferPrompt::Fetch { guest_path }) => match validate_fetch_guest_path(&guest_path) {
+                    Ok(suggested_name) => {
+                        self.info.clear();
+                        self.fetch_request = Some((guest_path, suggested_name));
+                    }
+                    Err(err) => {
+                        self.info = err;
+                        self.transfer = Some(TransferPrompt::Fetch { guest_path });
+                    }
+                },
+                None => {}
+            },
+        }
+    }
+
+    /// Show live progress and a Cancel button while a guest file or directory transfer runs.
+    fn active_transfer_bar(&mut self, ui: &mut Ui) {
+        if let Some(active) = &mut self.active_transfer {
+            draw_active_transfer_bar_ui(ui, active);
         }
     }
 
@@ -1126,6 +1179,10 @@ impl Running {
                     Ok(typing) => self.typing = Some(typing),
                     Err(e) => self.info = e,
                 }
+            }
+            Choice::FetchFile => {
+                self.release();
+                self.transfer = Some(TransferPrompt::Fetch { guest_path: String::new() });
             }
             Choice::Memory(percent) => {
                 let (sender, done) = mpsc::channel();
@@ -1266,25 +1323,39 @@ impl Running {
             });
             self.sending = Some(done);
         }
-        // QEMU disk guests have a guest agent channel, and Hyper-V disk guests a file copy service.
+        let disk = self.session.has_disk();
+        let transfer_busy = self.active_transfer.is_some() || self.sending.is_some();
+        // QEMU disk guests on Linux and Apple silicon have the guest agent channel; Hyper-V disk guests have a file copy service.
+        let qemu_transfer = guest_transfer_available(
+            cfg!(any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "macos", target_arch = "aarch64")
+            )),
+            persistent,
+            disk,
+            self.session.installing(),
+        );
         let receives = if cfg!(target_os = "windows") {
-            self.session.has_disk() && self.session.console().is_some()
+            disk && !self.session.installing() && self.session.console().is_some()
         } else {
-            cfg!(all(target_os = "linux", target_arch = "x86_64")) && persistent
+            qemu_transfer
         };
         if receives
             && ready
-            && !self.session.installing()
             && self.confirm.is_none()
             && !self.closing
             && self.stopping.is_none()
-            && self.sending.is_none()
-            && let Some(file) = dropped(ui.ctx())
+            && !transfer_busy
+            && let Some((source, guest_path)) = dropped(ui.ctx())
         {
-            self.release();
-            self.transfer = Some(file);
+            match prepare_dropped_prompt(source, guest_path, cfg!(target_os = "windows")) {
+                Ok(prompt) => {
+                    self.release();
+                    self.transfer = Some(prompt);
+                }
+                Err(err) => self.info = err,
+            }
         }
-        let disk = self.session.has_disk();
         let mode = if self.session.installing() {
             "Guided install"
         } else if disk {
@@ -1322,6 +1393,8 @@ impl Running {
             paste: self.session.clipboard().to_guest,
             copy: self.session.clipboard().to_host,
             copied: self.guest_text.is_some(),
+            fetch_file: qemu_transfer,
+            transfer_busy,
             // Keys reach any guest that reads its keyboard across Linux, macOS and Windows.
             hold_pointer: self.guest_relative.map(|guest| (self.relative(), !guest)),
             type_text: type_text_available(self.session.console().is_some(), self.session.installing()),
@@ -1464,6 +1537,7 @@ impl Running {
                     if let Some(cmd) = commands::toolbar(ui, options) {
                         command = Some(cmd);
                     }
+                    self.active_transfer_bar(ui);
                 }
             });
         });
@@ -1884,6 +1958,7 @@ impl Drop for Running {
     fn drop(&mut self) {
         self.stop_typing();
         self.cancel_clipboard_work();
+        cancel_active_transfer(&mut self.active_transfer);
     }
 }
 
@@ -2907,6 +2982,280 @@ fn keysym(key: Key) -> Option<u32> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptAction {
+    None,
+    Confirm,
+    Cancel,
+}
+
+fn send_prompt_text(name: &str, kind: TransferKind, windows: bool) -> String {
+    if kind == TransferKind::Directory {
+        format!(
+            "Send folder {name} (up to 64 MiB, 256 files, no symbolic links) to a POSIX folder in the guest. The guest must run qemu-guest-agent."
+        )
+    } else if windows {
+        format!(
+            "Send {name} to a new path in the guest. The guest must run Hyper-V's file copy daemon, and the file keeps its name."
+        )
+    } else {
+        format!("Send {name} to a new path in the guest. The guest must run qemu-guest-agent.")
+    }
+}
+
+fn transfer_label(name: &str, guest_path: &str, kind: TransferKind) -> String {
+    if kind == TransferKind::Directory {
+        format!("Sending folder {name} to {guest_path}")
+    } else {
+        format!("Sending {name} to {guest_path}")
+    }
+}
+
+fn prepare_dropped_prompt(source: PathBuf, guest_path: String, windows: bool) -> Result<TransferPrompt, String> {
+    let kind = classify_dropped_path(&source)?;
+    if windows && kind == TransferKind::Directory {
+        return Err("Sending a folder to a Hyper-V guest is not supported yet. Drop a single file instead.".into());
+    }
+    Ok(TransferPrompt::Send { source, guest_path, kind })
+}
+
+fn draw_transfer_prompt_ui(ui: &mut Ui, prompt: &mut TransferPrompt, windows: bool) -> PromptAction {
+    let (prompt_text, guest_path, placeholder, button_label, button_icon) = match prompt {
+        TransferPrompt::Send { source, guest_path, kind } => {
+            let name = source.file_name().unwrap_or_default().to_string_lossy();
+            let text = send_prompt_text(&name, *kind, windows);
+            let label = if *kind == TransferKind::Directory { "Send folder" } else { "Send file" };
+            (text, guest_path, "Guest path", label, "check")
+        }
+        TransferPrompt::Fetch { guest_path } => (
+            "Copy a file from the guest (up to 64 MiB). The guest must run qemu-guest-agent. Existing host files are never overwritten.".into(),
+            guest_path,
+            "/etc/os-release",
+            "Choose destination…",
+            "save",
+        ),
+    };
+    Text::new(prompt_text).show(ui);
+    let (mut confirm, mut cancel) = (false, false);
+    ui.horizontal(|ui| {
+        TextField::new("Guest path", Bind::bound(guest_path)).placeholder(placeholder).show(ui);
+        confirm = action(ui, button_label, button_icon, Variant::PRIMARY);
+        cancel = action(ui, "Cancel", "x_circle", Variant::SECONDARY);
+    });
+    if confirm {
+        PromptAction::Confirm
+    } else if cancel {
+        PromptAction::Cancel
+    } else {
+        PromptAction::None
+    }
+}
+
+fn draw_active_transfer_bar_ui(ui: &mut Ui, active: &mut ActiveTransfer) {
+    ui.add_space(gaps(ui).inline);
+    let line = transfer_progress_line(
+        &active.label,
+        active.done.load(Ordering::Relaxed),
+        active.total.load(Ordering::Relaxed),
+        active.cancelling,
+    );
+    ui.horizontal(|ui| {
+        Text::new(line).elide(Elide::End).show(ui);
+        if Button::new("Cancel")
+            .icon(IconId::new("x_circle"))
+            .variant(Variant::SECONDARY)
+            .enabled(!active.cancelling)
+            .show(ui)
+            .clicked()
+        {
+            active.cancel.store(true, Ordering::Relaxed);
+            active.cancelling = true;
+        }
+    });
+}
+
+fn spawn_transfer_worker<F>(label: String, ctx: &Context, work: F) -> ActiveTransfer
+where
+    F: FnOnce(&mut dyn FnMut(u64, u64) -> bool) -> String + Send + 'static,
+{
+    let done = Arc::new(AtomicU64::new(0));
+    let total = Arc::new(AtomicU64::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (sender, finished) = mpsc::channel();
+    let wake = ctx.clone();
+    let (done_bg, total_bg, cancel_bg) = (Arc::clone(&done), Arc::clone(&total), Arc::clone(&cancel));
+    std::thread::spawn(move || {
+        let mut on_progress = |copied: u64, expected: u64| {
+            done_bg.store(copied, Ordering::Relaxed);
+            total_bg.store(expected, Ordering::Relaxed);
+            wake.request_repaint();
+            !cancel_bg.load(Ordering::Relaxed)
+        };
+        let message = work(&mut on_progress);
+        let _ = sender.send(message);
+        wake.request_repaint();
+    });
+    ActiveTransfer { label, done, total, cancel, cancelling: false, finished }
+}
+
+fn run_send_transfer(
+    library: PathBuf,
+    id: MachineId,
+    source: &Path,
+    name: &str,
+    guest_path: &str,
+    kind: TransferKind,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> String {
+    match kind {
+        TransferKind::File => {
+            let result = Manager::open(Some(library))
+                .map_err(|e| e.to_string())
+                .and_then(|manager| manager.send_file_with_progress(id, source, guest_path, progress));
+            format_send_file_result(name, guest_path, result)
+        }
+        TransferKind::Directory => {
+            let result = Manager::open(Some(library))
+                .map_err(|e| e.to_string())
+                .and_then(|manager| manager.send_dir_with_progress(id, source, guest_path, progress));
+            format_send_dir_result(name, guest_path, result)
+        }
+    }
+}
+
+fn run_fetch_transfer(
+    library: PathBuf,
+    id: MachineId,
+    guest_path: &str,
+    dest: &Path,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> String {
+    let result = Manager::open(Some(library))
+        .map_err(|e| e.to_string())
+        .and_then(|manager| manager.fetch_file_with_progress(id, guest_path, dest, progress));
+    format_fetch_file_result(guest_path, dest, result)
+}
+
+fn guest_transfer_available(is_qemu_host: bool, persistent: bool, disk: bool, installing: bool) -> bool {
+    is_qemu_host && persistent && disk && !installing
+}
+
+fn classify_dropped_path(path: &Path) -> Result<TransferKind, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return match std::fs::metadata(path) {
+            Ok(target) if target.is_dir() => Err("Symbolic links to folders cannot be sent to the guest.".into()),
+            Ok(target) if target.is_file() => Ok(TransferKind::File),
+            _ => Err("Symbolic links cannot be sent to the guest.".into()),
+        };
+    }
+    if meta.is_dir() {
+        Ok(TransferKind::Directory)
+    } else if meta.is_file() {
+        Ok(TransferKind::File)
+    } else {
+        Err("Drop a regular file or folder to send to the guest.".into())
+    }
+}
+
+fn validate_fetch_guest_path(guest_path: &str) -> Result<String, String> {
+    if guest_path.is_empty() {
+        return Err("Enter the path of the file inside the guest.".into());
+    }
+    if guest_path.contains(['\0', '\n', '\r']) {
+        return Err("Guest paths cannot contain control characters.".into());
+    }
+    if !guest_path.starts_with('/') {
+        return Err("Enter an absolute POSIX path in the guest, starting with /.".into());
+    }
+    if guest_path.ends_with('/') {
+        return Err("Enter the path of a file inside the guest, not a folder.".into());
+    }
+    if guest_path.split('/').any(|part| part == "..") {
+        return Err("Guest paths cannot contain '..'.".into());
+    }
+    let name = guest_path.rsplit('/').next().filter(|part| !part.is_empty() && *part != ".");
+    match name {
+        Some(file_name) => Ok(file_name.to_owned()),
+        None => Err("Enter the path of a file inside the guest.".into()),
+    }
+}
+
+fn transfer_progress_line(label: &str, done: u64, total: u64, cancelling: bool) -> String {
+    if cancelling {
+        return format!("Cancelling: {label}…");
+    }
+    if total > 0 {
+        let clamped = done.min(total);
+        let pct = ((clamped as u128 * 100) / total as u128) as u64;
+        format!("{label} · {} of {} ({pct}%)", activity::bytes(clamped), activity::bytes(total))
+    } else if done > 0 {
+        format!("{label} · {}", activity::bytes(done))
+    } else {
+        format!("{label}…")
+    }
+}
+
+fn format_send_file_result(name: &str, guest_path: &str, result: Result<u64, String>) -> String {
+    match result {
+        Ok(bytes) => format!("Sent {name} ({}) to {guest_path}.", activity::bytes(bytes)),
+        Err(err) => err,
+    }
+}
+
+fn format_send_dir_result(
+    name: &str,
+    guest_path: &str,
+    result: Result<boxcraft_engine::DirectoryTransfer, String>,
+) -> String {
+    match result {
+        Ok(summary) => {
+            let files = if summary.files == 1 { "1 file".to_owned() } else { format!("{} files", summary.files) };
+            let bytes = activity::bytes(summary.bytes);
+            if summary.directories == 0 {
+                format!("Sent folder {name} ({files}, {bytes}) to {guest_path}.")
+            } else {
+                let folders = if summary.directories == 1 {
+                    "1 subfolder".to_owned()
+                } else {
+                    format!("{} subfolders", summary.directories)
+                };
+                format!("Sent folder {name} ({files}, {folders}, {bytes}) to {guest_path}.")
+            }
+        }
+        Err(err) => err,
+    }
+}
+
+fn format_fetch_file_result(guest_path: &str, dest: &Path, result: Result<u64, String>) -> String {
+    match result {
+        Ok(bytes) => format!("Copied {guest_path} ({}) to {}.", activity::bytes(bytes), dest.display()),
+        Err(err) => err,
+    }
+}
+
+fn cancel_active_transfer(active: &mut Option<ActiveTransfer>) {
+    if let Some(transfer) = active {
+        transfer.cancel.store(true, Ordering::Relaxed);
+        transfer.cancelling = true;
+    }
+}
+
+fn poll_active_transfer(active: &mut Option<ActiveTransfer>) -> Option<String> {
+    let outcome = active.as_ref()?.finished.try_recv();
+    match outcome {
+        Err(mpsc::TryRecvError::Empty) => None,
+        Ok(message) => {
+            *active = None;
+            Some(message)
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {
+            *active = None;
+            Some("The transfer stopped unexpectedly.".into())
+        }
+    }
+}
+
 fn type_text_available(has_console: bool, installing: bool) -> bool {
     has_console && !installing
 }
@@ -2953,6 +3302,282 @@ fn type_clipboard_helpers_validate_start_availability_and_cancellation() {
     assert!(!empty.is_empty());
     let failed = start_typing_from_clipboard(&gate, Err("clipboard locked")).err().unwrap();
     assert!(failed.contains("Cannot read the host clipboard (clipboard locked)"));
+}
+
+#[test]
+fn desktop_file_transfer_helpers_validate_drops_paths_progress_and_cancellation() {
+    assert!(guest_transfer_available(true, true, true, false));
+    assert!(!guest_transfer_available(false, true, true, false));
+    assert!(!guest_transfer_available(true, false, true, false));
+    assert!(!guest_transfer_available(true, true, false, false));
+    assert!(!guest_transfer_available(true, true, true, true));
+
+    let root = std::env::temp_dir().join(format!("boxcraft-drop-test-{}", MachineId::new_v4()));
+    let dir = root.join("folder");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = root.join("notes.txt");
+    std::fs::write(&file, b"hello").unwrap();
+    assert_eq!(classify_dropped_path(&file), Ok(TransferKind::File));
+    assert_eq!(classify_dropped_path(&dir), Ok(TransferKind::Directory));
+    assert!(classify_dropped_path(&root.join("missing")).is_err());
+    #[cfg(unix)]
+    {
+        let dir_link = root.join("folder-link");
+        std::os::unix::fs::symlink(&dir, &dir_link).unwrap();
+        assert!(classify_dropped_path(&dir_link).unwrap_err().contains("Symbolic links to folders"));
+        let broken_link = root.join("broken-link");
+        std::os::unix::fs::symlink(root.join("nope"), &broken_link).unwrap();
+        assert!(classify_dropped_path(&broken_link).unwrap_err().contains("Symbolic links"));
+        let file_link = root.join("file-link");
+        std::os::unix::fs::symlink(&file, &file_link).unwrap();
+        assert_eq!(classify_dropped_path(&file_link), Ok(TransferKind::File));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_eq!(validate_fetch_guest_path("/etc/os-release"), Ok("os-release".into()));
+    assert_eq!(validate_fetch_guest_path("/tmp/sub/report.log"), Ok("report.log".into()));
+    assert!(validate_fetch_guest_path("").is_err());
+    assert!(validate_fetch_guest_path("etc/os-release").is_err());
+    assert!(validate_fetch_guest_path("/tmp/").is_err());
+    assert!(validate_fetch_guest_path("/").is_err());
+    assert!(validate_fetch_guest_path("/tmp/.").is_err());
+    assert!(validate_fetch_guest_path("/tmp/../etc/shadow").is_err());
+    assert!(validate_fetch_guest_path("/tmp/bad\nname").is_err());
+    assert!(validate_fetch_guest_path("/tmp/bad\0name").is_err());
+
+    assert_eq!(transfer_progress_line("Sending a.txt to /tmp/a.txt", 0, 0, false), "Sending a.txt to /tmp/a.txt…");
+    assert_eq!(
+        transfer_progress_line("Copying /etc/hosts from guest", 2048, 0, false),
+        "Copying /etc/hosts from guest · 2.0 KiB"
+    );
+    assert_eq!(
+        transfer_progress_line("Sending a.txt to /tmp/a.txt", 512, 1024, false),
+        "Sending a.txt to /tmp/a.txt · 512 B of 1.0 KiB (50%)"
+    );
+    assert_eq!(
+        transfer_progress_line("Sending a.txt to /tmp/a.txt", 2048, 1024, false),
+        "Sending a.txt to /tmp/a.txt · 1.0 KiB of 1.0 KiB (100%)"
+    );
+    assert_eq!(
+        transfer_progress_line("Sending a.txt to /tmp/a.txt", 512, 1024, true),
+        "Cancelling: Sending a.txt to /tmp/a.txt…"
+    );
+
+    assert_eq!(format_send_file_result("a.txt", "/tmp/a.txt", Ok(1024)), "Sent a.txt (1.0 KiB) to /tmp/a.txt.");
+    assert_eq!(format_send_file_result("a.txt", "/tmp/a.txt", Err("nope".into())), "nope");
+    assert_eq!(
+        format_send_dir_result(
+            "proj",
+            "/tmp/proj",
+            Ok(boxcraft_engine::DirectoryTransfer { files: 1, directories: 0, bytes: 512 })
+        ),
+        "Sent folder proj (1 file, 512 B) to /tmp/proj."
+    );
+    assert_eq!(
+        format_send_dir_result(
+            "proj",
+            "/tmp/proj",
+            Ok(boxcraft_engine::DirectoryTransfer { files: 3, directories: 1, bytes: 4096 })
+        ),
+        "Sent folder proj (3 files, 1 subfolder, 4.0 KiB) to /tmp/proj."
+    );
+    assert_eq!(
+        format_send_dir_result(
+            "proj",
+            "/tmp/proj",
+            Ok(boxcraft_engine::DirectoryTransfer { files: 2, directories: 2, bytes: 2048 })
+        ),
+        "Sent folder proj (2 files, 2 subfolders, 2.0 KiB) to /tmp/proj."
+    );
+    assert_eq!(format_send_dir_result("proj", "/tmp/proj", Err("refused".into())), "refused");
+    assert_eq!(
+        format_fetch_file_result("/etc/hosts", Path::new("/tmp/hosts"), Ok(128)),
+        "Copied /etc/hosts (128 B) to /tmp/hosts."
+    );
+    assert_eq!(format_fetch_file_result("/etc/hosts", Path::new("/tmp/hosts"), Err("exists".into())), "exists");
+
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut active = Some(ActiveTransfer {
+        label: "Sending".into(),
+        done: Arc::new(AtomicU64::new(0)),
+        total: Arc::new(AtomicU64::new(100)),
+        cancel: Arc::clone(&cancel),
+        cancelling: false,
+        finished: rx,
+    });
+    assert_eq!(poll_active_transfer(&mut active), None);
+    cancel_active_transfer(&mut active);
+    assert!(cancel.load(Ordering::Relaxed));
+    assert!(active.as_ref().unwrap().cancelling);
+    tx.send("Transfer cancelled.".into()).unwrap();
+    assert_eq!(poll_active_transfer(&mut active), Some("Transfer cancelled.".into()));
+    assert!(active.is_none());
+
+    let (tx2, rx2) = mpsc::channel();
+    drop(tx2);
+    let mut broken = Some(ActiveTransfer {
+        label: "Copying".into(),
+        done: Arc::new(AtomicU64::new(0)),
+        total: Arc::new(AtomicU64::new(0)),
+        cancel: Arc::new(AtomicBool::new(false)),
+        cancelling: false,
+        finished: rx2,
+    });
+    assert_eq!(poll_active_transfer(&mut broken), Some("The transfer stopped unexpectedly.".into()));
+    assert!(broken.is_none());
+
+    assert!(send_prompt_text("a.txt", TransferKind::File, false).contains("qemu-guest-agent"));
+    assert!(send_prompt_text("a.txt", TransferKind::File, true).contains("Hyper-V"));
+    assert!(send_prompt_text("proj", TransferKind::Directory, false).contains("no symbolic links"));
+    assert_eq!(transfer_label("a.txt", "/tmp/a.txt", TransferKind::File), "Sending a.txt to /tmp/a.txt");
+    assert_eq!(transfer_label("proj", "/tmp/proj", TransferKind::Directory), "Sending folder proj to /tmp/proj");
+
+    let drop_root = std::env::temp_dir().join(format!("boxcraft-prompt-test-{}", MachineId::new_v4()));
+    let drop_dir = drop_root.join("proj");
+    std::fs::create_dir_all(&drop_dir).unwrap();
+    let drop_file = drop_root.join("a.txt");
+    std::fs::write(&drop_file, b"ok").unwrap();
+    assert!(matches!(
+        prepare_dropped_prompt(drop_file.clone(), "/tmp/a.txt".into(), false),
+        Ok(TransferPrompt::Send { kind: TransferKind::File, .. })
+    ));
+    assert!(matches!(
+        prepare_dropped_prompt(drop_dir.clone(), "/tmp/proj".into(), false),
+        Ok(TransferPrompt::Send { kind: TransferKind::Directory, .. })
+    ));
+    assert!(prepare_dropped_prompt(drop_dir.clone(), "/tmp/proj".into(), true).err().unwrap().contains("Hyper-V"));
+    let _ = std::fs::remove_dir_all(&drop_root);
+
+    let ctx = Context::default();
+    let mut active_job = Some(spawn_transfer_worker("Sending test".into(), &ctx, |progress| {
+        assert!(progress(64, 128));
+        assert!(progress(128, 128));
+        "Done".into()
+    }));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let outcome = loop {
+        if let Some(msg) = poll_active_transfer(&mut active_job) {
+            break msg;
+        }
+        assert!(Instant::now() < deadline, "worker did not finish in time");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(outcome, "Done");
+
+    // Verify worker runners handle missing/stopped machines cleanly across file send, folder send, and fetch.
+    let lib_root = std::env::temp_dir().join(format!("boxcraft-transfer-runner-{}", MachineId::new_v4()));
+    std::fs::create_dir_all(&lib_root).unwrap();
+    let lib_path = lib_root.join("library.json");
+    let missing_id = MachineId::new_v4();
+    let sample_file = lib_root.join("a.txt");
+    std::fs::write(&sample_file, b"ok").unwrap();
+    assert!(
+        !run_send_transfer(
+            lib_path.clone(),
+            missing_id,
+            &sample_file,
+            "a.txt",
+            "/tmp/a.txt",
+            TransferKind::File,
+            &mut |_, _| true,
+        )
+        .is_empty()
+    );
+    assert!(
+        !run_send_transfer(
+            lib_path.clone(),
+            missing_id,
+            &lib_root,
+            "proj",
+            "/tmp/proj",
+            TransferKind::Directory,
+            &mut |_, _| true,
+        )
+        .is_empty()
+    );
+    assert!(
+        !run_fetch_transfer(lib_path.clone(), missing_id, "/etc/os-release", &lib_root.join("out"), &mut |_, _| true,)
+            .is_empty()
+    );
+    let _ = std::fs::remove_dir_all(&lib_root);
+
+    // Verify all prompt variants and the active transfer progress strip render cleanly and click actions fire.
+    let mut send_file_prompt = TransferPrompt::Send {
+        source: PathBuf::from("/tmp/notes.txt"),
+        guest_path: "/tmp/notes.txt".into(),
+        kind: TransferKind::File,
+    };
+    let mut send_dir_prompt = TransferPrompt::Send {
+        source: PathBuf::from("/tmp/proj"),
+        guest_path: "/tmp/proj".into(),
+        kind: TransferKind::Directory,
+    };
+    let mut fetch_prompt = TransferPrompt::Fetch { guest_path: "/etc/os-release".into() };
+    let (_tx, rx) = mpsc::channel();
+    let mut bar = ActiveTransfer {
+        label: "Sending notes.txt to /tmp/notes.txt".into(),
+        done: Arc::new(AtomicU64::new(512)),
+        total: Arc::new(AtomicU64::new(1024)),
+        cancel: Arc::new(AtomicBool::new(false)),
+        cancelling: false,
+        finished: rx,
+    };
+    let mut frame = ctx.run_ui(Default::default(), |ui| {
+        assert_eq!(draw_transfer_prompt_ui(ui, &mut send_file_prompt, false), PromptAction::None);
+        assert_eq!(draw_transfer_prompt_ui(ui, &mut send_dir_prompt, false), PromptAction::None);
+        assert_eq!(draw_transfer_prompt_ui(ui, &mut fetch_prompt, false), PromptAction::None);
+        draw_active_transfer_bar_ui(ui, &mut bar);
+    });
+    frame.textures_delta.clear();
+
+    // Drive Confirm and Cancel clicks through craft_ui's interactive test Fixture.
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let prompt_state = Rc::new(RefCell::new(TransferPrompt::Send {
+        source: PathBuf::from("/tmp/notes.txt"),
+        guest_path: "/tmp/notes.txt".into(),
+        kind: TransferKind::File,
+    }));
+    let last_action = Rc::new(RefCell::new(PromptAction::None));
+    let p_ref = Rc::clone(&prompt_state);
+    let a_ref = Rc::clone(&last_action);
+    let mut prompt_fixture = craft_ui::testing::Fixture::new(move |ui| {
+        let act = draw_transfer_prompt_ui(ui, &mut p_ref.borrow_mut(), false);
+        if act != PromptAction::None {
+            *a_ref.borrow_mut() = act;
+        }
+    });
+    prompt_fixture.window(egui::vec2(900., 220.));
+    prompt_fixture.settle();
+    let send_btn = prompt_fixture.by_label("Send file").expect("Send file button");
+    prompt_fixture.click(&send_btn);
+    prompt_fixture.settle();
+    assert_eq!(*last_action.borrow(), PromptAction::Confirm);
+    let cancel_btn = prompt_fixture.by_label("Cancel").expect("Prompt cancel button");
+    prompt_fixture.click(&cancel_btn);
+    prompt_fixture.settle();
+    assert_eq!(*last_action.borrow(), PromptAction::Cancel);
+
+    let bar_state = Rc::new(RefCell::new(ActiveTransfer {
+        label: "Copying /etc/os-release from guest".into(),
+        done: Arc::new(AtomicU64::new(128)),
+        total: Arc::new(AtomicU64::new(0)),
+        cancel: Arc::new(AtomicBool::new(false)),
+        cancelling: false,
+        finished: mpsc::channel().1,
+    }));
+    let b_ref = Rc::clone(&bar_state);
+    let mut bar_fixture = craft_ui::testing::Fixture::new(move |ui| {
+        draw_active_transfer_bar_ui(ui, &mut b_ref.borrow_mut());
+    });
+    bar_fixture.window(egui::vec2(900., 160.));
+    bar_fixture.settle();
+    let bar_cancel = bar_fixture.by_label("Cancel").expect("Active transfer cancel button");
+    bar_fixture.click(&bar_cancel);
+    bar_fixture.settle();
+    assert!(bar_state.borrow().cancelling);
+    assert!(bar_state.borrow().cancel.load(Ordering::Relaxed));
 }
 
 #[test]
