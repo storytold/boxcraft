@@ -93,14 +93,14 @@ fn connect_field(
     ui: &mut Ui,
     label: &'static str,
     value: &mut String,
-    salt: &'static str,
+    widget_id: &'static str,
     placeholder: &'static str,
     masked: bool,
     busy: bool,
 ) -> bool {
     ui.allocate_ui(egui::vec2(ui.available_width(), 30.0), |ui| {
         let mut field = TextField::new(label, Bind::bound(value))
-            .id_salt(salt)
+            .id_salt(widget_id)
             .placeholder(placeholder)
             .sizing(Sizing::Fill)
             .enabled(!busy)
