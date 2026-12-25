@@ -89,6 +89,30 @@ fn header(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>) {
     });
 }
 
+fn connect_field(
+    ui: &mut Ui,
+    label: &'static str,
+    value: &mut String,
+    salt: &'static str,
+    placeholder: &'static str,
+    masked: bool,
+    busy: bool,
+) -> bool {
+    ui.allocate_ui(egui::vec2(ui.available_width(), 30.0), |ui| {
+        let mut field = TextField::new(label, Bind::bound(value))
+            .id_salt(salt)
+            .placeholder(placeholder)
+            .sizing(Sizing::Fill)
+            .enabled(!busy)
+            .submits();
+        if masked {
+            field = field.masked();
+        }
+        field.show(ui).submitted
+    })
+    .inner
+}
+
 fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>) {
     Text::new("Connect to a remote BoxCraft server").role(TypeRole::Title).show(ui);
     ui.add_space(4.0);
@@ -114,46 +138,36 @@ fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>)
     });
     ui.add_space(10.0);
 
-    let url_submit = ui
-        .allocate_ui(egui::vec2(ui.available_width(), 30.0), |ui| {
-            TextField::new("Server URL", Bind::bound(&mut state.server_input))
-                .id_salt("server_url")
-                .placeholder("http://127.0.0.1:8698 or https://vm-host.example.com")
-                .sizing(Sizing::Fill)
-                .enabled(!busy)
-                .submits()
-                .show(ui)
-                .submitted
-        })
-        .inner;
+    let url_submit = connect_field(
+        ui,
+        "Server URL",
+        &mut state.server_input,
+        "server_url",
+        "http://127.0.0.1:8698 or https://vm-host.example.com",
+        false,
+        busy,
+    );
     ui.add_space(8.0);
     if state.pair_mode {
-        let fingerprint_submit = ui
-            .allocate_ui(egui::vec2(ui.available_width(), 30.0), |ui| {
-                TextField::new("Host fingerprint (required)", Bind::bound(&mut state.fingerprint_input))
-                    .id_salt("pair_host_fingerprint")
-                    .placeholder("sha256:... from boxcraft-server pair create")
-                    .sizing(Sizing::Fill)
-                    .enabled(!busy)
-                    .submits()
-                    .show(ui)
-                    .submitted
-            })
-            .inner;
+        let fingerprint_submit = connect_field(
+            ui,
+            "Host fingerprint (required)",
+            &mut state.fingerprint_input,
+            "pair_host_fingerprint",
+            "sha256:... from boxcraft-server pair create",
+            false,
+            busy,
+        );
         ui.add_space(8.0);
-        let code_submit = ui
-            .allocate_ui(egui::vec2(ui.available_width(), 30.0), |ui| {
-                TextField::new("One-time pairing code", Bind::bound(&mut *state.pair_code_input))
-                    .id_salt("pair_code")
-                    .placeholder("XXXX-XXXX-XXXX-XXXX-XXXX-XXXX (single-use, expires in minutes)")
-                    .masked()
-                    .sizing(Sizing::Fill)
-                    .enabled(!busy)
-                    .submits()
-                    .show(ui)
-                    .submitted
-            })
-            .inner;
+        let code_submit = connect_field(
+            ui,
+            "One-time pairing code",
+            &mut state.pair_code_input,
+            "pair_code",
+            "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX (single-use, expires in minutes)",
+            true,
+            busy,
+        );
         ui.add_space(12.0);
         let clicked = Button::new("Pair and connect").variant(Variant::PRIMARY).enabled(!busy).show(ui).clicked();
         if (clicked || url_submit || fingerprint_submit || code_submit)
@@ -162,32 +176,25 @@ fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>)
             outgoing.push(req);
         }
     } else {
-        let token_submit = ui
-            .allocate_ui(egui::vec2(ui.available_width(), 30.0), |ui| {
-                TextField::new("Bearer token", Bind::bound(&mut *state.token_input))
-                    .id_salt("bearer_token")
-                    .placeholder("Paste the token from --token-file or grant create (kept in memory only)")
-                    .masked()
-                    .sizing(Sizing::Fill)
-                    .enabled(!busy)
-                    .submits()
-                    .show(ui)
-                    .submitted
-            })
-            .inner;
+        let token_submit = connect_field(
+            ui,
+            "Bearer token",
+            &mut state.token_input,
+            "bearer_token",
+            "Paste the token from --token-file or grant create (kept in memory only)",
+            true,
+            busy,
+        );
         ui.add_space(8.0);
-        let fingerprint_submit = ui
-            .allocate_ui(egui::vec2(ui.available_width(), 30.0), |ui| {
-                TextField::new("Host fingerprint (optional)", Bind::bound(&mut state.fingerprint_input))
-                    .id_salt("host_fingerprint")
-                    .placeholder("sha256:... from boxcraft-server grant fingerprint")
-                    .sizing(Sizing::Fill)
-                    .enabled(!busy)
-                    .submits()
-                    .show(ui)
-                    .submitted
-            })
-            .inner;
+        let fingerprint_submit = connect_field(
+            ui,
+            "Host fingerprint (optional)",
+            &mut state.fingerprint_input,
+            "host_fingerprint",
+            "sha256:... from boxcraft-server grant fingerprint",
+            false,
+            busy,
+        );
         ui.add_space(12.0);
         let clicked = Button::new("Connect").variant(Variant::PRIMARY).enabled(!busy).show(ui).clicked();
         if (clicked || url_submit || token_submit || fingerprint_submit)

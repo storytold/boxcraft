@@ -259,9 +259,12 @@ def main():
             assert banner is not None, "Guest boot banner never appeared in remote preview"
 
             # Deduplication: matching if_none_match skips resending unchanged pixel data.
-            # Retry once in case a VGA text cursor blink landed between the two captures.
+            # Retry a few times in case a VGA text cursor blink lands between captures
+            # (especially under software emulation on slower CI runners).
             dedup, dedup_wire = rpc("preview", id=machine, if_none_match=banner["frame_hash"])
-            if not dedup.get("unchanged", False):
+            for _ in range(8):
+                if dedup.get("unchanged", False):
+                    break
                 banner, banner_wire = dedup, dedup_wire
                 dedup, dedup_wire = rpc("preview", id=machine, if_none_match=banner["frame_hash"])
             assert dedup.get("unchanged", False) is True and dedup["rgb_base64"] == "", {
