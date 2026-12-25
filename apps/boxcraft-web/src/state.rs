@@ -192,6 +192,7 @@ pub enum Outgoing {
         token: Zeroizing<String>,
         expected_fingerprint: Option<String>,
         id: MachineId,
+        live_session: u64,
         input: RemoteInput,
     },
     Control {
@@ -269,6 +270,7 @@ pub enum Incoming {
     Input {
         generation: u64,
         id: MachineId,
+        live_session: u64,
         result: Result<(), RpcError>,
     },
     Controlled {
@@ -550,6 +552,7 @@ impl AppState {
                 token: Zeroizing::new(self.token_input.trim().to_owned()),
                 expected_fingerprint: host.expected_fingerprint(),
                 id: live.id,
+                live_session: live.session,
                 input: RemoteInput::ReleaseKeys,
             })
         } else {
@@ -598,6 +601,7 @@ impl AppState {
                 token: Zeroizing::new(self.token_input.trim().to_owned()),
                 expected_fingerprint,
                 id: live.id,
+                live_session: live.session,
                 input: RemoteInput::ReleaseKeys,
             })
         }
@@ -645,6 +649,7 @@ impl AppState {
             token: Zeroizing::new(self.token_input.trim().to_owned()),
             expected_fingerprint,
             id: live.id,
+            live_session: live.session,
             input,
         })
     }
@@ -998,14 +1003,15 @@ impl AppState {
                 }
                 None
             }
-            Incoming::Input { id, result, .. } => {
+            Incoming::Input { id, live_session, result, .. } => {
                 if let Err(RpcError::Identity(error)) = result {
                     self.invalidate_for_identity_failure(error);
                     return None;
                 }
                 let (server, expected_fingerprint) =
                     self.connected.as_ref().map(|host| (host.server.clone(), host.expected_fingerprint()))?;
-                let live = self.live.as_mut().filter(|live| live.id == id)?;
+                // The same machine's console can be stopped and opened again before an answer arrives.
+                let live = self.live.as_mut().filter(|live| live.id == id && live.session == live_session)?;
                 live.input_in_flight = false;
                 match result {
                     Ok(()) => live.last_input_error = None,
@@ -1029,6 +1035,7 @@ impl AppState {
                         token: Zeroizing::new(self.token_input.trim().to_owned()),
                         expected_fingerprint,
                         id,
+                        live_session,
                         input: next,
                     })
                 } else {
@@ -1418,6 +1425,7 @@ mod tests {
         let next = state.apply(Incoming::Input {
             generation: live_gen,
             id,
+            live_session: state.live.as_ref().unwrap().session,
             result: Err(RpcError::Other("transient timeout".into())),
         });
         assert!(matches!(next, Some(Outgoing::Input { input: RemoteInput::Key { key, .. }, .. }) if key == "b"));
@@ -1426,6 +1434,7 @@ mod tests {
         let halted = state.apply(Incoming::Input {
             generation: live_gen,
             id,
+            live_session: state.live.as_ref().unwrap().session,
             result: Err(RpcError::Identity("Remote host fingerprint mismatch".into())),
         });
         assert!(halted.is_none(), "must never send remaining queued inputs after identity mismatch");
@@ -1644,9 +1653,23 @@ mod tests {
         assert!(state.live.as_ref().unwrap().type_buffer.is_empty());
         assert!(state.queue_input(RemoteInput::Key { key: "f2".into(), confirm: false }).is_none());
         assert_eq!(state.live.as_ref().unwrap().pending_inputs.len(), 1);
-        let next = state.apply(Incoming::Input { generation, id, result: Ok(()) });
+        let next = state.apply(Incoming::Input {
+            generation,
+            id,
+            live_session: state.live.as_ref().unwrap().session,
+            result: Ok(()),
+        });
         assert!(matches!(next, Some(Outgoing::Input { input: RemoteInput::Key { .. }, .. })));
-        assert!(state.apply(Incoming::Input { generation, id, result: Ok(()) }).is_none());
+        assert!(
+            state
+                .apply(Incoming::Input {
+                    generation,
+                    id,
+                    live_session: state.live.as_ref().unwrap().session,
+                    result: Ok(())
+                })
+                .is_none()
+        );
 
         // Window blur disarms input and emits ReleaseKeys.
         let release = state.on_window_focus_lost();
@@ -1703,6 +1726,44 @@ mod tests {
         // Disconnect clears the token from memory so changing hosts cannot submit it to another server.
         state.disconnect();
         assert!(state.token_input.is_empty());
+    }
+
+    #[test]
+    fn a_late_input_reply_from_a_stopped_console_does_not_touch_the_next_one() {
+        let mut state = AppState::new("https://vm-host.example.com".into());
+        state.token_input = Zeroizing::new("0123456789abcdef0123456789abcdef".into());
+        let (mut report, machines, id) = sample_host(false);
+        report.operations.preview = true;
+        report.operations.input = true;
+        report.operations.interactive_console = true;
+        let status = MachineStatus { id, state: Some("running".into()), disk: machines[0].disk.clone() };
+        state.connected = Some(ConnectedHost {
+            server: ServerUrl::parse("https://vm-host.example.com").unwrap(),
+            report,
+            machines,
+            selected: Some(id),
+            checked: Some(CheckedStatus { status, checked_at_secs: 10.0 }),
+            host_fingerprint: None,
+            pinned_fingerprint: None,
+        });
+        assert!(state.start_live(id, 10.0).is_some());
+        state.set_input_armed(true);
+        let Some(Outgoing::Input { generation, live_session: stopped, .. }) = state.stop_live() else {
+            panic!("expected the keys to be released");
+        };
+        // The same machine's console is opened again before that answer arrives.
+        assert!(state.start_live(id, 10.5).is_some());
+        state.set_input_armed(true);
+        let key = |key: &str| RemoteInput::Key { key: key.into(), confirm: false };
+        let Some(Outgoing::Input { live_session: current, .. }) = state.queue_input(key("a")) else {
+            panic!("expected the first key");
+        };
+        let late = RpcError::Transport("connection reset".into());
+        assert!(state.apply(Incoming::Input { generation, id, live_session: stopped, result: Err(late) }).is_none());
+        assert!(state.live.as_ref().unwrap().input_armed, "the new console keeps its input");
+        assert!(state.queue_input(key("b")).is_none(), "the second key waits for the first");
+        let next = state.apply(Incoming::Input { generation, id, live_session: current, result: Ok(()) });
+        assert!(matches!(next, Some(Outgoing::Input { input: RemoteInput::Key { key, .. }, .. }) if key == "b"));
     }
 
     #[test]
@@ -1880,7 +1941,16 @@ mod tests {
             state.queue_input(RemoteInput::Drag { from_x: 1, from_y: 2, to_x: 3, to_y: 4 }),
             Some(Outgoing::Input { input: RemoteInput::Drag { from_x: 1, from_y: 2, to_x: 3, to_y: 4 }, .. })
         ));
-        assert!(state.apply(Incoming::Input { generation, id, result: Ok(()) }).is_none());
+        assert!(
+            state
+                .apply(Incoming::Input {
+                    generation,
+                    id,
+                    live_session: state.live.as_ref().unwrap().session,
+                    result: Ok(())
+                })
+                .is_none()
+        );
 
         // Transient transport failure during live poll disarms input, clears queued inputs, and backs off.
         assert!(state.tick_live(10.5).is_some());
@@ -1934,7 +2004,16 @@ mod tests {
         assert!(live.reconnecting_reason.is_none());
         assert!(!live.input_armed, "user must explicitly re-arm input after reconnect");
         assert!(state.notice.as_deref().unwrap().contains("reconnected"));
-        assert!(state.apply(Incoming::Input { generation, id, result: Ok(()) }).is_none());
+        assert!(
+            state
+                .apply(Incoming::Input {
+                    generation,
+                    id,
+                    live_session: state.live.as_ref().unwrap().session,
+                    result: Ok(())
+                })
+                .is_none()
+        );
 
         // Transport error during an input send immediately disarms input and drops pending keystrokes.
         assert!(state.set_input_armed(true).is_none());
@@ -1942,7 +2021,12 @@ mod tests {
         assert!(state.queue_input(RemoteInput::Key { key: "b".into(), confirm: false }).is_none());
         assert!(
             state
-                .apply(Incoming::Input { generation, id, result: Err(RpcError::Transport("network dropped".into())) })
+                .apply(Incoming::Input {
+                    generation,
+                    id,
+                    live_session: state.live.as_ref().unwrap().session,
+                    result: Err(RpcError::Transport("network dropped".into()))
+                })
                 .is_none()
         );
         let live = state.live.as_ref().unwrap();
