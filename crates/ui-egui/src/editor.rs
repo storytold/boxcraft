@@ -1326,6 +1326,17 @@ impl Editor {
                         button = button.enabled(false).tooltip(TooltipSpec::new(node.path.clone()).disabled_text(
                             "BoxCraft cannot open this node. Join the group that owns it, usually render.",
                         ));
+                    } else if node.software_driver {
+                        let drv = node.driver.as_deref().unwrap_or("software");
+                        button = button.enabled(false).tooltip(TooltipSpec::new(node.path.clone()).disabled_text(
+                            format!("Software or non-3D driver ({drv}) cannot provide hardware 3D acceleration."),
+                        ));
+                    } else if node.egl_ready == Some(false) {
+                        let why = node.egl_error.as_deref().unwrap_or("EGL initialization failed");
+                        button = button.enabled(false).tooltip(
+                            TooltipSpec::new(node.path.clone())
+                                .disabled_text(format!("QEMU egl-headless failed on this node: {why}")),
+                        );
                     }
                     if button.show(ui).clicked() {
                         self.render_node = Some(node.path.clone());
@@ -1333,7 +1344,7 @@ impl Editor {
                 }
             });
             if self.render_node.is_none() {
-                let default = ready.default_node.as_deref().unwrap_or("none that BoxCraft can open");
+                let default = ready.default_node.as_deref().unwrap_or("none ready for 3D");
                 caption(ui, &format!("Automatic uses the host's boot GPU when it can, now {default}."));
             }
         } else if let Some(node) = &self.render_node {
