@@ -7,6 +7,8 @@ use std::io::Read;
 use std::path::Path;
 
 #[cfg(any(test, qcow_store))]
+pub(crate) mod qcow2;
+#[cfg(any(test, qcow_store))]
 pub(crate) mod raw;
 #[cfg(any(test, qcow_store))]
 pub(crate) mod vbox;

@@ -1359,7 +1359,10 @@ mod platform {
                 snapshots: None,
             });
         }
-        let (bytes, decoder): (u64, Box<dyn Read + Send>) = if extension.eq_ignore_ascii_case("vdi") {
+        let (bytes, decoder): (u64, Box<dyn Read + Send>) = if extension.eq_ignore_ascii_case("qcow2") {
+            let decoder = crate::appliance::qcow2::Decoder::open(file.try_clone()?, source_stamp.length)?;
+            (decoder.virtual_size(), Box::new(decoder))
+        } else if extension.eq_ignore_ascii_case("vdi") {
             let decoder = crate::appliance::vdi::Decoder::open(file.try_clone()?, source_stamp.length)?;
             (decoder.virtual_size(), Box::new(decoder))
         } else if extension.eq_ignore_ascii_case("vhd") {
@@ -1368,7 +1371,7 @@ mod platform {
             let decoder = crate::appliance::vmdk::Decoder::open_standalone(file.try_clone()?, source_stamp.length)?;
             (decoder.virtual_size(), Box::new(decoder))
         } else {
-            return Err(Error::Appliance("Choose a standalone .img, .raw, .vdi, .vhd or sparse .vmdk disk"));
+            return Err(Error::Appliance("Choose a standalone .img, .raw, .qcow2, .vdi, .vhd or sparse .vmdk disk"));
         };
         if source_stamp != stamp(&file)? {
             return Err(Error::Disk("Source disk changed during import; no machine was registered".into()));

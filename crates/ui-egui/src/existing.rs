@@ -86,11 +86,11 @@ pub(super) fn choice(ui: &mut Ui, label: &'static str, chosen: bool) -> bool {
 pub(super) fn dialog() -> FileDialog {
     FileDialog::open()
         .title("Add an existing machine or disk")
-        .filter("Machines and disks", &["vbox", "vmx", "img", "raw", "vdi", "vhd", "vmdk"])
+        .filter("Machines and disks", &["vbox", "vmx", "img", "raw", "qcow2", "vdi", "vhd", "vmdk"])
         .filter("VirtualBox machine (.vbox)", &["vbox"])
         .filter("VMware machine (.vmx)", &["vmx"])
         .filter("Raw disk (.img, .raw)", &["img", "raw"])
-        .filter("Virtual disk (.vdi, .vhd, .vmdk)", &["vdi", "vhd", "vmdk"])
+        .filter("Virtual disk (.qcow2, .vdi, .vhd, .vmdk)", &["qcow2", "vdi", "vhd", "vmdk"])
 }
 
 impl Review {

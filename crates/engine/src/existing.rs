@@ -13,7 +13,7 @@ pub enum ExistingKind {
     VirtualBox,
     /// A `.vmx` settings file with its disk beside it.
     Vmware,
-    /// A standalone `.img`, `.raw`, `.vdi`, `.vhd` or `.vmdk` disk, which records no machine settings.
+    /// A standalone `.img`, `.raw`, `.qcow2`, `.vdi`, `.vhd` or `.vmdk` disk, which records no machine settings.
     Disk,
 }
 
@@ -23,7 +23,7 @@ impl ExistingKind {
         match extension.as_str() {
             "vbox" => Some(Self::VirtualBox),
             "vmx" => Some(Self::Vmware),
-            "img" | "raw" | "vdi" | "vhd" | "vmdk" => Some(Self::Disk),
+            "img" | "raw" | "qcow2" | "vdi" | "vhd" | "vmdk" => Some(Self::Disk),
             _ => None,
         }
     }
@@ -56,7 +56,8 @@ pub struct Existing {
     pub memory_mib: Option<u32>,
 }
 
-const CHOOSE: &str = "Choose a .vbox or .vmx machine file, or a standalone .img, .raw, .vdi, .vhd or .vmdk disk";
+const CHOOSE: &str =
+    "Choose a .vbox or .vmx machine file, or a standalone .img, .raw, .qcow2, .vdi, .vhd or .vmdk disk";
 
 /// Validate the file as an import would and say what it holds. Nothing is copied, started or changed.
 pub fn inspect_existing(path: &Path) -> Result<Existing, String> {
@@ -165,6 +166,7 @@ mod tests {
         for (name, kind) in [
             ("Guest.vbox", ExistingKind::VirtualBox),
             ("Guest.VMX", ExistingKind::Vmware),
+            ("disk.qcow2", ExistingKind::Disk),
             ("disk.vdi", ExistingKind::Disk),
             ("disk.Vhd", ExistingKind::Disk),
             ("disk.vmdk", ExistingKind::Disk),
@@ -173,7 +175,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
-        for name in ["appliance.ova", "disk.qcow2", "installer.iso", "vbox"] {
+        for name in ["appliance.ova", "disk.vhdx", "installer.iso", "vbox"] {
             let path = dir.path().join(name);
             std::fs::write(&path, b"not a machine").unwrap();
             assert_eq!(ExistingKind::of(&path), None, "{name}");

@@ -731,7 +731,7 @@ impl Manager {
         self.register_import(vec![raw], name, architecture, firmware, Some(resources), guest)
     }
 
-    /// Copy a standalone raw, VDI, VHD or VMDK disk into a new powered-off managed machine. A disk file
+    /// Copy a standalone raw, QCOW2, VDI, VHD or VMDK disk into a new powered-off managed machine. A disk file
     /// records no settings, so `guest` is the only way to say which devices its system expects.
     pub fn import_standalone_disk(
         &mut self,

@@ -101,7 +101,7 @@ enum Command {
     /// Suggest editable hardware and guest settings from a local ISO.
     Plan { iso: PathBuf },
     /// Preview an OVF or the first descriptor of an OVA without extraction, or say what a .vbox or .vmx
-    /// machine or a standalone .img, .raw, .vdi, .vhd or .vmdk disk holds. Nothing is copied, started or changed.
+    /// machine or a standalone .img, .raw, .qcow2, .vdi, .vhd or .vmdk disk holds. Nothing is copied, started or changed.
     Inspect { path: PathBuf },
     /// Import one local raw or stream-optimized VMDK appliance as a QEMU disk machine. Leaves it powered off
     /// and disconnected. `inspect` shows what the appliance declares and what an import does not carry.
@@ -123,7 +123,7 @@ enum Command {
         #[arg(long, required = true)]
         trust_source: bool,
     },
-    /// Copy a standalone raw, VDI, VHD or sparse VMDK disk into a new powered-off, disconnected QEMU machine.
+    /// Copy a standalone raw, QCOW2, VDI, VHD or sparse VMDK disk into a new powered-off, disconnected QEMU machine.
     ImportDisk {
         path: PathBuf,
         #[arg(long)]
