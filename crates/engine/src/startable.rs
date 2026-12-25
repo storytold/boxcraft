@@ -12,6 +12,21 @@ pub(crate) fn tpm_non_qemu_error(engine: crate::DiskEngine) -> String {
     }
 }
 
+fn tpm_refusal(
+    saved: Option<&Definition>,
+    next: &Definition,
+    engine: Option<crate::DiskEngine>,
+) -> Option<(&'static str, String)> {
+    if next.tpm
+        && !saved.is_some_and(|config| config.tpm)
+        && let Some(engine) = engine
+        && engine != crate::DiskEngine::Qemu
+    {
+        return Some(("tpm", tpm_non_qemu_error(engine)));
+    }
+    None
+}
+
 impl Manager {
     /// The first setting of `next` that a start from this machine's disk refuses here and that `saved` did not
     /// already have: the member of the definition it is about and the reason `start` gives. A definition saved on
@@ -29,12 +44,8 @@ impl Manager {
         {
             return Some(("watchdog", super::storage::WATCHDOG_QEMU.into()));
         }
-        if next.tpm
-            && !saved.is_some_and(|config| config.tpm)
-            && let Some(engine) = id.and_then(|id| self.disk_engine(id))
-            && engine != crate::DiskEngine::Qemu
-        {
-            return Some(("tpm", tpm_non_qemu_error(engine)));
+        if let Some(refused) = tpm_refusal(saved, next, id.and_then(|id| self.disk_engine(id))) {
+            return Some(refused);
         }
         let before = saved.map(unsupported).unwrap_or_default();
         let added = unsupported(next).into_iter().find(|refusal| !before.contains(refusal))?;
@@ -139,9 +150,21 @@ mod tests {
 
     #[test]
     fn non_qemu_tpm_errors_name_apple_virtualization_accurately() {
-        let apple = super::tpm_non_qemu_error(crate::DiskEngine::Apple);
-        assert!(apple.contains("Apple's Virtualization framework") && apple.contains("QEMU disk"), "{apple}");
-        let hyperv = super::tpm_non_qemu_error(crate::DiskEngine::HyperV);
-        assert!(hyperv.contains("QEMU disks") && !hyperv.contains("Linux x86-64 hosts only"), "{hyperv}");
+        let base = Definition { name: "Arm".into(), ..Default::default() };
+        let with_tpm = Definition { tpm: true, ..base.clone() };
+        let renamed = Definition { name: "Renamed".into(), ..with_tpm.clone() };
+
+        let apple = super::tpm_refusal(Some(&base), &with_tpm, Some(crate::DiskEngine::Apple)).unwrap();
+        assert_eq!(apple.0, "tpm");
+        assert!(apple.1.contains("Apple's Virtualization framework") && apple.1.contains("QEMU disk"), "{}", apple.1);
+
+        let hyperv = super::tpm_refusal(Some(&base), &with_tpm, Some(crate::DiskEngine::HyperV)).unwrap();
+        assert_eq!(hyperv.0, "tpm");
+        assert!(hyperv.1.contains("QEMU disks") && !hyperv.1.contains("Linux x86-64 hosts only"), "{}", hyperv.1);
+
+        assert!(super::tpm_refusal(Some(&with_tpm), &renamed, Some(crate::DiskEngine::Apple)).is_none());
+        assert!(super::tpm_refusal(Some(&base), &with_tpm, Some(crate::DiskEngine::Qemu)).is_none());
+        assert!(super::tpm_refusal(Some(&base), &with_tpm, None).is_none());
+        assert!(super::tpm_refusal(Some(&base), &base, Some(crate::DiskEngine::Apple)).is_none());
     }
 }
