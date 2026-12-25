@@ -619,8 +619,20 @@ enum Command {
         #[arg(long, default_value = "added")]
         sort: Sort,
     },
-    /// Show the guest packages QEMU features rely on and the install commands for this machine's guest OS.
-    GuestTools { id: MachineId },
+    /// Show the guest packages BoxCraft features rely on, install commands, and driver rollback guidance.
+    /// Pass --checkpoint or --checkpoint-name to take an explicit pre-change rollback checkpoint first.
+    GuestTools {
+        id: MachineId,
+        /// Take an explicit rollback checkpoint before installing or upgrading guest tools or drivers.
+        #[arg(long)]
+        checkpoint: bool,
+        /// Custom name for the pre-change checkpoint (implies --checkpoint; preserves manual naming).
+        #[arg(long)]
+        checkpoint_name: Option<String>,
+        /// Description saved on an offline pre-change checkpoint.
+        #[arg(long)]
+        note: Option<String>,
+    },
     /// Save a definition without allocating any disks.
     Create {
         name: String,
@@ -1824,11 +1836,32 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             });
             json!(machines.collect::<Vec<_>>())
         }
-        Command::GuestTools { id } => {
-            let manager = open()?;
+        Command::GuestTools { id, checkpoint, checkpoint_name, note } => {
+            if note.is_some() && !checkpoint && checkpoint_name.is_none() {
+                return Err("Pass --checkpoint or --checkpoint-name with --note.".into());
+            }
+            let mut manager = open()?;
+            let created = if checkpoint || checkpoint_name.is_some() {
+                Some(manager.create_driver_checkpoint(id, checkpoint_name.as_deref(), note.as_deref())?)
+            } else {
+                None
+            };
+            let rollback = manager.driver_rollback_guidance(id)?;
             let config = &manager.get(id)?.config;
             let guest = &config.guest;
-            json!({"id":id,"guest":guest,"packages":boxcraft_engine::GUEST_PACKAGES,"install":boxcraft_engine::guest_tools(guest),"network_driver":boxcraft_engine::network_driver(id, config),"scope":boxcraft_engine::GUEST_TOOLS_SCOPE})
+            let mut reply = json!({
+                "id": id,
+                "guest": guest,
+                "packages": boxcraft_engine::GUEST_PACKAGES,
+                "install": boxcraft_engine::guest_tools(guest),
+                "network_driver": boxcraft_engine::network_driver(id, config),
+                "rollback": rollback,
+                "scope": boxcraft_engine::GUEST_TOOLS_SCOPE,
+            });
+            if let Some(created) = created {
+                reply["checkpoint"] = json!(created);
+            }
+            reply
         }
         Command::Create { name, iso, macos, options } => {
             let mut manager = open()?;

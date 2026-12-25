@@ -124,7 +124,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
         tool(
             "guest_tools",
             "Guest tools advice",
-            "Name the guest packages BoxCraft features rely on and the install commands for this machine's guest label. Nothing is installed.",
+            "Name the guest packages BoxCraft features rely on, install commands for this machine's guest label, and pre-change checkpoint readiness and rollback guidance. Nothing is installed or checkpointed.",
             machine(),
             Effect::ReadOnly,
         ),

@@ -526,7 +526,11 @@ fn a_write_session_edits_and_removes_what_it_made_and_the_engine_refuses_the_res
     let settings = explained["settings"].as_array().unwrap();
     assert!(settings.iter().any(|s| s["value"].as_str().is_some_and(|value| value.contains('3'))));
     assert!(settings.iter().all(|s| s["label"].is_string() && s["about"].is_string()));
-    assert_eq!(data(&call(&mut server, "guest_tools", json!({"id":id})))["guest"], edited["config"]["guest"]);
+    let guest_tools = data(&call(&mut server, "guest_tools", json!({"id":id})));
+    assert_eq!(guest_tools["guest"], edited["config"]["guest"]);
+    assert_eq!(guest_tools["rollback"]["checkpoint_supported"], false);
+    assert!(!guest_tools["rollback"]["recovery_steps"].as_array().unwrap().is_empty());
+    assert!(guest_tools["rollback"]["policy_note"].as_str().unwrap().contains("opt-in"));
     // What needs a disk gets the engine's refusal, never an empty success.
     for (name, args) in [
         ("machine_log", json!({"id":id})),
