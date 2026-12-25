@@ -555,10 +555,6 @@ mod tests {
             ("block too large", free(2 * LARGEST_BLOCK, 1, 512)),
             ("block not a power of two", free(1536, 1, 1536)),
             ("empty disk", free(512, 0, 0)),
-            (
-                "disk too large",
-                free(LARGEST_BLOCK, (LARGEST_DISK / u64::from(LARGEST_BLOCK)) as u32 + 1, LARGEST_DISK + 512),
-            ),
             ("part of a sector", Image { capacity: 1535, ..Image::default() }),
             ("more blocks than the disk has", Image { map: vec![FREE, 0, ZERO, FREE], ..Image::default() }),
             ("fewer blocks than the disk has", Image { map: vec![FREE, 0], ..Image::default() }),
@@ -570,6 +566,9 @@ mod tests {
             let data = image.bytes();
             assert_eq!(refusal(open(&data)), MALFORMED, "{what}");
         }
+        let oversized =
+            free(LARGEST_BLOCK, (LARGEST_DISK / u64::from(LARGEST_BLOCK)) as u32 + 1, LARGEST_DISK + 512).bytes();
+        assert_eq!(refusal(open(&oversized)), TOO_LARGE.to_string(), "disk too large");
         // Data that ends one byte before its last block does.
         let data = Image::default().bytes();
         assert_eq!(refusal(open(&data[..data.len() - 1])), MALFORMED);
