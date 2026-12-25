@@ -926,3 +926,120 @@ fn cli_inspects_and_imports_standalone_qcow2_disk_and_refuses_backed_images() {
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("backing file"));
 }
+
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
+#[test]
+fn cli_exports_inspects_and_imports_portable_archive_with_branched_snapshots_and_data_disks() {
+    let required = cfg!(target_os = "linux") && std::env::var_os("CI").is_some();
+    if !Command::new("qemu-img").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        assert!(!required, "Linux CI must install qemu-utils");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src_lib = dir.path().join("src.json");
+    let dst_lib = dir.path().join("dst.json");
+    let run = |lib: &std::path::Path, args: &[&str]| boxcraft().arg("--library").arg(lib).args(args).output().unwrap();
+    let json = |lib: &std::path::Path, args: &[&str]| -> Value {
+        let out = run(lib, args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // Create a multi-disk BIOS machine with NAT and a branched snapshot tree carrying historical RAM and descriptions.
+    let created = json(
+        &src_lib,
+        &[
+            "create",
+            "PortableLab",
+            "--guest",
+            "Alpine Linux",
+            "--architecture",
+            "x86_64",
+            "--firmware",
+            "bios",
+            "--memory-mib",
+            "512",
+            "--disk-gib",
+            "1",
+            "--network",
+            "nat",
+        ],
+    );
+    let src_id = created["id"].as_str().unwrap().to_owned();
+    let _ = json(&src_lib, &["disk", &src_id, "--engine", "qemu"]);
+    let _ = json(&src_lib, &["data-disk", &src_id, "--add", "1"]);
+
+    // Base snapshot A (512 MiB), child B (1024 MiB), then restore A and branch C (768 MiB).
+    let _ = json(&src_lib, &["snapshot", &src_id, "create", "BaseA"]);
+    let _ = json(&src_lib, &["snapshot", &src_id, "describe", "BaseA", "--description", "Clean base"]);
+    let _ = json(&src_lib, &["edit", &src_id, "--memory-mib", "1024"]);
+    let _ = json(&src_lib, &["snapshot", &src_id, "create", "BranchB"]);
+    let _ = json(&src_lib, &["snapshot", &src_id, "restore", "BaseA", "--confirm"]);
+    let _ = json(&src_lib, &["edit", &src_id, "--memory-mib", "768"]);
+    let _ = json(&src_lib, &["snapshot", &src_id, "create", "BranchC"]);
+    let _ = json(&src_lib, &["snapshot", &src_id, "describe", "BranchC", "--description", "Second branch"]);
+
+    // Export portable native archive; BIOS rejects --include-uefi-vars cleanly.
+    let archive_path = dir.path().join("portable-lab.boxcraft");
+    let bad_uefi = run(&src_lib, &["export-archive", &src_id, archive_path.to_str().unwrap(), "--include-uefi-vars"]);
+    assert!(!bad_uefi.status.success());
+    assert!(!archive_path.exists());
+
+    let exported = json(&src_lib, &["export-archive", &src_id, archive_path.to_str().unwrap()]);
+    assert_eq!(exported["format"], "boxcraft");
+    assert!(archive_path.is_file());
+
+    // Read-only inspect reports portable metadata, data disks, and full snapshot list without mutating libraries.
+    let inspected = boxcraft().args(["inspect", archive_path.to_str().unwrap()]).output().unwrap();
+    assert!(inspected.status.success(), "{}", String::from_utf8_lossy(&inspected.stderr));
+    let info: Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    assert_eq!(info["kind"], "boxcraft_archive");
+    assert_eq!(info["name"], "PortableLab");
+    assert_eq!(info["disk_gib"], 1);
+    assert_eq!(info["data_disk_gib"], serde_json::json!([1]));
+    assert_eq!(info["snapshots"].as_array().unwrap().len(), 3);
+    assert_eq!(info["uefi_variables_included"], false);
+    assert_eq!(info["tpm_excluded"], false);
+
+    // Import into a brand-new library with fresh IDs and disconnected network.
+    let imported = json(&dst_lib, &["import-archive", archive_path.to_str().unwrap(), "--trust-source"]);
+    let dst_id = imported["id"].as_str().unwrap().to_owned();
+    assert_ne!(dst_id, src_id);
+    assert_eq!(imported["machine"]["config"]["name"], "PortableLab");
+    assert_eq!(imported["machine"]["config"]["network"], "disconnected");
+    assert_eq!(imported["machine"]["config"]["memory_mib"], 768);
+    assert_eq!(imported["machine"]["data_disks"].as_array().unwrap().len(), 1);
+
+    // Branched snapshot tree, descriptions, and historical RAM survive import across both branches!
+    let listed = json(&dst_lib, &["snapshot", &dst_id, "list"]);
+    let tree = listed["tree"].as_array().unwrap();
+    assert_eq!(tree.len(), 3);
+    assert_eq!(listed["current"]["parent"], "BranchC");
+    let node_b = tree.iter().find(|n| n["name"] == "BranchB").unwrap();
+    let node_c = tree.iter().find(|n| n["name"] == "BranchC").unwrap();
+    assert_eq!(node_b["parent"], "BaseA");
+    assert_eq!(node_c["parent"], "BaseA");
+    assert_eq!(node_c["description"], "Second branch");
+
+    let _ = json(&dst_lib, &["snapshot", &dst_id, "restore", "BranchB", "--confirm"]);
+    let after_b = json(&dst_lib, &["list"]);
+    assert_eq!(after_b[0]["config"]["memory_mib"], 1024);
+
+    let _ = json(&dst_lib, &["snapshot", &dst_id, "restore", "BaseA", "--confirm"]);
+    let after_a = json(&dst_lib, &["list"]);
+    assert_eq!(after_a[0]["config"]["memory_mib"], 512);
+
+    // Tampering with a single byte inside the archived disk payload must fail SHA-256 verification
+    // without polluting the destination library.
+    let mut tampered = std::fs::read(&archive_path).unwrap();
+    let flip_index = tampered.len() - 1536;
+    tampered[flip_index] ^= 0xFF;
+    let bad_archive = dir.path().join("tampered.boxcraft");
+    std::fs::write(&bad_archive, tampered).unwrap();
+    let failed_import =
+        run(&dst_lib, &["import-archive", bad_archive.to_str().unwrap(), "--trust-source", "--name", "TamperedCopy"]);
+    assert!(!failed_import.status.success());
+    let stderr = String::from_utf8_lossy(&failed_import.stderr);
+    assert!(stderr.contains("SHA-256") || stderr.contains("integrity"), "{stderr}");
+    assert_eq!(json(&dst_lib, &["list"]).as_array().unwrap().len(), 1);
+}

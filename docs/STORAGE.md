@@ -834,6 +834,20 @@ The command prints what the appliance holds under `carried` and what it leaves o
 
 This is a cold migration, not a complete backup. For one-file OVA exports, the compressed archive member must fit the standard ustar size limit. The appliance is unsigned and contains the source disk data: export it only to a trusted destination.
 
+### Export and import a portable native archive (`.boxcraft`)
+
+To carry a powered-off QEMU machine together with all attached data disks, its full offline snapshot tree (`snapshots.json` and per-snapshot hardware metadata), and its sanitized portable machine definition between BoxCraft libraries, use a portable native `.boxcraft` archive:
+
+```sh
+"$cli" export-archive "$id" ./lab.boxcraft
+"$cli" export-archive "$id" ./uefi-lab.boxcraft --include-uefi-vars
+"$cli" inspect ./lab.boxcraft
+"$cli" import-archive ./lab.boxcraft --trust-source
+```
+
+- **Manifest-first and SHA-256 verified.** The first POSIX ustar member is `manifest.json` (<= 1 MiB), so `inspect` reads machine settings, disk sizes, snapshot names, UEFI variable status and exclusions without extracting any disk bytes. `import-archive` verifies every member's size and SHA-256 digest, checks every QCOW2 image (refusing backing files, external data, encryption and live-memory snapshots), assigns fresh machine and disk IDs, remaps snapshot metadata and registers the machine atomically.
+- **No silent secrets or host-local leakage.** TPM state is never archived (a machine with TPM on requires `--without-tpm` and imports with TPM off), encrypted disks and live-memory snapshots are refused, UEFI variables are left out unless `--include-uefi-vars` is passed explicitly, and network mode resets to `Disconnected` with host-local port forwards, shared folders, clipboard sharing, remote display, render node, logs and captures stripped.
+
 ### Export a machine that has a TPM
 
 TPM state is never written to an export. A machine with the TPM on is refused, with nothing written, unless you agree to leave the TPM behind: `--without-tpm` on `export-disk` and `export-appliance`, or the tick **Export without the TPM and its state** on the desktop's export page, which keeps **Export** off until it is set. The source machine keeps its TPM and its state. The copy arrives with the TPM off, and the appliance records that a TPM was left out, so `inspect` and the import say so.

@@ -4,6 +4,7 @@ use super::Error;
 use boxcraft_model::{Disk, Library, Machine, MachineId};
 use std::path::{Path, PathBuf};
 
+mod archive;
 #[cfg(qcow_store)]
 mod disk_export;
 #[cfg(qcow_store)]
@@ -13,6 +14,11 @@ mod os;
 pub mod tree;
 #[cfg(qcow_store)]
 mod tx;
+
+pub use archive::{
+    ARCHIVE_EXTENSION, ArchiveExportOptions, ArchiveManifest, ArchiveSummary, inspect_archive, is_archive_path,
+    sanitize_definition,
+};
 
 /// A UEFI disk's snapshots each keep the variables file as it was when the snapshot was taken,
 /// in this folder, named by the snapshot's name in hexadecimal.
@@ -244,6 +250,22 @@ impl DiskLease {
         disk_export::export_appliance(self, config, destination, mode, tpm_left_out)
     }
 
+    /// Export a portable native `.boxcraft` archive carrying all disks, offline snapshot DAG,
+    /// sanitized portable machine metadata, and optional UEFI variables.
+    #[cfg(qcow_store)]
+    pub fn export_archive(
+        &self,
+        config: &boxcraft_model::Definition,
+        destination: &Path,
+        options: ArchiveExportOptions,
+    ) -> Result<(PathBuf, ArchiveManifest), Error> {
+        #[cfg(not(target_os = "linux"))]
+        if self.native.is_some() {
+            return qemu_only();
+        }
+        archive::export_archive(self, config, destination, options)
+    }
+
     pub fn snapshot(self, name: &str, action: SnapshotAction) -> Result<(), Error> {
         platform::snapshot(&self, name, action)
     }
@@ -459,6 +481,27 @@ pub struct DisposableOverlays {
     pub efi: Option<(PathBuf, PathBuf)>,
 }
 
+/// Import a verified `.boxcraft` portable native archive into a new powered-off machine folder.
+#[cfg(qcow_store)]
+pub fn import_archive(
+    library_path: &Path,
+    previous: &Library,
+    archive_path: &Path,
+    name_override: Option<String>,
+) -> Result<(Library, MachineId, ArchiveSummary), Error> {
+    archive::import_archive(library_path, previous, archive_path, name_override)
+}
+
+#[cfg(not(qcow_store))]
+pub fn import_archive(
+    _: &Path,
+    _: &Library,
+    _: &Path,
+    _: Option<String>,
+) -> Result<(Library, MachineId, ArchiveSummary), Error> {
+    Err(Error::Disk("Importing a portable archive requires a QEMU host".into()))
+}
+
 /// Create the disk of the host's own engine: a raw image for Apple's framework, a VHDX for Hyper-V.
 #[cfg(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64")))]
 pub use native::allocate as allocate_native;
@@ -631,10 +674,10 @@ mod platform {
     use std::process::{Command, Stdio};
 
     const GIB: u64 = 1024 * 1024 * 1024;
-    const IMAGE: &str = "disk.qcow2";
-    const SPEC: &str = "spec.json";
-    const PENDING_CLONE: &str = "clone.pending.json";
-    const VARS: &str = "vars.fd";
+    pub(super) const IMAGE: &str = "disk.qcow2";
+    pub(super) const SPEC: &str = "spec.json";
+    pub(super) const PENDING_CLONE: &str = "clone.pending.json";
+    pub(super) const VARS: &str = "vars.fd";
     /// The variables file a Secure Boot change replaced, named for the setting it belongs to.
     /// One at most is kept, until the next successful start.
     const KEPT_VARS: [(SecureBoot, &str); 3] = [
@@ -652,15 +695,15 @@ mod platform {
 
     #[derive(Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Spec {
-        version: u32,
-        machine: MachineId,
-        disk: Disk,
-        code: Option<String>,
+    pub(super) struct Spec {
+        pub version: u32,
+        pub machine: MachineId,
+        pub disk: Disk,
+        pub code: Option<String>,
         // Left out while off, so a disk without Secure Boot keeps the spec it always had and a
         // build that predates the setting refuses a disk it could not start correctly.
         #[serde(default, skip_serializing_if = "SecureBoot::is_off")]
-        secure_boot: SecureBoot,
+        pub secure_boot: SecureBoot,
     }
 
     pub fn directory(path: &Path, id: MachineId) -> Result<PathBuf, Error> {
@@ -968,7 +1011,7 @@ mod platform {
         Ok(inspect_details(image, disk)?.into_iter().map(|snapshot| snapshot.name).collect())
     }
 
-    fn inspect_details(image: &Path, disk: &Disk) -> Result<Vec<OnDisk>, Error> {
+    pub(super) fn inspect_details(image: &Path, disk: &Disk) -> Result<Vec<OnDisk>, Error> {
         // Reject non-standalone images before asking a provider to parse or follow references.
         let mut header = [0; 104];
         private_file(image)?.read_exact(&mut header)?;
@@ -1586,7 +1629,7 @@ mod platform {
     // Standalone QCOW2 v3 image eligible for full-history cloning: allows internal snapshots and
     // compression/extended-L2 flags while forbidding backing files, encryption, dirty/corrupt flags
     // and external data files.
-    fn full_history_clone_header(header: &[u8; 104]) -> bool {
+    pub(super) fn full_history_clone_header(header: &[u8; 104]) -> bool {
         let incompatible = u64::from_be_bytes(header[72..80].try_into().unwrap());
         &header[..8] == b"QFI\xfb\x00\x00\x00\x03"
             && header[8..20] == [0; 12]
@@ -1811,7 +1854,7 @@ mod platform {
 
     // Image conversion and verification can take minutes. Writers that ignore
     // BoxCraft's advisory lock may have replaced the inventory in that time.
-    fn commit_volume(
+    pub(super) fn commit_volume(
         path: &Path,
         previous: &Library,
         next: &Library,
@@ -1826,7 +1869,7 @@ mod platform {
         })
     }
 
-    fn clear_pending(dir: &Path) -> Result<(), Error> {
+    pub(super) fn clear_pending(dir: &Path) -> Result<(), Error> {
         match fs::remove_file(dir.join(PENDING_CLONE)) {
             Ok(()) => os::sync_dir(dir)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1979,7 +2022,7 @@ mod platform {
     /// Existing files serialize a bare `Machine`, which parses as `Legacy` with strict import checks.
     #[derive(serde::Serialize, serde::Deserialize)]
     #[serde(untagged)]
-    enum PendingMarker {
+    pub(super) enum PendingMarker {
         Clone { machine: Machine, allow_unknown_parents: bool },
         Legacy(Machine),
     }
@@ -2266,7 +2309,7 @@ mod platform {
 
     /// Write a new private variables file. It is always raw: a qcow2 template is converted once,
     /// so QEMU never has to probe a guest-writable file. With `raw`, the source is copied as it is.
-    fn write_vars(template: &Path, target: &Path, raw: bool) -> Result<(), Error> {
+    pub(super) fn write_vars(template: &Path, target: &Path, raw: bool) -> Result<(), Error> {
         let mut vars = os::create_new(target)?;
         match firmware::image(template)? {
             (firmware::Format::Qcow2, size) if !raw => {
@@ -3208,14 +3251,14 @@ mod platform {
     }
 
     /// Where the variables file saved with snapshot `name` is kept.
-    fn saved_vars(dir: &Path, name: &str) -> PathBuf {
+    pub(super) fn saved_vars(dir: &Path, name: &str) -> PathBuf {
         let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
         dir.join(SNAPSHOT_VARS).join(format!("{hex}.fd"))
     }
 
     /// The variables file saved with snapshot `name`. A snapshot made by hand with qemu-img has none,
     /// and restoring its disk alone would pair it with the variables of another moment.
-    fn saved_vars_for(dir: &Path, vars: &Path, name: &str) -> Result<PathBuf, Error> {
+    pub(super) fn saved_vars_for(dir: &Path, vars: &Path, name: &str) -> Result<PathBuf, Error> {
         if !tx::ensure_private_subdir(dir, SNAPSHOT_VARS, false)? {
             return Err(Error::Disk(
                 "This snapshot has no saved UEFI variables, so restoring it would pair its disk with variables from another moment. Nothing was changed.".into(),
@@ -3233,7 +3276,7 @@ mod platform {
 
     /// Copy `from` over `to` through a private staging file beside `to`. The copy keeps the file's
     /// holes, since an Arm64 variables file is 64 MiB of mostly nothing.
-    fn copy_vars(from: &Path, to: &Path) -> Result<(), Error> {
+    pub(super) fn copy_vars(from: &Path, to: &Path) -> Result<(), Error> {
         let folder = to.parent().ok_or_else(|| Error::Disk("Missing machine folder".into()))?;
         let (stage, file) = os::StagedFile::create(folder, tx::TX_VARS_STAGE)?;
         os::copy_image(folder, &private_file(from)?, &file)?;

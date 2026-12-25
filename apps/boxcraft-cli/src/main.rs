@@ -100,9 +100,19 @@ enum Command {
     Check,
     /// Suggest editable hardware and guest settings from a local ISO.
     Plan { iso: PathBuf },
-    /// Preview an OVF or the first descriptor of an OVA without extraction, or say what a .vbox or .vmx
-    /// machine or a standalone .img, .raw, .qcow2, .vdi, .vhd or .vmdk disk holds. Nothing is copied, started or changed.
+    /// Preview an OVF or the first descriptor of an OVA without extraction, a portable .boxcraft archive,
+    /// a .vbox or .vmx machine, or a standalone .img, .raw, .qcow2, .vdi, .vhd or .vmdk disk. Nothing is copied, started or changed.
     Inspect { path: PathBuf },
+    /// Import a verified portable native .boxcraft archive with its disks, offline snapshot tree,
+    /// and portable machine settings. Leaves the imported machine powered off and disconnected.
+    ImportArchive {
+        path: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        /// Proceed after reviewing `inspect` for this untrusted archive source.
+        #[arg(long, required = true)]
+        trust_source: bool,
+    },
     /// Import one local raw or stream-optimized VMDK appliance as a QEMU disk machine. Leaves it powered off
     /// and disconnected. `inspect` shows what the appliance declares and what an import does not carry.
     ImportAppliance {
@@ -476,6 +486,19 @@ enum Command {
         /// Export a machine that has a TPM without the TPM's state, which is never exported. The
         /// copy arrives with the TPM off and loses what the guest sealed to it: for Windows,
         /// BitLocker keys and Windows Hello.
+        #[arg(long)]
+        without_tpm: bool,
+    },
+    /// Export a powered-off QEMU machine as a portable native .boxcraft archive carrying its system
+    /// and data disks, offline snapshot DAG, and sanitized portable hardware settings. TPM secrets
+    /// and host-local settings are never exported.
+    ExportArchive {
+        id: MachineId,
+        destination: PathBuf,
+        /// Include UEFI variable stores (`vars.fd` and per-snapshot saved variables) for a UEFI machine.
+        #[arg(long)]
+        include_uefi_vars: bool,
+        /// Export a machine that has a TPM without its TPM state, which is never exported.
         #[arg(long)]
         without_tpm: bool,
     },
@@ -1181,8 +1204,23 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             }
             result
         }
+        Command::Inspect { path } if boxcraft_engine::is_archive_path(&path) => {
+            json!(boxcraft_engine::inspect_archive(&path)?)
+        }
         Command::Inspect { path } if boxcraft_engine::ExistingKind::of(&path).is_some() => {
             json!(boxcraft_engine::inspect_existing(&path)?)
+        }
+        Command::ImportArchive { path, name, trust_source: true } => {
+            let mut manager = open()?;
+            let (id, summary) = manager.import_archive(&path, name)?;
+            let mut result = imported(&manager, id, summary.tpm_excluded)?;
+            result["snapshots"] = json!(summary.snapshots);
+            result["uefi_variables_included"] = json!(summary.uefi_variables_included);
+            result["exclusions"] = json!(summary.exclusions);
+            result
+        }
+        Command::ImportArchive { trust_source: false, .. } => {
+            return Err("An explicit --trust-source is required".into());
         }
         Command::Inspect { path } => {
             let appliance = inspect(&path)?;
@@ -1693,6 +1731,11 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let options = boxcraft_engine::ExportOptions { without_tpm };
             let export = open()?.export_appliance(id, &destination, mode, options)?;
             json!({"appliance": export.path, "format": export.format, "carried": export.carried, "not_carried": export.not_carried})
+        }
+        Command::ExportArchive { id, destination, include_uefi_vars, without_tpm } => {
+            let options = boxcraft_engine::ArchiveExportOptions { without_tpm, include_uefi_vars };
+            let export = open()?.export_archive(id, &destination, options)?;
+            json!({"archive": export.path, "format": export.format, "carried": export.carried, "not_carried": export.not_carried})
         }
         Command::Clone { id, name, with_snapshots } => {
             let mut manager = open()?;
