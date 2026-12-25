@@ -1515,7 +1515,8 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                         return Err("Supply one password line through a pipe with --password-stdin".into());
                     }
                     let mut text = Zeroizing::new(String::new());
-                    std::io::stdin().lock().take(131).read_to_string(&mut text)?;
+                    // 129 characters of up to four bytes and a line ending: enough to tell a line that is too long.
+                    std::io::stdin().lock().take(129 * 4 + 2).read_to_string(&mut text)?;
                     let line = Zeroizing::new(text.lines().next().unwrap_or_default().to_owned());
                     if text.lines().count() != 1 || line.contains('\r') || line.chars().count() > 128 {
                         return Err("Supply exactly one password line of at most 128 characters".into());

@@ -368,6 +368,41 @@ fn forwards_and_shares_are_refused_where_no_backend_applies_them() {
 }
 
 #[test]
+fn a_macos_account_password_is_read_whole_whatever_characters_it_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("lab.json");
+    let made = Command::new(env!("CARGO_BIN_EXE_boxcraft-cli"))
+        .arg("--library")
+        .arg(&library)
+        .args(["create", "Mac"])
+        .output()
+        .unwrap();
+    let id = serde_json::from_slice::<Value>(&made.stdout).unwrap()["id"].as_str().unwrap().to_owned();
+    // No macOS guest can be set up here, so the command stops right after it has read the password.
+    let answer = |password: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_boxcraft-cli"))
+            .arg("--library")
+            .arg(&library)
+            .args(["install-macos", &id, "--ipsw", "none.ipsw", "--user", "lab", "--full-name", "Lab"])
+            .args(["--password-stdin", "--accept-license"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A refusal may come before the whole line is written.
+        let _ = writeln!(child.stdin.take().unwrap(), "{password}");
+        String::from_utf8(child.wait_with_output().unwrap().stderr).unwrap()
+    };
+    let longest = "é".repeat(128);
+    assert!(answer(&longest).contains("macOS"), "{}", answer(&longest));
+    // One more character is refused, not cut off: the account would get a password nobody typed.
+    for long in [format!("{longest}é"), "a".repeat(129), format!("a{}", "é".repeat(200))] {
+        assert!(answer(&long).contains("at most 128 characters"), "{}", answer(&long));
+    }
+}
+
+#[test]
 fn a_closed_output_pipe_ends_the_cli_without_a_panic_or_message() {
     let dir = tempfile::tempdir().unwrap();
     for command in [&["catalog"][..], &["list"], &["credits"]] {
