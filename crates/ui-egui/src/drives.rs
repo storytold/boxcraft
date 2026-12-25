@@ -104,6 +104,8 @@ pub(super) enum Request {
     Export(crate::export::Target),
     /// Copy the host's GPU driver into the running Hyper-V guest.
     GpuDrivers,
+    /// Create an explicit pre-change rollback checkpoint before installing or upgrading guest tools or drivers.
+    DriverCheckpoint,
 }
 
 enum Outcome {
@@ -174,6 +176,7 @@ impl Job {
             Request::RemoveDataDisk(_) => "Removing the data disk…",
             Request::Export(_) => "Exporting the virtual disk. Large disks may take a few minutes.",
             Request::GpuDrivers => "Copying the GPU driver into the guest. This may take a few minutes.",
+            Request::DriverCheckpoint => "Creating pre-change rollback checkpoint…",
         };
         let phase = Arc::new(Mutex::new(text.to_owned()));
         // A Windows install may first download the driver disc, which can be cancelled like a recipe's preparation.
@@ -397,6 +400,12 @@ fn run(
                 copied.guest_folder
             ))
         }),
+        Request::DriverCheckpoint => manager.create_driver_checkpoint(id, None, None).map(|checkpoint| {
+            Outcome::Done(format!(
+                "Saved pre-change rollback checkpoint \"{}\" ({}). Restore it from Snapshots if a driver or guest-tools update breaks the guest.",
+                checkpoint.name, checkpoint.scope
+            ))
+        }),
         Request::List => manager.snapshot_tree(id).map(|tree| Outcome::Snapshots { tree, restored: false }),
         Request::Snapshot(operation, name) => {
             let restored = operation == SnapshotAction::Restore;
@@ -526,7 +535,7 @@ impl Desktop {
             return;
         }
         // A suspend stops the guest of the open console itself, so it does not wait for that session to end.
-        let own = matches!(request, Request::Suspend | Request::GpuDrivers)
+        let own = matches!(request, Request::Suspend | Request::GpuDrivers | Request::DriverCheckpoint)
             && self.session.as_ref().is_some_and(|r| r.id == id);
         if !BACKGROUND_HOST && self.session.is_some() && !own {
             self.message = "Finish or detach the current session first.".into();
@@ -721,6 +730,7 @@ impl Desktop {
             let started = job.start;
             self.job = None;
             let reload = self.manager.reload();
+            self.rollback = None;
             self.next_probe = None;
             self.page = None;
             self.devices = None;
