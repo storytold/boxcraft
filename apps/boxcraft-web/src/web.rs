@@ -1,6 +1,7 @@
 //! Browser runtime (`craft_ui::shell::app::start_web` + `web-sys` `fetch` + `craft-web-host` + `craft-web-api`).
 use crate::state::{
-    AppState, Incoming, Outgoing, RpcError, decode_reply, encode_request, verify_http_response_fingerprint,
+    AppState, Incoming, Outgoing, RpcError, classify_http_status_error, decode_reply, encode_request,
+    verify_http_response_fingerprint,
 };
 use boxcraft_model::Machine;
 use boxcraft_remote::{HOST_FINGERPRINT_HEADER, HostReport, MachineStatus, Operation, ServerUrl};
@@ -215,7 +216,7 @@ async fn rpc_call(
         .map_err(|e| RpcError::Other(format!("Could not construct request: {e:?}")))?;
     let window = web_sys::window().ok_or_else(|| RpcError::Other("Browser window unavailable".to_owned()))?;
     let resp_value = JsFuture::from(window.fetch_with_request(&request)).await.map_err(|_| {
-        RpcError::Other(
+        RpcError::Transport(
             "Network or CORS error reaching server. Verify the server is running and allows this browser origin."
                 .to_owned(),
         )
@@ -227,19 +228,22 @@ async fn rpc_call(
     // Verify host identity before inspecting status codes or bodies.
     let verified_fingerprint =
         verify_http_response_fingerprint(status, expected_fingerprint, observed_header.as_deref())?;
-    let text_promise = response.text().map_err(|e| RpcError::Other(format!("Failed reading response body: {e:?}")))?;
+    let text_promise =
+        response.text().map_err(|e| RpcError::Transport(format!("Failed reading response body: {e:?}")))?;
     let text = JsFuture::from(text_promise)
         .await
-        .map_err(|e| RpcError::Other(format!("Failed awaiting response body: {e:?}")))?
+        .map_err(|e| RpcError::Transport(format!("Failed awaiting response body: {e:?}")))?
         .as_string()
         .unwrap_or_default();
     if status != 200 {
-        if let Ok(err_json) = serde_json::from_str::<Value>(&text)
+        let detail = if let Ok(err_json) = serde_json::from_str::<Value>(&text)
             && let Some(msg) = err_json.get("error").and_then(Value::as_str)
         {
-            return Err(RpcError::Other(format!("HTTP {status}: {msg}")));
-        }
-        return Err(RpcError::Other(format!("HTTP {status} from server")));
+            format!("HTTP {status}: {msg}")
+        } else {
+            format!("HTTP {status} from server")
+        };
+        return Err(classify_http_status_error(status, detail));
     }
     let decoded = decode_reply(text.as_bytes()).map_err(RpcError::Other)?;
     Ok((decoded, verified_fingerprint))

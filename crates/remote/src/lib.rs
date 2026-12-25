@@ -70,6 +70,11 @@ pub const fn validate_remote_scroll(notches: i8) -> Result<(), &'static str> {
     }
 }
 
+/// Validate a remote pointer drag between two distinct source framebuffer pixels.
+pub const fn validate_remote_drag(from_x: u16, from_y: u16, to_x: u16, to_y: u16) -> Result<(), &'static str> {
+    if from_x == to_x && from_y == to_y { Err("Remote drag start and end points must differ.") } else { Ok(()) }
+}
+
 /// Validate and normalize a BoxCraft remote host identity fingerprint (`sha256:<64 hex digits>`).
 pub fn normalize_host_fingerprint(input: &str) -> Result<String, &'static str> {
     let trimmed = input.trim();
@@ -165,6 +170,8 @@ pub enum Operation {
     TypeText { id: MachineId, text: String },
     /// Click at source guest framebuffer pixel coordinates. Requires --allow-input.
     Click { id: MachineId, x: u16, y: u16, button: RemotePointerButton, count: u8 },
+    /// Drag the primary pointer button between two source guest framebuffer pixels. Requires --allow-input.
+    Drag { id: MachineId, from_x: u16, from_y: u16, to_x: u16, to_y: u16 },
     /// Scroll the pointer wheel at source guest framebuffer coordinates. Requires --allow-input.
     Scroll {
         id: MachineId,
@@ -612,6 +619,7 @@ mod tests {
             Operation::Key { id, key: "ctrl+alt+backspace".into(), confirm: false },
             Operation::TypeText { id, text: "hello\n".into() },
             Operation::Click { id, x: 100, y: 200, button: RemotePointerButton::Left, count: 2 },
+            Operation::Drag { id, from_x: 10, from_y: 20, to_x: 110, to_y: 120 },
             Operation::Scroll { id, x: 100, y: 200, notches: -3 },
             Operation::ReleaseKeys { id },
         ] {
@@ -644,6 +652,10 @@ mod tests {
         assert!(validate_remote_scroll(0).is_err());
         assert!(validate_remote_scroll(11).is_err());
         assert!(validate_remote_scroll(-11).is_err());
+
+        assert!(validate_remote_drag(10, 20, 30, 20).is_ok());
+        assert!(validate_remote_drag(10, 20, 10, 40).is_ok());
+        assert!(validate_remote_drag(10, 20, 10, 20).is_err());
     }
 
     #[test]

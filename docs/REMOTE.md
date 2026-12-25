@@ -142,14 +142,19 @@ bounded guest screen frames (at most 640 × 360) with `if_none_match` hash
 deduplication so unchanged frames return a small reply without resending pixel
 data; omit it to keep guest pixels private even if power control is enabled.
 The separate `--allow-input` grant enables bounded keyboard (`key`, `type_text`),
-pointer (`click`, `scroll`), and modifier/button recovery (`release_keys`)
+pointer (`click`, `drag`, `scroll`), and modifier/button recovery (`release_keys`)
 operations for running guests; `interactive_console` is reported true only when
 both `--allow-preview` and `--allow-input` are enabled. `ctrl+alt+delete` still
 requires explicit confirmation. In `boxcraft-web`, **Live console** streams
 bounded deduplicated frames view-only by default; **Allow guest keyboard and
 pointer input** must be opted in per session, clears automatically on browser
-focus loss, stop, power control or disconnect, and sends `release_keys` to
-prevent stuck modifiers. Nothing is recorded or sent to another service.
+focus loss, transport interruption, stop, power control or disconnect, and sends
+`release_keys` to prevent stuck modifiers. Transient network drops or HTTP
+502/503/504 restarts pause guest input and retry up to 6 times with capped
+exponential backoff (0.5 s to 8 s, with a manual **Retry now** button), sending
+`release_keys` upon reconnection while keeping input disarmed until explicitly
+re-enabled; host-fingerprint mismatches, auth/revocation errors and stopped
+guests never retry. Nothing is recorded or sent to another service.
 
 The persistent HTTP server can also start and control supported Windows x64
 guests. Unlike an independent SSH request, it stays alive while a Windows

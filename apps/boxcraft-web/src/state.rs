@@ -7,7 +7,8 @@ use boxcraft_model::{Machine, MachineId};
 use boxcraft_remote::{
     BackendStatus, GuestPreview, HostReport, MachineStatus, Operation, PROTOCOL_VERSION, RemoteControl,
     RemotePointerButton, Reply, Request, ServerUrl, available_controls, map_display_point, normalize_host_fingerprint,
-    validate_remote_click, validate_remote_key, validate_remote_scroll, validate_remote_text, verify_host_fingerprint,
+    validate_remote_click, validate_remote_drag, validate_remote_key, validate_remote_scroll, validate_remote_text,
+    verify_host_fingerprint,
 };
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -85,6 +86,7 @@ pub enum RemoteInput {
     Key { key: String, confirm: bool },
     TypeText { text: String },
     Click { x: u16, y: u16, button: RemotePointerButton, count: u8 },
+    Drag { from_x: u16, from_y: u16, to_x: u16, to_y: u16 },
     Scroll { x: u16, y: u16, notches: i8 },
     ReleaseKeys,
 }
@@ -95,6 +97,7 @@ impl RemoteInput {
             Self::Key { key, confirm } => Operation::Key { id, key, confirm },
             Self::TypeText { text } => Operation::TypeText { id, text },
             Self::Click { x, y, button, count } => Operation::Click { id, x, y, button, count },
+            Self::Drag { from_x, from_y, to_x, to_y } => Operation::Drag { id, from_x, from_y, to_x, to_y },
             Self::Scroll { x, y, notches } => Operation::Scroll { id, x, y, notches },
             Self::ReleaseKeys => Operation::ReleaseKeys { id },
         }
@@ -105,10 +108,30 @@ impl RemoteInput {
             Self::Key { key, .. } => validate_remote_key(key),
             Self::TypeText { text } => validate_remote_text(text),
             Self::Click { count, .. } => validate_remote_click(*count),
+            Self::Drag { from_x, from_y, to_x, to_y } => validate_remote_drag(*from_x, *from_y, *to_x, *to_y),
             Self::Scroll { notches, .. } => validate_remote_scroll(*notches),
             Self::ReleaseKeys => Ok(()),
         }
     }
+}
+
+/// Maximum consecutive transient transport retries before stopping the live console.
+pub const MAX_RECONNECT_ATTEMPTS: u8 = 6;
+/// Initial delay before retrying a transiently interrupted live frame poll.
+pub const RECONNECT_BASE_DELAY_SECS: f64 = 0.5;
+/// Upper bound on the exponential backoff interval between live reconnect attempts.
+pub const RECONNECT_MAX_DELAY_SECS: f64 = 8.0;
+
+/// Compute the bounded exponential backoff delay in seconds for reconnect attempt `attempt` (1-based).
+pub fn reconnect_backoff_secs(attempt: u8) -> f64 {
+    let shift = i32::from(attempt.saturating_sub(1).min(8));
+    (RECONNECT_BASE_DELAY_SECS * 2f64.powi(shift)).min(RECONNECT_MAX_DELAY_SECS)
+}
+
+/// Classify a non-200 HTTP response into a retryable transient transport error (`502`/`503`/`504`)
+/// or a non-retryable RPC/auth error (`401`/`403`/`400`/`404`/`500`, etc.).
+pub fn classify_http_status_error(status: u16, detail: String) -> RpcError {
+    if matches!(status, 502..=504) { RpcError::Transport(detail) } else { RpcError::Other(detail) }
 }
 
 /// Maximum consecutive boot-wait retries while a freshly started guest has not drawn its first frame yet.
@@ -120,10 +143,14 @@ pub struct LiveConsole {
     pub next_poll_at_secs: f64,
     pub in_flight: bool,
     pub boot_frame_retries: u8,
+    pub reconnect_attempts: u8,
+    pub reconnecting_reason: Option<String>,
+    pub needs_release_on_reconnect: bool,
     pub can_accept_input: bool,
     pub input_armed: bool,
     pub input_in_flight: bool,
     pub pending_inputs: VecDeque<RemoteInput>,
+    pub drag_origin: Option<(u16, u16)>,
     pub scroll_accum: f32,
     pub type_buffer: String,
     pub last_input_error: Option<String>,
@@ -172,17 +199,19 @@ pub enum Outgoing {
     },
 }
 
-/// Distinguishes host identity verification failures from ordinary transport or RPC errors.
+/// Distinguishes host identity verification failures and transient transport interruptions from
+/// ordinary RPC or authorization errors.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RpcError {
     Identity(String),
+    Transport(String),
     Other(String),
 }
 
 impl RpcError {
     pub fn as_str(&self) -> &str {
         match self {
-            Self::Identity(msg) | Self::Other(msg) => msg,
+            Self::Identity(msg) | Self::Transport(msg) | Self::Other(msg) => msg,
         }
     }
 }
@@ -420,10 +449,14 @@ impl AppState {
             next_poll_at_secs: now_secs,
             in_flight: true,
             boot_frame_retries: 0,
+            reconnect_attempts: 0,
+            reconnecting_reason: None,
+            needs_release_on_reconnect: false,
             can_accept_input,
             input_armed: false,
             input_in_flight: false,
             pending_inputs: VecDeque::new(),
+            drag_origin: None,
             scroll_accum: 0.0,
             type_buffer: String::new(),
             last_input_error: None,
@@ -473,6 +506,10 @@ impl AppState {
                     Some("Guest input requires a running machine. Resume and check status first.".into());
                 return None;
             }
+            if live.reconnecting_reason.is_some() {
+                live.last_input_error = Some("Wait for the live console to reconnect before enabling input.".into());
+                return None;
+            }
             live.input_armed = true;
             live.last_input_error = None;
             return None;
@@ -481,6 +518,7 @@ impl AppState {
             return None;
         }
         live.input_armed = false;
+        live.drag_origin = None;
         live.pending_inputs.clear();
         if live.input_in_flight {
             live.pending_inputs.push_back(RemoteInput::ReleaseKeys);
@@ -561,6 +599,18 @@ impl AppState {
         out
     }
 
+    /// Immediately trigger a reconnect frame poll while waiting on exponential backoff.
+    pub fn retry_live_now(&mut self, now_secs: f64) -> Option<Outgoing> {
+        {
+            let live = self.live.as_mut()?;
+            if live.in_flight || live.reconnecting_reason.is_none() {
+                return None;
+            }
+            live.next_poll_at_secs = now_secs;
+        }
+        self.tick_live(now_secs)
+    }
+
     /// Poll the next live screen frame when the interval has elapsed and no frame request is in flight.
     pub fn tick_live(&mut self, now_secs: f64) -> Option<Outgoing> {
         if self.busy {
@@ -633,6 +683,30 @@ impl AppState {
         self.error = Some(error);
     }
 
+    fn finish_live_frame(&mut self, now_secs: f64) -> Option<Outgoing> {
+        let mut reconnected = false;
+        let mut should_release = false;
+        if let Some(live) = self.live.as_mut() {
+            live.in_flight = false;
+            live.boot_frame_retries = 0;
+            live.next_poll_at_secs = now_secs + LIVE_POLL_INTERVAL_SECS;
+            if live.reconnect_attempts > 0 || live.reconnecting_reason.is_some() {
+                live.reconnect_attempts = 0;
+                live.reconnecting_reason = None;
+                reconnected = true;
+                should_release = std::mem::take(&mut live.needs_release_on_reconnect);
+            }
+        }
+        if reconnected {
+            self.notice =
+                Some("Live console reconnected. Re-enable guest input to send keyboard or pointer events.".into());
+            if should_release {
+                return self.queue_input(RemoteInput::ReleaseKeys);
+            }
+        }
+        None
+    }
+
     pub fn apply(&mut self, event: Incoming) -> Option<Outgoing> {
         let event_gen = match &event {
             Incoming::Connected { generation, .. }
@@ -663,7 +737,7 @@ impl AppState {
                         self.notice = None;
                     }
                     Err(RpcError::Identity(error)) => self.invalidate_for_identity_failure(error),
-                    Err(RpcError::Other(error)) => {
+                    Err(RpcError::Transport(error) | RpcError::Other(error)) => {
                         self.connected = None;
                         self.error = Some(error);
                     }
@@ -681,7 +755,9 @@ impl AppState {
                         }
                     }
                     Err(RpcError::Identity(error)) => self.invalidate_for_identity_failure(error),
-                    Err(RpcError::Other(error)) => self.error = Some(format!("Status check failed: {error}")),
+                    Err(RpcError::Transport(error) | RpcError::Other(error)) => {
+                        self.error = Some(format!("Status check failed: {error}"))
+                    }
                 }
                 None
             }
@@ -703,11 +779,7 @@ impl AppState {
                         return release;
                     }
                     Ok(frame) if frame.unchanged => {
-                        if let Some(live) = self.live.as_mut() {
-                            live.in_flight = false;
-                            live.boot_frame_retries = 0;
-                            live.next_poll_at_secs = now_secs + LIVE_POLL_INTERVAL_SECS;
-                        }
+                        return self.finish_live_frame(now_secs);
                     }
                     Ok(frame) => match frame.rgb() {
                         Ok(rgb) => {
@@ -721,11 +793,7 @@ impl AppState {
                                 rgb,
                                 texture: None,
                             });
-                            if let Some(live) = self.live.as_mut() {
-                                live.in_flight = false;
-                                live.boot_frame_retries = 0;
-                                live.next_poll_at_secs = now_secs + LIVE_POLL_INTERVAL_SECS;
-                            }
+                            return self.finish_live_frame(now_secs);
                         }
                         Err(error) => {
                             let release = self.stop_live();
@@ -737,6 +805,27 @@ impl AppState {
                     Err(RpcError::Identity(error)) => {
                         self.invalidate_for_identity_failure(error);
                         return None;
+                    }
+                    Err(RpcError::Transport(error)) => {
+                        let exhausted =
+                            self.live.as_ref().is_none_or(|live| live.reconnect_attempts >= MAX_RECONNECT_ATTEMPTS);
+                        if exhausted {
+                            self.live = None;
+                            self.error = Some(format!(
+                                "Live console disconnected after {MAX_RECONNECT_ATTEMPTS} reconnect attempts: {error}"
+                            ));
+                            return None;
+                        }
+                        if let Some(live) = self.live.as_mut() {
+                            live.needs_release_on_reconnect |= live.input_armed || live.input_in_flight;
+                            live.input_armed = false;
+                            live.drag_origin = None;
+                            live.pending_inputs.clear();
+                            live.in_flight = false;
+                            live.reconnect_attempts = live.reconnect_attempts.saturating_add(1);
+                            live.next_poll_at_secs = now_secs + reconnect_backoff_secs(live.reconnect_attempts);
+                            live.reconnecting_reason = Some(error);
+                        }
                     }
                     Err(RpcError::Other(error))
                         if self.preview.is_none()
@@ -810,6 +899,15 @@ impl AppState {
                 live.input_in_flight = false;
                 match result {
                     Ok(()) => live.last_input_error = None,
+                    Err(RpcError::Transport(error)) => {
+                        live.input_armed = false;
+                        live.drag_origin = None;
+                        live.pending_inputs.clear();
+                        live.needs_release_on_reconnect = true;
+                        live.last_input_error = Some(format!(
+                            "Connection interrupted while sending input: {error}. Re-enable input once reconnected."
+                        ));
+                    }
                     Err(RpcError::Other(error)) => live.last_input_error = Some(format!("Guest input failed: {error}")),
                     Err(RpcError::Identity(_)) => unreachable!(),
                 }
@@ -834,7 +932,7 @@ impl AppState {
                         self.notice = Some(format!("{label} requested for {target_name}. Check status to confirm."));
                     }
                     Err(RpcError::Identity(error)) => self.invalidate_for_identity_failure(error),
-                    Err(RpcError::Other(error)) => {
+                    Err(RpcError::Transport(error) | RpcError::Other(error)) => {
                         self.error = Some(format!(
                             "{label} was not confirmed for {target_name}: {error}. Check status before trying again."
                         ));
@@ -861,6 +959,7 @@ impl AppState {
                 "fingerprint_verified": host.pinned_fingerprint.is_some(),
                 "machine_count": host.machines.len(),
                 "live_console": self.live.is_some(),
+                "reconnecting": self.live.as_ref().is_some_and(|live| live.reconnecting_reason.is_some()),
                 "input_armed": self.live.as_ref().is_some_and(|live| live.input_armed),
                 "busy": self.busy,
             }),
@@ -868,6 +967,7 @@ impl AppState {
                 "mode": "remote-web",
                 "connected": false,
                 "live_console": false,
+                "reconnecting": false,
                 "input_armed": false,
                 "busy": self.busy,
             }),
@@ -1589,5 +1689,164 @@ mod tests {
         assert_eq!(describe_backend(&BackendStatus::Unavailable { reason: "no kvm".into() }), "Unavailable (no kvm)");
         assert_eq!(describe_backend(&BackendStatus::Planned), "Planned");
         assert_eq!(describe_backend(&BackendStatus::Unsupported), "Unsupported");
+    }
+
+    #[test]
+    fn live_console_drag_validation_and_bounded_reconnect_with_key_recovery() {
+        assert_eq!(reconnect_backoff_secs(1), 0.5);
+        assert_eq!(reconnect_backoff_secs(2), 1.0);
+        assert_eq!(reconnect_backoff_secs(3), 2.0);
+        assert_eq!(reconnect_backoff_secs(4), 4.0);
+        assert_eq!(reconnect_backoff_secs(5), 8.0);
+        assert_eq!(reconnect_backoff_secs(6), 8.0);
+        assert!(matches!(classify_http_status_error(503, "down".into()), RpcError::Transport(_)));
+        assert!(matches!(classify_http_status_error(502, "gw".into()), RpcError::Transport(_)));
+        assert!(matches!(classify_http_status_error(504, "to".into()), RpcError::Transport(_)));
+        assert!(matches!(classify_http_status_error(401, "auth".into()), RpcError::Other(_)));
+        assert!(matches!(classify_http_status_error(403, "forbid".into()), RpcError::Other(_)));
+        assert!(matches!(classify_http_status_error(500, "err".into()), RpcError::Other(_)));
+
+        let mut state = AppState::new("http://127.0.0.1:8698".into());
+        state.token_input = Zeroizing::new("0123456789abcdef0123456789abcdef".into());
+        let (mut report, machines, id) = sample_host(true);
+        report.operations.preview = true;
+        report.operations.live_preview = true;
+        report.operations.input = true;
+        report.operations.interactive_console = true;
+        let disk = machines[0].disk.clone();
+        let Some(Outgoing::Connect { generation, server, .. }) = state.request_connect() else {
+            panic!("expected connect");
+        };
+        state.apply(Incoming::Connected {
+            generation,
+            server,
+            pinned_fingerprint: None,
+            result: Ok((report, machines, None)),
+        });
+        let Some(Outgoing::CheckStatus { .. }) = state.request_status(id) else {
+            panic!("expected status");
+        };
+        state.apply(Incoming::Status {
+            generation,
+            id,
+            now_secs: 10.0,
+            result: Ok(MachineStatus { id, state: Some("running".into()), disk }),
+        });
+        let Some(Outgoing::Preview { live_session: Some(session), .. }) = state.start_live(id, 10.0) else {
+            panic!("expected live start");
+        };
+        let frame = GuestPreview::from_rgba_if_changed(id, 4, 4, &[128; 64], Some(0)).unwrap();
+        let hash = frame.frame_hash;
+        state.apply(Incoming::Preview {
+            generation,
+            id,
+            live_session: Some(session),
+            now_secs: 10.2,
+            result: Ok(frame),
+        });
+
+        // Arm input and verify drag validation & queuing.
+        assert!(state.set_input_armed(true).is_none());
+        assert!(state.queue_input(RemoteInput::Drag { from_x: 5, from_y: 5, to_x: 5, to_y: 5 }).is_none());
+        assert!(state.live.as_ref().unwrap().last_input_error.as_deref().unwrap().contains("must differ"));
+        assert!(matches!(
+            state.queue_input(RemoteInput::Drag { from_x: 1, from_y: 2, to_x: 3, to_y: 4 }),
+            Some(Outgoing::Input { input: RemoteInput::Drag { from_x: 1, from_y: 2, to_x: 3, to_y: 4 }, .. })
+        ));
+        assert!(state.apply(Incoming::Input { generation, id, result: Ok(()) }).is_none());
+
+        // Transient transport failure during live poll disarms input, clears queued inputs, and backs off.
+        assert!(state.tick_live(10.5).is_some());
+        state.live.as_mut().unwrap().drag_origin = Some((1, 2));
+        state.apply(Incoming::Preview {
+            generation,
+            id,
+            live_session: Some(session),
+            now_secs: 11.0,
+            result: Err(RpcError::Transport("server restarting".into())),
+        });
+        let live = state.live.as_ref().unwrap();
+        assert!(!live.input_armed, "input must disarm on transport interruption");
+        assert!(live.drag_origin.is_none());
+        assert_eq!(live.reconnect_attempts, 1);
+        assert_eq!(live.next_poll_at_secs, 11.5);
+        assert!(live.needs_release_on_reconnect);
+        assert_eq!(state.public_status_json()["reconnecting"], true);
+
+        // Cannot re-arm input while reconnecting.
+        assert!(state.set_input_armed(true).is_none());
+        assert!(!state.live.as_ref().unwrap().input_armed);
+
+        // Manual retry triggers an immediate poll before backoff expires.
+        assert!(state.tick_live(11.1).is_none());
+        assert!(
+            matches!(state.retry_live_now(11.1), Some(Outgoing::Preview { live_session: Some(s), .. }) if s == session)
+        );
+
+        // Successful unchanged frame clears reconnecting state and emits ReleaseKeys for key-up recovery.
+        let unchanged = GuestPreview {
+            id,
+            width: 4,
+            height: 4,
+            source_width: Some(4),
+            source_height: Some(4),
+            frame_hash: hash,
+            unchanged: true,
+            rgb_base64: String::new(),
+        };
+        let release = state.apply(Incoming::Preview {
+            generation,
+            id,
+            live_session: Some(session),
+            now_secs: 11.2,
+            result: Ok(unchanged),
+        });
+        assert!(matches!(release, Some(Outgoing::Input { input: RemoteInput::ReleaseKeys, .. })));
+        let live = state.live.as_ref().unwrap();
+        assert_eq!(live.reconnect_attempts, 0);
+        assert!(live.reconnecting_reason.is_none());
+        assert!(!live.input_armed, "user must explicitly re-arm input after reconnect");
+        assert!(state.notice.as_deref().unwrap().contains("reconnected"));
+        assert!(state.apply(Incoming::Input { generation, id, result: Ok(()) }).is_none());
+
+        // Transport error during an input send immediately disarms input and drops pending keystrokes.
+        assert!(state.set_input_armed(true).is_none());
+        assert!(state.queue_input(RemoteInput::Key { key: "a".into(), confirm: false }).is_some());
+        assert!(state.queue_input(RemoteInput::Key { key: "b".into(), confirm: false }).is_none());
+        assert!(
+            state
+                .apply(Incoming::Input { generation, id, result: Err(RpcError::Transport("network dropped".into())) })
+                .is_none()
+        );
+        let live = state.live.as_ref().unwrap();
+        assert!(!live.input_armed);
+        assert!(live.pending_inputs.is_empty());
+        assert!(live.needs_release_on_reconnect);
+
+        // Exhausting MAX_RECONNECT_ATTEMPTS stops the live console cleanly.
+        let mut t = 20.0;
+        for attempt in 1..=MAX_RECONNECT_ATTEMPTS {
+            assert!(state.tick_live(t).is_some(), "attempt {attempt}");
+            state.apply(Incoming::Preview {
+                generation,
+                id,
+                live_session: Some(session),
+                now_secs: t,
+                result: Err(RpcError::Transport("offline".into())),
+            });
+            assert!(state.live.is_some());
+            assert_eq!(state.live.as_ref().unwrap().reconnect_attempts, attempt);
+            t += 10.0;
+        }
+        assert!(state.tick_live(t).is_some());
+        state.apply(Incoming::Preview {
+            generation,
+            id,
+            live_session: Some(session),
+            now_secs: t,
+            result: Err(RpcError::Transport("offline".into())),
+        });
+        assert!(state.live.is_none());
+        assert!(state.error.as_deref().unwrap().contains("disconnected after"));
     }
 }
