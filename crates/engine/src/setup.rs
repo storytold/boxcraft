@@ -55,7 +55,12 @@ fn architecture(hint: &str) -> Option<&'static str> {
     let hint = hint.to_ascii_lowercase();
     if hint.contains("arm64") || hint.contains("aarch64") || hint.split('_').any(|part| part == "a64fre") {
         Some("aarch64")
-    } else if ["amd64", "x86_64", "x64"].iter().any(|s| hint.contains(s)) {
+    } else if ["amd64", "x86_64", "x86-64", "x64"].iter().any(|s| hint.contains(s))
+        || (["64bit", "64-bit"].iter().any(|s| hint.contains(s))
+            && !["riscv", "ppc", "powerpc", "sparc", "mips", "s390", "loongarch"]
+                .iter()
+                .any(|other| hint.contains(other)))
+    {
         Some("x86_64")
     } else if ["i386", "i486", "i586", "i686", "x86", "32bit"].iter().any(|s| hint.contains(s)) {
         Some("x86")
