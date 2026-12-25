@@ -4555,9 +4555,10 @@ pub(crate) fn headless(
         let _ = child.kill();
         return Err(format!("Cannot tie QEMU to this process ({e})"));
     }
-    // Hold the startup lease until the pid file names this QEMU, so a second start cannot replace its sockets.
+    // Hold the startup lease until the pid file names this QEMU and its display socket answers,
+    // so a second start cannot replace its sockets and an immediate display call does not race startup.
     for _ in 0..500 {
-        if run.running() {
+        if live_startup_ready(&run) {
             break;
         }
         if let Some(status) = child.try_wait().map_err(text)? {
@@ -4568,6 +4569,30 @@ pub(crate) fn headless(
     let mut session = LiveSession::local(child, None);
     session.emulated = emulated;
     Ok(session)
+}
+
+fn live_startup_ready(run: &Instance) -> bool {
+    run.running() && socket(&run.dir, "display").is_ok()
+}
+
+#[test]
+fn live_startup_ready_requires_both_running_process_and_answering_display_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = Instance {
+        dir: dir.path().to_path_buf(),
+        token: MachineId::new_v4(),
+        id: MachineId::new_v4(),
+        guided: false,
+        optical: false,
+        floppy: false,
+        network: false,
+        clipboard: Default::default(),
+        live: true,
+        disposable: false,
+        emulated: false,
+        balloon: false,
+    };
+    assert!(!live_startup_ready(&run));
 }
 
 #[test]
