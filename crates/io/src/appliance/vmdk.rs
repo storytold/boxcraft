@@ -384,8 +384,7 @@ impl SharedLayer {
         let mut gd_raw = vec![0; gd_bytes];
         handle.seek(SeekFrom::Start(header.gd_offset * SECTOR))?;
         handle.read_exact(&mut gd_raw)?;
-        let gd: Vec<u32> = gd_raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        drop(gd_raw);
+        let gd: Vec<u32> = gd_raw.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
 
         let mut meta_intervals: Vec<(u64, u64)> = vec![
             (0, 1),
@@ -400,6 +399,31 @@ impl SharedLayer {
             let gt_end = gt_start.checked_add(GT_SECTORS).filter(|&end| end <= file_sectors).ok_or(BAD_VMDK_CHAIN)?;
             meta_intervals.push((gt_start, gt_end));
         }
+        // When FLAG_REDUNDANT_GT is set, reads still follow the primary `gd_offset` (matching the
+        // VMDK sparse-extent specification and `img_vmdk`); the redundant copy at `rgd_offset` is
+        // a recovery fallback. Validate its bounds and reserve its directory and tables in
+        // `meta_intervals` so no grain pointer can alias redundant metadata.
+        if (header.flags & FLAG_REDUNDANT_GT) != 0 && header.rgd_offset != 0 {
+            if header.rgd_offset == u64::MAX {
+                return Err(BAD_VMDK_CHAIN);
+            }
+            let rgd_end =
+                header.rgd_offset.checked_add(gd_sectors).filter(|&end| end <= file_sectors).ok_or(BAD_VMDK_CHAIN)?;
+            meta_intervals.push((header.rgd_offset, rgd_end));
+            handle.seek(SeekFrom::Start(header.rgd_offset * SECTOR))?;
+            handle.read_exact(&mut gd_raw)?;
+            for &chunk in gd_raw.as_chunks::<4>().0 {
+                let rgt_sector = u32::from_le_bytes(chunk);
+                if rgt_sector == 0 {
+                    continue;
+                }
+                let rgt_start = u64::from(rgt_sector);
+                let rgt_end =
+                    rgt_start.checked_add(GT_SECTORS).filter(|&end| end <= file_sectors).ok_or(BAD_VMDK_CHAIN)?;
+                meta_intervals.push((rgt_start, rgt_end));
+            }
+        }
+        drop(gd_raw);
         meta_intervals.sort_unstable();
         if meta_intervals.windows(2).any(|w| w[0].1 > w[1].0) {
             return Err(BAD_VMDK_CHAIN);
@@ -414,8 +438,8 @@ impl SharedLayer {
             }
             handle.seek(SeekFrom::Start(u64::from(gt_sector) * SECTOR))?;
             handle.read_exact(&mut gt_buf)?;
-            for (i, chunk) in gt_buf.chunks_exact(4).enumerate() {
-                let gte = u32::from_le_bytes(chunk.try_into().unwrap());
+            for (i, &chunk) in gt_buf.as_chunks::<4>().0.iter().enumerate() {
+                let gte = u32::from_le_bytes(chunk);
                 let grain_index = (gt_idx as u64) * (GT_ENTRIES as u64) + (i as u64);
                 if grain_index >= num_grains {
                     if gte != 0 {
@@ -512,8 +536,8 @@ impl SharedLayer {
             let mut handle: &File = &self.file;
             handle.seek(SeekFrom::Start(u64::from(gt_sector) * SECTOR))?;
             handle.read_exact(&mut buf)?;
-            for (slot, chunk) in cache.table.iter_mut().zip(buf.chunks_exact(4)) {
-                *slot = u32::from_le_bytes(chunk.try_into().unwrap());
+            for (slot, &chunk) in cache.table.iter_mut().zip(buf.as_chunks::<4>().0) {
+                *slot = u32::from_le_bytes(chunk);
             }
             cache.gt_index = Some(gt_idx);
         }
@@ -1018,6 +1042,62 @@ mod tests {
         // Exhausted memory budget must fail cleanly.
         let mut zero_budget = 0usize;
         assert!(open_mem_layer(&valid_root, root_id, None, &mut zero_budget).is_err());
+    }
+
+    #[test]
+    fn shared_chain_validates_redundant_grain_directory_metadata_and_reads_primary() {
+        let root_id: MachineId = "10000000-0000-0000-0000-000000000651".parse().unwrap();
+        // Start from a valid single-GD image, then append a redundant GD + redundant GT after the
+        // data grain and advertise FLAG_REDUNDANT_GT with rgd_offset pointing to it.
+        let base = monolithic_vmdk(&VmdkLayerSpec {
+            version: 1,
+            flags: FLAG_VALID_NEWLINE | FLAG_REDUNDANT_GT,
+            capacity_sectors: 16,
+            grain_sectors: 8,
+            cid: 0x1234_5678,
+            parent_cid: NO_PARENT_CID,
+            image_uuid: root_id,
+            parent_uuid: None,
+            parent_hint: None,
+            create_type: "monolithicSparse",
+            grains: &[GrainSpec::Data(0x7a), GrainSpec::Unallocated],
+        });
+        let rgd_sector = (base.len() as u64) / SECTOR;
+        let rgt_sector = rgd_sector + 1;
+        let mut with_rgd = base;
+        with_rgd[offsets::RGD_OFFSET..][..8].copy_from_slice(&rgd_sector.to_le_bytes());
+        // Redundant GD sector pointing to rgt_sector, followed by GT_SECTORS for the redundant GT.
+        let mut rgd_block = vec![0u8; SECTOR as usize];
+        rgd_block[..4].copy_from_slice(&(rgt_sector as u32).to_le_bytes());
+        with_rgd.extend_from_slice(&rgd_block);
+        with_rgd.extend(std::iter::repeat_n(0u8, GT_BYTES));
+
+        let mut budget = 64 * 1024;
+        let layer = open_mem_layer(&with_rgd, root_id, None, &mut budget).unwrap();
+        let mut dec = ChainDecoder::new(layer);
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).unwrap();
+        let expected = [vec![0x7a; (8 * SECTOR) as usize], vec![0x00; (8 * SECTOR) as usize]].concat();
+        assert_eq!(out, expected);
+
+        // A grain pointer overlapping the redundant GD must be rejected.
+        let mut overlaps_rgd = with_rgd.clone();
+        let primary_gt = u32::from_le_bytes(overlaps_rgd[3 * 512..3 * 512 + 4].try_into().unwrap()) as usize;
+        // Pad file so rgd_sector + grain_sectors fits inside file_sectors, isolating the overlap check.
+        overlaps_rgd.extend(std::iter::repeat_n(0u8, (8 * SECTOR) as usize));
+        overlaps_rgd[primary_gt * 512 + 4..primary_gt * 512 + 8].copy_from_slice(&(rgd_sector as u32).to_le_bytes());
+        assert!(open_mem_layer(&overlaps_rgd, root_id, None, &mut budget).is_err());
+
+        // An out-of-bounds rgd_offset must be rejected.
+        let mut oob_rgd = with_rgd.clone();
+        oob_rgd[offsets::RGD_OFFSET..][..8].copy_from_slice(&999_999_u64.to_le_bytes());
+        assert!(open_mem_layer(&oob_rgd, root_id, None, &mut budget).is_err());
+
+        // A redundant GD aliasing the primary GD must be rejected.
+        let mut aliased_rgd = with_rgd;
+        let gd_offset = u64::from_le_bytes(aliased_rgd[offsets::GD_OFFSET..][..8].try_into().unwrap());
+        aliased_rgd[offsets::RGD_OFFSET..][..8].copy_from_slice(&gd_offset.to_le_bytes());
+        assert!(open_mem_layer(&aliased_rgd, root_id, None, &mut budget).is_err());
     }
 
     proptest::proptest! {
