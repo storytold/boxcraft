@@ -355,6 +355,7 @@ pub struct Editor {
     clock: Clock,
     keep_running_on_close: bool,
     host_sleep: HostSleep,
+    idle_pause_minutes: Option<u16>,
     guest_reset: GuestReset,
     watchdog: bool,
     boot_menu: BootMenu,
@@ -493,6 +494,7 @@ impl Editor {
             gpu_report: super::HYPERV_MANAGED_HOST.then(boxcraft_engine::gpu_partition::host_report),
             keep_running_on_close: config.keep_running_on_close,
             host_sleep: config.host_sleep,
+            idle_pause_minutes: config.idle_pause_minutes,
             guest_reset: config.guest_reset,
             watchdog: config.watchdog,
             boot_menu: config.boot_menu,
@@ -729,6 +731,7 @@ impl Editor {
             clock: self.clock,
             keep_running_on_close: self.keep_running_on_close,
             host_sleep: self.host_sleep,
+            idle_pause_minutes: self.idle_pause_minutes,
             guest_reset: self.guest_reset,
             watchdog: self.watchdog,
             boot_menu: self.boot_menu,
@@ -1174,6 +1177,17 @@ impl Editor {
             caption(
                 ui,
                 "Keep running by default. Pause pauses this running guest when boxcraft-cli host-sleep prepare runs and resumes it on host-sleep resume without touching manually paused guests. Never forces power off.",
+            );
+            choices(ui, "Pause when idle", &mut self.idle_pause_minutes, &IDLE_PAUSE_PRESETS, idle_pause_label);
+            if let Some(custom) = self.idle_pause_minutes.filter(|m| !IDLE_PAUSE_PRESETS.contains(&Some(*m))) {
+                caption(
+                    ui,
+                    &format!("Custom timeout saved: {custom} min. Choose a preset above to replace or turn off."),
+                );
+            }
+            caption(
+                ui,
+                "Off by default. Pauses this running persistent guest after the chosen console inactivity and resumes it automatically when you interact with or reopen its console. Manually paused guests stay paused. Never forces power off.",
             );
         } else {
             caption(
@@ -2294,6 +2308,19 @@ fn network_note(mode: Network) -> &'static str {
     }
 }
 
+const IDLE_PAUSE_PRESETS: [Option<u16>; 5] = [None, Some(15), Some(30), Some(60), Some(120)];
+
+fn idle_pause_label(choice: Option<u16>) -> &'static str {
+    match choice {
+        None => "Off",
+        Some(15) => "15 min",
+        Some(30) => "30 min",
+        Some(60) => "60 min",
+        Some(120) => "2 hours",
+        Some(_) => "Custom",
+    }
+}
+
 fn choices<T: Copy + PartialEq>(
     ui: &mut Ui,
     label: &'static str,
@@ -3138,6 +3165,25 @@ mod tests {
             assert!(fixture.texts().iter().any(|run| run.text.contains("Threads per core")));
             assert!(fixture.texts().iter().any(|run| run.text.contains("CPU scheduling priority")));
             assert!(fixture.texts().iter().any(|run| run.text.contains("Host CPU affinity")));
+        }
+    }
+
+    #[test]
+    fn general_settings_preserve_custom_idle_pause_and_allow_preset_selection() {
+        use super::{MachineId, Place};
+        use craft_ui::testing::Fixture;
+
+        let config = Definition { name: "IdleLab".into(), idle_pause_minutes: Some(45), ..Default::default() };
+        let mut editor = Editor::new(Some(MachineId::new_v4()), config.clone());
+        assert_eq!(editor.definition().unwrap().idle_pause_minutes, Some(45));
+        editor.open_on(Place::General);
+        let mut fixture = Fixture::new(move |ui| {
+            let _ = editor.show(ui);
+        });
+        fixture.room(egui::vec2(960., 900.)).settle();
+        if super::super::PERSISTENT_HOST || super::super::APPLE_MANAGED_HOST || super::super::HYPERV_MANAGED_HOST {
+            assert!(fixture.texts().iter().any(|run| run.text.contains("Pause when idle")));
+            assert!(fixture.texts().iter().any(|run| run.text.contains("Custom timeout saved: 45 min")));
         }
     }
 }

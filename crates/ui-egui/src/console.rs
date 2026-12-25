@@ -30,6 +30,10 @@ pub(super) struct Running {
     captured: bool,
     /// What the application preferences say about this console. The desktop sets it before each draw.
     pub rules: Rules,
+    /// Per-VM opt-in idle-pause timeout in minutes, refreshed live by `apply_console_rules`.
+    pub idle_pause_minutes: Option<u16>,
+    /// Tracks console activity for opt-in idle pause and wake-on-use without disturbing manual pauses.
+    idle: IdlePause,
     /// Whether the guest's pointer takes movement only, once a QEMU console has said, and whether
     /// View → Hold pointer in guest sends movement anyway.
     guest_relative: Option<bool>,
@@ -235,9 +239,97 @@ impl Default for Rules {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleAction {
+    None,
+    Pause(u16),
+    Resume,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IdlePause {
+    last_activity: Instant,
+    /// Set only when BoxCraft itself paused the guest for inactivity; cleared on resume or manual pause.
+    auto_paused: Option<u16>,
+    /// Pause request already sent while waiting for `Notice::Paused`.
+    pending_pause: Option<u16>,
+}
+
+impl IdlePause {
+    fn new(now: Instant) -> Self {
+        Self { last_activity: now, auto_paused: None, pending_pause: None }
+    }
+
+    fn is_auto_paused(&self) -> bool {
+        self.auto_paused.is_some()
+    }
+
+    fn note_activity(&mut self, now: Instant, status: &str) -> IdleAction {
+        self.last_activity = now;
+        self.pending_pause = None;
+        if self.auto_paused.is_some() && status == "Paused" {
+            self.auto_paused = None;
+            IdleAction::Resume
+        } else {
+            IdleAction::None
+        }
+    }
+
+    fn on_manual_pause(&mut self) {
+        self.auto_paused = None;
+        self.pending_pause = None;
+    }
+
+    fn on_manual_resume(&mut self, now: Instant) {
+        self.auto_paused = None;
+        self.pending_pause = None;
+        self.last_activity = now;
+    }
+
+    fn on_notice_running(&mut self, now: Instant) {
+        self.auto_paused = None;
+        self.pending_pause = None;
+        self.last_activity = now;
+    }
+
+    fn on_notice_paused(&mut self) -> Option<u16> {
+        if let Some(mins) = self.pending_pause.take() {
+            self.auto_paused = Some(mins);
+            Some(mins)
+        } else {
+            None
+        }
+    }
+
+    fn poll(&self, now: Instant, timeout_minutes: Option<u16>, eligible: bool) -> IdleAction {
+        if !eligible || self.pending_pause.is_some() || self.auto_paused.is_some() {
+            return IdleAction::None;
+        }
+        let Some(mins) =
+            timeout_minutes.filter(|m| (1..=boxcraft_engine::Definition::MAX_IDLE_PAUSE_MINUTES).contains(m))
+        else {
+            return IdleAction::None;
+        };
+        if now.saturating_duration_since(self.last_activity) >= Duration::from_secs(u64::from(mins) * 60) {
+            IdleAction::Pause(mins)
+        } else {
+            IdleAction::None
+        }
+    }
+
+    fn confirm_pause_sent(&mut self, mins: u16) {
+        self.pending_pause = Some(mins);
+    }
+}
+
+fn format_idle_minutes(mins: u16) -> String {
+    if mins == 1 { "1 minute".to_owned() } else { format!("{mins} minutes") }
+}
+
 impl Running {
     pub fn new(id: MachineId, name: String, session: LiveSession) -> Self {
         let visible = session.console().is_some();
+        let now = Instant::now();
         Self {
             id,
             name,
@@ -254,13 +346,15 @@ impl Running {
             pointer: (0, 0, 0),
             captured: false,
             rules: Rules::default(),
+            idle_pause_minutes: None,
+            idle: IdlePause::new(now),
             guest_relative: None,
             hold: false,
             moved_from: None,
             menu_open: false,
             wait_for_ctrl_release: false,
             fullscreen: false,
-            started: Instant::now(),
+            started: now,
             confirm: None,
             closing: false,
             stopping: None,
@@ -513,6 +607,7 @@ impl Running {
                 self.clipboard_automatic_since = automatic_since(self.clipboard_automatic_since, Instant::now());
                 self.clipboard_returned = true;
                 self.observe_host_clipboard(ctx);
+                self.note_user_activity();
             }
         }
         // Returning focus re-offers the host text, and a guest copy the
@@ -778,6 +873,7 @@ impl Running {
                         self.observe_host_clipboard(ctx);
                     }
                     self.status = "Running";
+                    self.idle.on_notice_running(Instant::now());
                     // A guest copy kept for the Devices command through
                     // the pause is still kept: its prompt survives the
                     // resume instead of being cleared with the rest.
@@ -794,8 +890,16 @@ impl Running {
                     // afresh.
                     self.cancel_clipboard_work();
                     self.status = "Paused";
+                    let auto_paused_mins = self.idle.on_notice_paused();
                     if !self.show_clipboard_fallback() {
-                        self.info.clear();
+                        if let Some(mins) = auto_paused_mins {
+                            self.info = format!(
+                                "Paused automatically after {} idle. Click or press a key to resume.",
+                                format_idle_minutes(mins)
+                            );
+                        } else {
+                            self.info.clear();
+                        }
                     }
                 }
                 Notice::Message { text: m, at } => {
@@ -980,6 +1084,21 @@ impl Running {
             self.confirm = None;
             self.release();
         }
+        // Opt-in per-VM idle pause: pauses a running persistent guest cleanly and never powers it off.
+        let idle_eligible = self.session.persistent()
+            && !self.session.installing()
+            && self.status == "Running"
+            && self.confirm.is_none()
+            && !self.closing
+            && self.transfer.is_none()
+            && self.typing.is_none()
+            && self.active_transfer.is_none()
+            && self.sending.is_none();
+        if let IdleAction::Pause(mins) = self.idle.poll(Instant::now(), self.idle_pause_minutes, idle_eligible)
+            && self.dispatch(Control::Pause)
+        {
+            self.idle.confirm_pause_sent(mins);
+        }
         // If the bounded queue fills, retry releases before processing fresh input.
         if (!self.captured && (!self.pressed.is_empty() || self.pointer.2 != 0))
             || (self.captured
@@ -1045,16 +1164,36 @@ impl Running {
     pub fn note(&mut self, text: String) {
         self.info = text;
     }
+    /// Record user activity on the console and wake an idle-paused guest on use.
+    fn note_user_activity(&mut self) {
+        if self.idle.note_activity(Instant::now(), self.status) == IdleAction::Resume && self.dispatch(Control::Resume)
+        {
+            self.info = "Resumed automatically on use.".into();
+        }
+    }
+
     fn run_command(&mut self, cmd: Command, ctx: &Context, dir: PathBuf) {
         self.release();
         match cmd {
             Command::Manager => self.hide(ctx),
             Command::Capture => {
+                self.note_user_activity();
                 self.captured = true;
                 self.wait_for_ctrl_release = ctx.input(|i| i.modifiers.ctrl);
             }
-            Command::Pause => self.send(if self.status == "Paused" { Control::Resume } else { Control::Pause }),
-            Command::SecureAttention => self.send(Control::CtrlAltDel),
+            Command::Pause => {
+                if self.status == "Paused" {
+                    self.idle.on_manual_resume(Instant::now());
+                    self.send(Control::Resume);
+                } else {
+                    self.idle.on_manual_pause();
+                    self.send(Control::Pause);
+                }
+            }
+            Command::SecureAttention => {
+                self.note_user_activity();
+                self.send(Control::CtrlAltDel);
+            }
             Command::Screenshot => self.snapshot(dir),
             Command::FullScreen => self.toggle_fullscreen(ctx),
             Command::Terminal => {
@@ -1715,8 +1854,21 @@ impl Running {
                 ui.painter().rect_filled(rect.intersect(area), 0., craft_ui::style::rgba_color(scrim));
                 ui.add_space((area.height() * 0.5 - 17.).max(0.));
                 if self.confirm.is_none() && !self.closing {
+                    let wake_input = self.idle.is_auto_paused()
+                        && !self.menu_open
+                        && ui.input(|i| {
+                            i.events.iter().any(|ev| match ev {
+                                Input::PointerButton { pos, pressed: true, .. } => rect.intersect(area).contains(*pos),
+                                Input::Key { pressed: true, .. } => i.focused,
+                                _ => false,
+                            })
+                        });
+                    if wake_input {
+                        self.note_user_activity();
+                    }
                     ui.vertical_centered(|ui| {
                         if action(ui, "Resume guest", "play", Variant::PRIMARY) {
+                            self.idle.on_manual_resume(Instant::now());
                             self.send(Control::Resume);
                         }
                     });
@@ -1795,6 +1947,7 @@ impl Running {
                     self.release();
                     return;
                 }
+                self.note_user_activity();
                 self.captured |= self.rules.click_captures;
             }
         }
@@ -1803,10 +1956,11 @@ impl Running {
         }
         let text = ui.input(|i| i.events.clone());
         let bytes = crate::terminal::typed(&keys, &text);
-        if !bytes.is_empty()
-            && let Err(error) = self.serial.send(&bytes)
-        {
-            self.info = error;
+        if !bytes.is_empty() {
+            self.note_user_activity();
+            if let Err(error) = self.serial.send(&bytes) {
+                self.info = error;
+            }
         }
     }
     /// Ask once the console area has held still, then say so once if the guest chose another size.
@@ -1862,11 +2016,15 @@ impl Running {
                     self.release();
                     return;
                 }
+                self.note_user_activity();
                 // With click capture off in the preferences, only the capture key hands over input.
                 self.captured |= self.rules.click_captures;
             }
             if !self.captured {
                 continue;
+            }
+            if matches!(event, Input::Key { .. } | Input::PointerMoved(_) | Input::PointerButton { .. }) {
+                self.note_user_activity();
             }
             if let Input::Key { modifiers, .. } | Input::PointerButton { modifiers, .. } = event
                 && !self.modifiers(modifiers)
@@ -1912,6 +2070,7 @@ impl Running {
             if let Input::MouseWheel { delta, .. } = event
                 && delta.y != 0.
             {
+                self.note_user_activity();
                 let b = self.pointer.2;
                 self.send(self.buttons(b | if delta.y > 0. { 8 } else { 16 }));
                 self.send(self.buttons(b));
@@ -3854,4 +4013,51 @@ fn surface_updates_apply_full_and_partial_dirty_rectangles_to_texture_and_screen
     assert!(apply_surface_update(&ctx, &mut texture, &mut frame, SurfaceUpdate::Full(resized)));
     assert_eq!(texture.as_ref().unwrap().size(), [6, 3]);
     assert_eq!((frame.as_ref().unwrap().width, frame.as_ref().unwrap().height), (6, 3));
+}
+
+#[test]
+fn idle_pause_pauses_after_timeout_wakes_on_use_and_respects_manual_pauses() {
+    let t0 = Instant::now();
+    let mut idle = IdlePause::new(t0);
+
+    // Off by default or ineligible never pauses.
+    assert_eq!(idle.poll(t0 + Duration::from_secs(7200), None, true), IdleAction::None);
+    assert_eq!(idle.poll(t0 + Duration::from_secs(7200), Some(0), true), IdleAction::None);
+    assert_eq!(idle.poll(t0 + Duration::from_secs(7200), Some(1441), true), IdleAction::None);
+    assert_eq!(idle.poll(t0 + Duration::from_secs(7200), Some(15), false), IdleAction::None);
+
+    // Activity before the deadline resets the timer.
+    assert_eq!(idle.poll(t0 + Duration::from_secs(14 * 60), Some(15), true), IdleAction::None);
+    assert_eq!(idle.note_activity(t0 + Duration::from_secs(14 * 60), "Running"), IdleAction::None);
+    assert_eq!(idle.poll(t0 + Duration::from_secs(28 * 60), Some(15), true), IdleAction::None);
+
+    // Reaching the deadline triggers Pause once; while pending it does not re-fire.
+    assert_eq!(idle.poll(t0 + Duration::from_secs(29 * 60), Some(15), true), IdleAction::Pause(15));
+    idle.confirm_pause_sent(15);
+    assert_eq!(idle.poll(t0 + Duration::from_secs(30 * 60), Some(15), true), IdleAction::None);
+
+    // Confirming Notice::Paused marks the session auto-paused; user activity wakes it once.
+    assert_eq!(idle.on_notice_paused(), Some(15));
+    assert!(idle.is_auto_paused());
+    assert_eq!(idle.note_activity(t0 + Duration::from_secs(31 * 60), "Paused"), IdleAction::Resume);
+    assert!(!idle.is_auto_paused());
+    assert_eq!(idle.note_activity(t0 + Duration::from_secs(31 * 60 + 1), "Paused"), IdleAction::None);
+    idle.on_notice_running(t0 + Duration::from_secs(31 * 60 + 2));
+
+    // Manual pause is NEVER auto-resumed by wake-on-use.
+    idle.on_manual_pause();
+    assert_eq!(idle.on_notice_paused(), None);
+    assert!(!idle.is_auto_paused());
+    assert_eq!(idle.note_activity(t0 + Duration::from_secs(35 * 60), "Paused"), IdleAction::None);
+
+    // Manual resume clears auto-paused state and restarts the idle window.
+    assert_eq!(idle.poll(t0 + Duration::from_secs(55 * 60), Some(15), true), IdleAction::Pause(15));
+    idle.confirm_pause_sent(15);
+    assert_eq!(idle.on_notice_paused(), Some(15));
+    idle.on_manual_resume(t0 + Duration::from_secs(60 * 60));
+    assert!(!idle.is_auto_paused());
+    assert_eq!(idle.poll(t0 + Duration::from_secs(74 * 60), Some(15), true), IdleAction::None);
+
+    assert_eq!(format_idle_minutes(1), "1 minute");
+    assert_eq!(format_idle_minutes(15), "15 minutes");
 }

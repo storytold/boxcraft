@@ -1751,10 +1751,16 @@ impl Desktop {
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(column);
+                let idle_pause = cfg.idle_pause_minutes.map(|m| {
+                    if m == 1 { "1 minute".to_owned() } else { format!("{m} minutes") }
+                });
                 let mut general =
                     vec![("Guest OS", cfg.guest.as_str()), ("Architecture", cfg.architecture.resolved().label())];
                 if !cfg.group.is_empty() {
                     general.push(("Group", &cfg.group));
+                }
+                if let Some(idle) = idle_pause.as_deref() {
+                    general.push(("Pause when idle", idle));
                 }
                 // Machines saved before these times were recorded show neither.
                 general.extend(created.as_deref().map(|time| ("Created", time)));

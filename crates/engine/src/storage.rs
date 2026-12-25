@@ -293,6 +293,7 @@ fn portable(mut machine: super::Machine) -> super::Machine {
     machine.config.autostart = false;
     machine.config.microphone = false;
     machine.config.host_sleep = boxcraft_model::HostSleep::KeepRunning;
+    machine.config.idle_pause_minutes = None;
     machine
 }
 

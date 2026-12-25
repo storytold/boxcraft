@@ -174,6 +174,7 @@ pub fn running_changes(saved: &Definition, edited: &Definition) -> Definition {
         autostart: edited.autostart,
         keep_running_on_close: edited.keep_running_on_close,
         host_sleep: edited.host_sleep,
+        idle_pause_minutes: edited.idle_pause_minutes,
         ..saved.clone()
     }
 }

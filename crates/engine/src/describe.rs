@@ -439,6 +439,18 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             true,
         ),
         row(
+            "config.idle_pause_minutes",
+            "Pause when idle",
+            match c.idle_pause_minutes {
+                None => "Off".into(),
+                Some(1) => "1 minute".into(),
+                Some(m) => format!("{m} minutes"),
+            },
+            "Pauses a running persistent guest in the desktop after this much console inactivity and wakes it automatically on use. Off by default and never forces power off.",
+            General,
+            false,
+        ),
+        row(
             "config.clock",
             "Hardware clock",
             c.clock.label().into(),

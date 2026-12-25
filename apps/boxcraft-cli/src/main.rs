@@ -989,6 +989,10 @@ struct Options {
     /// Never forces power off.
     #[arg(long)]
     on_host_sleep: Option<boxcraft_engine::HostSleep>,
+    /// Pause a running persistent guest in the desktop after this many idle minutes (1-1440), or 0 for off.
+    /// Wakes automatically on use; never forces power off.
+    #[arg(long)]
+    idle_pause_minutes: Option<u16>,
     /// On a QEMU disk guest reset: restart (default) or power-off. Does not change installer restarts.
     #[arg(long)]
     guest_reset: Option<boxcraft_engine::GuestReset>,
@@ -1131,6 +1135,11 @@ impl Options {
             clock: self.clock.unwrap_or(current.clock),
             keep_running_on_close: self.keep_running_on_close.unwrap_or(current.keep_running_on_close),
             host_sleep: self.on_host_sleep.unwrap_or(current.host_sleep),
+            idle_pause_minutes: match self.idle_pause_minutes {
+                Some(0) => None,
+                Some(minutes) => Some(minutes),
+                None => current.idle_pause_minutes,
+            },
             guest_reset: self.guest_reset.unwrap_or(current.guest_reset),
             watchdog: self.watchdog.unwrap_or(current.watchdog),
             boot_menu: self.boot_menu.unwrap_or(current.boot_menu),

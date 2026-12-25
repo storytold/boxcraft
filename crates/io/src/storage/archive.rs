@@ -166,6 +166,7 @@ pub fn sanitize_definition(config: &Definition, architecture: Architecture, firm
     portable.autostart = false;
     portable.keep_running_on_close = false;
     portable.host_sleep = boxcraft_model::HostSleep::KeepRunning;
+    portable.idle_pause_minutes = None;
     portable.gpu_partition = false;
     portable
 }
@@ -1058,6 +1059,7 @@ mod tests {
             autostart: true,
             keep_running_on_close: true,
             host_sleep: boxcraft_model::HostSleep::Pause,
+            idle_pause_minutes: Some(45),
             gpu_partition: true,
             sound: true,
             microphone: true,
@@ -1069,6 +1071,7 @@ mod tests {
         assert!(!clean.autostart);
         assert!(!clean.keep_running_on_close);
         assert_eq!(clean.host_sleep, boxcraft_model::HostSleep::KeepRunning);
+        assert_eq!(clean.idle_pause_minutes, None);
         assert!(!clean.overcommit);
         assert!(!clean.gpu_partition);
         assert!(clean.bridge.is_empty());
