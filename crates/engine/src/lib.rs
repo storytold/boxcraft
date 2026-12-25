@@ -344,6 +344,16 @@ fn rebase(previous: &Library, next: &Library, fresh: &Library) -> Option<Library
     let find_network = |library: &Library, name: &str| {
         library.networks.iter().position(|n: &VirtualNetwork| n.name.eq_ignore_ascii_case(name))
     };
+    let attached_ids = |library: &Library, name: &str| -> Vec<MachineId> {
+        let mut ids: Vec<MachineId> = library
+            .machines
+            .iter()
+            .filter(|m| m.config.network == Network::Named && m.config.virtual_network.eq_ignore_ascii_case(name))
+            .map(|m| m.id)
+            .collect();
+        ids.sort();
+        ids
+    };
     let mut merged = fresh.clone();
     for old in &previous.machines {
         let new = find_machine(next, old.id).map(|at| &next.machines[at]);
@@ -361,6 +371,11 @@ fn rebase(previous: &Library, next: &Library, fresh: &Library) -> Option<Library
         let new = find_network(next, &old.name).map(|at| &next.networks[at]);
         if new == Some(old) {
             continue;
+        }
+        // Refuse rebasing edits, stops, renames or deletions when another writer changed this network's
+        // attached machines, so running-guest checks and leases must be re-acquired against the fresh set.
+        if attached_ids(previous, &old.name) != attached_ids(fresh, &old.name) {
+            return None;
         }
         let at = find_network(&merged, &old.name).filter(|&at| merged.networks[at] == *old)?;
         match new {

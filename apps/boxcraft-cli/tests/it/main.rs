@@ -1521,7 +1521,7 @@ fn named_virtual_networks_cli_lifecycle_and_qemu_preview() {
     assert!(!overlap.status.success());
 
     // Attach a machine and inspect config --explain and --qemu.
-    let vm_out = run(&["create", "Web", "--network", "named", "--virtual-network", "lab-a"]);
+    let vm_out = run(&["create", "Web", "--disk-gib", "1", "--network", "named", "--virtual-network", "lab-a"]);
     assert!(vm_out.status.success(), "{}", String::from_utf8_lossy(&vm_out.stderr));
     let vm: Value = serde_json::from_slice(&vm_out.stdout).unwrap();
     let id = vm["id"].as_str().unwrap();
@@ -1537,8 +1537,11 @@ fn named_virtual_networks_cli_lifecycle_and_qemu_preview() {
             .any(|row| row["setting"] == "config.virtual_network" && row["value"] == "lab-a"),
         "{explained}"
     );
-    let allocated = run(&["disk", "allocate", id, "--engine", "qemu"]);
-    if allocated.status.success() {
+    let has_qemu_img =
+        std::process::Command::new("qemu-img").arg("--version").output().is_ok_and(|o| o.status.success());
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) && has_qemu_img {
+        let allocated = run(&["disk", id, "--engine", "qemu"]);
+        assert!(allocated.status.success(), "{}", String::from_utf8_lossy(&allocated.stderr));
         let preview = run(&["config", id, "--qemu"]);
         assert!(preview.status.success(), "{}", String::from_utf8_lossy(&preview.stderr));
         let cmd = String::from_utf8_lossy(&preview.stdout);

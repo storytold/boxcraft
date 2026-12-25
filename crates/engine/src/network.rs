@@ -475,6 +475,21 @@ mod tests {
             .unwrap();
         manager.reload().unwrap();
         assert!(manager.network("peer-a").is_some() && manager.network("peer-b").is_some());
+
+        // Stopping a network whose attachment set changed concurrently is refused as a conflict so leases are rechecked.
+        let mut stale = Manager::open(Some(path.clone())).unwrap();
+        let mut attacher = Manager::open(Some(path.clone())).unwrap();
+        let mut attach_cfg = attacher.get(retained_vm).unwrap().config.clone();
+        attach_cfg.network = Network::Named;
+        attach_cfg.virtual_network = "peer-a".into();
+        attacher.update(retained_vm, attach_cfg).unwrap();
+        assert!(stale.set_network_active("peer-a", false).is_err());
+        let mut detach_cfg = attacher.get(retained_vm).unwrap().config.clone();
+        detach_cfg.network = Network::Nat;
+        detach_cfg.virtual_network.clear();
+        attacher.update(retained_vm, detach_cfg).unwrap();
+        manager.reload().unwrap();
+
         manager.delete_network("peer-a").unwrap();
         manager.delete_network("peer-b").unwrap();
 
