@@ -63,6 +63,60 @@ enum Command {
         #[command(subcommand)]
         action: GrantAction,
     },
+    /// Create, list, or revoke short-lived one-time pairing codes for browser/client enrollment.
+    Pair {
+        #[command(subcommand)]
+        action: PairAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum PairAction {
+    /// Issue a short-lived one-time pairing code (prints the code and host fingerprint once; only a SHA-256 digest is saved).
+    Create {
+        /// Private grants store file (created with mode 0600 on Unix if absent).
+        #[arg(long)]
+        grants_file: PathBuf,
+        /// Human-readable client label (1 to 80 printable ASCII characters).
+        #[arg(long)]
+        label: String,
+        /// Restrict the paired grant to one or more machine UUIDs (repeatable). Omit to allow the whole library.
+        #[arg(long = "machine")]
+        machines: Vec<MachineId>,
+        /// Permit disk start and power controls (bounded by the running server's --allow-power flag).
+        #[arg(long)]
+        allow_power: bool,
+        /// Permit guest screen preview frames (bounded by the running server's --allow-preview flag).
+        #[arg(long)]
+        allow_preview: bool,
+        /// Permit guest keyboard and pointer input (bounded by the running server's --allow-input flag).
+        #[arg(long)]
+        allow_input: bool,
+        /// Issued grant lifetime in seconds (60 to 2592000; defaults to 3600 = 1 hour).
+        #[arg(long, default_value_t = grants::DEFAULT_TTL_SECONDS)]
+        ttl_seconds: u64,
+        /// Pairing code lifetime in seconds (30 to 900; defaults to 300 = 5 minutes).
+        #[arg(long, default_value_t = grants::DEFAULT_PAIR_TTL_SECONDS)]
+        code_ttl_seconds: u64,
+    },
+    /// List pending pairing codes without printing raw codes or hashes.
+    List {
+        /// Private grants store file.
+        #[arg(long)]
+        grants_file: PathBuf,
+    },
+    /// Cancel one pending pairing code by ID or cancel all pending codes immediately.
+    Revoke {
+        /// Private grants store file.
+        #[arg(long)]
+        grants_file: PathBuf,
+        /// Pairing code ID to cancel (required unless --all is set).
+        #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+        id: Option<String>,
+        /// Cancel every pending pairing code in the store.
+        #[arg(long, conflicts_with = "id")]
+        all: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -185,6 +239,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(())
             }
         },
+        Some(Command::Pair { action }) => match action {
+            PairAction::Create {
+                grants_file,
+                label,
+                machines,
+                allow_power,
+                allow_preview,
+                allow_input,
+                ttl_seconds,
+                code_ttl_seconds,
+            } => {
+                let issued = grants::create_pair_code(
+                    &grants_file,
+                    grants::CreatePairSpec {
+                        label,
+                        machines,
+                        power: allow_power,
+                        preview: allow_preview,
+                        input: allow_input,
+                        grant_ttl_seconds: ttl_seconds,
+                        code_ttl_seconds,
+                    },
+                )?;
+                println!("{}", serde_json::to_string_pretty(&issued)?);
+                Ok(())
+            }
+            PairAction::List { grants_file } => {
+                let listing = grants::list_pair_codes(&grants_file)?;
+                println!("{}", serde_json::to_string_pretty(&listing)?);
+                Ok(())
+            }
+            PairAction::Revoke { grants_file, id, all } => {
+                let outcome = grants::revoke_pair_code(&grants_file, id.as_deref(), all)?;
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+                Ok(())
+            }
+        },
     }
 }
 
@@ -275,6 +366,57 @@ mod tests {
         );
         assert!(
             Args::try_parse_from(["boxcraft-server", "grant", "revoke", "--grants-file", "/tmp/grants.json", "--all",])
+                .is_ok()
+        );
+
+        let pair_create = Args::try_parse_from([
+            "boxcraft-server",
+            "pair",
+            "create",
+            "--grants-file",
+            "/tmp/grants.json",
+            "--label",
+            "Linux browser",
+            "--machine",
+            &id.to_string(),
+            "--allow-preview",
+            "--allow-input",
+            "--ttl-seconds",
+            "1800",
+            "--code-ttl-seconds",
+            "120",
+        ])
+        .unwrap();
+        match pair_create.command {
+            Some(Command::Pair {
+                action:
+                    PairAction::Create {
+                        label,
+                        machines,
+                        allow_power,
+                        allow_preview,
+                        allow_input,
+                        ttl_seconds,
+                        code_ttl_seconds,
+                        ..
+                    },
+            }) => {
+                assert_eq!(label, "Linux browser");
+                assert_eq!(machines, vec![id]);
+                assert!(!allow_power);
+                assert!(allow_preview);
+                assert!(allow_input);
+                assert_eq!(ttl_seconds, 1800);
+                assert_eq!(code_ttl_seconds, 120);
+            }
+            _ => panic!("expected pair create subcommand"),
+        }
+        assert!(Args::try_parse_from(["boxcraft-server", "pair", "list", "--grants-file", "/tmp/grants.json"]).is_ok());
+        assert!(
+            Args::try_parse_from(["boxcraft-server", "pair", "revoke", "--grants-file", "/tmp/grants.json"]).is_err()
+        );
+        assert!(
+            Args::try_parse_from(["boxcraft-server", "pair", "revoke", "--grants-file", "/tmp/grants.json", "--all"])
                 .is_ok()
         );
     }
