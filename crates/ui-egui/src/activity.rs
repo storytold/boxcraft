@@ -165,9 +165,13 @@ pub(super) fn show(ui: &mut Ui, sample: &Activity, cpu: &VecDeque<u8>, disk: &Ve
         disk_series(ui, "Read", disk.iter().map(|sample| sample.read), peak);
         disk_series(ui, "Write", disk.iter().map(|sample| sample.write), peak);
     }
-    if let Some(memory) = memory(sample) {
+    if let Some(host) = host_memory(sample) {
+        section(ui, "Host memory");
+        Text::new(host).show(ui);
+    }
+    if let Some(guest) = guest_memory(sample) {
         section(ui, "Guest memory");
-        Text::new(memory).show(ui);
+        Text::new(guest).show(ui);
     }
 }
 
@@ -220,8 +224,17 @@ fn graph(ui: &mut Ui, samples: impl Iterator<Item = f32>, count: usize, label: &
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, label));
 }
 
+/// Resident host memory of the QEMU process against configured RAM, kept separate from guest balloon stats.
+fn host_memory(sample: &Activity) -> Option<String> {
+    Some(format!(
+        "{} resident on host   ·   {} MiB configured",
+        bytes(sample.host_rss_bytes?),
+        sample.memory_bytes >> 20
+    ))
+}
+
 /// Configured against balloon-adjusted memory, for a session that has a balloon.
-fn memory(sample: &Activity) -> Option<String> {
+fn guest_memory(sample: &Activity) -> Option<String> {
     let mut line = format!("{} of {} MiB in the guest", sample.balloon_bytes? >> 20, sample.memory_bytes >> 20);
     if let Some(available) = sample.guest_available_bytes {
         line += &format!("   ·   {} MiB available inside", available >> 20);
@@ -266,6 +279,36 @@ mod tests {
         assert_eq!(bytes(1048576), "1.0 MiB");
         assert_eq!(bytes(1 << 30), "1.0 GiB");
         assert_eq!(bytes(1 << 40), "1.0 TiB");
+    }
+
+    #[test]
+    fn host_and_guest_memory_lines_stay_separate() {
+        let mut sample = Activity {
+            state: "running".into(),
+            cpus: 2,
+            vcpu_time_ns: None,
+            vcpu_session: None,
+            disk_session: None,
+            memory_bytes: 2 << 30,
+            host_rss_bytes: None,
+            balloon_bytes: None,
+            guest_available_bytes: None,
+            nat: true,
+            optical_media: false,
+            read_bytes: 0,
+            written_bytes: 0,
+            remote_display: None,
+        };
+        assert_eq!((host_memory(&sample), guest_memory(&sample)), (None, None));
+        sample.host_rss_bytes = Some(512 << 20);
+        assert_eq!(host_memory(&sample).as_deref(), Some("512.0 MiB resident on host   ·   2048 MiB configured"));
+        assert_eq!(guest_memory(&sample), None);
+        sample.balloon_bytes = Some(1 << 30);
+        sample.guest_available_bytes = Some(700 << 20);
+        assert_eq!(
+            guest_memory(&sample).as_deref(),
+            Some("1024 of 2048 MiB in the guest   ·   700 MiB available inside")
+        );
     }
 
     #[test]

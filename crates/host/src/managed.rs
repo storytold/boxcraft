@@ -539,6 +539,17 @@ impl Instance {
         regular(&path).ok()?;
         fs::read_to_string(path).ok()?.trim().parse::<u32>().ok().filter(|pid| *pid > 0)
     }
+    fn verified_pid(&self) -> Option<u32> {
+        let pid = self.pid()?;
+        #[cfg(unix)]
+        {
+            let name = self.name();
+            if !arguments(pid).is_some_and(|args| args.iter().any(|arg| arg == name.as_bytes())) {
+                return None;
+            }
+        }
+        Some(pid)
+    }
     pub fn running(&self) -> bool {
         // Windows shows no other process's arguments. QEMU answering on this private folder's display
         // socket shows it runs, and every control request then checks the session name over QMP.
@@ -546,8 +557,7 @@ impl Instance {
         return self.pid().is_some() && socket(&self.dir, "display").is_ok();
         #[cfg(unix)]
         {
-            let name = self.name();
-            self.pid().and_then(arguments).is_some_and(|args| args.iter().any(|arg| arg == name.as_bytes()))
+            self.verified_pid().is_some()
         }
     }
     pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
@@ -784,9 +794,11 @@ impl Instance {
         let mut activity =
             sample((self.network, self.token), &status, &cpus, &memory, &blocks, &counters, balloon.as_ref())?;
         activity.remote_display = remote.map(|address| address.to_string());
+        let pid = self.verified_pid();
+        activity.host_rss_bytes = pid.and_then(host_rss_bytes);
         #[cfg(target_os = "linux")]
         if activity.state == "running" {
-            activity.vcpu_time_ns = self.pid().and_then(|pid| linux_vcpu_time(Path::new("/proc"), pid, &cpus));
+            activity.vcpu_time_ns = pid.and_then(|pid| linux_vcpu_time(Path::new("/proc"), pid, &cpus));
             activity.vcpu_session = activity.vcpu_time_ns.map(|_| self.token);
         }
         Ok(activity)
@@ -3824,6 +3836,83 @@ fn live_snapshot_list_reads_only_the_system_disk_and_marks_saved_memory() {
     assert!(snapshot_list(&json!([{"node-name":"system","image":{"snapshots":[{"name":"Odd"}]}}])).is_err());
 }
 
+// Parse `VmRSS:   123456 kB` from Linux `/proc/<pid>/status`. Reject zero, other units and overflow.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_status_rss(text: &str) -> Option<u64> {
+    let rest = text.lines().find_map(|line| line.strip_prefix("VmRSS:"))?;
+    let mut parts = rest.split_whitespace();
+    let kib = parts.next()?.parse::<u64>().ok().filter(|&value| value > 0)?;
+    (parts.next() == Some("kB") && parts.next().is_none()).then(|| kib.checked_mul(1024))?
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_host_rss(proc: &Path, pid: u32) -> Option<u64> {
+    let text = fs::read_to_string(proc.join(pid.to_string()).join("status")).ok()?;
+    parse_proc_status_rss(&text)
+}
+
+// Parse `/bin/ps -o rss= -p <pid>` output in KiB. Reject zero, extra tokens and overflow.
+#[cfg(any(target_os = "macos", test))]
+fn parse_ps_rss_bytes(text: &str) -> Option<u64> {
+    let mut parts = text.split_whitespace();
+    let kib = parts.next()?.parse::<u64>().ok().filter(|&value| value > 0)?;
+    parts.next().is_none().then(|| kib.checked_mul(1024))?
+}
+
+/// Resident host memory of the checked QEMU process, in bytes.
+fn host_rss_bytes(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    return linux_host_rss(Path::new("/proc"), pid);
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("/bin/ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().ok()?;
+        return out.status.success().then(|| parse_ps_rss_bytes(&String::from_utf8_lossy(&out.stdout)))?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
+        let mut system = System::new_with_specifics(RefreshKind::nothing()).ok()?;
+        let target = Pid::from_u32(pid);
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[target]),
+            true,
+            ProcessRefreshKind::nothing().with_memory(),
+        );
+        let process = system.process(target)?;
+        if !process.name().to_string_lossy().to_ascii_lowercase().starts_with("qemu-system-") {
+            return None;
+        }
+        return Some(process.memory()).filter(|&bytes| bytes > 0);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn host_rss_parsers_convert_kib_and_reject_malformed_or_zero_readings() {
+    let proc = tempfile::tempdir().unwrap();
+    let pid_dir = proc.path().join("42");
+    fs::create_dir_all(&pid_dir).unwrap();
+    fs::write(pid_dir.join("status"), "Name:\tqemu-system-x86_64\nVmSize:\t2097152 kB\nVmRSS:\t  524288 kB\n").unwrap();
+    assert_eq!(linux_host_rss(proc.path(), 42), Some(512 << 20));
+    assert_eq!(linux_host_rss(proc.path(), 99), None);
+    assert_eq!(parse_proc_status_rss("VmRSS:\t0 kB\n"), None);
+    assert_eq!(parse_proc_status_rss("VmRSS:\t100 MB\n"), None);
+    assert_eq!(parse_proc_status_rss("VmRSS:\t100 kB extra\n"), None);
+    assert_eq!(parse_proc_status_rss(&format!("VmRSS:\t{} kB\n", u64::MAX)), None);
+    assert_eq!(parse_proc_status_rss("Name:\tqemu\n"), None);
+
+    assert_eq!(parse_ps_rss_bytes("  262144 \n"), Some(256 << 20));
+    assert_eq!(parse_ps_rss_bytes("0\n"), None);
+    assert_eq!(parse_ps_rss_bytes("-5\n"), None);
+    assert_eq!(parse_ps_rss_bytes("12 34\n"), None);
+    assert_eq!(parse_ps_rss_bytes(&format!("{}\n", u64::MAX)), None);
+}
+
 // schedstat's first field is CPU execution time in nanoseconds. Read only threads of this
 // QEMU process, listed by its checked command channel, and never invent a zero if one disappears.
 #[cfg(target_os = "linux")]
@@ -3875,6 +3964,7 @@ fn sample(
         vcpu_time_ns: None,
         vcpu_session: None,
         memory_bytes: memory["base-memory"].as_u64().ok_or(invalid)?,
+        host_rss_bytes: None,
         balloon_bytes: balloon.map(|(size, _)| size["actual"].as_u64().ok_or(invalid)).transpose()?,
         // QEMU reports all ones until the guest's driver sends its first statistics.
         guest_available_bytes: balloon
@@ -3917,8 +4007,12 @@ fn activity_uses_only_the_system_disk_and_excludes_private_paths() {
     assert_eq!((live.read_bytes, live.written_bytes), (0, 0));
     assert!(live.disk_session.is_none());
     assert!(probe(&json!([{"node-name":"system","stats":{"rd_bytes":1}}])).is_err());
-    // No balloon, no balloon fields: the sample of an untouched guest is unchanged.
-    assert!(!serde_json::to_string(&data).unwrap().contains("balloon"));
+    // No balloon, no balloon fields; absent host RSS stays omitted until populated.
+    let raw = serde_json::to_string(&data).unwrap();
+    assert!(!raw.contains("balloon") && !raw.contains("host_rss_bytes"));
+    let mut with_rss = data;
+    with_rss.host_rss_bytes = Some(128 << 20);
+    assert!(serde_json::to_string(&with_rss).unwrap().contains("\"host_rss_bytes\":134217728"));
 }
 
 #[test]

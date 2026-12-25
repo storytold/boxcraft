@@ -70,6 +70,9 @@ pub struct Activity {
     #[serde(skip)]
     pub vcpu_session: Option<boxcraft_model::MachineId>,
     pub memory_bytes: u64,
+    /// Resident host memory of the QEMU process, in bytes. Reported separately from guest memory when readable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_rss_bytes: Option<u64>,
     /// What the balloon currently leaves the guest of `memory_bytes`. Absent in a session without a balloon.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balloon_bytes: Option<u64>,
