@@ -1672,19 +1672,27 @@ impl Editor {
                     caption(ui, &format!("{title} — {reason}"));
                     return;
                 }
+                let clean_label: String = dev
+                    .label
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(UsbDevice::MAX_LABEL_CHARS)
+                    .collect::<String>()
+                    .trim()
+                    .to_owned();
                 let by_id = UsbDevice {
                     vendor: vendor.clone(),
                     product: product.clone(),
                     bus: None,
                     port: None,
-                    label: dev.label.clone(),
+                    label: clean_label.clone(),
                 };
                 let by_port = dev.bus.zip(dev.port.clone()).map(|(bus, port)| UsbDevice {
                     vendor: vendor.clone(),
                     product: product.clone(),
                     bus: Some(bus),
                     port: Some(port),
-                    label: dev.label.clone(),
+                    label: clean_label,
                 });
                 ui.horizontal_wrapped(|ui| {
                     Text::new(title).show(ui);

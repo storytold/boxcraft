@@ -17,15 +17,22 @@ enum UsbAction {
     Detach(String),
 }
 
+struct UsbWorkerResult {
+    info: Option<String>,
+    attached: Vec<boxcraft_engine::AttachedUsb>,
+    host: Vec<boxcraft_engine::Device>,
+}
+
 struct UsbPanel {
     attached: Vec<boxcraft_engine::AttachedUsb>,
     host: Vec<boxcraft_engine::Device>,
     pending: Option<UsbAction>,
+    in_flight: Option<mpsc::Receiver<UsbWorkerResult>>,
 }
 
 impl UsbPanel {
     fn refreshing() -> Self {
-        Self { attached: Vec::new(), host: Vec::new(), pending: Some(UsbAction::Refresh) }
+        Self { attached: Vec::new(), host: Vec::new(), pending: Some(UsbAction::Refresh), in_flight: None }
     }
 
     /// Render the inline host USB attach/detach panel; returns `true` when the user closes it.
@@ -110,6 +117,8 @@ pub(super) struct Running {
     pub stopping: Option<Instant>,
     exit_after_stop: bool,
     info: String,
+    /// Persistent startup warnings (e.g. skipped saved USB devices), kept separate from transient `info` until dismissed.
+    startup_warnings: Vec<String>,
     /// A floppy change (true) or eject chosen in the Devices menu, for the desktop to carry out.
     pub floppy_request: Option<bool>,
     /// Devices → Copy file/folder from guest… validated a guest path and asks the desktop for a host dialog.
@@ -458,7 +467,7 @@ fn console_resume_syncs_clock_on_linux_and_apple_silicon_qemu_sessions() {
 impl Running {
     pub fn new(id: MachineId, name: String, session: LiveSession) -> Self {
         let visible = session.console().is_some();
-        let info = session.warnings().join(" ");
+        let startup_warnings = session.warnings().to_vec();
         let now = Instant::now();
         Self {
             id,
@@ -491,7 +500,8 @@ impl Running {
             traffic: (None, None, None),
             usb_panel: None,
             exit_after_stop: false,
-            info,
+            info: String::new(),
+            startup_warnings,
             floppy_request: None,
             fetch_request: None,
             suspend_request: false,
@@ -542,29 +552,58 @@ impl Running {
             self.traffic.1 = manager.captures(self.id).ok().and_then(|all| all.into_iter().find(|c| c.recording));
         }
     }
-    /// Carry out a pending USB attach, detach or refresh action requested from the console's USB bar.
-    pub fn sync_usb(&mut self, manager: &Manager) {
+    /// Poll any completed USB worker and dispatch the next pending USB attach, detach or refresh off the UI thread.
+    pub fn sync_usb(&mut self, ctx: &Context, library: &Path) {
         let Some(panel) = &mut self.usb_panel else { return };
-        let Some(req) = panel.pending.take() else { return };
-        match req {
-            UsbAction::Refresh => {}
-            UsbAction::Attach(dev_id) => match manager.attach_usb(self.id, &dev_id) {
-                Ok(attached) => {
-                    let name = if attached.label.is_empty() { attached.device_id } else { attached.label };
-                    self.info = format!("Attached USB device {name}.");
+        if let Some(rx) = &panel.in_flight {
+            match rx.try_recv() {
+                Ok(result) => {
+                    if let Some(msg) = result.info {
+                        self.info = msg;
+                    }
+                    panel.attached = result.attached;
+                    panel.host = result.host;
+                    panel.in_flight = None;
                 }
-                Err(error) => self.info = error,
-            },
-            UsbAction::Detach(qdev_id) => match manager.detach_usb(self.id, &qdev_id) {
-                Ok(removed) => {
-                    let name = if removed.label.is_empty() { removed.device_id } else { removed.label };
-                    self.info = format!("Detached USB device {name}.");
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panel.in_flight = None;
                 }
-                Err(error) => self.info = error,
-            },
+                Err(mpsc::TryRecvError::Empty) => return,
+            }
         }
-        panel.attached = manager.attached_usb(self.id).unwrap_or_default();
-        panel.host = boxcraft_engine::devices().into_iter().filter(|d| !d.gpu).collect();
+        let Some(req) = panel.pending.take() else { return };
+        let (tx, rx) = mpsc::channel();
+        let (library, id, wake) = (library.to_owned(), self.id, ctx.clone());
+        std::thread::spawn(move || {
+            let result = match Manager::open(Some(library)) {
+                Ok(manager) => {
+                    let info = match req {
+                        UsbAction::Refresh => None,
+                        UsbAction::Attach(dev_id) => Some(match manager.attach_usb(id, &dev_id) {
+                            Ok(attached) => {
+                                let name = if attached.label.is_empty() { attached.device_id } else { attached.label };
+                                format!("Attached USB device {name}.")
+                            }
+                            Err(error) => error,
+                        }),
+                        UsbAction::Detach(qdev_id) => Some(match manager.detach_usb(id, &qdev_id) {
+                            Ok(removed) => {
+                                let name = if removed.label.is_empty() { removed.device_id } else { removed.label };
+                                format!("Detached USB device {name}.")
+                            }
+                            Err(error) => error,
+                        }),
+                    };
+                    let attached = manager.attached_usb(id).unwrap_or_default();
+                    let host = boxcraft_engine::devices().into_iter().filter(|d| !d.gpu).collect();
+                    UsbWorkerResult { info, attached, host }
+                }
+                Err(err) => UsbWorkerResult { info: Some(err.to_string()), attached: Vec::new(), host: Vec::new() },
+            };
+            let _ = tx.send(result);
+            wake.request_repaint();
+        });
+        panel.in_flight = Some(rx);
     }
     pub fn status(&self) -> &'static str {
         self.status
@@ -1848,6 +1887,7 @@ impl Running {
                     self.typing_prompt(ui);
                 } else if self.usb_panel.is_some() {
                     self.usb_bar(ui);
+                    self.active_transfer_bar(ui);
                 } else {
                     if let Some(cmd) = commands::toolbar(ui, options) {
                         command = Some(cmd);
@@ -1956,6 +1996,15 @@ impl Running {
                         status_line.show(ui);
                     }
                 });
+                if !self.startup_warnings.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        Icon::new(IconId::new("warning").into()).show(ui);
+                        Text::new(self.startup_warnings.join(" ")).show(ui);
+                        if Button::new("Dismiss").variant(Variant::GHOST).show(ui).clicked() {
+                            self.startup_warnings.clear();
+                        }
+                    });
+                }
                 // What just happened or went wrong, in the normal text colour: it is the answer to a command.
                 if !self.info.is_empty() {
                     Text::new(self.info.clone()).elide(Elide::End).show(ui);
@@ -4323,6 +4372,7 @@ fn console_usb_panel_queues_attach_detach_and_refresh_actions() {
             },
         ],
         pending: None,
+        in_flight: None,
     }));
     let closed = Rc::new(RefCell::new(false));
     let p = Rc::clone(&panel);

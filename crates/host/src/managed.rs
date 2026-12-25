@@ -869,11 +869,11 @@ impl Instance {
         if !self.running() {
             return Ok(Vec::new());
         }
+        let _lock = lock(&self.dir, "command.lock")?;
         let tracked = read_usb_state(&self.dir)?;
         if tracked.is_empty() {
             return Ok(Vec::new());
         }
-        let _lock = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
         let live_ids = query_peripheral_ids(&mut stream)?;
         let active: Vec<AttachedUsb> = tracked.into_iter().filter(|d| live_ids.contains(&d.id)).collect();
@@ -903,13 +903,23 @@ impl Instance {
         let (bus, addr, vendor, product) = crate::parse_usb_device_id(&device.id)?;
         let vid = u16::from_str_radix(&vendor, 16).map_err(|_| "Invalid USB vendor ID".to_owned())?;
         let pid = u16::from_str_radix(&product, 16).map_err(|_| "Invalid USB product ID".to_owned())?;
-        let id = qdev_id.map(str::to_owned).unwrap_or_else(|| format!("usb-{vendor}-{product}-b{bus}-a{addr}"));
+        let fallback_id = format!("usb-{vendor}-{product}-b{bus}-a{addr}");
         let _lock = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
         let live_ids = query_peripheral_ids(&mut stream)?;
         let mut tracked: Vec<AttachedUsb> =
             read_usb_state(&self.dir)?.into_iter().filter(|d| live_ids.contains(&d.id)).collect();
-        if tracked.iter().any(|d| d.device_id == device.id || d.id == id) {
+        if tracked.iter().any(|d| d.device_id == device.id) {
+            return Err(format!("USB device {} is already attached to this guest.", device.id));
+        }
+        // Reuse a matching saved qdev ID only when it is free so a second matching physical device still attaches.
+        let id = match qdev_id {
+            Some(candidate) if !live_ids.contains(candidate) && !tracked.iter().any(|d| d.id == candidate) => {
+                candidate.to_owned()
+            }
+            _ => fallback_id,
+        };
+        if live_ids.contains(&id) || tracked.iter().any(|d| d.id == id) {
             return Err(format!("USB device {} is already attached to this guest.", device.id));
         }
         execute(
@@ -928,7 +938,6 @@ impl Instance {
             }),
         )
         .map_err(channel)?;
-        suspend::block(&self.dir, "it uses devices of this computer");
         let attached = AttachedUsb {
             id,
             device_id: device.id.clone(),
@@ -940,7 +949,12 @@ impl Instance {
             label: device.label.clone(),
         };
         tracked.push(attached.clone());
-        write_usb_state(&self.dir, &tracked)?;
+        if let Err(err) = write_usb_state(&self.dir, &tracked) {
+            // Roll back the QEMU attachment if tracking persistence failed so no orphaned device remains.
+            let _ = execute(&mut stream, json!({"execute": "device_del", "arguments": {"id": attached.id}}));
+            return Err(format!("Could not record attached USB device ({err}); detached it from the guest."));
+        }
+        suspend::block(&self.dir, suspend::DEVICES_BLOCKER);
         let name = if attached.label.is_empty() { attached.device_id.as_str() } else { attached.label.as_str() };
         log::record(&self.dir, &[], &format!("USB device attached: {name} ({}).", attached.device_id));
         Ok(attached)
@@ -967,6 +981,9 @@ impl Instance {
         let removed = tracked.remove(pos);
         execute(&mut stream, json!({"execute": "device_del", "arguments": {"id": removed.id}})).map_err(channel)?;
         write_usb_state(&self.dir, &tracked)?;
+        if tracked.is_empty() {
+            suspend::unblock_hotplug_usb(&self.dir);
+        }
         let name = if removed.label.is_empty() { removed.device_id.as_str() } else { removed.label.as_str() };
         log::record(&self.dir, &[], &format!("USB device detached: {name} ({}).", removed.device_id));
         Ok(removed)
@@ -4154,7 +4171,9 @@ pub fn check(plan: &Boot<'_>) -> Result<(), String> {
     if !cfg!(target_os = "linux") {
         unavailable_here(plan, &run)?;
     }
-    command(plan, &run)?;
+    let (attached_usb, _) =
+        resolve_boot_usb(plan, &crate::devices(), cfg!(all(target_os = "linux", target_arch = "x86_64")))?;
+    command_with_backing_and_usb(plan, &run, None, &attached_usb)?;
     let checks_forwards = match plan.config.network {
         Network::Nat | Network::HostOnly => true,
         Network::Named => plan.virtual_network.is_some_and(|n| n.mode != boxcraft_model::VirtualNetworkMode::Internal),
@@ -4233,12 +4252,12 @@ fn launch(
     if Instance::load(plan.dir, plan.id).is_ok_and(|run| run.running()) {
         return Err("This machine is already running. Reconnect to its console.".into());
     }
-    let (attached_usb, usb_warnings) =
+    let (attached_usb, mut usb_warnings) =
         resolve_boot_usb(&plan, &crate::devices(), cfg!(all(target_os = "linux", target_arch = "x86_64")))?;
     let arm = cfg.architecture.resolved() == Architecture::Aarch64;
     let legacy = cfg.architecture.resolved() == Architecture::X86;
     let usb_bus = if !arm && legacy && !attached_usb.is_empty() { "usb.0" } else { "pointer.0" };
-    let mut run = Instance {
+    let run = Instance {
         dir: plan.dir.into(),
         token: MachineId::new_v4(),
         id: plan.id,
@@ -4271,13 +4290,13 @@ fn launch(
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     crate::vnc_probe::require(cmd.get_program())?;
     #[cfg(target_os = "linux")]
-    let cmd = match managed_fs_policy(&plan, &run, &cmd) {
-        Some(policy) => {
-            run.confined = true;
-            crate::sandbox::wrap_command(cmd, &policy, Some(plan.dir))?
-        }
-        None => cmd,
+    let (cmd, confined) = match managed_fs_policy(&plan, &run, &cmd) {
+        Some(policy) => (crate::sandbox::wrap_command(cmd, &policy, Some(plan.dir))?, true),
+        None => (cmd, false),
     };
+    #[cfg(not(target_os = "linux"))]
+    let confined = false;
+    let run = Instance { confined, ..run };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut cmd = if !run.guided { wrap_cpu_placement(cmd, cfg)? } else { cmd };
     let _guard = register(&run)?;
@@ -4324,7 +4343,14 @@ fn launch(
     for warning in &usb_warnings {
         log::record(plan.dir, known, warning);
     }
-    let _ = write_usb_state(plan.dir, &attached_usb);
+    if let Err(err) = write_usb_state(plan.dir, &attached_usb)
+        && !attached_usb.is_empty()
+    {
+        let warning =
+            format!("Could not record startup USB attachment state ({err}); live USB list may be incomplete.");
+        log::record(plan.dir, known, &warning);
+        usb_warnings.push(warning);
+    }
     record.record(plan.dir);
     if let Some(saved) = saved
         && let Err(error) = saved.restore(&run)

@@ -1666,6 +1666,9 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             };
             let notice = session.notice();
             let warnings = session.warnings().to_vec();
+            for warning in &warnings {
+                eprintln!("{warning}");
+            }
             // A Hyper-V guest ends with its session, so stay until VMConnect closes or it powers off.
             // QEMU for Windows cannot detach either: its guest ends with this command.
             if cfg!(target_os = "windows") {
@@ -1696,9 +1699,6 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 result["notice"] = json!(notice);
             }
             if !warnings.is_empty() {
-                for warning in &warnings {
-                    eprintln!("{warning}");
-                }
                 result["warnings"] = json!(warnings);
             }
             result
@@ -1939,11 +1939,16 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             DeviceAction::UsbAdd { spec, label, pin_port } => {
                 let mut manager = open()?;
                 let mut rule: boxcraft_engine::UsbDevice = spec.parse()?;
+                let trimmed = spec.trim();
+                let exact_id_query = trimmed.split(':').count() == 4;
                 let detected: Vec<_> = boxcraft_engine::devices().into_iter().filter(|d| !d.gpu).collect();
-                let found = detected.iter().find(|d| {
-                    d.id == spec.trim()
-                        || (d.vendor.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(&rule.vendor))
-                            && d.product.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&rule.product)))
+                let found = detected.iter().find(|d| d.id == trimmed).or_else(|| {
+                    (!exact_id_query).then(|| {
+                        detected.iter().find(|d| {
+                            d.vendor.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(&rule.vendor))
+                                && d.product.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&rule.product))
+                        })
+                    })?
                 });
                 if pin_port && rule.bus.is_none() {
                     let dev = found.ok_or_else(|| {
@@ -1964,7 +1969,14 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 } else if let Some(dev) = found
                     && !dev.label.is_empty()
                 {
-                    rule.label = dev.label.clone();
+                    rule.label = dev
+                        .label
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(boxcraft_engine::UsbDevice::MAX_LABEL_CHARS)
+                        .collect::<String>()
+                        .trim()
+                        .to_owned();
                 }
                 let mut saved = manager.get(id)?.config.usb_devices.clone();
                 saved.push(rule.normalized());

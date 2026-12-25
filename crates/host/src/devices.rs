@@ -108,6 +108,10 @@ pub fn match_host_usb<'a>(query: &str, inventory: &'a [Device]) -> Result<&'a De
         }
         return Ok(exact);
     }
+    // A four-component inventory ID (`bus:addr:vid:pid`) names one specific host device: never broaden to another.
+    if trimmed.split(':').count() == 4 {
+        return Err(format!("USB device {trimmed} is unavailable. Refresh the hardware list."));
+    }
     let parsed: UsbDevice = trimmed.parse()?;
     let matches: Vec<&Device> = inventory.iter().filter(|d| device_matches_rule(d, &parsed)).collect();
     if matches.is_empty() {
@@ -1087,6 +1091,7 @@ fn unknown_or_protected_devices_are_refused() {
     assert!(usb.validate(&[item]).is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn usb_discovery_and_saved_resolution_preserve_permissions_and_warn_without_failing() {
     let root = tempfile::tempdir().unwrap();
@@ -1135,6 +1140,9 @@ fn usb_discovery_and_saved_resolution_preserve_permissions_and_warn_without_fail
     });
     assert_eq!(inv.len(), 4);
     assert!(match_host_usb("1050:0407@1-1.2", &inv).is_ok());
+    assert!(match_host_usb("1:4:1050:0407", &inv).is_ok());
+    // A stale four-component inventory ID never broadens to another device with the same vendor/product.
+    assert!(match_host_usb("1:99:1050:0407", &inv).unwrap_err().contains("unavailable"));
     assert!(match_host_usb("1234:5678", &inv).unwrap_err().contains("Permission denied on /dev/bus/usb/001/005"));
     assert!(match_host_usb("046d:c52b", &inv).unwrap_err().contains("protected"));
     assert!(match_host_usb("cafe:babe", &inv).unwrap_err().contains("Flatpak sandbox"));

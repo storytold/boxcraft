@@ -174,6 +174,7 @@ fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
         }
         "config.disk_controller" => return given(DiskBus::of(c).label(), c.disk_controller.label()),
         "config.network_card" => return given(network_card(c).1, c.network_card.label()),
+        "config.usb_devices" if !linux => return Here::Unused,
         _ if linux => return Here::Used,
         "config.display" if c.display.is_3d() => return Here::Refused,
         "config.network" if c.network == boxcraft_model::Network::Bridged => return Here::Refused,
