@@ -158,6 +158,69 @@ pub(super) fn shortcuts(
 }
 
 #[test]
+fn toolbar_settings_opens_for_a_running_machine_and_stays_off_without_selection() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let library = tmp.path().join("library.json");
+    let id = Manager::open(Some(library.clone()))
+        .unwrap()
+        .create(Definition { name: "Running Lab".into(), ..Default::default() })
+        .unwrap();
+    let app = Rc::new(RefCell::new(crate::shots::Late(None, library, None)));
+    let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
+    fixture.window(egui::vec2(1000., 700.));
+    fixture.settle();
+
+    // Simulate the selected machine running in the background.
+    {
+        let mut guard = app.borrow_mut();
+        let desktop = guard.0.as_mut().expect("desktop");
+        desktop.background.insert(id);
+        desktop.next_probe = Some(Instant::now() + Duration::from_secs(60));
+    }
+    fixture.settle();
+
+    let tree = fixture.tree();
+    let mut settings_buttons: Vec<_> = tree
+        .keys()
+        .into_iter()
+        .filter(|key| {
+            tree.name_of(*key) == Some("Settings")
+                && tree.role_of(*key).is_some_and(|role| format!("{role:?}").contains("Button"))
+        })
+        .filter_map(|key| Some((key, fixture.target(key)?)))
+        .collect();
+    settings_buttons.sort_by(|a, b| a.1.center().y.total_cmp(&b.1.center().y));
+    assert!(settings_buttons.len() >= 2, "expected both toolbar and machine-page Settings buttons");
+    let (toolbar_key, toolbar_target) = settings_buttons[0];
+    assert!(!tree.is_disabled_key(toolbar_key), "toolbar Settings button must be enabled for a running machine");
+    fixture.click(&toolbar_target);
+    fixture.settle();
+    {
+        let guard = app.borrow();
+        let desktop = guard.0.as_ref().expect("desktop");
+        let editor = desktop.editor.as_ref().expect("toolbar Settings button should open Settings");
+        assert!(editor.running, "Settings opened for a running machine must be in running mode");
+    }
+
+    // With no machine selected, the toolbar Settings button stays disabled.
+    app.borrow_mut().0.as_mut().expect("desktop").select(None);
+    fixture.settle();
+    let tree = fixture.tree();
+    let toolbar_key = tree
+        .keys()
+        .into_iter()
+        .find(|key| {
+            tree.name_of(*key) == Some("Settings")
+                && tree.role_of(*key).is_some_and(|role| format!("{role:?}").contains("Button"))
+        })
+        .expect("toolbar Settings button");
+    assert!(tree.is_disabled_key(toolbar_key), "toolbar Settings button must be disabled without a selection");
+}
+
+#[test]
 fn manager_shortcuts_use_the_command_key_of_each_system() {
     use craft_keymap::Platform;
     let new = Command::New.shortcut().unwrap();
@@ -1039,7 +1102,7 @@ impl Desktop {
                 ("New", "plus", New, available),
                 ("Download ISO", "arrow_line_down", Download, available),
                 ("Inspect appliance", "file_text", Inspect, available),
-                ("Settings", "settings", Settings, idle),
+                ("Settings", "settings", Settings, state.settings()),
                 ("Choose ISO", "folder_open", Media, idle && !state.macos),
             ] {
                 let mut button = Button::new(name).icon(IconId::new(icon)).variant(Variant::GHOST).enabled(enabled);
