@@ -1541,6 +1541,7 @@ fn create_private_staging_dir(dest: &Path) -> Result<PathBuf, String> {
     let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let stage =
         parent.join(format!(".boxcraft-fetch-{}-{}", std::process::id(), boxcraft_model::MachineId::new_v4().simple()));
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
