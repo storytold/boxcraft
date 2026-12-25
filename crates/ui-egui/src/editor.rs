@@ -1178,17 +1178,19 @@ impl Editor {
                 ui,
                 "Keep running by default. Pause pauses this running guest when boxcraft-cli host-sleep prepare runs and resumes it on host-sleep resume without touching manually paused guests. Never forces power off.",
             );
-            choices(ui, "Pause when idle", &mut self.idle_pause_minutes, &IDLE_PAUSE_PRESETS, idle_pause_label);
-            if let Some(custom) = self.idle_pause_minutes.filter(|m| !IDLE_PAUSE_PRESETS.contains(&Some(*m))) {
+            if super::PERSISTENT_HOST || (super::APPLE_MANAGED_HOST && self.qemu_disk) {
+                choices(ui, "Pause when idle", &mut self.idle_pause_minutes, &IDLE_PAUSE_PRESETS, idle_pause_label);
+                if let Some(custom) = self.idle_pause_minutes.filter(|m| !IDLE_PAUSE_PRESETS.contains(&Some(*m))) {
+                    caption(
+                        ui,
+                        &format!("Custom timeout saved: {custom} min. Choose a preset above to replace or turn off."),
+                    );
+                }
                 caption(
                     ui,
-                    &format!("Custom timeout saved: {custom} min. Choose a preset above to replace or turn off."),
+                    "Off by default. Pauses this running persistent guest after the chosen console inactivity and resumes it automatically when you interact with or reopen its console. Manually paused guests stay paused. Never forces power off.",
                 );
             }
-            caption(
-                ui,
-                "Off by default. Pauses this running persistent guest after the chosen console inactivity and resumes it automatically when you interact with or reopen its console. Manually paused guests stay paused. Never forces power off.",
-            );
         } else {
             caption(
                 ui,
@@ -3175,13 +3177,14 @@ mod tests {
 
         let config = Definition { name: "IdleLab".into(), idle_pause_minutes: Some(45), ..Default::default() };
         let mut editor = Editor::new(Some(MachineId::new_v4()), config.clone());
+        editor.qemu_disk = true;
         assert_eq!(editor.definition().unwrap().idle_pause_minutes, Some(45));
         editor.open_on(Place::General);
         let mut fixture = Fixture::new(move |ui| {
             let _ = editor.show(ui);
         });
         fixture.room(egui::vec2(960., 900.)).settle();
-        if super::super::PERSISTENT_HOST || super::super::APPLE_MANAGED_HOST || super::super::HYPERV_MANAGED_HOST {
+        if super::super::PERSISTENT_HOST || super::super::APPLE_MANAGED_HOST {
             assert!(fixture.texts().iter().any(|run| run.text.contains("Pause when idle")));
             assert!(fixture.texts().iter().any(|run| run.text.contains("Custom timeout saved: 45 min")));
         }
