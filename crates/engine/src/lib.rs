@@ -12,8 +12,8 @@ mod guest_tools;
 pub mod install;
 pub use existing::{Existing, ExistingKind, import_check, import_notes, inspect_existing};
 pub use export::{
-    ApplianceExport, ArchiveExportOptions, ArchiveSummary, ExportOptions, Exported, TPM_LOSS, export_notes,
-    inspect_archive, is_archive_path, uefi_variables_note,
+    ApplianceExport, ArchiveExportOptions, ArchiveSummary, ExportOptions, Exported, TPM_LOSS, archive_export_notes,
+    export_notes, inspect_archive, is_archive_path, uefi_variables_note,
 };
 pub use guest_tools::{
     DEFAULT_DRIVER_CHECKPOINT_NOTE, DRIVER_CHECKPOINT_POLICY, DriverCheckpoint, DriverRollbackGuidance, GuestTools,
