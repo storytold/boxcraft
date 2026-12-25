@@ -1068,7 +1068,7 @@ pub(crate) fn nested_allowed(config: &Definition) -> Result<(), String> {
 
 /// QEMU's -cpu and -smp values. `extension` is the host's vmx or svm flag when guests may use it.
 /// Untouched processor settings give the arguments used before the settings existed.
-#[cfg(qemu_host)]
+#[cfg(all(qemu_host, not(target_os = "macos")))]
 pub(crate) fn processor_args(config: &Definition, extension: Option<&str>) -> Result<(String, String), String> {
     let needs_probe =
         matches!(config.processor.model, boxcraft_model::CpuModel::HostModel | boxcraft_model::CpuModel::Named(_))
@@ -1077,7 +1077,7 @@ pub(crate) fn processor_args(config: &Definition, extension: Option<&str>) -> Re
     processor_args_with_report(config, extension, report)
 }
 
-#[cfg(qemu_host)]
+#[cfg(all(qemu_host, not(target_os = "macos")))]
 pub(crate) fn processor_args_with_report(
     config: &Definition,
     extension: Option<&str>,
