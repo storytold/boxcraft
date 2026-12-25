@@ -101,7 +101,8 @@ enum Command {
     /// Suggest editable hardware and guest settings from a local ISO.
     Plan { iso: PathBuf },
     /// Preview an OVF or the first descriptor of an OVA without extraction, a portable .boxcraft archive,
-    /// a .vbox or .vmx machine, or a standalone .img, .raw, .qcow2, .vdi, .vhd or .vmdk disk. Nothing is copied, started or changed.
+    /// a .vbox, .vmx or libvirt .xml machine, or a standalone .img, .raw, .qcow2, .vdi, .vhd or .vmdk disk.
+    /// Nothing is copied, started or changed.
     Inspect { path: PathBuf },
     /// Import a verified portable native .boxcraft archive with its disks, offline snapshot tree,
     /// and portable machine settings. Leaves the imported machine powered off and disconnected.
@@ -176,6 +177,20 @@ enum Command {
         #[arg(long)]
         architecture: Architecture,
         /// Confirm the source VM is shut down and its settings and disk are trusted.
+        #[arg(long, required = true)]
+        trust_source: bool,
+    },
+    /// Copy a trusted cold libvirt/QEMU domain XML (such as from GNOME Boxes or virt-manager) with 1 to 4
+    /// local file disks into a new powered-off, disconnected QEMU disk machine.
+    ImportLibvirt {
+        path: PathBuf,
+        /// Override the VM name stored in the domain XML.
+        #[arg(long)]
+        name: Option<String>,
+        /// Guest architecture (inferred from the domain XML when declared).
+        #[arg(long)]
+        architecture: Option<Architecture>,
+        /// Confirm the source VM is shut down and its domain XML and disks are trusted.
         #[arg(long, required = true)]
         trust_source: bool,
     },
@@ -1273,6 +1288,15 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!({ "id": id, "machine": manager.get(id)? })
         }
         Command::ImportVmware { trust_source: false, .. } => {
+            return Err("An explicit --trust-source is required".into());
+        }
+
+        Command::ImportLibvirt { path, name, architecture, trust_source: true } => {
+            let mut manager = open()?;
+            let id = manager.import_libvirt(&path, name, architecture)?;
+            json!({ "id": id, "machine": manager.get(id)? })
+        }
+        Command::ImportLibvirt { trust_source: false, .. } => {
             return Err("An explicit --trust-source is required".into());
         }
 

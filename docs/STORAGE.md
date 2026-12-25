@@ -609,6 +609,7 @@ To run the synthetic, no-boot smoke on Linux with qemu-img installed, build the 
 | VirtualBox-style OVF/OVA with one stream-optimized VMDK | Preview; copy and register the bounded standalone format on Linux x86-64 | Checked with appliances VBoxManage exported from a synthetic disk (see the [compatibility check](#virtualbox-compatibility-check)), not with an installed guest. Multiple disks/systems and manifest verification need separate coverage. |
 | Native `.vbox` VM settings | Cold x86-family machine on Linux x86-64 or supported QEMU hosts; Arm64 UEFI on Apple silicon QEMU; adjacent standalone VDI, VHD or sparse VMDK disks (multiple on Linux x86-64 and Apple silicon QEMU) | No snapshots, attached removable media, saved state, external paths or original controller/network settings. |
 | Native VMware `.vmx` settings | Linux x86-64 CLI: one cold x86-family machine with one adjacent single-file growable VMDK | Hand-written fixtures only, not real VMware files. Workstation's default split disk, preallocated disks, snapshots, linked clones, suspended or encrypted machines and original devices are refused or not carried over. |
+| Libvirt / QEMU domain `.xml` (GNOME Boxes, virt-manager) | Cold QEMU/KVM HVM machine with 1 to 4 local file disks (`qcow2`, `raw`, `vdi`, `vhd`, `vmdk`, including extensionless QCOW2 images) | Preserves name/title, vCPUs, memory, architecture and BIOS/UEFI firmware; ignores CD-ROM/floppy media. Backing chains, encrypted disks, block/LUN/network disks and external entities are refused. Libvirt NVRAM, TPM state, network config and hardware UUIDs are not carried over. |
 | Standalone QEMU QCOW2 v2/v3 | Linux x86-64, Apple silicon QEMU and Windows CLI: uncompressed and deflate-compressed standalone disks | Backing files, external data files, internal snapshots, encryption, dirty/corrupt flags, extended L2 and zstd compression are refused. A loose disk does not provide machine settings. |
 | Standalone VirtualBox VDI 1.1 | Linux x86-64 CLI and desktop: fixed and dynamically allocated, one disk, no snapshots | A loose disk does not provide machine settings. |
 | Standalone VHD 1.0 | Linux x86-64 CLI: fixed and dynamically allocated, no parent | Differencing and split VHD and VHDX are not accepted. |
@@ -699,19 +700,26 @@ This importer was built from the public `.vmx` key names and checked against han
 
 [VirtualBox's storage guide](https://docs.oracle.com/en/virtualization/virtualbox/7.2/user/storage.html) distinguishes the VDI, VMDK, VHD and legacy HDD containers. A successful disk copy does not prove a guest will boot. On Apple silicon and Windows an import always makes a QEMU disk; an Apple raw disk or a Hyper-V VHDX can neither be imported into nor exported. Migrated guests may require firmware, drivers or security devices not provided by the target host.
 
-### Copy a disk from GNOME Boxes
+### Copy a machine or disk from GNOME Boxes / libvirt
 
-BoxCraft cannot read a libvirt domain XML file or reuse its NVRAM yet. If the source has a single trusted standalone QCOW2 disk (v2 or v3, uncompressed or deflate-compressed, with no backing file, external data file, internal snapshots, encryption, or dirty/corrupt flags), you can inspect and import it directly without converting through another format. This creates an independent managed copy and does not attach the original file in place or preserve snapshots, settings or firmware state.
+BoxCraft can inspect and import a cold libvirt/QEMU domain XML file (such as `~/.config/libvirt/qemu/MachineName.xml` from GNOME Boxes or virt-manager) or a standalone QCOW2 disk directly, without converting through another format. This creates an independent managed copy and does not attach the original file in place or reuse libvirt NVRAM or TPM state.
 
-1. Shut down the source guest completely in GNOME Boxes. Confirm the guest architecture and whether it used BIOS or UEFI before leaving the source settings.
-2. Select the `.qcow2` file in **File → Add existing machine or disk…**, or inspect and import it from the CLI (for example, an x86-64 guest that used BIOS):
+1. Shut down the source guest completely in GNOME Boxes or virt-manager. Do not import a running or suspended guest, an encrypted image, or a disk with a backing file or external data file.
+2. Select the domain `.xml` file (or a standalone `.qcow2` disk) in **File → Add existing machine or disk…**, or inspect and import it from the CLI:
+
+   ```sh
+   boxcraft-cli inspect ~/.config/libvirt/qemu/MachineName.xml
+   boxcraft-cli import-libvirt ~/.config/libvirt/qemu/MachineName.xml --trust-source
+   ```
+
+   Or import a standalone `.qcow2` disk directly (supplying its actual architecture and firmware):
 
    ```sh
    boxcraft-cli inspect /absolute/path/to/source.qcow2
    boxcraft-cli import-disk /absolute/path/to/source.qcow2 --architecture x86_64 --firmware bios --name "Migrated guest"
    ```
 
-   Choose the source guest's actual firmware. UEFI imports use new variables, not the libvirt NVRAM: a guest that needs a saved boot entry may need boot repair. Import does not prove the guest will start. Review the copied machine's settings while it is powered off and disconnected, and keep the original until you have verified the copy.
+   UEFI imports initialize fresh QEMU variables rather than reusing libvirt NVRAM: a guest that relies on a saved boot entry may need boot repair. Review the copied machine's settings while it is powered off and disconnected, and keep the original until you have verified the copy.
 
 ## See every disk and disc
 

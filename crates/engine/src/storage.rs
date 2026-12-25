@@ -806,6 +806,36 @@ impl Manager {
         )
     }
 
+    /// Copy the validated local disk(s) and settings of a trusted powered-off libvirt/QEMU domain XML.
+    pub fn import_libvirt(
+        &mut self,
+        path: &Path,
+        name: Option<String>,
+        architecture: Option<super::Architecture>,
+    ) -> Result<MachineId, String> {
+        let (disks, settings) = storage::open_libvirt(path).map_err(|err| err.to_string())?;
+        let architecture = match (settings.architecture, architecture) {
+            (Some(known), Some(chosen)) if known != chosen => {
+                return Err("Choose the architecture recorded by the libvirt domain XML".into());
+            }
+            (Some(known), _) => known,
+            (None, Some(chosen)) => chosen,
+            (None, None) => {
+                return Err(
+                    "The libvirt domain XML does not name an architecture. Pass --architecture explicitly.".into()
+                );
+            }
+        };
+        self.register_import(
+            disks,
+            name.or(Some(settings.name)),
+            architecture,
+            settings.firmware,
+            Some((settings.cpus, settings.memory_mib)),
+            settings.guest,
+        )
+    }
+
     fn register_import(
         &mut self,
         disks: Vec<storage::RawAppliance>,

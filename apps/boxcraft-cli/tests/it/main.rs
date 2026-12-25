@@ -1043,3 +1043,87 @@ fn cli_exports_inspects_and_imports_portable_archive_with_branched_snapshots_and
     assert!(stderr.contains("SHA-256") || stderr.contains("integrity"), "{stderr}");
     assert_eq!(json(&dst_lib, &["list"]).as_array().unwrap().len(), 1);
 }
+
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64"),
+    target_os = "windows"
+))]
+#[test]
+fn cli_inspects_and_imports_cold_libvirt_domain_xml_with_extensionless_qcow2_disk() {
+    let required = cfg!(target_os = "linux") && std::env::var_os("CI").is_some();
+    if !Command::new("qemu-img").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        assert!(!required, "Linux CI must install qemu-utils");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("src.raw");
+    let mut bytes = vec![0u8; 128 * 1024];
+    bytes[0..512].fill(0x3C);
+    bytes[65536..66048].fill(0x7E);
+    std::fs::write(&raw, &bytes).unwrap();
+
+    // GNOME Boxes stores QCOW2 disks without a .qcow2 extension, relying on <driver type='qcow2'/>.
+    let disk_path = dir.path().join("boxes-fedora");
+    assert!(
+        Command::new("qemu-img")
+            .args(["convert", "-f", "raw", "-O", "qcow2"])
+            .arg(&raw)
+            .arg(&disk_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let before = std::fs::read(&disk_path).unwrap();
+
+    let xml_path = dir.path().join("fedora.xml");
+    let xml = format!(
+        "<domain type='kvm'>\
+         <name>boxes-fedora</name>\
+         <title>GNOME Boxes Fedora</title>\
+         <memory unit='MiB'>1024</memory>\
+         <vcpu>2</vcpu>\
+         <os><type arch='x86_64'>hvm</type></os>\
+         <devices>\
+           <disk type='file' device='disk'>\
+             <driver name='qemu' type='qcow2'/>\
+             <source file='{}'/>\
+             <target dev='vda' bus='virtio'/>\
+           </disk>\
+           <disk type='file' device='cdrom'>\
+             <driver name='qemu' type='raw'/>\
+             <source file='/nonexistent/installer.iso'/>\
+             <readonly/>\
+           </disk>\
+         </devices>\
+         </domain>",
+        disk_path.display()
+    );
+    std::fs::write(&xml_path, &xml).unwrap();
+
+    // Read-only inspect reports domain settings and virtual disk size.
+    let inspected = boxcraft().args(["inspect", xml_path.to_str().unwrap()]).output().unwrap();
+    assert!(inspected.status.success(), "{}", String::from_utf8_lossy(&inspected.stderr));
+    let info: Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    assert_eq!(info["kind"], "libvirt");
+    assert_eq!(info["name"], "GNOME Boxes Fedora");
+    assert_eq!(info["cpus"], 2);
+    assert_eq!(info["memory_mib"], 1024);
+    assert_eq!(info["firmware"], "bios");
+    assert_eq!(info["architecture"], "x86_64");
+    assert_eq!(info["disk_bytes"], 128 * 1024);
+
+    // Import copies sectors into a standalone powered-off disconnected machine and leaves source untouched.
+    let library = dir.path().join("lab.json");
+    let imported = boxcraft()
+        .args(["--library", library.to_str().unwrap(), "import-libvirt", xml_path.to_str().unwrap(), "--trust-source"])
+        .output()
+        .unwrap();
+    assert!(imported.status.success(), "{}", String::from_utf8_lossy(&imported.stderr));
+    let created: Value = serde_json::from_slice(&imported.stdout).unwrap();
+    assert_eq!(created["machine"]["config"]["name"], "GNOME Boxes Fedora");
+    assert_eq!(created["machine"]["config"]["cpus"], 2);
+    assert_eq!(created["machine"]["config"]["memory_mib"], 1024);
+    assert_eq!(created["machine"]["config"]["network"], "disconnected");
+    assert_eq!(std::fs::read(&disk_path).unwrap(), before, "source disk must stay unchanged");
+}
