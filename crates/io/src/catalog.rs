@@ -143,7 +143,16 @@ fn locked(path: PathBuf) -> Result<tempfile::NamedTempFile> {
     #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0x7);
     let file = options.open(&path)?;
-    match file.try_lock() {
+    let mut taken = file.try_lock();
+    // `is_downloading` asks for the lock for an instant, which is no other download.
+    for _ in 0..10 {
+        if !matches!(taken, Err(fs::TryLockError::WouldBlock)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        taken = file.try_lock();
+    }
+    match taken {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => return Err("This image is already downloading".into()),
         // A filesystem without locks still gets the visible, replaced partial file.
@@ -151,6 +160,24 @@ fn locked(path: PathBuf) -> Result<tempfile::NamedTempFile> {
         Err(fs::TryLockError::Error(err)) => return Err(err.into()),
     }
     Ok(tempfile::NamedTempFile::from_parts(file, tempfile::TempPath::try_from_path(path)?))
+}
+
+/// Whether the file at `path` belongs to a download that is running now: its lock, or the bytes it has so
+/// far. False for what an interrupted download left behind.
+pub fn is_downloading(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return false };
+    let lock = if name.ends_with(LOCK_SUFFIX) || name.ends_with(PARTIAL_SUFFIX) {
+        path.to_path_buf()
+    } else if let Some((image, size)) = name.strip_suffix(".part").and_then(|rest| rest.rsplit_once('.'))
+        && size.parse::<u64>().is_ok()
+    {
+        path.with_file_name(format!("{image}{LOCK_SUFFIX}"))
+    } else {
+        return false;
+    };
+    // Opening anything but a regular file could wait, or follow a link.
+    lock.symlink_metadata().is_ok_and(|meta| meta.is_file())
+        && File::open(lock).is_ok_and(|file| matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
 }
 
 /// The system Downloads folder, or the library's media directory on hosts with no such folder.
@@ -249,6 +276,27 @@ mod tests {
     use super::*;
 
     /// The packaging scripts fetch and check the same disc this catalog pins.
+    #[test]
+    fn listing_the_media_does_not_refuse_a_download_that_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        // What an interrupted download left: the lock file, held by nobody.
+        let left = dir.path().join(format!("a.iso{LOCK_SUFFIX}"));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    is_downloading(&left);
+                }
+            });
+            let refused = (0..300).find_map(|_| {
+                File::create(&left).unwrap();
+                claim(dir.path(), "a.iso").err()
+            });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(refused.is_none(), "{refused:?}");
+        });
+    }
+
     #[test]
     fn the_packaging_scripts_pin_the_catalog_driver_disc() {
         let disc = super::virtio_win();
