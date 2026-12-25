@@ -142,6 +142,16 @@ impl Here {
 }
 
 /// What a QEMU guest of this machine does with the setting `key`, asked of the code that builds QEMU's arguments.
+fn nested_here(nested_supported: bool, requested: Option<bool>) -> Here {
+    if nested_supported {
+        Here::Used
+    } else if requested == Some(true) {
+        Here::Refused
+    } else {
+        Here::Unused
+    }
+}
+
 #[cfg(qemu_host)]
 fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
     use boxcraft_host::managed::{DiskBus, LinuxOnly, network_card, processor_read};
@@ -182,12 +192,11 @@ fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
         };
     }
     let (model, nested, sockets) = processor_read(c);
-    if key == "config.processor.nested" && !nested && c.processor.nested == Some(true) {
-        return Here::Refused;
+    if key == "config.processor.nested" {
+        return nested_here(nested, c.processor.nested);
     }
     let unused = match key {
         "config.processor.model" => !model,
-        "config.processor.nested" => !nested,
         "config.processor.sockets" | "config.processor.threads" => !sockets,
         // The desktop starts marked machines on Linux only.
         "config.autostart" => true,
@@ -927,22 +936,11 @@ mod tests {
                 qemu_reads(&machine(json!({"network": "bridged", "bridge": "en0"})), false, "config.network"),
                 Here::Refused
             );
-            assert_eq!(
-                qemu_reads(&machine(json!({"processor": {"nested": true}})), false, "config.processor.nested"),
-                if boxcraft_host::managed::processor_read(&machine(json!({"processor": {"nested": true}})).config).1 {
-                    Here::Used
-                } else {
-                    Here::Refused
-                }
-            );
-            assert_eq!(
-                qemu_reads(&machine(json!({"processor": {"nested": false}})), false, "config.processor.nested"),
-                if boxcraft_host::managed::processor_read(&machine(json!({"processor": {"nested": false}})).config).1 {
-                    Here::Used
-                } else {
-                    Here::Unused
-                }
-            );
+            assert_eq!(nested_here(false, Some(true)), Here::Refused);
+            assert_eq!(nested_here(false, Some(false)), Here::Unused);
+            assert_eq!(nested_here(false, None), Here::Unused);
+            assert_eq!(nested_here(true, Some(true)), Here::Used);
+            assert_eq!(nested_here(true, None), Here::Used);
         }
         assert!(Here::Refused.note().is_some() && Here::Instead("x").note().is_some() && Here::Used.note().is_none());
     }
