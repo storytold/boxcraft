@@ -637,6 +637,15 @@ pub(super) fn export_archive(
     Ok((destination, manifest))
 }
 
+fn verify_uefi_vars_size(actual: u64, expected: u64) -> Result<(), Error> {
+    if actual != expected {
+        return Err(Error::Disk(format!(
+            "Archived UEFI variables ({actual} bytes) do not match this computer's firmware variable size ({expected} bytes). Export without UEFI variables or select matching firmware before importing."
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(qcow_store)]
 pub(super) fn import_archive(
     library_path: &Path,
@@ -695,6 +704,16 @@ pub(super) fn import_archive(
     } else {
         (None, SecureBoot::Off)
     };
+
+    if let Some((_, template)) = &pair
+        && let ArchiveUefiVars::Included { current, snapshots } = &manifest.uefi_variables
+    {
+        let expected = fs::metadata(template)?.len();
+        verify_uefi_vars_size(current.bytes, expected)?;
+        for entry in snapshots {
+            verify_uefi_vars_size(entry.file.bytes, expected)?;
+        }
+    }
 
     let total_expected_bytes: u64 = expected_list.iter().map(|f| f.bytes).sum();
     let expected_map: HashMap<&str, &ArchiveFileRef> =
@@ -881,17 +900,22 @@ pub(super) fn import_archive(
 
         // Set up UEFI variables (archived or freshly initialized from host firmware template).
         if let Some((_, template)) = &pair {
+            let expected_vars_len = fs::metadata(template)?.len();
             let vars = stage.path().join(platform::VARS);
             match &manifest.uefi_variables {
                 ArchiveUefiVars::Included { current, snapshots } => {
-                    fs::rename(extract_dir.join(&current.path), &vars)?;
+                    let current_src = extract_dir.join(&current.path);
+                    verify_uefi_vars_size(fs::metadata(&current_src)?.len(), expected_vars_len)?;
+                    fs::rename(&current_src, &vars)?;
                     os::restrict(&vars)?;
                     if !snapshots.is_empty() {
                         let saved_dir = stage.path().join(SNAPSHOT_VARS);
                         os::create_dir(&saved_dir)?;
                         for entry in snapshots {
+                            let snap_src = extract_dir.join(&entry.file.path);
+                            verify_uefi_vars_size(fs::metadata(&snap_src)?.len(), expected_vars_len)?;
                             let dst = platform::saved_vars(stage.path(), &entry.name);
-                            fs::rename(extract_dir.join(&entry.file.path), &dst)?;
+                            fs::rename(&snap_src, &dst)?;
                             os::restrict(&dst)?;
                         }
                         os::sync_dir(&saved_dir)?;
@@ -1302,5 +1326,110 @@ mod tests {
         pack(&data, &missing_snap_archive);
         let err = import_archive(&lib_path, &next, &missing_snap_archive, Some("Tampered".into())).unwrap_err();
         assert!(err.to_string().contains("snapshot list does not match manifest"), "{err}");
+    }
+
+    #[test]
+    fn verify_uefi_vars_size_accepts_matching_and_names_mismatched_sizes() {
+        verify_uefi_vars_size(540_672, 540_672).unwrap();
+        let err = verify_uefi_vars_size(131_072, 540_672).unwrap_err().to_string();
+        assert!(err.contains("UEFI variables") && err.contains("131072") && err.contains("540672"), "{err}");
+    }
+
+    #[cfg(qcow_store)]
+    #[test]
+    fn import_archive_refuses_mismatched_uefi_vars_size_and_accepts_matching_or_excluded() {
+        if !std::process::Command::new("qemu-img").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let Ok(pairs) = boxcraft_model::firmware::pairs_for(Architecture::X86_64) else { return };
+        let Some(pair) = pairs.into_iter().find(|p| p.secure == SecureBoot::Off) else { return };
+        let matching_vars = fs::read(&pair.vars).unwrap();
+        let mismatched_len = if matching_vars.len() == 131_072 { 540_672 } else { 131_072 };
+        let mismatched_vars = vec![0u8; mismatched_len];
+
+        let dir = tempfile::tempdir().unwrap();
+        let sys = dir.path().join("sys.qcow2");
+        assert!(
+            std::process::Command::new("qemu-img")
+                .args(["create", "-f", "qcow2"])
+                .arg(&sys)
+                .arg("1G")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let sys_bytes = fs::read(&sys).unwrap();
+        let sha = |b: &[u8]| encode_hex(&Sha256::digest(b));
+        let write_archive = |archive_path: &Path, vars: Option<&[u8]>| {
+            let mut manifest = sample_manifest();
+            manifest.firmware = Firmware::Uefi;
+            manifest.secure_boot = SecureBoot::Off;
+            manifest.tpm_excluded = false;
+            manifest.machine.firmware = Firmware::Uefi;
+            manifest.machine.tpm = false;
+            manifest.machine.network = Network::Disconnected;
+            manifest.machine.clipboard = Clipboard::default();
+            manifest.machine.bridge.clear();
+            manifest.machine.render_node = None;
+            manifest.machine.remote_display = None;
+            manifest.machine.autostart = false;
+            manifest.machine.overcommit = false;
+            manifest.disks = vec![ArchiveDiskEntry {
+                role: "system".into(),
+                index: None,
+                gib: 1,
+                file: ArchiveFileRef {
+                    path: SYSTEM_DISK_NAME.into(),
+                    bytes: sys_bytes.len() as u64,
+                    sha256: sha(&sys_bytes),
+                },
+            }];
+            manifest.snapshots.clear();
+            manifest.snapshot_meta.clear();
+            manifest.snapshot_tree = None;
+            manifest.uefi_variables = match vars {
+                Some(bytes) => ArchiveUefiVars::Included {
+                    current: ArchiveFileRef { path: VARS_NAME.into(), bytes: bytes.len() as u64, sha256: sha(bytes) },
+                    snapshots: Vec::new(),
+                },
+                None => ArchiveUefiVars::NotIncluded,
+            };
+            let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+            let mut members: Vec<(&str, &[u8])> =
+                vec![(MANIFEST_NAME, &manifest_bytes), (SYSTEM_DISK_NAME, &sys_bytes)];
+            if let Some(bytes) = vars {
+                members.push((VARS_NAME, bytes));
+            }
+            fs::write(archive_path, make_archive(&members)).unwrap();
+        };
+
+        let lib_path = dir.path().join("lab.json");
+        let empty = Library::default();
+        crate::save(&lib_path, &empty, &empty).unwrap();
+
+        // Mismatched UEFI vars archive is refused before registering anything.
+        let bad_archive = dir.path().join("bad-vars.boxcraft");
+        write_archive(&bad_archive, Some(&mismatched_vars));
+        let err = import_archive(&lib_path, &empty, &bad_archive, Some("Mismatched".into())).unwrap_err().to_string();
+        assert!(err.contains("UEFI variables") && err.contains(&mismatched_len.to_string()), "{err}");
+        assert!(crate::load(&lib_path).unwrap().machines.is_empty());
+
+        // Matching UEFI vars archive imports and leases cleanly.
+        let good_archive = dir.path().join("good-vars.boxcraft");
+        write_archive(&good_archive, Some(&matching_vars));
+        let (next, imported_id, summary) =
+            import_archive(&lib_path, &empty, &good_archive, Some("Matching".into())).unwrap();
+        assert!(summary.uefi_variables_included);
+        let machine = next.machines.iter().find(|m| m.id == imported_id).unwrap();
+        crate::storage::lease(&lib_path, machine).unwrap();
+
+        // Archive without UEFI vars imports with fresh template variables.
+        let plain_archive = dir.path().join("no-vars.boxcraft");
+        write_archive(&plain_archive, None);
+        let (next2, plain_id, plain_summary) =
+            import_archive(&lib_path, &next, &plain_archive, Some("Plain".into())).unwrap();
+        assert!(!plain_summary.uefi_variables_included);
+        let plain_machine = next2.machines.iter().find(|m| m.id == plain_id).unwrap();
+        crate::storage::lease(&lib_path, plain_machine).unwrap();
     }
 }
