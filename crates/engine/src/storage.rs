@@ -894,6 +894,7 @@ impl Manager {
         if let Some(held) = &held {
             drop_partial(&held.dir);
             held.deletable().map_err(|e| e.to_string())?;
+            held.retire_pending().map_err(|e| e.to_string())?;
         }
         self.end_live(id);
         // Saved first: a deletion that stops after the definition is gone leaves a kept disk with its name.
@@ -1510,7 +1511,7 @@ mod tests {
         use crate::EngineChoice;
         let dir = tempfile::tempdir().unwrap();
         let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
-        let config = Definition { name: "Lab".into(), cpus: 3, disk_gib: 1, ..Default::default() };
+        let config = Definition { name: "Lab".into(), cpus: 2, disk_gib: 1, ..Default::default() };
         let id = manager.create(config).unwrap();
         manager.allocate_disk_on(id, EngineChoice::Qemu).unwrap();
         let before = manager.get(id).unwrap().clone();
@@ -1519,10 +1520,10 @@ mod tests {
 
         manager.remove(id).unwrap();
         let kept = manager.kept_disks().unwrap();
-        assert_eq!((kept[0].name.as_deref(), kept[0].cpus), (Some("Lab"), Some(3)));
+        assert_eq!((kept[0].name.as_deref(), kept[0].cpus), (Some("Lab"), Some(2)));
         let restored = manager.restore_kept_disk(id, None).unwrap();
         let machine = manager.get(id).unwrap();
-        assert_eq!((restored.name.as_str(), machine.config.cpus, &machine.disk), ("Lab", 3, &before.disk));
+        assert_eq!((restored.name.as_str(), machine.config.cpus, &machine.disk), ("Lab", 2, &before.disk));
         assert_eq!(machine.config.network, boxcraft_model::Network::Disconnected);
         assert_eq!(std::fs::read(&image).unwrap(), bytes, "the disk is not changed");
         assert!(manager.kept_disks().unwrap().is_empty());

@@ -643,6 +643,9 @@ mod platform {
         pub fn deletable(&self) -> Result<(), Error> {
             unsupported()
         }
+        pub fn retire_pending(&self) -> Result<(), Error> {
+            unsupported()
+        }
     }
     impl DiskLease {
         pub fn registered(&self) -> Result<(), Error> {
@@ -1893,9 +1896,50 @@ mod platform {
         Ok(())
     }
 
+    fn is_standalone_qcow2_header(header: &[u8; 104]) -> bool {
+        &header[..8] == b"QFI\xfb\x00\x00\x00\x03" && header[8..20] == [0; 12] && header[72..80] == [0; 8]
+    }
+
+    fn probe_result_is_in_use(result: &Result<Vec<u8>, Error>) -> bool {
+        matches!(result, Err(Error::Disk(message)) if message == IN_USE)
+    }
+
+    /// Refuse removing or deleting a QEMU machine folder while an external/detached QEMU process
+    /// holds an image write lock on its system disk or any data disk, even if no BoxCraft process
+    /// holds `spec.json`. Missing, truncated, or damaged images are skipped so broken folders can
+    /// still be removed or deleted, and non-standalone QCOW2 headers are never passed to `qemu-img`.
+    fn check_qemu_images_unlocked(dir: &Path, nothing: &str) -> Result<(), Error> {
+        let mut images = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            if name == IMAGE || (name.starts_with("data-") && name.ends_with(".qcow2")) {
+                images.push(entry.path());
+            }
+        }
+        for image in images {
+            let Ok(mut file) = private_file(&image) else { continue };
+            let mut header = [0; 104];
+            if file.read_exact(&mut header).is_err() || !is_standalone_qcow2_header(&header) {
+                continue;
+            }
+            drop(file);
+            // Never pass -U: if another process holds QEMU's write lock on the image, qemu-img
+            // reports `IN_USE` without mutating the file. Other failures (such as a damaged body
+            // or missing qemu-img) are ignored so removal of a damaged folder still succeeds.
+            if probe_result_is_in_use(&command(&["info", "--output=json", "-f", "qcow2", "--"], &image)) {
+                return Err(Error::Disk(format!(
+                    "This disk is in use by a running guest or another BoxCraft. {nothing}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// A machine's folder with the lock on its identity file held, which a running guest or another BoxCraft
-    /// working on the disk holds instead. Neither the image nor the firmware is read, so a folder whose image
-    /// is damaged or whose firmware is gone can still be removed or deleted.
+    /// working on the disk holds instead. For a QEMU folder, standalone QCOW2 images are also probed for an
+    /// active QEMU write lock so a detached QEMU process blocks removal and deletion, while missing or
+    /// damaged images and missing firmware do not.
     pub fn hold_for_removal(path: &Path, id: MachineId) -> Result<super::RemovalHold, Error> {
         let nothing = "Nothing was deleted.";
         let dir = directory(path, id)?;
@@ -1932,6 +1976,9 @@ mod platform {
             return Err(Error::Disk(format!("Disk identity does not match its folder. {nothing}")));
         }
         let efi = engine == Engine::Qemu && spec["disk"]["firmware"] == "uefi";
+        if engine == Engine::Qemu {
+            check_qemu_images_unlocked(&dir, nothing)?;
+        }
         Ok(super::RemovalHold { dir, engine, efi, _lock: lock })
     }
 
@@ -1941,6 +1988,15 @@ mod platform {
         pub fn deletable(&self) -> Result<(), Error> {
             private_folders(&self.dir)?;
             super::folder::check(&self.dir, self.engine, self.efi)
+        }
+
+        /// Clear any leftover `clone.pending.json` marker from a previously registered machine before
+        /// forgetting its definition, so removing a machine can never make it recoverable again.
+        pub fn retire_pending(&self) -> Result<(), Error> {
+            if self.engine == Engine::Qemu {
+                clear_pending(&self.dir)?;
+            }
+            Ok(())
         }
     }
 
@@ -3580,6 +3636,37 @@ mod platform {
                 dst.read_exact_at(&mut bytes, at).unwrap();
                 assert_eq!(bytes, [0; 6]);
             }
+        }
+
+        #[test]
+        fn removal_lock_probe_skips_damaged_and_non_standalone_images_and_detects_in_use_errors() {
+            use super::{
+                Error, IMAGE, IN_USE, check_qemu_images_unlocked, is_standalone_qcow2_header, os,
+                probe_result_is_in_use,
+            };
+            use std::io::Write;
+            let mut valid_header = [0u8; 104];
+            valid_header[..8].copy_from_slice(b"QFI\xfb\x00\x00\x00\x03");
+            assert!(is_standalone_qcow2_header(&valid_header));
+            let mut backed_header = valid_header;
+            backed_header[15] = 1;
+            assert!(!is_standalone_qcow2_header(&backed_header));
+            let mut incompat_header = valid_header;
+            incompat_header[79] = 4;
+            assert!(!is_standalone_qcow2_header(&incompat_header));
+
+            assert!(probe_result_is_in_use(&Err(Error::Disk(IN_USE.into()))));
+            assert!(!probe_result_is_in_use(&Err(Error::Disk("Image is not in qcow2 format".into()))));
+            assert!(!probe_result_is_in_use(&Ok(Vec::new())));
+
+            let dir = tempfile::tempdir().unwrap();
+            os::create_new(&dir.path().join(IMAGE)).unwrap().write_all(b"corrupt").unwrap();
+            os::create_new(&dir.path().join("data-00000000-0000-0000-0000-000000000001.qcow2"))
+                .unwrap()
+                .write_all(&backed_header)
+                .unwrap();
+            os::create_new(&dir.path().join("notes.txt")).unwrap().write_all(b"ignored").unwrap();
+            check_qemu_images_unlocked(dir.path(), "Nothing was deleted.").unwrap();
         }
     }
 }

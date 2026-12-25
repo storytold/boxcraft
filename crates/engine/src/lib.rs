@@ -271,7 +271,12 @@ impl Manager {
         // goes through the disk's own lease, so run before the removal hold below takes the same lock.
         self.finish_disposable(id);
         // Not a lease: removing needs neither the firmware nor the image, only that nothing uses the disk.
-        let _held = self.removal_guard(id)?;
+        let held = self.removal_guard(id)?;
+        // A crash right after registering a clone can leave clone.pending.json behind; retire it before
+        // forgetting the definition so `recover_disk` cannot resurrect the removed machine.
+        if let Some(held) = &held {
+            held.retire_pending().map_err(|e| Error::ManagedDisk(e.to_string()))?;
+        }
         // An interrupted CLI can leave the files of a stopped live session behind.
         self.end_live(id);
         // Before the definition goes, so the folder that stays says what it was and can become it again.
