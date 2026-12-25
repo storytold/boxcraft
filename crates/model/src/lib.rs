@@ -231,7 +231,19 @@ impl NetworkCard {
 /// ReactOS and Windows before 10 have no agent for it and open a hardware wizard for its unknown device.
 pub fn agent_by_default(guest: &str) -> bool {
     let guest = guest.to_lowercase();
-    let old_windows = guest.contains("windows") && !["10", "11", "server"].iter().any(|new| guest.contains(new));
+    let old_windows = guest.split_once("windows").is_some_and(|(_, release)| {
+        // The whole number each word starts with, so 3.11 is a 3, 2012R2 a 2012 and 23H2 no 2. The first that
+        // names a release decides: a service pack, an update such as 24H2 or a build number may follow it.
+        let old_release = release
+            .split(|c: char| !c.is_alphanumeric() && c != '.')
+            .filter_map(|word| word.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok())
+            .find_map(|number| match number {
+                10..=12 | 2016..=2099 => Some(false),
+                0..=9 | 2000..=2015 => Some(true),
+                _ => None,
+            });
+        old_release.unwrap_or(!release.contains("server"))
+    });
     !(old_windows || ["dos", "os/2", "reactos"].iter().any(|system| guest.contains(system)))
 }
 
@@ -1650,9 +1662,25 @@ mod tests {
             ("FreeBSD", true),
             ("Windows 11", true),
             ("Windows 10", true),
+            ("Windows 10 1809", true),
+            ("Windows 11 24H2", true),
             ("Windows Server", true),
+            ("Windows Server 2016", true),
+            ("Windows Server 2022", true),
+            // An update is not a release, also when its number is split by a letter.
+            ("Windows Server, version 23H2", true),
+            ("Windows Server 20H2", true),
             ("Windows XP", false),
+            ("Windows XP 64-bit", false),
+            ("Windows 7 SP1 build 7601", false),
             ("Windows 98", false),
+            // A release number that only contains 10 or 11, and server editions older than Windows 10.
+            ("Windows 3.11", false),
+            ("Windows for Workgroups 3.11", false),
+            ("Windows NT 4.0 Server", false),
+            ("Windows 2000 Server", false),
+            ("Windows Server 2003", false),
+            ("Windows Server 2012R2", false),
             ("ReactOS", false),
             ("FreeDOS", false),
             ("MS-DOS", false),
