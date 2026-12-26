@@ -48,20 +48,24 @@ use craft_theme::variant::Tone;
 use craft_theme::{AppDefaults, AppId, ComponentSet, ModeChoice, Size, ThemeId, ThemePair, TypeRole, Variant};
 use craft_ui::buttons::Button;
 use craft_ui::contract::{
-    Bind, CollectionEvent, PopupKind, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
-    Sizing, Trigger,
+    Bind, CollectionEvent, Gap, Pad, PadEdges, PopupKind, Props as _, Scroll, SelectMode, Show as _,
+    ShowCollection as _, ShowContainer as _, Sizing, Trigger,
 };
 use craft_ui::display::{Badge, Divider, Elide, Icon, Shade, Text};
+use craft_ui::layout_components::Stack;
 use craft_ui::list::{List, ListRow};
 use craft_ui::menu::{Menu, MenuItem};
 use craft_ui::notices::Notice;
 use craft_ui::runtime::access::Politeness;
+use craft_ui::runtime::egui::style::EguiStyle;
+use craft_ui::runtime::env::RootEnv;
 use craft_ui::runtime::frame::FrameInput;
 use craft_ui::sections::Section;
 use craft_ui::shell::{SuiteFollow, app::ShellApp};
+use craft_ui::style::SurfaceKind;
 use craft_ui::text::{SelectableText, TextField};
 use editor::{AfterSave, Editor, Event};
-use egui::{Context, Panel, ScrollArea, Ui};
+use egui::{Context, Ui};
 
 const PERSISTENT_HOST: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
 // Read once: the kernel module parameter changes only when the module is reloaded.
@@ -318,10 +322,6 @@ impl Desktop {
     ) -> Self {
         fonts::install(ctx);
         let selection = manager.machines().first().map(|m| m.id);
-        // shortcut: BoxCraft ships one dark theme, so egui's own panels stay dark on a light
-        // system. Only the visuals change: switching the window theme leaves Windows with a
-        // white title bar and white buttons. Follow the system once a light theme pair exists.
-        ctx.set_visuals_of(egui::Theme::Light, egui::Visuals::dark());
         let app = AppId::parse("boxcraft").expect("valid suite app ID");
         let appearance = SuiteFollow::open(
             ctx,
@@ -530,14 +530,12 @@ impl Desktop {
                 }
             });
         });
-        ui.add_space(10.);
-        ui.allocate_ui(egui::vec2(ui.available_width(), 32.), |ui| {
-            TextField::search("Search machines", Bind::bound(&mut self.filter))
-                .placeholder("Search machines")
-                .sizing(Sizing::Fill)
-                .show(ui);
-        });
-        ui.add_space(8.);
+        ui.add_space(gaps(ui).item);
+        TextField::search("Search machines", Bind::bound(&mut self.filter))
+            .placeholder("Search machines")
+            .sizing(Sizing::FillWidth)
+            .show(ui);
+        ui.add_space(gaps(ui).stack);
         let query = self.filter.to_lowercase();
         let visible: Vec<_> = self
             .manager
@@ -999,7 +997,7 @@ impl Desktop {
              are replaced. Machine names are kept. Disk contents, screenshots, serial output, the clipboard and \
              installer media are never included.",
         );
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         let (mut back, mut save, mut whole) = (false, false, false);
         ui.horizontal_wrapped(|ui| {
             back = action(ui, "Back", "arrow_left_fixed", Variant::GHOST);
@@ -1033,7 +1031,6 @@ impl Desktop {
         if self.catalog.is_none() || self.page.is_some() || self.job.is_some() {
             ui.set_max_width(ui.available_width().min(920.));
         }
-        ui.spacing_mut().item_spacing.y = 7.;
         if self.page.is_some() || self.job.is_some() {
             self.storage_page(ui);
         } else if self.files.is_some() {
@@ -1096,7 +1093,7 @@ impl Desktop {
                     self.notices = Some((boxcraft_engine::third_party::third_party(), None));
                 }
             });
-            ui.add_space(10.);
+            ui.add_space(gaps(ui).item);
             self.credits.show(ui);
         } else if self.existing.is_some() {
             self.existing_page(ui);
@@ -1105,7 +1102,10 @@ impl Desktop {
                 self.preview = None;
             }
         } else if let Some(editor) = &mut self.editor {
-            let event = ui.push_id(editor.id, |ui| editor.show(ui)).inner.or(self.editor_action.take());
+            let event = ui
+                .push_id(editor.id, |ui| editor.show(ui))
+                .inner
+                .or_else(|| (!ui.is_sizing_pass()).then(|| self.editor_action.take()).flatten());
             match event {
                 Some(Event::Catalog) => self.catalog = Some(Default::default()),
                 Some(Event::ChooseIso) => self.choose_iso(None),
@@ -1158,7 +1158,9 @@ impl Desktop {
 
 impl ShellApp for Desktop {
     fn frame_input(&mut self) -> FrameInput {
-        FrameInput::new(Default::default())
+        let mut root = RootEnv::new();
+        root.values.set(EguiStyle::Theme);
+        FrameInput::new(root)
     }
 
     fn suite_follow(&mut self) -> Option<&mut SuiteFollow> {
@@ -1353,7 +1355,7 @@ impl Desktop {
 
     fn draw(&mut self, ui: &mut Ui) {
         if self.remote.is_open() {
-            egui::CentralPanel::default().show(ui, |ui| self.remote.show(ui));
+            Stack::new().fill().surface(SurfaceKind::Panel).show(ui, |ui, _| self.remote.show(ui));
             return;
         }
         if !self.busy()
@@ -1406,10 +1408,6 @@ impl Desktop {
             self.dialogs.show_pending::<eframe::Frame>(None);
             return;
         }
-        let mut toolbar_frame = egui::Frame::side_top_panel(ui.style());
-        toolbar_frame.inner_margin.top = 5;
-        toolbar_frame.inner_margin.bottom = 5;
-        Panel::top("toolbar").resizable(false).frame(toolbar_frame).show(ui, |ui| self.toolbar(ui));
         // A new status line is read out: it appears away from the keyboard focus.
         if self.message != self.announced {
             self.announced.clone_from(&self.message);
@@ -1417,33 +1415,96 @@ impl Desktop {
                 craft_ui::runtime::access::announce(ui.ctx(), self.message.clone(), Politeness::Polite);
             }
         }
-        if !self.message.is_empty() {
-            Panel::bottom("status").resizable(false).show(ui, |ui| {
-                ui.add_space(4.);
-                Text::new(self.message.clone()).show(ui);
-                ui.add_space(4.);
-            });
-        }
-        Panel::left("sidebar").exact_size(260.).resizable(false).show(ui, |ui| self.sidebar(ui));
-        egui::CentralPanel::default().show(ui, |ui| {
-            // The settings page's buttons stay in view however short the window is.
-            if self.editor_page()
-                && let Some(editor) = &mut self.editor
-            {
-                let session_open = !BACKGROUND_HOST && self.session.is_some();
-                let status = &self.host.status;
-                Panel::bottom("editor actions").resizable(false).show(ui, |ui| {
-                    let footer = egui::Margin::symmetric(PAGE_MARGIN, gaps(ui).item.round() as i8);
-                    egui::Frame::NONE.inner_margin(footer).show(ui, |ui| {
-                        self.editor_action = ui.push_id(editor.id, |ui| editor.actions(ui, status, session_open)).inner;
+        let status = (!self.message.is_empty()).then(|| self.message.clone());
+        Stack::new().fill().gap(Gap::None).surface(SurfaceKind::Background).show(ui, |ui, _| {
+            Stack::new()
+                .fill_width()
+                .pad(Pad::Chip)
+                .pad_edges(PadEdges::Block)
+                .surface(SurfaceKind::Chrome)
+                .show(ui, |ui, _| self.toolbar(ui));
+            Divider::horizontal().show(ui);
+            let mut workspace = Stack::new().fill().gap(Gap::None).surface(SurfaceKind::Background);
+            if let Some(status) = status.clone() {
+                workspace = workspace.footer_rule().footer(move |ui, _| {
+                    Stack::new().fill_width().pad(Pad::Control).surface(SurfaceKind::Chrome).show(ui, |ui, _| {
+                        Text::new(status.clone()).show(ui);
                     });
                 });
             }
-            ScrollArea::vertical().show(ui, |ui| {
-                egui::Frame::NONE.inner_margin(PAGE_MARGIN).show(ui, |ui| self.body(ui));
+            workspace.show(ui, |ui, _| {
+                let room = ui.available_rect_before_wrap();
+                let sidebar_width = SIDEBAR_WIDTH.min(room.width());
+                let left = room.with_max_x(room.left() + sidebar_width);
+                let right = room.with_min_x(left.right());
+                ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| self.sidebar(ui));
+                let divider_stroke = {
+                    let env = craft_ui::runtime::env::Env::of(ui);
+                    egui::Stroke::new(
+                        env.tokens.stroke.thin,
+                        craft_ui::style::rgba_color(env.tokens.color.line.divider),
+                    )
+                };
+                ui.painter().vline(left.right(), room.y_range(), divider_stroke);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| self.main_pane(ui));
             });
         });
         self.dialogs.show_pending::<eframe::Frame>(None);
+    }
+
+    fn main_pane(&mut self, ui: &mut Ui) {
+        let room = ui.available_rect_before_wrap();
+        if self.editor_page() && !self.preferences.open && self.editor.is_some() {
+            let id = ui.scope_id().with("editor actions height");
+            let height = ui.ctx().data(|data| data.get_temp::<f32>(id)).unwrap_or_default();
+            let split = (room.bottom() - height).max(room.top());
+            ui.scope_builder(egui::UiBuilder::new().max_rect(room.with_max_y(split)), |ui| {
+                Stack::new()
+                    .fill()
+                    .pad(Pad::Roomy)
+                    .gap(Gap::Stack)
+                    .surface(SurfaceKind::Panel)
+                    .scroll(Scroll::vertical())
+                    .show(ui, |ui, _| self.body(ui));
+            });
+            let footer = ui.scope_builder(egui::UiBuilder::new().max_rect(room.with_min_y(split)), |ui| {
+                let session_open = !BACKGROUND_HOST && self.session.is_some();
+                let status = &self.host.status;
+                if let Some(editor) = &mut self.editor {
+                    Stack::new()
+                        .fill_width()
+                        .pad(Pad::Control)
+                        .pad_edges(PadEdges::Block)
+                        .surface(SurfaceKind::Panel)
+                        .show(ui, |ui, _| {
+                            Stack::new().fill_width().pad(Pad::Roomy).pad_edges(PadEdges::Inline).show(ui, |ui, _| {
+                                let action = ui.push_id(editor.id, |ui| editor.actions(ui, status, session_open)).inner;
+                                if !ui.is_sizing_pass() {
+                                    self.editor_action = action;
+                                }
+                            });
+                        });
+                }
+            });
+            let divider_stroke = {
+                let env = craft_ui::runtime::env::Env::of(ui);
+                egui::Stroke::new(env.tokens.stroke.thin, craft_ui::style::rgba_color(env.tokens.color.line.divider))
+            };
+            ui.painter().hline(room.x_range(), split, divider_stroke);
+            let taken = footer.response.rect.height();
+            if !ui.is_sizing_pass() && (taken - height).abs() > 0.5 {
+                ui.ctx().data_mut(|data| data.insert_temp(id, taken));
+                ui.ctx().request_discard("the settings footer changed height");
+            }
+        } else {
+            Stack::new()
+                .fill()
+                .pad(Pad::Roomy)
+                .gap(Gap::Stack)
+                .surface(SurfaceKind::Panel)
+                .scroll(Scroll::vertical())
+                .show(ui, |ui, _| self.body(ui));
+        }
     }
 }
 
@@ -1516,18 +1577,22 @@ impl Desktop {
         let height = ui.ctx().data(|data| data.get_temp::<f32>(id)).unwrap_or_default();
         let split = (room.bottom() - height).max(room.top());
         ui.scope_builder(egui::UiBuilder::new().max_rect(room.with_max_y(split)), |ui| {
-            egui::Frame::NONE.inner_margin(12).show(ui, |ui| self.library(ui));
+            Stack::new().fill().pad(Pad::Regular).surface(SurfaceKind::Chrome).show(ui, |ui, _| self.library(ui));
         });
         let host = ui.scope_builder(egui::UiBuilder::new().max_rect(room.with_min_y(split)), |ui| {
-            egui::Frame::side_top_panel(ui.style()).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                egui::Frame::NONE.inner_margin(12).show(ui, |ui| self.host_info(ui, short));
-            });
+            Stack::new()
+                .fill_width()
+                .pad(Pad::Regular)
+                .surface(SurfaceKind::Chrome)
+                .show(ui, |ui, _| self.host_info(ui, short));
         });
-        // The line a bottom panel draws over its top edge.
-        ui.painter().hline(room.x_range(), split, ui.visuals().widgets.noninteractive.bg_stroke);
+        let divider_stroke = {
+            let env = craft_ui::runtime::env::Env::of(ui);
+            egui::Stroke::new(env.tokens.stroke.thin, craft_ui::style::rgba_color(env.tokens.color.line.divider))
+        };
+        ui.painter().hline(room.x_range(), split, divider_stroke);
         let taken = host.response.rect.height();
-        if (taken - height).abs() > 0.5 {
+        if !ui.is_sizing_pass() && (taken - height).abs() > 0.5 {
             ui.ctx().data_mut(|data| data.insert_temp(id, taken));
             ui.ctx().request_discard("the sidebar's host panel changed height");
         }
@@ -1537,13 +1602,17 @@ impl Desktop {
 /// Below this height the sidebar's host panel shrinks to one line, when the host has nothing to fix.
 const SHORT_SIDEBAR: f32 = 600.;
 
-/// The room around a page's content, in logical pixels: the scrolling body and the settings footer share it, so the
-/// footer's buttons line up with the fields above them.
-const PAGE_MARGIN: i8 = 18;
+/// The sidebar's width in logical pixels.
+const SIDEBAR_WIDTH: f32 = 260.;
 
 /// The theme's gaps between elements, so spacing follows the size set the person chose.
 fn gaps(ui: &Ui) -> craft_theme::Gaps {
     craft_ui::runtime::env::Env::of(ui).tokens.space.gap
+}
+
+/// The theme's spacing tokens, so padding and section breaks follow the size set the person chose.
+fn space(ui: &Ui) -> craft_theme::SpaceTokens {
+    craft_ui::runtime::env::Env::of(ui).tokens.space
 }
 
 fn caption(ui: &mut Ui, value: &str) {
@@ -1557,12 +1626,12 @@ fn problem(ui: &mut Ui, message: &str) {
 
 fn section(ui: &mut Ui, value: &'static str) {
     Text::new(value).role(TypeRole::SectionCaption).show(ui);
-    ui.add_space(6.);
+    ui.add_space(gaps(ui).inline);
 }
 
 fn heading(ui: &mut Ui, value: &str) {
     Text::new(value.to_owned()).role(TypeRole::PageTitle).show(ui);
-    ui.add_space(4.);
+    ui.add_space(gaps(ui).tight);
 }
 
 /// A page's Cancel button. Escape presses it too, unless a field, a list or a menu on the page took that Escape.
@@ -1576,6 +1645,9 @@ fn cancel(ui: &mut Ui) -> bool {
 /// Whether the page that `id` names is shown for the first time since it opened: it was not shown in the pass
 /// before. A page opened from a shortcut puts the focus in its first field then.
 fn opened(ui: &Ui, id: egui::Id) -> bool {
+    if ui.is_sizing_pass() {
+        return false;
+    }
     let pass = ui.ctx().cumulative_pass_nr();
     let last = ui.ctx().data_mut(|data| {
         let last = data.get_temp::<u64>(id);
