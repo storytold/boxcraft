@@ -259,9 +259,9 @@ impl View {
             .iter()
             .map(|(title, items)| {
                 let pick = &pick;
-                MenuTitle::new(*title, move |ui| {
+                MenuTitle::new(crate::language::tr(title), move |ui| {
                     for entry in items {
-                        let mut item = MenuItem::new(entry.label).enabled(entry.enabled);
+                        let mut item = MenuItem::new(crate::language::tr(entry.label)).enabled(entry.enabled);
                         item = match entry.mark {
                             Mark::None => item,
                             Mark::Check(on) => item.check(on),
@@ -272,7 +272,10 @@ impl View {
                                 item = item.shortcut(commands::host_keys(chord));
                             }
                             if let Some(reason) = cmd.unavailable(options) {
-                                item = item.tooltip(TooltipSpec::new(entry.label).disabled_text(reason));
+                                item = item.tooltip(
+                                    TooltipSpec::new(crate::language::tr(entry.label))
+                                        .disabled_text(crate::language::tr(reason)),
+                                );
                             }
                         }
                         if item.show(ui).ran {

@@ -79,20 +79,23 @@ pub(super) const IMPORT_ENGINE: &str = "Disk engine   ·   QEMU. An import alway
 /// One of a row of exclusive choices. The chosen one is filled and reported as selected.
 pub(super) fn choice(ui: &mut Ui, label: &'static str, chosen: bool) -> bool {
     let variant = if chosen { Variant::PRIMARY } else { Variant::SECONDARY };
-    Button::new(label).selected(chosen).variant(variant).show(ui).clicked()
+    Button::new(crate::language::tr(label)).selected(chosen).variant(variant).show(ui).clicked()
 }
 
 /// The file types the dialog offers, as the engine tells them apart.
 pub(super) fn dialog() -> FileDialog {
     FileDialog::open()
-        .title("Add an existing machine or disk")
-        .filter("Machines and disks", &["boxcraft", "vbox", "vmx", "xml", "img", "raw", "qcow2", "vdi", "vhd", "vmdk"])
-        .filter("BoxCraft portable archive (.boxcraft)", &["boxcraft"])
-        .filter("VirtualBox machine (.vbox)", &["vbox"])
-        .filter("VMware machine (.vmx)", &["vmx"])
-        .filter("Libvirt / QEMU domain (.xml)", &["xml"])
-        .filter("Raw disk (.img, .raw)", &["img", "raw"])
-        .filter("Virtual disk (.qcow2, .vdi, .vhd, .vmdk)", &["qcow2", "vdi", "vhd", "vmdk"])
+        .title(crate::language::tr("Add an existing machine or disk"))
+        .filter(
+            crate::language::tr("Machines and disks"),
+            &["boxcraft", "vbox", "vmx", "xml", "img", "raw", "qcow2", "vdi", "vhd", "vmdk"],
+        )
+        .filter(crate::language::tr("BoxCraft portable archive (.boxcraft)"), &["boxcraft"])
+        .filter(crate::language::tr("VirtualBox machine (.vbox)"), &["vbox"])
+        .filter(crate::language::tr("VMware machine (.vmx)"), &["vmx"])
+        .filter(crate::language::tr("Libvirt / QEMU domain (.xml)"), &["xml"])
+        .filter(crate::language::tr("Raw disk (.img, .raw)"), &["img", "raw"])
+        .filter(crate::language::tr("Virtual disk (.qcow2, .vdi, .vhd, .vmdk)"), &["qcow2", "vdi", "vhd", "vmdk"])
 }
 
 fn import_scope_copy(kind: ExistingKind) -> (&'static str, &'static str) {
@@ -162,7 +165,7 @@ impl Review {
         heading(ui, if machine { "Add existing machine" } else { "Add existing disk" });
         caption(ui, &self.path.display().to_string());
         if self.importing() {
-            Text::new("Copying the virtual disk…").role(TypeRole::Title).show(ui);
+            Text::new(crate::language::tr("Copying the virtual disk…")).role(TypeRole::Title).show(ui);
             caption(ui, "Large disks can take a few minutes. The source files will not be changed.");
             return false;
         }
@@ -229,10 +232,12 @@ impl Review {
         if APPLE_MANAGED_HOST {
             caption(ui, IMPORT_ENGINE);
         }
-        TextField::new("Machine name", Bind::bound(&mut self.form.name)).placeholder("Machine name").show(ui);
+        TextField::new(crate::language::tr("Machine name"), Bind::bound(&mut self.form.name))
+            .placeholder(crate::language::tr("Machine name"))
+            .show(ui);
         ui.horizontal_wrapped(|ui| {
             // The VirtualBox Arm platform specifies Arm64; older x86 settings still need bitness.
-            Text::new("Architecture").show(ui);
+            Text::new(crate::language::tr("Architecture")).show(ui);
             for &architecture in offered_architectures(&self.found) {
                 if choice(ui, architecture.label(), self.form.architecture == Some(architecture)) {
                     self.form.architecture = Some(architecture);
@@ -245,7 +250,7 @@ impl Review {
         });
         if !machine {
             ui.horizontal_wrapped(|ui| {
-                Text::new("Firmware").show(ui);
+                Text::new(crate::language::tr("Firmware")).show(ui);
                 for firmware in [Firmware::Bios, Firmware::Uefi] {
                     if choice(ui, firmware.label(), self.form.firmware == Some(firmware)) {
                         self.form.firmware = Some(firmware);
@@ -253,8 +258,8 @@ impl Review {
                 }
             });
             caption(ui, "Choose the firmware the disk was installed with. The other will not find its boot loader.");
-            TextField::new("Guest label", Bind::bound(&mut self.form.guest))
-                .placeholder("Guest label, such as Windows 11 or Debian")
+            TextField::new(crate::language::tr("Guest label"), Bind::bound(&mut self.form.guest))
+                .placeholder(crate::language::tr("Guest label, such as Windows 11 or Debian"))
                 .show(ui);
             caption(
                 ui,
@@ -275,9 +280,9 @@ impl Review {
             ui.add_space(6.);
         }
         if self.form.needs_fresh_snapshot_firmware {
-            Text::new("UEFI boot entries, enrolled firmware keys and TPM state are not imported. Every imported snapshot will start with fresh QEMU firmware variables. You may need to repair the boot loader or provide a recovery key.").show(ui);
+            Text::new(crate::language::tr("UEFI boot entries, enrolled firmware keys and TPM state are not imported. Every imported snapshot will start with fresh QEMU firmware variables. You may need to repair the boot loader or provide a recovery key.")).show(ui);
             Checkbox::new(Bind::bound(&mut self.form.fresh_snapshot_firmware))
-                .label("Import disk checkpoints with fresh firmware variables")
+                .label(crate::language::tr("Import disk checkpoints with fresh firmware variables"))
                 .show(ui);
         }
         Checkbox::new(Bind::bound(&mut self.form.trusted))
@@ -303,7 +308,7 @@ impl Review {
         let request = self.form.request(idle && refusal.is_none());
         let mut close = false;
         ui.horizontal_wrapped(|ui| {
-            if Button::new("Import")
+            if Button::new(crate::language::tr("Import"))
                 .icon(IconId::new("drive"))
                 .enabled(request.is_some())
                 .variant(Variant::PRIMARY)

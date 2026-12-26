@@ -49,7 +49,11 @@ impl Row {
 
 fn port(ui: &mut Ui, label: &'static str, text: &mut String) {
     ui.allocate_ui(egui::vec2(100., 30.), |ui| {
-        TextField::new(label, Bind::bound(text)).id_salt(label).placeholder(label).sizing(Sizing::Fill).show(ui);
+        TextField::new(crate::language::tr(label), Bind::bound(text))
+            .id_salt(label)
+            .placeholder(crate::language::tr(label))
+            .sizing(Sizing::Fill)
+            .show(ui);
     });
 }
 
@@ -90,7 +94,7 @@ impl Rules {
                 ));
         if !forwards_active {
             Text::new(
-                "Rules are inactive. Choose NAT, Host-only or a Named NAT/Isolated network in Settings to enable them on the next disk boot.",
+                crate::language::tr("Rules are inactive. Choose NAT, Host-only or a Named NAT/Isolated network in Settings to enable them on the next disk boot."),
             )
             .show(ui);
         }
@@ -115,7 +119,7 @@ impl Rules {
             caption(ui, "No ports forwarded.");
         }
         ui.horizontal_wrapped(|ui| {
-            if Button::new("Add rule")
+            if Button::new(crate::language::tr("Add rule"))
                 .icon(IconId::new("plus"))
                 .variant(Variant::SECONDARY)
                 .enabled(self.rows.len() < Forward::MAX_RULES)

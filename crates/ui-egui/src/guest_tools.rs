@@ -54,7 +54,7 @@ pub(super) fn show(
     Divider::horizontal().show(ui);
     ui.horizontal(|ui| {
         Icon::new(IconId::new("cube").into()).show(ui);
-        Text::new("Guest tools").role(TypeRole::Title).show(ui);
+        Text::new(crate::language::tr("Guest tools")).role(TypeRole::Title).show(ui);
     });
     for (key, value) in agent_rows(agent) {
         ui.horizontal_top(|ui| {
@@ -71,7 +71,10 @@ pub(super) fn show(
     match guest_tools(guest) {
         Some(tools) => {
             Text::new(format!("Install inside the {} guest:", tools.family)).show(ui);
-            SelectableText::new("Guest tools commands", tools.commands).mono().multiline().show(ui);
+            SelectableText::new(crate::language::tr("Guest tools commands"), tools.commands)
+                .mono()
+                .multiline()
+                .show(ui);
             if !tools.note.is_empty() {
                 caption(ui, tools.note);
             }
@@ -91,13 +94,13 @@ pub(super) fn show(
         return false;
     };
     ui.add_space(crate::gaps(ui).inline);
-    Text::new("Driver and guest-tools rollback").role(TypeRole::BodyStrong).show(ui);
+    Text::new(crate::language::tr("Driver and guest-tools rollback")).role(TypeRole::BodyStrong).show(ui);
     let mut create_checkpoint = false;
     if rollback.checkpoint_supported {
         if let Some(scope) = rollback.checkpoint_scope {
             caption(ui, &format!("Pre-change checkpoint ({scope})."));
         }
-        let mut button = Button::new("Create pre-change checkpoint")
+        let mut button = Button::new(crate::language::tr("Create pre-change checkpoint"))
             .icon(IconId::new("save"))
             .variant(Variant::SECONDARY)
             .enabled(idle);

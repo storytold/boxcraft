@@ -284,8 +284,8 @@ impl Page {
                 self.focus_alias &= !focus;
                 let field = ui
                     .allocate_ui(egui::vec2(ui.available_width(), 30.), |ui| {
-                        let field = TextField::new("SSH host or alias", Bind::bound(&mut self.alias))
-                            .placeholder("user@host or SSH alias")
+                        let field = TextField::new(crate::language::tr("SSH host or alias"), Bind::bound(&mut self.alias))
+                            .placeholder(crate::language::tr("user@host or SSH alias"))
                             .sizing(Sizing::Fill)
                             .enabled(!busy || draining)
                             .submits();
@@ -321,7 +321,7 @@ impl Page {
                 if let Some(error) = &self.error {
                     problem(ui, error);
                     if self.offer_setup
-                        && Button::new("Open the setup guide").variant(Variant::SECONDARY).show(ui).clicked()
+                        && Button::new(crate::language::tr("Open the setup guide")).variant(Variant::SECONDARY).show(ui).clicked()
                     {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(SETUP));
                     }
@@ -413,7 +413,9 @@ impl NodeHost {
         );
         caption(ui, "This was written from the published documentation and has not been run against a real node yet.");
         caption(ui, &format!("Not offered here: {}. Stop and reset are in the CLI only.", NOT_OFFERED.join(", ")));
-        Checkbox::new(Bind::bound(&mut self.allow_power)).label("Allow power controls for this host").show(ui);
+        Checkbox::new(Bind::bound(&mut self.allow_power))
+            .label(crate::language::tr("Allow power controls for this host"))
+            .show(ui);
         caption(
             ui,
             "Off until you turn it on, and off again after Refresh or leaving this page. The node’s own permissions for the SSH account still apply.",
@@ -438,7 +440,12 @@ impl NodeHost {
                     facts.extend(machine.template.then(|| "Template".to_owned()));
                     facts.extend(machine.lock.as_ref().map(|lock| format!("Locked: {lock}")));
                     caption(ui, &facts.join("   ·   "));
-                    if Button::new("Check status").variant(Variant::SECONDARY).enabled(!busy).show(ui).clicked() {
+                    if Button::new(crate::language::tr("Check status"))
+                        .variant(Variant::SECONDARY)
+                        .enabled(!busy)
+                        .show(ui)
+                        .clicked()
+                    {
                         intent = Some(Intent::NodeCheck(machine.id));
                     }
                     if let Some((checked, at)) = &self.checked
@@ -547,7 +554,11 @@ impl Connected {
                     Text::new(machine.config.name.clone()).role(TypeRole::Title).show(ui);
                     caption(ui, &machine.config.guest);
                     if self.report.operations.managed_state
-                        && Button::new("Check status").variant(Variant::SECONDARY).enabled(!busy).show(ui).clicked()
+                        && Button::new(crate::language::tr("Check status"))
+                            .variant(Variant::SECONDARY)
+                            .enabled(!busy)
+                            .show(ui)
+                            .clicked()
                     {
                         intent = Some(Intent::Check(machine.id));
                     }

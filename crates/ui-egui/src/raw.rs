@@ -286,7 +286,7 @@ impl Raw {
                     ui.add_space(6.);
                     // A Fill field takes all the room it is given, so give it a fixed share of the page.
                     ui.allocate_ui(egui::vec2(ui.available_width(), 290.), |ui| {
-                        TextField::new("Machine definition (JSON)", Bind::bound(&mut self.text))
+                        TextField::new(crate::language::tr("Machine definition (JSON)"), Bind::bound(&mut self.text))
                             .mono()
                             .lines(14)
                             .tab_inserts(true)
@@ -299,7 +299,7 @@ impl Raw {
                     } else if !self.error.is_empty() {
                         problem(ui, &self.error);
                     } else if !changed.is_empty() {
-                        Text::new("Saving will change:").show(ui);
+                        Text::new(crate::language::tr("Saving will change:")).show(ui);
                         for (label, was, now) in &changed {
                             Text::new(format!("{label}: {was} → {now}")).show(ui);
                         }
@@ -307,11 +307,11 @@ impl Raw {
                         caption(ui, "The edited JSON means the same as the saved settings.");
                     }
                     ui.horizontal_wrapped(|ui| {
-                        let save = Button::new("Save JSON").icon(IconId::new("check")).variant(Variant::PRIMARY);
+                        let save = Button::new(crate::language::tr("Save JSON")).icon(IconId::new("check")).variant(Variant::PRIMARY);
                         if save.enabled(edited && self.refusal.is_none()).show(ui).clicked() {
                             result = Response::SaveRaw(self.text.clone());
                         }
-                        if Button::new("Discard JSON changes").enabled(edited).show(ui).clicked() {
+                        if Button::new(crate::language::tr("Discard JSON changes")).enabled(edited).show(ui).clicked() {
                             self.text.clone_from(&self.saved);
                         }
                     });
@@ -326,7 +326,7 @@ impl Raw {
                         );
                         match qemu {
                             Ok(line) => {
-                                SelectableText::new("QEMU command preview", line).mono().multiline().show(ui);
+                                SelectableText::new(crate::language::tr("QEMU command preview"), line).mono().multiline().show(ui);
                             }
                             Err(reason) => caption(ui, &format!("No preview. {reason}")),
                         }
@@ -335,7 +335,7 @@ impl Raw {
             );
         });
         Divider::horizontal().show(ui);
-        if Button::new("Done").show(ui).clicked() {
+        if Button::new(crate::language::tr("Done")).show(ui).clicked() {
             result = Response::Back;
         }
         result

@@ -58,7 +58,7 @@ fn os_locale() -> Option<String> {
 
 /// Builds the UI font configuration with embedded `faces` and optional `locale` hint.
 pub(crate) fn ui_fonts_with(faces: &[EmbeddedFace], locale: Option<&str>) -> UiFonts<'static> {
-    let mut fonts = UiFonts::new(&I18nScripts).craft_faces(faces).ui_language("en");
+    let mut fonts = UiFonts::new(&I18nScripts).craft_faces(faces).ui_language(crate::language::code());
     if let Some(locale) = locale {
         fonts = fonts.os_locale(locale);
     }

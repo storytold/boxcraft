@@ -175,30 +175,38 @@ impl Filters {
     }
 
     fn show(&mut self, ui: &mut Ui) {
-        let button = Button::new("Filters")
+        let button = Button::new(crate::language::tr("Filters"))
             .icon(IconId::new("funnel"))
             .popup(PopupKind::Menu)
             .variant(Variant::SECONDARY)
             .show(ui);
-        Menu::new("Installer filters").opened_by(&button.response, Trigger::Click).show(ui, |ui, _| {
-            MenuItem::new("Architecture").enabled(false).show(ui);
-            for choice in Architectures::OPTIONS {
-                if MenuItem::new(choice.label()).radio_mark(self.arch == choice).keep_open(true).show(ui).ran {
-                    self.arch = choice;
+        Menu::new(crate::language::tr("Installer filters")).opened_by(&button.response, Trigger::Click).show(
+            ui,
+            |ui, _| {
+                MenuItem::new(crate::language::tr("Architecture")).enabled(false).show(ui);
+                for choice in Architectures::OPTIONS {
+                    if MenuItem::new(choice.label()).radio_mark(self.arch == choice).keep_open(true).show(ui).ran {
+                        self.arch = choice;
+                    }
                 }
-            }
-            Divider::horizontal().show(ui);
-            if MenuItem::new("Popular only").check(self.popular).keep_open(true).show(ui).ran {
-                self.popular = !self.popular;
-            }
-            if MenuItem::new("Downloaded only").check(self.downloaded).keep_open(true).show(ui).ran {
-                self.downloaded = !self.downloaded;
-            }
-            Divider::horizontal().show(ui);
-            if MenuItem::new("Reset filters").enabled(*self != Self::default()).show(ui).ran {
-                *self = Self::default();
-            }
-        });
+                Divider::horizontal().show(ui);
+                if MenuItem::new(crate::language::tr("Popular only")).check(self.popular).keep_open(true).show(ui).ran {
+                    self.popular = !self.popular;
+                }
+                if MenuItem::new(crate::language::tr("Downloaded only"))
+                    .check(self.downloaded)
+                    .keep_open(true)
+                    .show(ui)
+                    .ran
+                {
+                    self.downloaded = !self.downloaded;
+                }
+                Divider::horizontal().show(ui);
+                if MenuItem::new(crate::language::tr("Reset filters")).enabled(*self != Self::default()).show(ui).ran {
+                    *self = Self::default();
+                }
+            },
+        );
     }
 }
 
@@ -509,11 +517,19 @@ impl Catalog {
 
                 if pages > 1 {
                     ui.horizontal(|ui| {
-                        if Button::new("Previous page").enabled(self.osinfo_page > 0).show(ui).clicked() {
+                        if Button::new(crate::language::tr("Previous page"))
+                            .enabled(self.osinfo_page > 0)
+                            .show(ui)
+                            .clicked()
+                        {
                             self.osinfo_page -= 1;
                         }
                         caption(ui, &format!("Page {} of {pages}", self.osinfo_page + 1));
-                        if Button::new("Next page").enabled(self.osinfo_page + 1 < pages).show(ui).clicked() {
+                        if Button::new(crate::language::tr("Next page"))
+                            .enabled(self.osinfo_page + 1 < pages)
+                            .show(ui)
+                            .clicked()
+                        {
                             self.osinfo_page += 1;
                         }
                     });

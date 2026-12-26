@@ -109,7 +109,7 @@ impl SerialView {
         let area = ui.available_rect_before_wrap();
         let text = if captured { self.screen.text_with_cursor(CURSOR) } else { self.screen.text() };
         ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-            drop(SelectableText::new("Serial terminal", &text).mono().multiline().show(ui));
+            drop(SelectableText::new(crate::language::tr("Serial terminal"), &text).mono().multiline().show(ui));
         });
         (area, retry)
     }

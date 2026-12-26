@@ -179,7 +179,7 @@ impl Review {
             None => {
                 ui.horizontal(|ui| {
                     craft_ui::display::Spinner::new().show(ui);
-                    Text::new("Asking Apple's framework about the restore image…").show(ui);
+                    Text::new(crate::language::tr("Asking Apple's framework about the restore image…")).show(ui);
                 });
                 false
             }
@@ -212,12 +212,14 @@ impl Review {
             }
         };
         section(ui, "Graphics");
-        Text::new("Apple's paravirtualized GPU: macOS in the guest draws with Metal, accelerated by this Mac's GPU. One display of 1920 × 1200.").show(ui);
+        Text::new(crate::language::tr("Apple's paravirtualized GPU: macOS in the guest draws with Metal, accelerated by this Mac's GPU. One display of 1920 × 1200.")).show(ui);
         section(ui, "First boot");
-        let entries =
-            [Entry::new(Setup::Assistant, "Setup Assistant"), Entry::new(Setup::Unattended, "Unattended setup")];
+        let entries = [
+            Entry::new(Setup::Assistant, crate::language::tr("Setup Assistant")),
+            Entry::new(Setup::Unattended, crate::language::tr("Unattended setup")),
+        ];
         let mut picked = self.setup;
-        Segmented::new("First boot", Bind::bound(&mut picked), &entries).show(ui);
+        Segmented::new(crate::language::tr("First boot"), Bind::bound(&mut picked), &entries).show(ui);
         self.choose(picked);
         match self.setup {
             Setup::Assistant => caption(
@@ -230,13 +232,15 @@ impl Review {
                 field(ui, "Full name", &mut self.answers.full_name, "Such as Ada Lovelace", false);
                 field(ui, "Password", &mut self.answers.password, "Up to 128 characters", true);
                 field(ui, "Confirm", &mut self.repeat, "Repeat password", true);
-                Checkbox::new(Bind::bound(&mut self.answers.autologin)).label("Log in automatically").show(ui);
+                Checkbox::new(Bind::bound(&mut self.answers.autologin))
+                    .label(crate::language::tr("Log in automatically"))
+                    .show(ui);
                 Checkbox::new(Bind::bound(&mut self.answers.remote_login))
-                    .label("Turn on Remote Login (SSH) in the guest")
+                    .label(crate::language::tr("Turn on Remote Login (SSH) in the guest"))
                     .show(ui);
                 Text::new(MACOS_LICENSE).show(ui);
                 Checkbox::new(Bind::bound(&mut self.answers.license))
-                    .label("I accept Apple's software licence agreement for macOS")
+                    .label(crate::language::tr("I accept Apple's software licence agreement for macOS"))
                     .show(ui);
             }
         }
@@ -294,7 +298,7 @@ impl Review {
                     Ok(request) => result = Response::Run(request),
                 }
             }
-            if Button::new("Cancel").show(ui).clicked() {
+            if Button::new(crate::language::tr("Cancel")).show(ui).clicked() {
                 result = Response::Back;
             }
         });

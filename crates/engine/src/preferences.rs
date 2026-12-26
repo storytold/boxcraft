@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    pub ui: UiPreferences,
     pub updates: Updates,
     pub new_machines: NewMachines,
     pub closing: Closing,
@@ -18,6 +19,58 @@ pub struct Preferences {
     pub activity: ActivityPreferences,
     pub confirmations: Confirmations,
     pub library: LibraryChoice,
+}
+
+/// Desktop interface preferences, also writable through the CLI.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiPreferences {
+    pub language: InterfaceLanguage,
+}
+
+/// The interface language. System follows the operating system's preferred language.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InterfaceLanguage {
+    #[default]
+    System,
+    En,
+    De,
+    Es,
+    Fr,
+    Nl,
+    Hi,
+    ZhHans,
+}
+
+impl InterfaceLanguage {
+    pub const ALL: [Self; 8] = [Self::System, Self::En, Self::De, Self::Es, Self::Fr, Self::Nl, Self::Hi, Self::ZhHans];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::En => "en",
+            Self::De => "de",
+            Self::Es => "es",
+            Self::Fr => "fr",
+            Self::Nl => "nl",
+            Self::Hi => "hi",
+            Self::ZhHans => "zh-hans",
+        }
+    }
+
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::En => "English",
+            Self::De => "Deutsch",
+            Self::Es => "Español",
+            Self::Fr => "Français",
+            Self::Nl => "Nederlands",
+            Self::Hi => "हिन्दी",
+            Self::ZhHans => "简体中文",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

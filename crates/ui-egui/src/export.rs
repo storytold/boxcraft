@@ -129,12 +129,12 @@ pub(super) fn dialog(name: &str) -> FileDialog {
     FileDialog::save()
         .title(format!("Export {name}"))
         .file_name(suggested(name))
-        .filter("BoxCraft portable archive (.boxcraft)", &["boxcraft"])
-        .filter("Appliance in one file (.ova)", &["ova"])
-        .filter("Appliance descriptor and disk (.ovf)", &["ovf"])
-        .filter("VDI disk (.vdi)", &["vdi"])
-        .filter("VHD disk (.vhd)", &["vhd"])
-        .filter("VMDK disk (.vmdk)", &["vmdk"])
+        .filter(crate::language::tr("BoxCraft portable archive (.boxcraft)"), &["boxcraft"])
+        .filter(crate::language::tr("Appliance in one file (.ova)"), &["ova"])
+        .filter(crate::language::tr("Appliance descriptor and disk (.ovf)"), &["ovf"])
+        .filter(crate::language::tr("VDI disk (.vdi)"), &["vdi"])
+        .filter(crate::language::tr("VHD disk (.vhd)"), &["vhd"])
+        .filter(crate::language::tr("VMDK disk (.vmdk)"), &["vmdk"])
 }
 
 #[derive(Default)]
@@ -230,7 +230,7 @@ impl Form {
                 engine.label()
             ))
             .show(ui);
-            return if Button::new("Back").show(ui).clicked() { Response::Back } else { result };
+            return if Button::new(crate::language::tr("Back")).show(ui).clicked() { Response::Back } else { result };
         }
         match &self.target {
             Some(target) => {
@@ -246,7 +246,7 @@ impl Form {
         if is_archive && machine.config.firmware == Firmware::Uefi {
             ui.add_space(crate::gaps(ui).inline);
             Checkbox::new(Bind::bound(&mut self.include_uefi_vars))
-                .label("Include UEFI variables (boot entries and keys)")
+                .label(crate::language::tr("Include UEFI variables (boot entries and keys)"))
                 .show(ui);
             caption(
                 ui,
@@ -256,7 +256,9 @@ impl Form {
         let tpm = machine.config.tpm;
         if tpm {
             ui.add_space(8.);
-            Checkbox::new(Bind::bound(&mut self.without_tpm)).label("Export without the TPM and its state").show(ui);
+            Checkbox::new(Bind::bound(&mut self.without_tpm))
+                .label(crate::language::tr("Export without the TPM and its state"))
+                .show(ui);
             caption(
                 ui,
                 "TPM state is never exported, so this machine is exported only with this ticked. The copy arrives with the TPM off and its guest loses what is listed above. This machine keeps its TPM.",
@@ -268,7 +270,7 @@ impl Form {
             if action(ui, "Choose file…", "save", choose) {
                 result = Response::ChooseExport;
             }
-            if Button::new("Export")
+            if Button::new(crate::language::tr("Export"))
                 .icon(IconId::new("drive"))
                 .variant(Variant::PRIMARY)
                 .enabled(self.target.is_some() && (!tpm || self.without_tpm))

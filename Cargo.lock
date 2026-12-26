@@ -819,6 +819,7 @@ dependencies = [
  "craft-fonts-build",
  "craft-host",
  "craft-i18n",
+ "craft-i18n-build",
  "craft-keymap",
  "craft-menu",
  "craft-platform",
@@ -1463,6 +1464,11 @@ dependencies = [
  "windows-registry",
  "writeable",
 ]
+
+[[package]]
+name = "craft-i18n-build"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=d5d340ef93f4f829ca51067c02301f8028a37329#d5d340ef93f4f829ca51067c02301f8028a37329"
 
 [[package]]
 name = "craft-jsonrpc"

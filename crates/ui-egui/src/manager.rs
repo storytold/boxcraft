@@ -647,7 +647,9 @@ impl Desktop {
             Command::Preferences => self.open_preferences(),
             Command::Download => self.catalog = Some(Default::default()),
             Command::Inspect => self.dialogs.ask(
-                FileDialog::open().title("Inspect a virtual appliance").filter("Virtual appliance", &["ova", "ovf"]),
+                FileDialog::open()
+                    .title(crate::language::tr("Inspect a virtual appliance"))
+                    .filter(crate::language::tr("Virtual appliance"), &["ova", "ovf"]),
                 Pick::Appliance,
             ),
             Command::AddExisting => self.dialogs.ask(crate::existing::dialog(), Pick::Existing),
@@ -979,9 +981,9 @@ impl Desktop {
                     Divider::horizontal().show(ui);
                 }
                 last = Some(command.group());
-                let item = MenuItem::new(label);
+                let item = MenuItem::new(crate::language::tr(label));
                 let item = match why {
-                    Some(why) => item.disabled_reason(why),
+                    Some(why) => item.disabled_reason(crate::language::tr(why)),
                     None => item,
                 };
                 if item.show(ui).ran && why.is_none() {
@@ -990,7 +992,7 @@ impl Desktop {
             }
             Divider::horizontal().show(ui);
             let favorite = if cfg.favorite { "Remove from favorites" } else { "Add to favorites" };
-            if MenuItem::new(favorite).show(ui).ran {
+            if MenuItem::new(crate::language::tr(favorite)).show(ui).ran {
                 picked = Some(MenuPick::Favorite(!cfg.favorite));
             }
             // A new group starts in Settings, General. This menu only moves between existing ones.
@@ -1063,12 +1065,14 @@ impl Desktop {
         };
         if show_window_menu {
             let item = |ui: &mut Ui, label: &'static str, cmd: Command, enabled: bool| {
-                let mut item = MenuItem::new(label).enabled(enabled);
+                let mut item = MenuItem::new(crate::language::tr(label)).enabled(enabled);
                 if let Some(chord) = cmd.shortcut_text() {
                     item = item.shortcut(chord);
                 }
                 if let Some(reason) = state.unavailable(cmd).filter(|_| !enabled) {
-                    item = item.tooltip(TooltipSpec::new(label).disabled_text(reason));
+                    item = item.tooltip(
+                        TooltipSpec::new(crate::language::tr(label)).disabled_text(crate::language::tr(reason)),
+                    );
                 }
                 if item.show(ui).ran {
                     pick.set(Some(cmd))
@@ -1079,7 +1083,7 @@ impl Desktop {
                 MenuBar::new(
                     "Main menu",
                     vec![
-                        MenuTitle::new("&File", |ui| {
+                        MenuTitle::new(crate::language::menu_title("&File"), |ui| {
                             item(ui, "Get started", Home, available);
                             Divider::horizontal().show(ui);
                             item(ui, "Download ISO…", Download, available);
@@ -1091,7 +1095,7 @@ impl Desktop {
                             Divider::horizontal().show(ui);
                             item(ui, "Preferences…", Preferences, available);
                         }),
-                        MenuTitle::new("&Machine", |ui| {
+                        MenuTitle::new(crate::language::menu_title("&Machine"), |ui| {
                             let mut last = None;
                             for (_, label, command, enabled) in state.machine_items() {
                                 if last.is_some_and(|group| group != command.group()) {
@@ -1101,7 +1105,7 @@ impl Desktop {
                                 item(ui, label, command, enabled);
                             }
                         }),
-                        MenuTitle::new("&Help", |ui| {
+                        MenuTitle::new(crate::language::menu_title("&Help"), |ui| {
                             let about_label = if state.nightly { "About BoxCraft Nightly" } else { "About BoxCraft" };
                             item(ui, about_label, About, available);
                             item(ui, "Keyboard shortcuts", Shortcuts, available);
@@ -1124,11 +1128,16 @@ impl Desktop {
                 ("Settings", "settings", Settings, state.settings()),
                 ("Choose ISO", "folder_open", Media, idle && !state.macos),
             ] {
-                let mut button = Button::new(name).icon(IconId::new(icon)).variant(Variant::GHOST).enabled(enabled);
+                let mut button = Button::new(crate::language::tr(name))
+                    .icon(IconId::new(icon))
+                    .variant(Variant::GHOST)
+                    .enabled(enabled);
                 // A control that is off says why when pointed at.
                 let why = state.unavailable(cmd).filter(|_| !enabled);
                 if let Some(reason) = why {
-                    button = button.tooltip(TooltipSpec::new(name).disabled_text(reason));
+                    button = button.tooltip(
+                        TooltipSpec::new(crate::language::tr(name)).disabled_text(crate::language::tr(reason)),
+                    );
                 }
                 let compact = if matches!(cmd, Download) {
                     // Measure the full label with the live theme, not the total toolbar width.
@@ -1144,8 +1153,11 @@ impl Desktop {
                 };
                 let clicked = if compact {
                     craft_ui::buttons::IconButton::new(IconId::new(icon))
-                        .label(name)
-                        .tooltip(TooltipSpec::new(name).disabled_text(why.unwrap_or(name)))
+                        .label(crate::language::tr(name))
+                        .tooltip(
+                            TooltipSpec::new(crate::language::tr(name))
+                                .disabled_text(crate::language::tr(why.unwrap_or(name))),
+                        )
                         .variant(Variant::GHOST)
                         .enabled(enabled)
                         .show(ui)
@@ -1162,12 +1174,14 @@ impl Desktop {
                     pick.set(Some(cmd))
                 }
             }
-            let mut primary = Button::new(primary_label)
+            let mut primary = Button::new(crate::language::tr(primary_label))
                 .icon(IconId::new("play_filled"))
                 .variant(Variant::PRIMARY)
                 .enabled(primary_enabled);
             if let Some(reason) = state.unavailable(primary_action).filter(|_| !primary_enabled) {
-                primary = primary.tooltip(TooltipSpec::new(primary_label).disabled_text(reason));
+                primary = primary.tooltip(
+                    TooltipSpec::new(crate::language::tr(primary_label)).disabled_text(crate::language::tr(reason)),
+                );
             }
             if primary.show(ui).clicked() {
                 pick.set(Some(primary_action));
@@ -1358,8 +1372,10 @@ impl Desktop {
                             result = Some(self.manager.remove_deleting_files(id).map(removed_note));
                         }
                     }
-                    let back =
-                        Button::new("Back").icon(IconId::new("arrow_left_fixed")).variant(Variant::SECONDARY).show(ui);
+                    let back = Button::new(crate::language::tr("Back"))
+                        .icon(IconId::new("arrow_left_fixed"))
+                        .variant(Variant::SECONDARY)
+                        .show(ui);
                     // The keyboard lands on the button that deletes nothing.
                     if focus {
                         back.response.request_focus();
@@ -1407,7 +1423,10 @@ impl Desktop {
                         let label = if live { "Power off and remove" } else { "Remove machine" };
                         keep = action(ui, label, "trash", Variant::DANGER);
                     }
-                    let stay = Button::new("Cancel").icon(IconId::new("x_circle")).variant(Variant::SECONDARY).show(ui);
+                    let stay = Button::new(crate::language::tr("Cancel"))
+                        .icon(IconId::new("x_circle"))
+                        .variant(Variant::SECONDARY)
+                        .show(ui);
                     if focus {
                         stay.response.request_focus();
                     }
@@ -1541,9 +1560,11 @@ impl Desktop {
                      variant: Variant,
                      on: bool,
                      off: Option<&'static str>| {
-            let mut button = Button::new(label).icon(IconId::new(icon)).variant(variant).enabled(on);
+            let mut button =
+                Button::new(crate::language::tr(label)).icon(IconId::new(icon)).variant(variant).enabled(on);
             if let Some(reason) = off.filter(|_| !on) {
-                button = button.tooltip(TooltipSpec::new(label).disabled_text(reason));
+                button = button
+                    .tooltip(TooltipSpec::new(crate::language::tr(label)).disabled_text(crate::language::tr(reason)));
             }
             button.show(ui).clicked()
         };
@@ -1588,11 +1609,11 @@ impl Desktop {
                     if quiet_offered {
                         let label = if state.suspended { "Resume in background" } else { "Start in background" };
                         let about = if state.no_console { BACKGROUND_NO_CONSOLE } else { BACKGROUND_RECONNECT };
-                        let mut tip = TooltipSpec::new(about);
+                        let mut tip = TooltipSpec::new(crate::language::tr(about));
                         if let Some(reason) = quiet_off {
-                            tip = tip.disabled_text(reason);
+                            tip = tip.disabled_text(crate::language::tr(reason));
                         }
-                        if Button::new(label)
+                        if Button::new(crate::language::tr(label))
                             .icon(IconId::new("play"))
                             .variant(Variant::SECONDARY)
                             .enabled(quiet_on)
@@ -2122,7 +2143,8 @@ impl Desktop {
         menu.set_gate(craft_menu::Gate::default().modal(blocked));
         menu.poll(ctx);
         let clicks = menu.take_clicks(ctx);
-        let _ = menu.sync_with(&(state, &console), || native_layout(state, console.as_deref()));
+        let _ =
+            menu.sync_with(&(state, &console, crate::language::code()), || native_layout(state, console.as_deref()));
 
         // At most one app command per pass: opening a dialog or setup must not allow a
         // second queued click to run against the previous state.
@@ -2309,17 +2331,18 @@ fn native_layout(
         Some(chord) => item.shortcut(chord),
         None => item,
     };
-    let item = |id, title| Item::new(id, title).enabled(state.available).into();
-    let file = |id, title, command| keyed(Item::new(id, title).enabled(state.available), command).into();
+    let item = |id, title| Item::new(id, crate::language::tr(title)).enabled(state.available).into();
+    let file =
+        |id, title, command| keyed(Item::new(id, crate::language::tr(title)).enabled(state.available), command).into();
     let app_title = if state.nightly { "BoxCraft Nightly" } else { "BoxCraft" };
     let about_title = if state.nightly { "About BoxCraft Nightly" } else { "About BoxCraft" };
     let mut menus = vec![
         Menu::new(
             app_title,
             vec![
-                Item::new("boxcraft.about", about_title).role(ItemRole::About).into(),
+                Item::new("boxcraft.about", crate::language::tr(about_title)).role(ItemRole::About).into(),
                 // The Mac layout names it Settings… and gives it Command and comma, as the system does.
-                Item::new("boxcraft.preferences", "Preferences…")
+                Item::new("boxcraft.preferences", crate::language::tr("Preferences…"))
                     .role(ItemRole::Settings)
                     .enabled(state.available)
                     .into(),
@@ -2327,7 +2350,7 @@ fn native_layout(
         )
         .role(MenuRole::App),
         Menu::new(
-            "File",
+            crate::language::tr("File"),
             vec![
                 file("boxcraft.new", "New Machine…", Command::New),
                 file("boxcraft.download", "Download ISO…", Command::Download),
@@ -2342,7 +2365,7 @@ fn native_layout(
         )
         .role(MenuRole::File),
         Menu::new(
-            "Help",
+            crate::language::tr("Help"),
             vec![
                 item("boxcraft.help", "Keyboard Shortcuts"),
                 item("boxcraft.updates", "Check for Updates…"),
@@ -2359,7 +2382,7 @@ fn native_layout(
                 let nodes = items
                     .iter()
                     .map(|entry| {
-                        let mut item = Item::new(&*entry.id, entry.label).enabled(entry.enabled);
+                        let mut item = Item::new(&*entry.id, crate::language::tr(entry.label)).enabled(entry.enabled);
                         item = match entry.mark {
                             Mark::None => item,
                             Mark::Check(on) => item.check(on),
@@ -2373,11 +2396,11 @@ fn native_layout(
                         item.into()
                     })
                     .collect();
-                let menu = Menu::new(title.replace('&', ""), nodes);
+                let menu = Menu::new(crate::language::tr(&title.replace('&', "")), nodes);
                 if *title == "View" { menu.role(MenuRole::View) } else { menu }
             })
             .collect(),
-        None => vec![Menu::new("Machine", {
+        None => vec![Menu::new(crate::language::tr("Machine"), {
             let mut nodes = Vec::new();
             let mut last = None;
             for (id, label, command, enabled) in state.machine_items() {
@@ -2388,7 +2411,7 @@ fn native_layout(
                     nodes.push(Node::Separator);
                 }
                 last = Some(command.group());
-                nodes.push(keyed(Item::new(id, label).enabled(enabled), command).into());
+                nodes.push(keyed(Item::new(id, crate::language::tr(label)).enabled(enabled), command).into());
             }
             nodes
         })],
@@ -2418,9 +2441,11 @@ fn shares_section(ui: &mut Ui, shares: &[boxcraft_engine::Share], (on, reason): 
     let none = [("Folders", "None shared with the guest")];
     group(ui, "Shared folders", "folder", if rows.is_empty() { &none } else { &rows });
     let label = if shares.is_empty() { "Add a folder…" } else { "Change shared folders…" };
-    let mut button = Button::new(label).icon(IconId::new("folder")).variant(Variant::SECONDARY).enabled(on);
+    let mut button =
+        Button::new(crate::language::tr(label)).icon(IconId::new("folder")).variant(Variant::SECONDARY).enabled(on);
     if let Some(reason) = reason.filter(|_| !on) {
-        button = button.tooltip(TooltipSpec::new(label).disabled_text(reason));
+        button =
+            button.tooltip(TooltipSpec::new(crate::language::tr(label)).disabled_text(crate::language::tr(reason)));
     }
     button.show(ui).clicked()
 }
@@ -2429,7 +2454,7 @@ fn group(ui: &mut Ui, name: &'static str, icon: &'static str, items: &[(&str, &s
     Divider::horizontal().show(ui);
     ui.horizontal(|ui| {
         Icon::new(IconId::new(icon).into()).show(ui);
-        Text::new(name).role(TypeRole::Title).show(ui);
+        Text::new(crate::language::tr(name)).role(TypeRole::Title).show(ui);
     });
     for &(key, value) in items {
         ui.horizontal_top(|ui| {

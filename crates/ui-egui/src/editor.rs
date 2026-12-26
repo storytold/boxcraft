@@ -968,7 +968,7 @@ impl Editor {
             }
             // Apple's framework runs macOS on a Mac with Apple silicon only.
             if super::APPLE_MANAGED_HOST
-                && Button::new("macOS from Apple")
+                && Button::new(crate::language::tr("macOS from Apple"))
                     .icon(IconId::new("monitor"))
                     .variant(Variant::GHOST)
                     .enabled(self.macos_job.is_none())
@@ -1125,7 +1125,7 @@ impl Editor {
     /// swtpm runs beside QEMU only. Other engines keep a saved choice and refuse to start it.
     fn tpm_section(&mut self, ui: &mut Ui) {
         super::section(ui, "Trusted Platform Module");
-        Checkbox::new(Bind::bound(&mut self.tpm)).label("Add a TPM 2.0 device").show(ui);
+        Checkbox::new(Bind::bound(&mut self.tpm)).label(crate::language::tr("Add a TPM 2.0 device")).show(ui);
         caption(
             ui,
             "Off by default. Applies at the next start from disk. Its keys stay unencrypted in the machine folder. Removing the machine and choosing to delete its files deletes the keys for good. While it is on, snapshots and exports are refused, and a clone starts with a new, empty TPM.",
@@ -1158,9 +1158,9 @@ impl Editor {
         ui.horizontal(|ui| {
             field_label(ui, "Notes");
             ui.allocate_ui(egui::vec2(ui.available_width(), 96.), |ui| {
-                let field = TextField::new("Notes", Bind::bound(&mut self.notes))
+                let field = TextField::new(crate::language::tr("Notes"), Bind::bound(&mut self.notes))
                     .id_salt("Notes")
-                    .placeholder("What this machine is for")
+                    .placeholder(crate::language::tr("What this machine is for"))
                     .lines(4)
                     .wraps()
                     .limit(2000)
@@ -1170,7 +1170,9 @@ impl Editor {
         });
         self.problem.edited(Field::Notes, self.notes != notes);
         beside(ui, &self.problem, Field::Notes);
-        Checkbox::new(Bind::bound(&mut self.favorite)).label("Favorite, listed first in its group").show(ui);
+        Checkbox::new(Bind::bound(&mut self.favorite))
+            .label(crate::language::tr("Favorite, listed first in its group"))
+            .show(ui);
         caption(
             ui,
             "Machines with the same group name are listed under one heading. Type a new name to start a group. Group, notes and favorite only organize the list and never touch the disk.",
@@ -1200,7 +1202,9 @@ impl Editor {
             || (super::APPLE_MANAGED_HOST && self.qemu_disk)
             || (super::HYPERV_MANAGED_HOST && !self.qemu_disk);
         if super::PERSISTENT_HOST {
-            Checkbox::new(Bind::bound(&mut self.autostart)).label("Start when BoxCraft opens").show(ui);
+            Checkbox::new(Bind::bound(&mut self.autostart))
+                .label(crate::language::tr("Start when BoxCraft opens"))
+                .show(ui);
             caption(
                 ui,
                 "Off by default. When the BoxCraft desktop opens, powered-off machines with this setting start from disk in the background, one after another, and the status line names them. Nothing starts before you log in or while BoxCraft is closed: there is no system service. To start them without the desktop, run boxcraft-cli autostart from your own login script.",
@@ -1215,7 +1219,7 @@ impl Editor {
         }
         if keeps {
             Checkbox::new(Bind::bound(&mut self.keep_running_on_close))
-                .label("Keep running when the BoxCraft window closes")
+                .label(crate::language::tr("Keep running when the BoxCraft window closes"))
                 .show(ui);
             caption(
                 ui,
@@ -1254,13 +1258,13 @@ impl Editor {
         // QEMU's console asks for each direction itself, on Linux and on a Mac alike.
         if super::PERSISTENT_HOST || (super::APPLE_MANAGED_HOST && self.qemu_disk) {
             Checkbox::new(Bind::bound(&mut self.clipboard.to_guest))
-                .label("Allow sending host clipboard text to the guest")
+                .label(crate::language::tr("Allow sending host clipboard text to the guest"))
                 .show(ui);
             Checkbox::new(Bind::bound(&mut self.clipboard.to_host))
-                .label("Allow copying guest clipboard text to the host")
+                .label(crate::language::tr("Allow copying guest clipboard text to the host"))
                 .show(ui);
             Checkbox::new(Bind::bound(&mut self.clipboard.automatic))
-                .label("Keep the clipboards in step automatically")
+                .label(crate::language::tr("Keep the clipboards in step automatically"))
                 .show(ui);
             caption(
                 ui,
@@ -1270,7 +1274,9 @@ impl Editor {
             // A one-way choice saved on another host stays as it is until this box changes.
             let was = self.clipboard.both();
             let mut both = was;
-            Checkbox::new(Bind::bound(&mut both)).label("Share the clipboard with the guest").show(ui);
+            Checkbox::new(Bind::bound(&mut both))
+                .label(crate::language::tr("Share the clipboard with the guest"))
+                .show(ui);
             if both != was {
                 // Only the directions change here. An automatic choice saved for a QEMU
                 // disk elsewhere stays while a direction is allowed; with both off it
@@ -1302,7 +1308,7 @@ impl Editor {
         }
         ui.add_space(14.);
         super::section(ui, "Memory management");
-        Checkbox::new(Bind::bound(&mut self.balloon)).label("Add a memory balloon").show(ui);
+        Checkbox::new(Bind::bound(&mut self.balloon)).label(crate::language::tr("Add a memory balloon")).show(ui);
         caption(
             ui,
             "Off by default. At the next disk boot the console's Devices menu can lower the running guest's memory to as little as a quarter, 256 MiB at least, and give it back. The guest needs the virtio balloon driver, which Linux includes; a guest without it keeps all its memory.",
@@ -1340,7 +1346,7 @@ impl Editor {
 
     fn overcommit(&mut self, ui: &mut Ui) {
         Checkbox::new(Bind::bound(&mut self.overcommit))
-            .label("Allow starting without enough free host memory")
+            .label(crate::language::tr("Allow starting without enough free host memory"))
             .show(ui);
         caption(
             ui,
@@ -1362,7 +1368,7 @@ impl Editor {
             ui.horizontal_wrapped(|ui| {
                 field_label(ui, "Video memory");
                 let auto = self.vram_mib.is_none();
-                if Button::new("Automatic")
+                if Button::new(crate::language::tr("Automatic"))
                     .variant(if auto { Variant::PRIMARY } else { Variant::SECONDARY })
                     .selected(auto)
                     .show(ui)
@@ -1439,7 +1445,7 @@ impl Editor {
             caption(ui, install);
         }
         if let Some(command) = &ready.install_command {
-            SelectableText::new("Install command", command).mono().show(ui);
+            SelectableText::new(crate::language::tr("Install command"), command).mono().show(ui);
             if action(ui, "Copy install command", "copy", Variant::GHOST) {
                 ui.ctx().copy_text(command.clone());
             }
@@ -1448,7 +1454,7 @@ impl Editor {
             ui.horizontal_wrapped(|ui| {
                 field_label(ui, "Render node");
                 let automatic = self.render_node.is_none();
-                if Button::new("Automatic")
+                if Button::new(crate::language::tr("Automatic"))
                     .variant(if automatic { Variant::PRIMARY } else { Variant::SECONDARY })
                     .selected(automatic)
                     .show(ui)
@@ -1538,7 +1544,7 @@ impl Editor {
             "Create or edit library-defined named networks with custom subnets, DHCP ranges, IPv6, DNS domains or \
              isolated segments.",
         );
-        if Button::new("Virtual networks…").variant(Variant::SECONDARY).show(ui).clicked() {
+        if Button::new(crate::language::tr("Virtual networks…")).variant(Variant::SECONDARY).show(ui).clicked() {
             *event = Some(Event::Open(Linked::VirtualNetworks));
         }
         ui.add_space(14.);
@@ -1560,7 +1566,7 @@ impl Editor {
         let has_qemu = self.runs_on_qemu || (super::PERSISTENT_HOST && !self.fixed_disk);
         let x86 = self.architecture.resolved() != Architecture::Aarch64;
         if self.watchdog || (x86 && has_qemu) {
-            Checkbox::new(Bind::bound(&mut self.watchdog)).label("Add a guest watchdog").show(ui);
+            Checkbox::new(Bind::bound(&mut self.watchdog)).label(crate::language::tr("Add a guest watchdog")).show(ui);
             caption(
                 ui,
                 "Restarts a guest if its watchdog service stops responding. The guest needs a watchdog driver and service. Set On guest reset to Restart. This applies at the next start from disk, not during installation or a live ISO session.",
@@ -1574,7 +1580,9 @@ impl Editor {
         super::section(ui, "Random number generator");
         // Only a QEMU disk guest has the device, on Linux and on a Mac alike.
         if super::PERSISTENT_HOST || self.runs_on_qemu {
-            Checkbox::new(Bind::bound(&mut self.rng)).label("Add a random number generator").show(ui);
+            Checkbox::new(Bind::bound(&mut self.rng))
+                .label(crate::language::tr("Add a random number generator"))
+                .show(ui);
             caption(
                 ui,
                 "On for new machines. A VirtIO device on PCI slot 4 gives the guest random numbers from this computer, so it need not wait for its own when it starts. A guest without its driver ignores it. It applies at the next start from disk, and turning it on in a machine saved without it can move devices that have no fixed slot by one, which an installed system notices.",
@@ -1612,7 +1620,7 @@ impl Editor {
             return;
         };
         Checkbox::new(Bind::bound(&mut self.gpu_partition))
-            .label("Give the guest a partition of this computer's GPU")
+            .label(crate::language::tr("Give the guest a partition of this computer's GPU"))
             .show(ui);
         // Auto is UEFI for a 64-bit guest on Windows. A 32-bit guest always has BIOS.
         let firmware = match (self.architecture.resolved(), self.firmware) {
@@ -1644,7 +1652,7 @@ impl Editor {
         if offered {
             let before = self.guest_agent.unwrap_or_else(|| agent_by_default(self.guest.trim()));
             let mut on = before;
-            Checkbox::new(Bind::bound(&mut on)).label("Add the guest agent channel").show(ui);
+            Checkbox::new(Bind::bound(&mut on)).label(crate::language::tr("Add the guest agent channel")).show(ui);
             if on != before {
                 self.guest_agent = Some(on);
             }
@@ -1734,12 +1742,12 @@ impl Editor {
                 field_label(ui, "Data disk");
                 Text::new(format!("{}   ·   {} GiB", index + 1, disk.gib)).show(ui);
                 if self.confirm_data_disk == Some(disk.id) {
-                    Text::new("Delete this disk and everything on it?").show(ui);
+                    Text::new(crate::language::tr("Delete this disk and everything on it?")).show(ui);
                     if action(ui, "Delete disk", "trash", Variant::PRIMARY) {
                         *event = Some(Event::RemoveDataDisk(disk.id));
                         self.confirm_data_disk = None;
                     }
-                    if Button::new("Keep").show(ui).clicked() {
+                    if Button::new(crate::language::tr("Keep")).show(ui).clicked() {
                         self.confirm_data_disk = None;
                     }
                 } else if action(ui, "Remove…", "trash", Variant::GHOST) {
@@ -1750,7 +1758,10 @@ impl Editor {
         if self.data_disks.len() < self.data_disk_limit {
             field(ui, "New disk (GiB)", &mut self.new_data_disk, "GiB");
             let size = self.new_data_disk.trim().parse().ok().filter(|gib| *gib > 0);
-            let add = Button::new("Add data disk").variant(Variant::SECONDARY).enabled(size.is_some()).show(ui);
+            let add = Button::new(crate::language::tr("Add data disk"))
+                .variant(Variant::SECONDARY)
+                .enabled(size.is_some())
+                .show(ui);
             if let (true, Some(gib)) = (add.clicked(), size) {
                 *event = Some(Event::AddDataDisk(gib));
                 self.new_data_disk.clear();
@@ -1876,7 +1887,9 @@ impl Editor {
             }
         });
         if let Some((_, writable)) = &mut self.floppy {
-            Checkbox::new(Bind::bound(writable)).label("Let the guest write to this image").show(ui);
+            Checkbox::new(Bind::bound(writable))
+                .label(crate::language::tr("Let the guest write to this image"))
+                .show(ui);
         }
         caption(
             ui,
@@ -1897,7 +1910,7 @@ impl Editor {
             ui.allocate_ui(egui::vec2(ui.available_width(), 30.), |ui| {
                 let picker = ComboBox::new("Guest OS", Bind::bound(&mut self.guest), &self.guest_options)
                     .id_salt("Guest OS")
-                    .placeholder("Choose an operating system")
+                    .placeholder(crate::language::tr("Choose an operating system"))
                     .sizing(Sizing::Fill);
                 let picker = take_focus(picker, &mut self.problem, Field::Guest);
                 let picked = picker.show(ui);
@@ -1956,7 +1969,7 @@ impl Editor {
             caption(ui, boxcraft_engine::SECURE_BOOT_CHANGE);
             let before_replace = self.replace_variables;
             let replace = Checkbox::new(Bind::bound(&mut self.replace_variables))
-                .label("Replace this machine's UEFI variables file");
+                .label(crate::language::tr("Replace this machine's UEFI variables file"));
             take_focus(replace, &mut self.problem, Field::SecureBoot).show(ui);
             self.problem.edited(Field::SecureBoot, self.replace_variables != before_replace);
         }
@@ -2029,7 +2042,7 @@ impl Editor {
             field_label(ui, "Nested virtualization");
             for (choice, label) in [(None, "Follow CPU model"), (Some(true), "Expose"), (Some(false), "Hide")] {
                 let selected = self.processor.nested == choice;
-                if Button::new(label)
+                if Button::new(crate::language::tr(label))
                     .variant(if selected { Variant::PRIMARY } else { Variant::SECONDARY })
                     .selected(selected)
                     .enabled(choice != Some(true) || host.is_ok())
@@ -2321,14 +2334,16 @@ impl Editor {
         match sound_view(cfg!(target_os = "macos"), super::APPLE_MANAGED_HOST, qemu_sound, macos_guest, self.fixed_disk)
         {
             SoundView::Editable(note) => {
-                Checkbox::new(Bind::bound(&mut self.sound)).label("Play guest sound on this computer").show(ui);
+                Checkbox::new(Bind::bound(&mut self.sound))
+                    .label(crate::language::tr("Play guest sound on this computer"))
+                    .show(ui);
                 if !self.sound {
                     self.microphone = false;
                 }
                 caption(ui, note);
                 ui.add_space(crate::gaps(ui).section);
                 Checkbox::new(Bind::bound(&mut self.microphone))
-                    .label("Share host microphone with guest")
+                    .label(crate::language::tr("Share host microphone with guest"))
                     .enabled(self.sound)
                     .show(ui);
                 caption(
@@ -2489,11 +2504,13 @@ fn choices_where<T: Copy + PartialEq>(
         field_label(ui, label);
         for &choice in all {
             let selected = choice == *current;
-            let mut button = Button::new(title(choice))
+            let mut button = Button::new(crate::language::tr(title(choice)))
                 .variant(if selected { Variant::PRIMARY } else { Variant::SECONDARY })
                 .selected(selected);
             if let Some(reason) = off(choice) {
-                button = button.enabled(false).tooltip(TooltipSpec::new(title(choice)).disabled_text(reason));
+                button = button.enabled(false).tooltip(
+                    TooltipSpec::new(crate::language::tr(title(choice))).disabled_text(crate::language::tr(reason)),
+                );
             }
             if button.show(ui).clicked() {
                 *current = choice;
@@ -2508,7 +2525,7 @@ const FIELD_LABEL_WIDTH: f32 = 118.;
 fn field_label(ui: &mut Ui, label: &'static str) {
     ui.vertical(|ui| {
         ui.set_width(FIELD_LABEL_WIDTH);
-        Text::new(label).show(ui);
+        Text::new(crate::language::tr(label)).show(ui);
     });
 }
 
@@ -2574,8 +2591,10 @@ fn text_field(ui: &mut Ui, label: &'static str, value: &mut String, hint: &'stat
     ui.horizontal(|ui| {
         field_label(ui, label);
         ui.allocate_ui(egui::vec2(ui.available_width(), 30.), |ui| {
-            let text =
-                TextField::new(label, Bind::bound(&mut *value)).id_salt(label).placeholder(hint).sizing(Sizing::Fill);
+            let text = TextField::new(crate::language::tr(label), Bind::bound(&mut *value))
+                .id_salt(label)
+                .placeholder(crate::language::tr(hint))
+                .sizing(Sizing::Fill);
             let text = if focus { text.request_focus(FocusRequest::Take) } else { text };
             text.show(ui);
         });

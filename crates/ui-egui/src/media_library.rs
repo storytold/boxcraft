@@ -283,7 +283,7 @@ impl Page {
         }
         let before = self.tab;
         ui.horizontal_wrapped(|ui| {
-            Segmented::new("Kind of storage", Bind::bound(&mut self.tab), &tabs).show(ui);
+            Segmented::new(crate::language::tr("Kind of storage"), Bind::bound(&mut self.tab), &tabs).show(ui);
             ui.add_space(gaps(ui).stack);
             if action(ui, "Refresh", "refresh", Variant::GHOST) {
                 self.refresh(manager, session);
@@ -449,21 +449,20 @@ impl Page {
                 }
             }
             if is_disc(&item) && item.exists && !manager.machines().is_empty() {
-                let button = Button::new("Choose for a machine")
+                let button = Button::new(crate::language::tr("Choose for a machine"))
                     .icon(IconId::new("folder_open"))
                     .popup(PopupKind::Menu)
                     .variant(Variant::SECONDARY)
                     .show(ui);
-                Menu::new("Choose this disc for a machine").opened_by(&button.response, Trigger::Click).show(
-                    ui,
-                    |ui, _| {
+                Menu::new(crate::language::tr("Choose this disc for a machine"))
+                    .opened_by(&button.response, Trigger::Click)
+                    .show(ui, |ui, _| {
                         for machine in manager.machines() {
                             if MenuItem::new(machine.config.name.clone()).show(ui).ran {
                                 event = Some(Event::Attach(machine.id, item.path.clone()));
                             }
                         }
-                    },
-                );
+                    });
             }
             let kept = item.kept_because.as_deref().unwrap_or_default();
             match (&item.trashed, item.place) {
@@ -589,7 +588,10 @@ impl Page {
         let focus = std::mem::take(&mut self.focus_question);
         ui.horizontal_wrapped(|ui| {
             go = action(ui, button, "trash", Variant::DANGER);
-            let stay = Button::new("Cancel").icon(IconId::new("x_circle")).variant(Variant::SECONDARY).show(ui);
+            let stay = Button::new(crate::language::tr("Cancel"))
+                .icon(IconId::new("x_circle"))
+                .variant(Variant::SECONDARY)
+                .show(ui);
             // The keyboard lands on the button that deletes nothing.
             if focus {
                 stay.response.request_focus();
@@ -650,7 +652,7 @@ impl Page {
         session: &[(MachineId, PathBuf)],
         id: MachineId,
     ) -> Option<Event> {
-        Text::new("Make this disk a machine again?").show(ui);
+        Text::new(crate::language::tr("Make this disk a machine again?")).show(ui);
         caption(
             ui,
             "The machine is registered in place, powered off and disconnected from the network. Nothing is \
@@ -662,7 +664,8 @@ impl Page {
         }
         ui.add_space(gaps(ui).inline);
         let focus = std::mem::take(&mut self.focus_question);
-        let field = TextField::new("Machine name", Bind::bound(&mut self.restore_name)).placeholder("Machine name");
+        let field = TextField::new(crate::language::tr("Machine name"), Bind::bound(&mut self.restore_name))
+            .placeholder(crate::language::tr("Machine name"));
         // The keyboard lands in the name, which is what this question asks for. Enter restores.
         let field = if focus { field.submits().request_focus(FocusRequest::Take) } else { field.submits() };
         let submitted = field.show(ui).submitted;
@@ -695,7 +698,7 @@ impl Page {
 /// copied, and a screen reader gets it as the value of a label named Path.
 fn path_line(ui: &mut Ui, path: &std::path::Path) {
     let text = path.display().to_string();
-    SelectableText::new("Path", &text).multiline().show(ui);
+    SelectableText::new(crate::language::tr("Path"), &text).multiline().show(ui);
 }
 
 fn plural(count: usize) -> String {

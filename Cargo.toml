@@ -24,6 +24,7 @@ craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f
 craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329" }
 craft-host = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329" }
 craft-i18n = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329" }
+craft-i18n-build = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329" }
 craft-update = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329" }
 craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329" }
 craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "d5d340ef93f4f829ca51067c02301f8028a37329" }

@@ -40,7 +40,7 @@ mod organize;
 pub(crate) use organize::now;
 mod persistent;
 mod preferences;
-pub use preferences::{ActivityInterval, ActivityPreferences};
+pub use preferences::{ActivityInterval, ActivityPreferences, InterfaceLanguage, UiPreferences};
 pub use preferences::{
     Closing, Confirmations, ConsoleInput, ConsoleReleaseShortcut, ConsoleScaling, LibraryChoice, NewMachines, OnClose,
     PREFERENCES_DIR_ENV, PreferenceStore, Preferences, Updates as UpdatePreferences, default_library, library_choice,

@@ -72,20 +72,20 @@ impl Page {
         ui.add_space(8.);
         ui.horizontal(|ui| {
             Icon::new(IconId::new("warning").into()).show(ui);
-            Text::new("This is weakly protected").role(TypeRole::Title).show(ui);
+            Text::new(crate::language::tr("This is weakly protected")).role(TypeRole::Title).show(ui);
         });
-        Text::new("VNC's password check is old and weak: only 8 characters count, a recorded sign-in can be cracked offline and nothing slows down guessing. The screen, keystrokes and pointer travel unencrypted. Keep the address 127.0.0.1, which only programs on this computer can reach, and connect from another computer through an SSH tunnel, for example ssh -L 5901:127.0.0.1:5901 you@this-computer.").show(ui);
+        Text::new(crate::language::tr("VNC's password check is old and weak: only 8 characters count, a recorded sign-in can be cracked offline and nothing slows down guessing. The screen, keystrokes and pointer travel unencrypted. Keep the address 127.0.0.1, which only programs on this computer can reach, and connect from another computer through an SSH tunnel, for example ssh -L 5901:127.0.0.1:5901 you@this-computer.")).show(ui);
         ui.add_space(8.);
         if self.at_start {
-            Text::new("This machine's remote display is saved. Enter the password to open it for this session, or continue without it and nothing will listen.").show(ui);
+            Text::new(crate::language::tr("This machine's remote display is saved. Enter the password to open it for this session, or continue without it and nothing will listen.")).show(ui);
         }
         match (&self.listening, self.running) {
             (Some(address), _) => {
                 Text::new(format!("Listening on {address} now. Applying a change disconnects its clients.")).show(ui)
             }
-            (None, true) => Text::new("Not listening.").show(ui),
+            (None, true) => Text::new(crate::language::tr("Not listening.")).show(ui),
             (None, false) => Text::new(
-                "The machine is off. After the next start from disk BoxCraft asks for the password, and nothing listens before you give it.",
+                crate::language::tr("The machine is off. After the next start from disk BoxCraft asks for the password, and nothing listens before you give it."),
             )
             .show(ui),
         };
@@ -96,11 +96,13 @@ impl Page {
         if self.address() != Some(RemoteDisplay::LOOPBACK) {
             ui.horizontal(|ui| {
                 Icon::new(IconId::new("warning").into()).show(ui);
-                Text::new("Not this computer only").role(TypeRole::Title).show(ui);
+                Text::new(crate::language::tr("Not this computer only")).role(TypeRole::Title).show(ui);
             });
-            Text::new("Every computer that can reach this address can watch the unencrypted traffic and try passwords for as long as the guest runs. BoxCraft does not check or change your firewall. BoxCraft asks for this agreement again each time it opens the listener.").show(ui);
+            Text::new(crate::language::tr("Every computer that can reach this address can watch the unencrypted traffic and try passwords for as long as the guest runs. BoxCraft does not check or change your firewall. BoxCraft asks for this agreement again each time it opens the listener.")).show(ui);
             Checkbox::new(Bind::bound(&mut self.expose))
-                .label("Let other computers reach this guest's screen and keyboard at this address")
+                .label(crate::language::tr(
+                    "Let other computers reach this guest's screen and keyboard at this address",
+                ))
                 .show(ui);
         } else {
             self.expose = false;
@@ -137,8 +139,11 @@ impl Page {
             {
                 result = Response::RemoteDisplay(Action::Off);
             }
-            let back =
-                if self.at_start { Button::new("Continue without it").show(ui).clicked() } else { super::cancel(ui) };
+            let back = if self.at_start {
+                Button::new(crate::language::tr("Continue without it")).show(ui).clicked()
+            } else {
+                super::cancel(ui)
+            };
             if back {
                 result = Response::Back;
             }

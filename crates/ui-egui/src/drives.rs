@@ -694,9 +694,10 @@ impl Desktop {
                     self.reveal(dir);
                 }
             }
-            Response::ChooseFolder => {
-                self.dialogs.ask(FileDialog::folder().title("Choose a host folder to share"), Pick::SharedFolder)
-            }
+            Response::ChooseFolder => self.dialogs.ask(
+                FileDialog::folder().title(crate::language::tr("Choose a host folder to share")),
+                Pick::SharedFolder,
+            ),
             Response::SaveRaw(json) => match (self.manager.set_raw_config(id, &json), &mut self.page) {
                 (Ok(()), _) => {
                     self.select(Some(id));
@@ -713,7 +714,7 @@ impl Desktop {
                     };
                     let name = format!("{} {suffix}.txt", m.config.name);
                     self.dialogs.ask(
-                        FileDialog::save().title(title).file_name(name).filter("Text", &["txt"]),
+                        FileDialog::save().title(title).file_name(name).filter(crate::language::tr("Text"), &["txt"]),
                         Pick::Log(text.clone()),
                     );
                 }
@@ -1014,7 +1015,9 @@ struct Description {
 impl Description {
     fn show(&mut self, ui: &mut Ui, powered_off: bool) -> Response {
         Text::new(format!("Edit description for “{}”", self.name)).show(ui);
-        TextField::new("Snapshot description", Bind::bound(&mut self.draft)).sizing(Sizing::FillWidth).show(ui);
+        TextField::new(crate::language::tr("Snapshot description"), Bind::bound(&mut self.draft))
+            .sizing(Sizing::FillWidth)
+            .show(ui);
         caption(ui, "Use up to 256 characters on one line. Leave it empty to clear the description.");
         if !powered_off {
             caption(ui, "Power off the guest to change a snapshot description.");
@@ -1029,7 +1032,12 @@ impl Description {
             if super::cancel(ui) {
                 result = Response::Back;
             }
-            if Button::new("Save description").variant(Variant::PRIMARY).enabled(ready).show(ui).clicked() {
+            if Button::new(crate::language::tr("Save description"))
+                .variant(Variant::PRIMARY)
+                .enabled(ready)
+                .show(ui)
+                .clicked()
+            {
                 result = Response::Run(Request::Describe(self.name.clone(), text.to_owned()));
             }
         });
@@ -1079,7 +1087,7 @@ impl Snapshots {
             Text::new(format!("Rename “{from}”. Its saved disk contents and the current disk stay unchanged."))
                 .show(ui);
             ui.allocate_ui(egui::vec2(ui.available_width(), 32.), |ui| {
-                TextField::new("New snapshot name", Bind::bound(to)).sizing(Sizing::Fill).show(ui);
+                TextField::new(crate::language::tr("New snapshot name"), Bind::bound(to)).sizing(Sizing::Fill).show(ui);
             });
             caption(ui, "Start with a letter. Use up to 64 letters, numbers, spaces, dots, dashes or underscores.");
             let ready = !to.trim().is_empty() && to.trim() != from;
@@ -1088,7 +1096,11 @@ impl Snapshots {
                 if super::cancel(ui) {
                     self.rename = None;
                 }
-                if Button::new("Rename snapshot").variant(Variant::PRIMARY).enabled(ready).show(ui).clicked()
+                if Button::new(crate::language::tr("Rename snapshot"))
+                    .variant(Variant::PRIMARY)
+                    .enabled(ready)
+                    .show(ui)
+                    .clicked()
                     && let Some((from, to)) = self.rename.take()
                 {
                     result = Response::Run(Request::Rename(from, to.trim().to_owned()));
@@ -1118,12 +1130,12 @@ impl Snapshots {
         section(ui, "New snapshot");
         ui.horizontal_wrapped(|ui| {
             ui.allocate_ui(egui::vec2((ui.available_width() - 140.).max(190.), 32.), |ui| {
-                TextField::new("Snapshot name", Bind::bound(&mut self.proposal))
-                    .placeholder("Before updates")
+                TextField::new(crate::language::tr("Snapshot name"), Bind::bound(&mut self.proposal))
+                    .placeholder(crate::language::tr("Before updates"))
                     .sizing(Sizing::Fill)
                     .show(ui);
             });
-            if Button::new("Create")
+            if Button::new(crate::language::tr("Create"))
                 .icon(IconId::new("plus"))
                 .variant(Variant::PRIMARY)
                 .enabled(!self.proposal.trim().is_empty())
@@ -1199,7 +1211,7 @@ impl Snapshots {
                     }
                     row
                 }
-                None => ListRow::new("Current state")
+                None => ListRow::new(crate::language::tr("Current state"))
                     .depth(
                         rows.iter()
                             .find_map(|row| match row {
@@ -1218,17 +1230,25 @@ impl Snapshots {
         let chosen = self.selection.items.first().filter(|name| tree.node(name).is_some()).cloned();
         ui.horizontal_wrapped(|ui| {
             let ready = chosen.is_some();
-            if Button::new("Restore").icon(IconId::new("refresh")).enabled(ready).show(ui).clicked()
+            if Button::new(crate::language::tr("Restore"))
+                .icon(IconId::new("refresh"))
+                .enabled(ready)
+                .show(ui)
+                .clicked()
                 && let Some(name) = &chosen
             {
                 self.confirm = Some((SnapshotAction::Restore, name.clone()));
             }
-            if Button::new("Rename").variant(Variant::GHOST).enabled(ready).show(ui).clicked()
+            if Button::new(crate::language::tr("Rename")).variant(Variant::GHOST).enabled(ready).show(ui).clicked()
                 && let Some(name) = &chosen
             {
                 self.rename = Some((name.clone(), name.clone()));
             }
-            if Button::new("Edit description").variant(Variant::GHOST).enabled(ready && powered_off).show(ui).clicked()
+            if Button::new(crate::language::tr("Edit description"))
+                .variant(Variant::GHOST)
+                .enabled(ready && powered_off)
+                .show(ui)
+                .clicked()
                 && let Some(node) = chosen.as_deref().and_then(|name| tree.node(name))
             {
                 self.description = Some(Description {
@@ -1237,7 +1257,7 @@ impl Snapshots {
                     draft: node.description.clone(),
                 });
             }
-            if Button::new("Delete")
+            if Button::new(crate::language::tr("Delete"))
                 .icon(IconId::new("trash"))
                 .variant(Variant::GHOST)
                 .enabled(ready)
@@ -1592,8 +1612,9 @@ fn clone_view_with_engine(
     // Opened from Clone or its shortcut, the page starts in its one field.
     let focus = super::opened(ui, ui.make_persistent_id("clone opened"));
     ui.allocate_ui(egui::vec2(ui.available_width(), 32.), |ui| {
-        let field =
-            TextField::new("Name of copy", Bind::bound(name)).placeholder("New machine name").sizing(Sizing::Fill);
+        let field = TextField::new(crate::language::tr("Name of copy"), Bind::bound(name))
+            .placeholder(crate::language::tr("New machine name"))
+            .sizing(Sizing::Fill);
         if focus { field.request_focus(craft_ui::runtime::focus::FocusRequest::Take) } else { field }.show(ui);
     });
     ui.add_space(12.);
@@ -1617,7 +1638,9 @@ fn clone_view_with_engine(
     .show(ui);
     if qemu_disk {
         ui.add_space(craft_ui::runtime::env::Env::of(ui).tokens.space.gap.inline);
-        Checkbox::new(Bind::bound(with_snapshots)).label("Include offline snapshot history").show(ui);
+        Checkbox::new(Bind::bound(with_snapshots))
+            .label(crate::language::tr("Include offline snapshot history"))
+            .show(ui);
         caption(
             ui,
             if *with_snapshots {
@@ -1639,7 +1662,7 @@ fn clone_view_with_engine(
     let mut result = Response::None;
     ui.add_space(12.);
     ui.horizontal_wrapped(|ui| {
-        if Button::new("Create full clone")
+        if Button::new(crate::language::tr("Create full clone"))
             .icon(IconId::new("drive"))
             .variant(Variant::PRIMARY)
             .enabled(!duplicate && !suggestion.is_empty())

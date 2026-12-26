@@ -55,6 +55,7 @@ The file is `config.toml`, kept by craft-settings: `~/Library/Application Suppor
 
 | Key | Default | Effect |
 | --- | --- | --- |
+| `ui.language` | `system` | Desktop interface language. System follows the computer's preferred language when its catalog is embedded. The choices also include English and each available translated catalog. |
 | `updates.check_at_start` | `false` | The desktop asks GitHub for a newer release when it opens. Off, nothing is contacted until **Check for Updates…** is chosen. |
 | `new_machines.network` | `nat` | The network mode of a new machine: `nat` or `disconnected`. An explicit `--network` or a choice in the form wins. |
 | `new_machines.cpus`, `.memory_mib`, `.disk_gib` | 1, 2048, 30 | The hardware of a new machine whose installer is not recognised, or that has none. A recognised installer's suggestion wins. Virtual CPUs and memory are held to what this computer has, the bound `create` applies, and then to the model's limits. A disk larger than the library's volume has free is saved with a warning, and the New form then starts with the default size when that fits. |
@@ -66,6 +67,12 @@ The file is `config.toml`, kept by craft-settings: `~/Library/Application Suppor
 A value is checked in one place, `Preferences::validate`, whoever changes it. A save merges into the file, so comments and keys this version does not know stay. A file that is not TOML is renamed beside itself (`config.broken-<time>.toml`) and the defaults apply. A value of the wrong kind or out of range falls back alone, so a file saved on a computer with more CPUs or memory opens here with the default and a note. Each case is reported on stderr by the CLI and in the status line and on the preferences page by the desktop. A command that only reads the preferences creates no folder and no file.
 
 The desktop reads the file at start and saves each change at once. It does not watch the file: a change made by the CLI meanwhile shows at the next start. If the library named in `library.path` cannot be opened, the desktop opens the default library and says why, so the window and its preferences page stay reachable. The CLI fails with the reason instead, so a command never acts on a library it was not asked for. Nightly desktop builds (`BOXCRAFT_BUILD_CHANNEL=nightly-v1`) isolate `config.toml`, the default `library.boxcraft.json` and its `.machines` folders, update state and session health inside the `--profile-root` directory validated by `craft-nightly`, refuse library paths inside stable BoxCraft directories, and leave update checks disabled so stable machines and update pins are never opened or modified.
+
+## Interface translations
+
+The desktop embeds optional [craft-i18n](https://github.com/storytold/craft-i18n) catalogs at build time. Set `CRAFT_I18N_DIR` to an absolute path to a checkout containing `locales/`, then build as usual. A locale is offered when it has a `boxcraft.tsv` catalog. Shared strings in `common.tsv` are also available. Text without a translation falls back to English. Builds without a catalog remain English-only. Set `CRAFT_I18N_REQUIRED=1` to reject a missing or invalid checkout.
+
+Change the language in Preferences → General. The desktop saves the choice immediately and updates the interface and font selection. The CLI can set the same preference with `boxcraft-cli preferences set ui.language de`. The available codes are `system`, `en`, `de`, `es`, `fr`, `nl`, `hi` and `zh-hans`. If a saved catalog is unavailable in a build, the desktop displays English.
 
 ## Inventory v2
 

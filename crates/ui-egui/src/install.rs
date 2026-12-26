@@ -307,7 +307,7 @@ impl Review {
             .collect();
         match self.engine {
             Some(mut picked) => {
-                Segmented::new("Disk engine", Bind::bound(&mut picked), &entries).show(ui);
+                Segmented::new(crate::language::tr("Disk engine"), Bind::bound(&mut picked), &entries).show(ui);
                 self.pick_engine(picked);
             }
             None => caption(ui, "No engine on this computer can run this machine from a disk."),
@@ -322,7 +322,7 @@ impl Review {
         // Apple's framework has no TPM or Host-only/Internal network, and its start refuses a machine that asks for one.
         if self.engine == Some(DiskEngine::Apple) && config.tpm {
             Text::new(
-                "This machine has a TPM, which Apple Virtualization does not provide. With this disk it will not start until the TPM is turned off (boxcraft-cli edit --tpm false).",
+                crate::language::tr("This machine has a TPM, which Apple Virtualization does not provide. With this disk it will not start until the TPM is turned off (boxcraft-cli edit --tpm false)."),
             )
             .show(ui);
         }
@@ -493,7 +493,7 @@ impl Review {
             field(ui, "Edition", &mut answers.edition, "Such as Windows 11 Pro. Empty lets Setup ask", false);
             field(ui, "Product key", &mut answers.key, "Optional. Empty installs without activation", false);
             Checkbox::new(Bind::bound(&mut answers.license))
-                .label("I accept the Microsoft Software License Terms")
+                .label(crate::language::tr("I accept the Microsoft Software License Terms"))
                 .show(ui);
             caption(ui, "Left unticked, Setup shows the terms in the console and waits for you.");
             // The driver disc is attached by itself, and the review says where it comes from: this package,
@@ -518,19 +518,23 @@ impl Review {
                 }
                 Some(Err(why)) => caption(ui, &format!("SHA-256   ·   {why}")),
             }
-            if Button::new("Open Microsoft's download page").show(ui).clicked() {
+            if Button::new(crate::language::tr("Open Microsoft's download page")).show(ui).clicked() {
                 let arm = cfg.architecture.resolved() == Architecture::Aarch64;
                 ui.ctx().open_url(egui::OpenUrl::new_tab(if arm { MICROSOFT_ARM64 } else { MICROSOFT }));
             }
             // Nothing to compare until the digest is on screen.
             if matches!(answers.digest, Some(Ok(_))) {
                 Checkbox::new(Bind::bound(&mut answers.trusted))
-                    .label("I compared this SHA-256 with the value Microsoft publishes and I trust this file")
+                    .label(crate::language::tr(
+                        "I compared this SHA-256 with the value Microsoft publishes and I trust this file",
+                    ))
                     .show(ui);
             }
         } else if existing {
-            Text::new("The installer can overwrite this machine’s existing disk. Back up important files first.")
-                .show(ui);
+            Text::new(crate::language::tr(
+                "The installer can overwrite this machine’s existing disk. Back up important files first.",
+            ))
+            .show(ui);
         } else if self.mode == Mode::Manual {
             caption(ui, "Follow the installer in the console. It can write to the virtual disk.");
         } else {
@@ -662,10 +666,13 @@ pub(super) fn entry(
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_width(106.);
-            Text::new(label).show(ui);
+            Text::new(crate::language::tr(label)).show(ui);
         });
         ui.allocate_ui(egui::vec2(ui.available_width(), 30.), |ui| {
-            let field = TextField::new(label, Bind::bound(value)).id_salt(label).placeholder(hint).sizing(Sizing::Fill);
+            let field = TextField::new(crate::language::tr(label), Bind::bound(value))
+                .id_salt(label)
+                .placeholder(crate::language::tr(hint))
+                .sizing(Sizing::Fill);
             let field = if secret { field.masked() } else { field };
             let field = if focus { field.submits().request_focus(FocusRequest::Take) } else { field.submits() };
             field.show(ui).submitted

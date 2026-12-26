@@ -60,7 +60,7 @@ impl View {
         let keys: Vec<_> =
             SortKey::ALL.into_iter().map(|key| Entry::new(key.label().to_owned(), key.label())).collect();
         ui.horizontal_wrapped(|ui| {
-            Segmented::new("Contributor names", Bind::bound(&mut self.names), &names).show(ui);
+            Segmented::new(crate::language::tr("Contributor names"), Bind::bound(&mut self.names), &names).show(ui);
             ui.add_space(8.);
             let mut chosen = self.key.label().to_owned();
             ui.allocate_ui(egui::vec2(170., 30.), |ui| {

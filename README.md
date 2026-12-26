@@ -221,7 +221,8 @@ engines. See [Status](#status) for host-specific capabilities and the remaining 
   with (no more CPUs or memory than this computer has), whether closing the window asks about a guest that could keep running, whether a click on
   the guest display captures input, whether a reset or a power cut asks first, which library
   opens, and whether BoxCraft checks for updates when it starts. That check is off unless you turn
-  it on. `boxcraft-cli preferences` prints and changes the same values.
+  it on. `boxcraft-cli preferences` prints and changes the same values. The interface language can
+  be selected in General when the build includes [translation catalogs](docs/ARCHITECTURE.md#interface-translations).
 - **Help when something breaks.** Each disk guest keeps a small troubleshooting log, and **Help →
   Support bundle** or `support-bundle` writes a redacted ZIP that you can preview first. Nothing is
   sent anywhere.

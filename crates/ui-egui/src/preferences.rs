@@ -15,6 +15,7 @@ use craft_ui::contract::{Bind, Entry, FieldLayout, Props as _, Show as _, ShowCo
 use craft_ui::display::{Divider, Text};
 use craft_ui::form::{Field, FieldGroup, Help};
 use craft_ui::notices::Notice;
+use craft_ui::pickers::ComboBox;
 use craft_ui::runtime::access::{Politeness, announce};
 use craft_ui::text::TextField;
 use egui::Ui;
@@ -328,12 +329,12 @@ impl Desktop {
         ui.horizontal_wrapped(|ui| {
             back = action(ui, "Back", "arrow_left_fixed", Variant::SECONDARY);
             if self.preferences.confirm_restore {
-                Text::new("Put every preference back to its default?").show(ui);
+                Text::new(crate::language::tr("Put every preference back to its default?")).show(ui);
                 restore = action(ui, "Restore defaults", "refresh", Variant::DANGER);
-                if Button::new("Cancel").show(ui).clicked() {
+                if Button::new(crate::language::tr("Cancel")).show(ui).clicked() {
                     self.preferences.confirm_restore = false;
                 }
-            } else if Button::new("Restore defaults…")
+            } else if Button::new(crate::language::tr("Restore defaults…"))
                 .variant(Variant::SECONDARY)
                 .enabled(current != Preferences::default())
                 .show(ui)
@@ -344,15 +345,49 @@ impl Desktop {
         });
         ui.add_space(gaps(ui).item);
         let categories = [
-            Entry::new(Category::General, "General"),
-            Entry::new(Category::NewMachines, "New machines"),
-            Entry::new(Category::RunningGuests, "Running guests"),
+            Entry::new(Category::General, crate::language::tr("General")),
+            Entry::new(Category::NewMachines, crate::language::tr("New machines")),
+            Entry::new(Category::RunningGuests, crate::language::tr("Running guests")),
         ];
-        Segmented::new("Preferences category", Bind::bound(&mut self.preferences.category), &categories).show(ui);
+        Segmented::new(
+            crate::language::tr("Preferences category"),
+            Bind::bound(&mut self.preferences.category),
+            &categories,
+        )
+        .show(ui);
         Divider::horizontal().show(ui);
         ui.add_space(gaps(ui).item);
         match self.preferences.category {
             Category::General => {
+                section(ui, "Language");
+                let display_name = |choice: boxcraft_engine::InterfaceLanguage| {
+                    if choice == boxcraft_engine::InterfaceLanguage::System {
+                        crate::language::tr("System")
+                    } else {
+                        choice.native_name()
+                    }
+                };
+                let choices: Vec<_> = boxcraft_engine::InterfaceLanguage::ALL
+                    .into_iter()
+                    .filter(|&choice| crate::language::available(choice) || choice == draft.ui.language)
+                    .map(|choice| Entry::new(display_name(choice).to_owned(), display_name(choice)))
+                    .collect();
+                let mut language = display_name(draft.ui.language).to_owned();
+                Field::new(crate::language::tr("Interface language")).layout(FieldLayout::Above).show(ui, |ui, _| {
+                    ComboBox::new(crate::language::tr("Interface language"), Bind::bound(&mut language), &choices)
+                        .id_salt("interface-language")
+                        .show(ui)
+                });
+                if let Some(choice) =
+                    boxcraft_engine::InterfaceLanguage::ALL.into_iter().find(|&c| display_name(c) == language)
+                {
+                    draft.ui.language = choice;
+                }
+                caption(
+                    ui,
+                    "System follows the computer's preferred language. Text without a translation is shown in English.",
+                );
+                ui.add_space(gaps(ui).section);
                 section(ui, "Updates");
                 if self.nightly.is_some() {
                     caption(
@@ -361,7 +396,7 @@ impl Desktop {
                     );
                 } else {
                     Checkbox::new(Bind::bound(&mut draft.updates.check_at_start))
-                        .label("Check for updates when BoxCraft starts")
+                        .label(crate::language::tr("Check for updates when BoxCraft starts"))
                         .show(ui);
                     caption(
                         ui,
@@ -373,7 +408,9 @@ impl Desktop {
                 let open_now = self.manager.path().to_owned();
                 let readout = |ui: &mut Ui, label: &'static str, path: &Path| {
                     let path = path.display().to_string();
-                    Field::new(label).value(path.clone()).show(ui, |ui, _| Text::new(path.clone()).show(ui));
+                    Field::new(crate::language::tr(label))
+                        .value(path.clone())
+                        .show(ui, |ui, _| Text::new(path.clone()).show(ui));
                 };
                 readout(ui, "Open now", &open_now);
                 // Named on the command line, or changed since this window opened.
@@ -387,23 +424,32 @@ impl Desktop {
                 ui.horizontal_wrapped(|ui| {
                     reveal = action(ui, "Reveal", "folder", Variant::SECONDARY);
                     let idle = !self.dialogs.is_open() && self.dialogs.queued() == 0;
-                    if Button::new("Open another library…").variant(Variant::SECONDARY).enabled(idle).show(ui).clicked()
+                    if Button::new(crate::language::tr("Open another library…"))
+                        .variant(Variant::SECONDARY)
+                        .enabled(idle)
+                        .show(ui)
+                        .clicked()
                     {
                         pick = Some(
                             FileDialog::open()
-                                .title("Choose a BoxCraft library file")
-                                .filter("BoxCraft library", &["json"]),
+                                .title(crate::language::tr("Choose a BoxCraft library file"))
+                                .filter(crate::language::tr("BoxCraft library"), &["json"]),
                         );
                     }
-                    if Button::new("New library…").variant(Variant::SECONDARY).enabled(idle).show(ui).clicked() {
+                    if Button::new(crate::language::tr("New library…"))
+                        .variant(Variant::SECONDARY)
+                        .enabled(idle)
+                        .show(ui)
+                        .clicked()
+                    {
                         pick = Some(
                             FileDialog::save()
-                                .title("Choose where the new library file goes")
+                                .title(crate::language::tr("Choose where the new library file goes"))
                                 .file_name("library.boxcraft.json")
-                                .filter("BoxCraft library", &["json"]),
+                                .filter(crate::language::tr("BoxCraft library"), &["json"]),
                         );
                     }
-                    if Button::new("Use the default library")
+                    if Button::new(crate::language::tr("Use the default library"))
                         .variant(Variant::SECONDARY)
                         .enabled(!current.library.path.is_empty())
                         .show(ui)
@@ -433,14 +479,17 @@ impl Desktop {
             }
             Category::NewMachines => {
                 section(ui, "Network");
-                let modes = [Entry::new(Network::Nat, "NAT"), Entry::new(Network::Disconnected, "Disconnected")];
-                Field::new("Network mode")
+                let modes = [
+                    Entry::new(Network::Nat, crate::language::tr("NAT")),
+                    Entry::new(Network::Disconnected, crate::language::tr("Disconnected")),
+                ];
+                Field::new(crate::language::tr("Network mode"))
                     .layout(FieldLayout::Above)
                     .help(Help::Text(
-                        "NAT by default: the guest is online through this computer without any setup. Disconnected gives a new machine no network until you choose one in its Settings.".into(),
+                        crate::language::tr("NAT by default: the guest is online through this computer without any setup. Disconnected gives a new machine no network until you choose one in its Settings.").into(),
                     ))
                     .show(ui, |ui, _| {
-                        Segmented::new("Network mode", Bind::bound(&mut draft.new_machines.network), &modes).show(ui)
+                        Segmented::new(crate::language::tr("Network mode"), Bind::bound(&mut draft.new_machines.network), &modes).show(ui)
                     });
                 ui.add_space(gaps(ui).section);
                 section(ui, "Hardware for an installer BoxCraft does not recognise");
@@ -457,17 +506,20 @@ impl Desktop {
                 }
                 let typed = &mut self.preferences.typed;
                 // One label column, so the three fields start at the same place.
-                FieldGroup::new("Hardware").show(ui, |ui, _| {
+                FieldGroup::new(crate::language::tr("Hardware")).show(ui, |ui, _| {
                     for ((label, text), help) in
                         ["Virtual CPUs", "Memory (MiB)", "Disk (GiB)"].into_iter().zip(typed.iter_mut()).zip(&below)
                     {
-                        let field = Field::new(label);
+                        let field = Field::new(crate::language::tr(label));
                         let field = match help {
                             Some(help) => field.help(help.clone()),
                             None => field,
                         };
                         field.show(ui, |ui, _| {
-                            TextField::new(label, Bind::bound(text)).id_salt(label).sizing(Sizing::Fill).show(ui)
+                            TextField::new(crate::language::tr(label), Bind::bound(text))
+                                .id_salt(label)
+                                .sizing(Sizing::Fill)
+                                .show(ui)
                         });
                     }
                 });
@@ -479,15 +531,15 @@ impl Desktop {
             Category::RunningGuests => {
                 section(ui, "Closing the window");
                 if super::BACKGROUND_HOST {
-                    let choices = OnClose::ALL.map(|choice| Entry::new(choice, choice.label()));
-                    Field::new("Guests that can run without the window")
+                    let choices = OnClose::ALL.map(|choice| Entry::new(choice, crate::language::tr(choice.label())));
+                    Field::new(crate::language::tr("Guests that can run without the window"))
                         .layout(FieldLayout::Above)
                         .help(Help::Text(
-                            "Ask by default: closing the window asks whether to keep such a guest running or cut its power. Keep running leaves it running in the background without the question. A machine set to keep running in its own Settings always does. A guest that lives in this window still asks, because closing it cuts its power.".into(),
+                            crate::language::tr("Ask by default: closing the window asks whether to keep such a guest running or cut its power. Keep running leaves it running in the background without the question. A machine set to keep running in its own Settings always does. A guest that lives in this window still asks, because closing it cuts its power.").into(),
                         ))
                         .show(ui, |ui, _| {
                             Segmented::new(
-                                "Guests that can run without the window",
+                                crate::language::tr("Guests that can run without the window"),
                                 Bind::bound(&mut draft.closing.running_guests),
                                 &choices,
                             )
@@ -501,24 +553,25 @@ impl Desktop {
                 }
                 ui.add_space(gaps(ui).section);
                 section(ui, "Activity overview");
-                let choices = boxcraft_engine::ActivityInterval::ALL.map(|choice| Entry::new(choice, choice.label()));
-                Field::new("Sample activity every")
+                let choices = boxcraft_engine::ActivityInterval::ALL
+                    .map(|choice| Entry::new(choice, crate::language::tr(choice.label())));
+                Field::new(crate::language::tr("Sample activity every"))
                     .layout(FieldLayout::Above)
-                    .help(Help::Text("Applies to the selected running machine's overview. Three seconds is the default; a longer interval asks the guest less often.".into()))
+                    .help(Help::Text(crate::language::tr("Applies to the selected running machine's overview. Three seconds is the default; a longer interval asks the guest less often.").into()))
                     .show(ui, |ui, _| {
-                        Segmented::new("Sample activity every", Bind::bound(&mut draft.activity.interval), &choices).show(ui)
+                        Segmented::new(crate::language::tr("Sample activity every"), Bind::bound(&mut draft.activity.interval), &choices).show(ui)
                     });
                 ui.add_space(gaps(ui).section);
                 section(ui, "Console");
-                let choices = ConsoleScaling::ALL.map(|choice| Entry::new(choice, choice.label()));
-                Field::new("Fit guest display to the window")
+                let choices = ConsoleScaling::ALL.map(|choice| Entry::new(choice, crate::language::tr(choice.label())));
+                Field::new(crate::language::tr("Fit guest display to the window"))
                     .layout(FieldLayout::Above)
-                    .help(Help::Text("Always is the default. When the display is not fitted, it shows at actual size. The console's View menu can override the preference for that machine until BoxCraft closes or you change the preference.".into()))
+                    .help(Help::Text(crate::language::tr("Always is the default. When the display is not fitted, it shows at actual size. The console's View menu can override the preference for that machine until BoxCraft closes or you change the preference.").into()))
                     .show(ui, |ui, _| {
-                        Segmented::new("Fit guest display to the window", Bind::bound(&mut draft.console.scaling), &choices).show(ui)
+                        Segmented::new(crate::language::tr("Fit guest display to the window"), Bind::bound(&mut draft.console.scaling), &choices).show(ui)
                     });
                 Checkbox::new(Bind::bound(&mut draft.console.capture_on_click))
-                    .label("Click the guest display to send it input")
+                    .label(crate::language::tr("Click the guest display to send it input"))
                     .show(ui);
                 caption(
                     ui,
@@ -528,19 +581,19 @@ impl Desktop {
                 );
                 let choices = ConsoleReleaseShortcut::ALL
                     .map(|choice| Entry::new(choice, crate::commands::host_keys(choice.label())));
-                Field::new("Release input shortcut")
+                Field::new(crate::language::tr("Release input shortcut"))
                     .layout(FieldLayout::Above)
-                    .help(Help::Text("Hold these keys together to take the keyboard and pointer back from the guest, or to return from the serial terminal.".into()))
+                    .help(Help::Text(crate::language::tr("Hold these keys together to take the keyboard and pointer back from the guest, or to return from the serial terminal.").into()))
                     .show(ui, |ui, _| {
-                        Segmented::new("Release input shortcut", Bind::bound(&mut draft.console.release_shortcut), &choices).show(ui)
+                        Segmented::new(crate::language::tr("Release input shortcut"), Bind::bound(&mut draft.console.release_shortcut), &choices).show(ui)
                     });
                 ui.add_space(gaps(ui).section);
                 section(ui, "Questions");
                 Checkbox::new(Bind::bound(&mut draft.confirmations.reset))
-                    .label("Ask before resetting a guest")
+                    .label(crate::language::tr("Ask before resetting a guest"))
                     .show(ui);
                 Checkbox::new(Bind::bound(&mut draft.confirmations.power_off))
-                    .label("Ask before cutting a guest's power")
+                    .label(crate::language::tr("Ask before cutting a guest's power"))
                     .show(ui);
                 caption(
                     ui,
@@ -572,7 +625,14 @@ impl Desktop {
             (next, field) = (Ok(Preferences::default()), None);
         }
         let before = self.preferences.problem.clone();
-        if self.preferences.apply(next) && restore {
+        let previous_language = current.ui.language;
+        let saved = self.preferences.apply(next);
+        if saved && self.preferences.get().ui.language != previous_language {
+            crate::language::set(self.preferences.get().ui.language);
+            crate::fonts::install(ui.ctx());
+            ui.ctx().request_repaint();
+        }
+        if saved && restore {
             self.message = "Every preference is back at its default.".into();
         }
         self.preferences.field = if self.preferences.problem.is_empty() { None } else { field };
@@ -650,6 +710,61 @@ mod tests {
             .filter(|key| tree.is_disabled_key(*key))
             .filter_map(|key| tree.name_of(key).map(str::to_owned))
             .collect()
+    }
+
+    #[test]
+    fn welcome_and_search_use_the_saved_language() {
+        let (_folder, app, mut fixture) = desktop("[ui]\nlanguage = \"de\"\n");
+        fixture.window(egui::vec2(1600., 1600.));
+        {
+            let mut app = app.borrow_mut();
+            let desktop = app.0.as_mut().unwrap();
+            desktop.select(None);
+            desktop.host.status = boxcraft_engine::Status::Unavailable { reason: "Host diagnostic".into() };
+            desktop.host.fallback = None;
+        }
+        fixture.settle();
+        for source in [
+            "Search machines",
+            "New machine",
+            "Download an OS",
+            "Open appliance",
+            "Add existing",
+            "Remote host",
+            "Virtualization unavailable",
+        ] {
+            let label = crate::language::expected(boxcraft_engine::InterfaceLanguage::De, source);
+            assert!(fixture.by_label(label).is_some(), "{source} should be visible");
+        }
+        assert!(fixture.by_label("Host diagnostic").is_some());
+    }
+
+    #[test]
+    fn saved_language_is_used_at_start_and_can_be_changed() {
+        let (folder, app, mut fixture) = desktop("[ui]\nlanguage = \"de\"\n");
+        let has_german = crate::language::available(boxcraft_engine::InterfaceLanguage::De);
+        let new_label = crate::language::expected(boxcraft_engine::InterfaceLanguage::De, "New");
+        assert!(fixture.by_label(new_label).is_some(), "the toolbar uses the selected language");
+
+        fixture.chord(Chord::new(Mods::CMD, Key::Comma));
+        fixture.settle();
+        let label = crate::language::expected(boxcraft_engine::InterfaceLanguage::De, "Interface language");
+        assert!(fixture.by_label(label).is_some(), "the language setting is shown");
+        if has_german {
+            click(&mut fixture, "Options");
+            click(&mut fixture, "English");
+            assert_eq!(
+                app.borrow().0.as_ref().unwrap().preferences.get().ui.language,
+                boxcraft_engine::InterfaceLanguage::En
+            );
+            assert!(
+                std::fs::read_to_string(folder.path().join("preferences/config.toml"))
+                    .unwrap()
+                    .contains("language = \"en\"")
+            );
+        } else {
+            assert_eq!(label, "Interface language", "an unavailable catalog falls back to English");
+        }
     }
 
     #[test]

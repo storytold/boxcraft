@@ -6,6 +6,7 @@ Use [storytold/craft-libs at the workspace revision](https://github.com/storytol
 
 | Component | BoxCraft use |
 | --- | --- |
+| craft-i18n, craft-i18n-build | Desktop interface lookups, system language matching and optional build-time embedding of [craft-i18n catalogs](ARCHITECTURE.md#interface-translations). |
 | craft-ui | Native shell, fonts, widget contracts, text and search fields, selectable and monospace text, buttons, links, dividers, grids, icons, badges, accessible names and theme follow |
 | craft-fonts-build | Build-time embedding of optional `craft-fonts` interface faces (`CRAFT_FONTS_DIR`, `Embed::for_ui()`) into `boxcraft-ui-egui` alongside native on-demand system font fallback |
 | craft-theme, craft-behavior | Suite appearance, type roles, variants, icon identifiers and window size defaults |
@@ -36,7 +37,7 @@ These entries are candidates at the pin. Confirm each feature, direction, resour
 
 | Matrix area | Reuse | First check |
 | --- | --- | --- |
-| LIB, HOST | craft-i18n, craft-window | Resolve translations, restore a window |
+| LIB, HOST | craft-window | Restore a window |
 | VM, DISK | craft-file-formats, craft-sniff, craft-mime, craft-browse, craft-docpath | Identify supported content, mark unknown media honestly, reject imported references outside the approved source root |
 | VM, OPS | craft-gzip, craft-codepage, and more of craft-xml, craft-zip and craft-tar | Preserve foreign XML names, decode metadata and enforce cumulative extraction limits. Add a dedicated writer if the archive crate only reads. |
 | API | craft-ipc, craft-control-protocol, craft-control, craft-automation | Authenticate a local client and restrict tools to allowed actions, paths and machines. Keep guest commands separate from UI automation. |

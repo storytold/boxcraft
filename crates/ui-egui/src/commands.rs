@@ -195,7 +195,7 @@ impl Command {
     }
 
     fn button(self, ui: &mut Ui, options: Options, compact: bool) -> bool {
-        let label = self.label(options);
+        let label = crate::language::tr(self.label(options));
         let icon = IconId::new(self.icon(options));
         let variant = if self == PowerOff { Variant::SECONDARY } else { Variant::GHOST };
         let hint = match self.shortcut() {
@@ -203,7 +203,7 @@ impl Command {
             None => label.to_owned(),
         };
         let hint = match self.unavailable(options) {
-            Some(reason) => TooltipSpec::new(hint).disabled_text(reason),
+            Some(reason) => TooltipSpec::new(hint).disabled_text(crate::language::tr(reason)),
             None => TooltipSpec::new(hint),
         };
         if compact {

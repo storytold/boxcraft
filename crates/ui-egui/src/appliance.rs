@@ -85,7 +85,7 @@ impl Preview {
         heading(ui, "Appliance preview");
         Text::new(self.path.display().to_string()).shade(Shade::Muted).elide(Elide::Path).show(ui);
         if self.importing() {
-            Text::new("Copying the virtual disk…").role(TypeRole::Title).show(ui);
+            Text::new(crate::language::tr("Copying the virtual disk…")).role(TypeRole::Title).show(ui);
             caption(ui, "Large disks can take a few minutes. The source files will not be changed.");
             return false;
         }
@@ -158,7 +158,9 @@ impl Preview {
             ui,
             "Import copies the disk and creates a powered-off machine with the processor count, memory and guest label the appliance states. Network devices and other appliance settings are not applied.",
         );
-        TextField::new("Machine name", Bind::bound(&mut self.form.name)).placeholder("Machine name").show(ui);
+        TextField::new(crate::language::tr("Machine name"), Bind::bound(&mut self.form.name))
+            .placeholder(crate::language::tr("Machine name"))
+            .show(ui);
         // Said at the field, before Import, which stays off until the name is free.
         let wanted = self.form.name.trim();
         let taken = manager.has_name(wanted);
@@ -166,7 +168,7 @@ impl Preview {
             problem(ui, &name_taken(wanted, &manager.free_name(wanted)));
         }
         ui.horizontal_wrapped(|ui| {
-            Text::new("Architecture").show(ui);
+            Text::new(crate::language::tr("Architecture")).show(ui);
             for architecture in [Architecture::X86, Architecture::X86_64, Architecture::Aarch64] {
                 if crate::existing::choice(ui, architecture.label(), self.form.architecture == Some(architecture)) {
                     self.form.architecture = Some(architecture);
@@ -180,7 +182,7 @@ impl Preview {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            Text::new("Firmware").show(ui);
+            Text::new(crate::language::tr("Firmware")).show(ui);
             for firmware in [Firmware::Bios, Firmware::Uefi] {
                 let offered = match self.form.architecture {
                     Some(Architecture::X86) => firmware == Firmware::Bios,
@@ -203,7 +205,9 @@ impl Preview {
             }
             ui.add_space(6.);
         }
-        Checkbox::new(Bind::bound(&mut self.form.trusted)).label("I trust this appliance’s source").show(ui);
+        Checkbox::new(Bind::bound(&mut self.form.trusted))
+            .label(crate::language::tr("I trust this appliance’s source"))
+            .show(ui);
         if !idle {
             caption(ui, "End or detach the running session before importing.");
         }
@@ -216,7 +220,7 @@ impl Preview {
             problem(ui, &self.error);
         }
         let request = self.form.request(idle && refusal.is_none() && !taken);
-        if Button::new("Import appliance")
+        if Button::new(crate::language::tr("Import appliance"))
             .icon(IconId::new("drive"))
             .enabled(request.is_some())
             .variant(Variant::PRIMARY)

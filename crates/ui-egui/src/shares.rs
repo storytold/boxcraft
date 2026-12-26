@@ -85,7 +85,7 @@ impl Folders {
         }
         let mut result = Response::None;
         ui.horizontal_wrapped(|ui| {
-            if Button::new("Add folder…")
+            if Button::new(crate::language::tr("Add folder…"))
                 .icon(IconId::new("plus"))
                 .variant(Variant::SECONDARY)
                 .enabled(self.rows.len() < Share::MAX)
@@ -95,7 +95,8 @@ impl Folders {
                 result = Response::ChooseFolder;
             }
             // The system folder dialog can be unavailable. A typed path is checked the same way on save.
-            if Button::new("Enter a path").enabled(self.rows.len() < Share::MAX).show(ui).clicked() {
+            if Button::new(crate::language::tr("Enter a path")).enabled(self.rows.len() < Share::MAX).show(ui).clicked()
+            {
                 self.push(Share { tag: String::new(), path: String::new(), read_only: true });
             }
             caption(ui, &format!("{} of {} folders", self.rows.len(), Share::MAX));
@@ -132,7 +133,7 @@ impl Row {
                         .show(ui);
                 });
             }
-            Checkbox::new(Bind::bound(&mut share.read_only)).label("Read-only").show(ui);
+            Checkbox::new(Bind::bound(&mut share.read_only)).label(crate::language::tr("Read-only")).show(ui);
         });
         let command = share.validate().is_ok().then(|| share.mount_command(virtiofs));
         if let Some(command) = &command {

@@ -26,6 +26,7 @@ eframe.workspace = true
 zeroize = "1.9"
 
 [build-dependencies]
+craft-i18n-build.workspace = true
 craft-fonts-build.workspace = true
 
 [dev-dependencies]
