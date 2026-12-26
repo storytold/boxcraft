@@ -171,8 +171,6 @@ pub struct Desktop {
     appearance: SuiteFollow,
     selection: Option<MachineId>,
     editor: Option<Editor>,
-    /// What the editor's footer asked for this frame, handled with the page's own events.
-    editor_action: Option<editor::Event>,
     filter: String,
     /// List order for this window. Not saved.
     sort: Sort,
@@ -359,7 +357,6 @@ impl Desktop {
             appearance,
             selection,
             editor: None,
-            editor_action: None,
             filter: String::new(),
             sort: Sort::default(),
             closed_groups: Default::default(),
@@ -1102,56 +1099,59 @@ impl Desktop {
                 self.preview = None;
             }
         } else if let Some(editor) = &mut self.editor {
-            let event = ui
-                .push_id(editor.id, |ui| editor.show(ui))
-                .inner
-                .or_else(|| (!ui.is_sizing_pass()).then(|| self.editor_action.take()).flatten());
-            match event {
-                Some(Event::Catalog) => self.catalog = Some(Default::default()),
-                Some(Event::ChooseIso) => self.choose_iso(None),
-                Some(Event::ChooseFloppy) => self.choose_floppy(None),
-                Some(Event::Open(page)) => self.open_linked(page),
-                Some(Event::AddDataDisk(gib)) => {
-                    if let Some(id) = self.editor.as_ref().and_then(|editor| editor.id) {
-                        self.begin(id, drives::Request::AddDataDisk(gib));
-                    }
-                }
-                Some(Event::RemoveDataDisk(disk)) => {
-                    if let Some(id) = self.editor.as_ref().and_then(|editor| editor.id) {
-                        self.begin(id, drives::Request::RemoveDataDisk(disk));
-                    }
-                }
-                Some(Event::RevealDisk) => {
-                    let id = self.editor.as_ref().and_then(|editor| editor.id);
-                    if let Some(dir) = id.and_then(|id| self.manager.disk_dir(id).ok()) {
-                        self.reveal(dir);
-                    }
-                }
-                Some(Event::Save(follow_up)) => match self.save() {
-                    // Said beside the field it is about, and again in the status line.
-                    Err(refused) => {
-                        self.message.clone_from(&refused.message);
-                        if let Some(editor) = &mut self.editor {
-                            editor.refuse(refused);
-                        }
-                    }
-                    Ok(()) => match follow_up {
-                        Some(AfterSave::Start) => self.start_selected_live(),
-                        Some(AfterSave::ReviewInstall) => {
-                            if let Some(id) = self.selection {
-                                self.review(id);
-                            }
-                        }
-                        None => {}
-                    },
-                },
-                Some(Event::Cancel) => self.select(self.selection),
-                None => {}
+            if let Some(event) = ui.push_id(editor.id, |ui| editor.show(ui)).inner
+                && !ui.is_sizing_pass()
+            {
+                self.handle_editor_event(event);
             }
         } else if let Some(id) = self.selection {
             self.details(ui, id);
         } else {
             self.welcome(ui)
+        }
+    }
+
+    fn handle_editor_event(&mut self, event: Event) {
+        match event {
+            Event::Catalog => self.catalog = Some(Default::default()),
+            Event::ChooseIso => self.choose_iso(None),
+            Event::ChooseFloppy => self.choose_floppy(None),
+            Event::Open(page) => self.open_linked(page),
+            Event::AddDataDisk(gib) => {
+                if let Some(id) = self.editor.as_ref().and_then(|editor| editor.id) {
+                    self.begin(id, drives::Request::AddDataDisk(gib));
+                }
+            }
+            Event::RemoveDataDisk(disk) => {
+                if let Some(id) = self.editor.as_ref().and_then(|editor| editor.id) {
+                    self.begin(id, drives::Request::RemoveDataDisk(disk));
+                }
+            }
+            Event::RevealDisk => {
+                let id = self.editor.as_ref().and_then(|editor| editor.id);
+                if let Some(dir) = id.and_then(|id| self.manager.disk_dir(id).ok()) {
+                    self.reveal(dir);
+                }
+            }
+            Event::Save(follow_up) => match self.save() {
+                // Said beside the field it is about, and again in the status line.
+                Err(refused) => {
+                    self.message.clone_from(&refused.message);
+                    if let Some(editor) = &mut self.editor {
+                        editor.refuse(refused);
+                    }
+                }
+                Ok(()) => match follow_up {
+                    Some(AfterSave::Start) => self.start_selected_live(),
+                    Some(AfterSave::ReviewInstall) => {
+                        if let Some(id) = self.selection {
+                            self.review(id);
+                        }
+                    }
+                    None => {}
+                },
+            },
+            Event::Cancel => self.select(self.selection),
         }
     }
 }
@@ -1467,6 +1467,7 @@ impl Desktop {
                     .scroll(Scroll::vertical())
                     .show(ui, |ui, _| self.body(ui));
             });
+            let mut footer_action = None;
             let footer = ui.scope_builder(egui::UiBuilder::new().max_rect(room.with_min_y(split)), |ui| {
                 let session_open = !BACKGROUND_HOST && self.session.is_some();
                 let status = &self.host.status;
@@ -1480,7 +1481,7 @@ impl Desktop {
                             Stack::new().fill_width().pad(Pad::Roomy).pad_edges(PadEdges::Inline).show(ui, |ui, _| {
                                 let action = ui.push_id(editor.id, |ui| editor.actions(ui, status, session_open)).inner;
                                 if !ui.is_sizing_pass() {
-                                    self.editor_action = action;
+                                    footer_action = action;
                                 }
                             });
                         });
@@ -1495,6 +1496,9 @@ impl Desktop {
             if !ui.is_sizing_pass() && (taken - height).abs() > 0.5 {
                 ui.ctx().data_mut(|data| data.insert_temp(id, taken));
                 ui.ctx().request_discard("the settings footer changed height");
+            }
+            if let Some(action) = footer_action {
+                self.handle_editor_event(action);
             }
         } else {
             Stack::new()
