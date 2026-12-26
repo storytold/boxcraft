@@ -265,8 +265,10 @@ pub(super) fn optical_ejected_error(had_optical: bool, blocks: &Value) -> Option
             .as_array()
             .is_some_and(|devices| !devices.iter().any(|d| d["removable"] == true && d["inserted"].is_object()))
     {
-        return Some(format!(
-            "This guest cannot be suspended to disk because {OPTICAL_EJECTED}. Shut it down instead."
+        return Some(boxcraft_i18n::tf!(
+            "This guest cannot be suspended to disk because {OPTICAL_EJECTED}. Shut it down instead.",
+            "此客户机无法挂起到磁盘，因为{OPTICAL_EJECTED}。请先将其关闭。",
+            OPTICAL_EJECTED = boxcraft_i18n::tr(OPTICAL_EJECTED)
         ));
     }
     None
@@ -292,7 +294,11 @@ impl Instance {
             "This guest was started by a BoxCraft without suspend to disk. Shut it down and start it again to be able to suspend it.",
         )?;
         if let Some(why) = &launch.blocker {
-            return Err(format!("This guest cannot be suspended to disk because {why}. Shut it down instead."));
+            return Err(boxcraft_i18n::tf!(
+                "This guest cannot be suspended to disk because {why}. Shut it down instead.",
+                "此客户机无法挂起到磁盘，因为{why}。请先将其关闭。",
+                why = boxcraft_i18n::tr_str(why)
+            ));
         }
         let _lock = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(text)?;

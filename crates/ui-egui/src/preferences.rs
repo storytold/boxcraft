@@ -3,8 +3,8 @@
 //! same ones. A change is saved as it is made.
 use super::{Desktop, Pick, action, caption, gaps, heading, section};
 use boxcraft_engine::{
-    ConsoleReleaseShortcut, ConsoleScaling, Control, Definition, Manager, Network, OnClose, PreferenceStore,
-    Preferences,
+    ConsoleReleaseShortcut, ConsoleScaling, Control, Definition, LanguageChoice, Manager, Network, OnClose,
+    PreferenceStore, Preferences,
 };
 use craft_dialogs::FileDialog;
 use craft_theme::Variant;
@@ -14,7 +14,8 @@ use craft_ui::choice::{Checkbox, Segmented};
 use craft_ui::contract::{Bind, Entry, FieldLayout, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft_ui::display::{Divider, Text};
 use craft_ui::form::{Field, FieldGroup, Help};
-use craft_ui::notices::Notice;
+use craft_ui::notices::{Notice, NoticeAction};
+use craft_ui::pickers::ComboBox;
 use craft_ui::runtime::access::{Politeness, announce};
 use craft_ui::text::TextField;
 use egui::Ui;
@@ -39,13 +40,32 @@ pub(super) struct Panel {
     category: Category,
     /// The hardware numbers as typed. A number that is refused stays here and is not saved.
     typed: [String; 3],
-    /// Why what the page holds now is not saved: a number out of range, until it is typed again.
+    /// Why what the page holds now is not saved: a number out of range or a failed disk write.
+    /// This is independent of a pending display-language choice.
     problem: String,
     /// The hardware field `problem` is about, shown under that field rather than at the top of the page.
     field: Option<usize>,
     /// Why the last library choice was not taken. It stays until another change is made.
     refused: String,
     confirm_restore: bool,
+    /// Text in the display-language combo box, kept while the user types to filter options.
+    language_text: String,
+    /// A language picked by the user that has not been confirmed written. Kept after a failed
+    /// save so the choice stays visible and can be retried or cancelled explicitly.
+    pending_language: Option<LanguageChoice>,
+    /// Failure of that language's own write, shown with Retry/Cancel until the language is saved
+    /// or cancelled. Unrelated preference saves and validation refusals never clear it.
+    language_problem: String,
+    /// Retry the pending language on this pass after the user asked for it.
+    retry_language: bool,
+}
+
+fn language_label(choice: LanguageChoice) -> &'static str {
+    match choice {
+        LanguageChoice::System => boxcraft_i18n::tr("System"),
+        LanguageChoice::En => boxcraft_i18n::tr("English"),
+        LanguageChoice::ZhHans => "简体中文",
+    }
 }
 
 impl Panel {
@@ -69,6 +89,10 @@ impl Panel {
             field: None,
             refused: String::new(),
             confirm_restore: false,
+            language_text: String::new(),
+            pending_language: None,
+            language_problem: String::new(),
+            retry_language: false,
         };
         panel.retype();
         panel
@@ -90,10 +114,55 @@ impl Panel {
         self.problem.clear();
         self.field = None;
         self.refused.clear();
+        // A failed language save is resolved only by saving or cancelling that choice,
+        // not by leaving and reopening the page.
+        self.retry_language = false;
+        let shown = self.pending_language.unwrap_or(self.store.get().ui.language);
+        self.language_text = language_label(shown).to_owned();
         self.retype();
     }
 
-    /// Save `next` when it differs. A refusal is shown on the page and changes nothing.
+    /// Clear the state of a pending display-language choice, leaving other preference errors alone.
+    fn clear_language(&mut self) {
+        self.pending_language = None;
+        self.language_problem.clear();
+        self.retry_language = false;
+    }
+
+    /// Discard an unsaved language choice and its warning, restoring the saved label.
+    fn cancel_language(&mut self) {
+        self.clear_language();
+        self.language_text = language_label(self.store.get().ui.language).to_owned();
+    }
+
+    /// Attempt to save a display language on its own path, independent of every other preference.
+    /// Returns `true` only when the value is confirmed written. A failed write keeps the choice,
+    /// its label and its own error so only Retry or Cancel can resolve it.
+    fn try_language(&mut self, language: LanguageChoice) -> bool {
+        if language == self.store.get().ui.language {
+            self.clear_language();
+            self.language_text = language_label(language).to_owned();
+            return false;
+        }
+        let mut next = self.store.get().clone();
+        next.ui.language = language;
+        match self.store.replace(next) {
+            Ok(()) => {
+                self.clear_language();
+                self.language_text = language_label(language).to_owned();
+                true
+            }
+            Err(problem) => {
+                self.pending_language = Some(language);
+                self.language_problem = problem;
+                self.language_text = language_label(language).to_owned();
+                false
+            }
+        }
+    }
+
+    /// Save `next` when it differs. Returns `true` only when the value is confirmed written.
+    /// A refusal or a failed write is shown on the page and changes no saved preference.
     fn apply(&mut self, next: Result<Preferences, String>) -> bool {
         // Nothing is written, and no file is made, until a value differs.
         let saved = next.and_then(|next| {
@@ -238,7 +307,7 @@ impl Desktop {
     pub(super) fn start_with_preferences(&mut self, note: Option<String>) {
         let mut notes: Vec<_> = note.into_iter().chain(self.preferences.store.notes().iter().cloned()).collect();
         if self.nightly.as_ref().is_some_and(|n| n.previous_unclean) {
-            notes.push("Previous BoxCraft Nightly session ended unexpectedly.".to_owned());
+            notes.push(boxcraft_i18n::tr("Previous BoxCraft Nightly session ended unexpectedly.").to_owned());
         }
         if !notes.is_empty() {
             self.message = notes.join("  ");
@@ -292,13 +361,18 @@ impl Desktop {
     /// A library file was chosen on the preferences page. It opens at the next start.
     pub(super) fn choose_library(&mut self, path: &Path) {
         if path_overlaps_any(path, &self.preferences.forbidden_roots) {
-            self.preferences.refused = "Nightly builds cannot open a stable BoxCraft library.".to_owned();
+            self.preferences.refused =
+                boxcraft_i18n::tr("Nightly builds cannot open a stable BoxCraft library.").to_owned();
             return;
         }
         match self.preferences.get().with("library.path", path.to_string_lossy().into_owned().into()) {
             Ok(next) => {
                 if self.preferences.apply(Ok(next)) {
-                    self.message = format!("{} opens the next time BoxCraft starts.", path.display());
+                    self.message = boxcraft_i18n::tf!(
+                        "{} opens the next time BoxCraft starts.",
+                        "{} 会在下次启动 BoxCraft 时打开。",
+                        path.display()
+                    );
                 }
             }
             Err(why) => self.preferences.refused = why,
@@ -306,10 +380,19 @@ impl Desktop {
     }
 
     pub(super) fn preferences_page(&mut self, ui: &mut Ui) {
-        heading(ui, if self.nightly.is_some() { "BoxCraft Nightly preferences" } else { "BoxCraft preferences" });
+        heading(
+            ui,
+            if self.nightly.is_some() {
+                boxcraft_i18n::tr("BoxCraft Nightly preferences")
+            } else {
+                boxcraft_i18n::tr("BoxCraft preferences")
+            },
+        );
         caption(
             ui,
-            "For every machine and library you use on this computer. A machine's own choices are in its Settings. A change is saved as you make it.",
+            boxcraft_i18n::tr(
+                "For every machine and library you use on this computer. A machine's own choices are in its Settings. A change is saved as you make it.",
+            ),
         );
         ui.add_space(gaps(ui).item);
         for note in self.preferences.store.notes() {
@@ -319,21 +402,43 @@ impl Desktop {
         let general = if self.preferences.field.is_none() { self.preferences.problem.as_str() } else { "" };
         for problem in [general, self.preferences.refused.as_str()] {
             if !problem.is_empty() {
-                Notice::new(Tone::Bad, format!("Not changed. {problem}")).announce(Politeness::Assertive).show(ui);
+                Notice::new(Tone::Bad, boxcraft_i18n::tf!("Not changed. {problem}", "未更改。{problem}"))
+                    .announce(Politeness::Assertive)
+                    .show(ui);
             }
+        }
+        // A pending language has its own recovery notice so an unrelated save or validation
+        // refusal never hides its warning or attaches Retry/Cancel to the wrong edit.
+        let mut cancel_language = false;
+        if !self.preferences.language_problem.is_empty() {
+            let problem = self.preferences.language_problem.as_str();
+            let notice = Notice::new(Tone::Bad, boxcraft_i18n::tf!("Not changed. {problem}", "未更改。{problem}"))
+                .announce(Politeness::Assertive)
+                .action(NoticeAction::new(boxcraft_i18n::tr("Retry")))
+                .action(NoticeAction::new(boxcraft_i18n::tr("Cancel")));
+            if let Some(action) = notice.show(ui).action {
+                match action {
+                    0 => self.preferences.retry_language = true,
+                    _ => cancel_language = true,
+                }
+            }
+        }
+        if cancel_language {
+            self.preferences.cancel_language();
         }
         let current = self.preferences.get().clone();
         let mut draft = current.clone();
+        let mut picked_language = None;
         let (mut back, mut restore, mut reveal, mut pick) = (false, false, false, None);
         ui.horizontal_wrapped(|ui| {
-            back = action(ui, "Back", "arrow_left_fixed", Variant::SECONDARY);
+            back = action(ui, boxcraft_i18n::tr("Back"), "arrow_left_fixed", Variant::SECONDARY);
             if self.preferences.confirm_restore {
-                Text::new("Put every preference back to its default?").show(ui);
-                restore = action(ui, "Restore defaults", "refresh", Variant::DANGER);
-                if Button::new("Cancel").show(ui).clicked() {
+                Text::new(boxcraft_i18n::tr("Put every preference back to its default?")).show(ui);
+                restore = action(ui, boxcraft_i18n::tr("Restore defaults"), "refresh", Variant::DANGER);
+                if Button::new(boxcraft_i18n::tr("Cancel")).show(ui).clicked() {
                     self.preferences.confirm_restore = false;
                 }
-            } else if Button::new("Restore defaults…")
+            } else if Button::new(boxcraft_i18n::tr("Restore defaults…"))
                 .variant(Variant::SECONDARY)
                 .enabled(current != Preferences::default())
                 .show(ui)
@@ -344,66 +449,118 @@ impl Desktop {
         });
         ui.add_space(gaps(ui).item);
         let categories = [
-            Entry::new(Category::General, "General"),
-            Entry::new(Category::NewMachines, "New machines"),
-            Entry::new(Category::RunningGuests, "Running guests"),
+            Entry::new(Category::General, boxcraft_i18n::tr("General")),
+            Entry::new(Category::NewMachines, boxcraft_i18n::tr("New machines")),
+            Entry::new(Category::RunningGuests, boxcraft_i18n::tr("Running guests")),
         ];
-        Segmented::new("Preferences category", Bind::bound(&mut self.preferences.category), &categories).show(ui);
+        Segmented::new(
+            boxcraft_i18n::tr("Preferences category"),
+            Bind::bound(&mut self.preferences.category),
+            &categories,
+        )
+        .show(ui);
         Divider::horizontal().show(ui);
         ui.add_space(gaps(ui).item);
         match self.preferences.category {
             Category::General => {
-                section(ui, "Updates");
+                section(ui, boxcraft_i18n::tr("Language"));
+                let options: Vec<Entry<String>> = LanguageChoice::ALL
+                    .into_iter()
+                    .map(|choice| {
+                        let label = language_label(choice);
+                        Entry::new(label.to_owned(), label)
+                    })
+                    .collect();
+                Field::new(boxcraft_i18n::tr("Display language"))
+                    .layout(FieldLayout::Above)
+                    .help(Help::Text(
+                        boxcraft_i18n::tr(
+                            "System follows your computer's language. Choose a language to use in BoxCraft right away.",
+                        )
+                        .into(),
+                    ))
+                    .show(ui, |ui, _| {
+                        let output = ComboBox::new(
+                            boxcraft_i18n::tr("Display language"),
+                            Bind::bound(&mut self.preferences.language_text),
+                            &options,
+                        )
+                        .id_salt(boxcraft_i18n::tr("Display language"))
+                        .sizing(Sizing::Fill)
+                        .show(ui);
+                        // Only a fresh user edit is acted on. Keeping an unsaved choice on screen
+                        // after a failed write must not retry it every frame.
+                        if !output.edit.events.is_empty() {
+                            picked_language = LanguageChoice::ALL
+                                .into_iter()
+                                .find(|choice| language_label(*choice) == self.preferences.language_text);
+                        }
+                    });
+                ui.add_space(gaps(ui).section);
+                section(ui, boxcraft_i18n::tr("Updates"));
                 if self.nightly.is_some() {
                     caption(
                         ui,
-                        "Update checks and self-updates are disabled in BoxCraft Nightly so it never reads or changes stable update pins.",
+                        boxcraft_i18n::tr(
+                            "Update checks and self-updates are disabled in BoxCraft Nightly so it never reads or changes stable update pins.",
+                        ),
                     );
                 } else {
                     Checkbox::new(Bind::bound(&mut draft.updates.check_at_start))
-                        .label("Check for updates when BoxCraft starts")
+                        .label(boxcraft_i18n::tr("Check for updates when BoxCraft starts"))
                         .show(ui);
                     caption(
                         ui,
-                        "Off by default: BoxCraft contacts no service unless you ask. With this on, every start asks GitHub for the newest release and says nothing unless there is one. Help → Check for Updates… works either way.",
+                        boxcraft_i18n::tr(
+                            "Off by default: BoxCraft contacts no service unless you ask. With this on, every start asks GitHub for the newest release and says nothing unless there is one. Help → Check for Updates… works either way.",
+                        ),
                     );
                 }
                 ui.add_space(gaps(ui).section);
-                section(ui, "Library");
+                section(ui, boxcraft_i18n::tr("Library"));
                 let open_now = self.manager.path().to_owned();
                 let readout = |ui: &mut Ui, label: &'static str, path: &Path| {
                     let path = path.display().to_string();
                     Field::new(label).value(path.clone()).show(ui, |ui, _| Text::new(path.clone()).show(ui));
                 };
-                readout(ui, "Open now", &open_now);
+                readout(ui, boxcraft_i18n::tr("Open now"), &open_now);
                 // Named on the command line, or changed since this window opened.
                 let next = current
                     .library()
                     .or_else(|| self.preferences.default_library.clone())
                     .or_else(boxcraft_engine::default_library);
                 if let Some(next) = next.filter(|next| *next != open_now) {
-                    readout(ui, "At the next start", &next);
+                    readout(ui, boxcraft_i18n::tr("At the next start"), &next);
                 }
                 ui.horizontal_wrapped(|ui| {
-                    reveal = action(ui, "Reveal", "folder", Variant::SECONDARY);
+                    reveal = action(ui, boxcraft_i18n::tr("Reveal"), "folder", Variant::SECONDARY);
                     let idle = !self.dialogs.is_open() && self.dialogs.queued() == 0;
-                    if Button::new("Open another library…").variant(Variant::SECONDARY).enabled(idle).show(ui).clicked()
+                    if Button::new(boxcraft_i18n::tr("Open another library…"))
+                        .variant(Variant::SECONDARY)
+                        .enabled(idle)
+                        .show(ui)
+                        .clicked()
                     {
                         pick = Some(
                             FileDialog::open()
-                                .title("Choose a BoxCraft library file")
-                                .filter("BoxCraft library", &["json"]),
+                                .title(boxcraft_i18n::tr("Choose a BoxCraft library file"))
+                                .filter(boxcraft_i18n::tr("BoxCraft library"), &["json"]),
                         );
                     }
-                    if Button::new("New library…").variant(Variant::SECONDARY).enabled(idle).show(ui).clicked() {
+                    if Button::new(boxcraft_i18n::tr("New library…"))
+                        .variant(Variant::SECONDARY)
+                        .enabled(idle)
+                        .show(ui)
+                        .clicked()
+                    {
                         pick = Some(
                             FileDialog::save()
-                                .title("Choose where the new library file goes")
+                                .title(boxcraft_i18n::tr("Choose where the new library file goes"))
                                 .file_name("library.boxcraft.json")
-                                .filter("BoxCraft library", &["json"]),
+                                .filter(boxcraft_i18n::tr("BoxCraft library"), &["json"]),
                         );
                     }
-                    if Button::new("Use the default library")
+                    if Button::new(boxcraft_i18n::tr("Use the default library"))
                         .variant(Variant::SECONDARY)
                         .enabled(!current.library.path.is_empty())
                         .show(ui)
@@ -414,36 +571,45 @@ impl Desktop {
                 });
                 caption(
                     ui,
-                    "The library is the file that lists your machines. Their disks are kept in the folder beside it. Another library opens the next time BoxCraft starts, and boxcraft-cli uses it too unless --library names one. Nothing is moved or copied.",
+                    boxcraft_i18n::tr(
+                        "The library is the file that lists your machines. Their disks are kept in the folder beside it. Another library opens the next time BoxCraft starts, and boxcraft-cli uses it too unless --library names one. Nothing is moved or copied.",
+                    ),
                 );
                 ui.add_space(gaps(ui).section);
-                section(ui, "Preferences file");
+                section(ui, boxcraft_i18n::tr("Preferences file"));
                 match self.preferences.store.file() {
                     Some(file) => caption(
                         ui,
-                        &format!(
+                        &boxcraft_i18n::tf!(
                             "{}   ·   boxcraft-cli preferences prints these values, and its set and reset change them.",
+                            "{}   ·   boxcraft-cli preferences 可查看这些值，其 set 和 reset 子命令可修改。",
                             file.display()
                         ),
                     ),
-                    None => {
-                        caption(ui, "These preferences are not saved: this window keeps them only while it is open.")
-                    }
+                    None => caption(
+                        ui,
+                        boxcraft_i18n::tr(
+                            "These preferences are not saved: this window keeps them only while it is open.",
+                        ),
+                    ),
                 }
             }
             Category::NewMachines => {
-                section(ui, "Network");
-                let modes = [Entry::new(Network::Nat, "NAT"), Entry::new(Network::Disconnected, "Disconnected")];
-                Field::new("Network mode")
+                section(ui, boxcraft_i18n::tr("Network"));
+                let modes = [
+                    Entry::new(Network::Nat, "NAT"),
+                    Entry::new(Network::Disconnected, boxcraft_i18n::tr("Disconnected")),
+                ];
+                Field::new(boxcraft_i18n::tr("Network mode"))
                     .layout(FieldLayout::Above)
                     .help(Help::Text(
-                        "NAT by default: the guest is online through this computer without any setup. Disconnected gives a new machine no network until you choose one in its Settings.".into(),
+                        boxcraft_i18n::tr("NAT by default: the guest is online through this computer without any setup. Disconnected gives a new machine no network until you choose one in its Settings.").into(),
                     ))
                     .show(ui, |ui, _| {
-                        Segmented::new("Network mode", Bind::bound(&mut draft.new_machines.network), &modes).show(ui)
+                        Segmented::new(boxcraft_i18n::tr("Network mode"), Bind::bound(&mut draft.new_machines.network), &modes).show(ui)
                     });
                 ui.add_space(gaps(ui).section);
-                section(ui, "Hardware for an installer BoxCraft does not recognise");
+                section(ui, boxcraft_i18n::tr("Hardware for an installer BoxCraft does not recognise"));
                 // What is wrong with each number, under its field: a refusal, or a disk the library's volume
                 // cannot hold, which is saved and only warned about as Settings does at create.
                 let mut below: [Option<Help>; 3] = Default::default();
@@ -453,13 +619,22 @@ impl Desktop {
                     *slot = Some(Help::Status(Tone::Warn, why.into()));
                 }
                 if let Some(slot) = self.preferences.field.and_then(|index| below.get_mut(index)) {
-                    *slot = Some(Help::Status(Tone::Bad, format!("Not changed. {}", self.preferences.problem).into()));
+                    *slot = Some(Help::Status(
+                        Tone::Bad,
+                        boxcraft_i18n::tf!("Not changed. {}", "未更改。{}", self.preferences.problem).into(),
+                    ));
                 }
                 let typed = &mut self.preferences.typed;
                 // One label column, so the three fields start at the same place.
-                FieldGroup::new("Hardware").show(ui, |ui, _| {
-                    for ((label, text), help) in
-                        ["Virtual CPUs", "Memory (MiB)", "Disk (GiB)"].into_iter().zip(typed.iter_mut()).zip(&below)
+                FieldGroup::new(boxcraft_i18n::tr("Hardware")).show(ui, |ui, _| {
+                    for ((label, text), help) in [
+                        boxcraft_i18n::tr("Virtual CPUs"),
+                        boxcraft_i18n::tr("Memory (MiB)"),
+                        boxcraft_i18n::tr("Disk (GiB)"),
+                    ]
+                    .into_iter()
+                    .zip(typed.iter_mut())
+                    .zip(&below)
                     {
                         let field = Field::new(label);
                         let field = match help {
@@ -473,17 +648,19 @@ impl Desktop {
                 });
                 caption(
                     ui,
-                    "Also used for a machine made with no installer. A recognised installer suggests its own hardware, and you can change all of it before the machine is created.",
+                    boxcraft_i18n::tr(
+                        "Also used for a machine made with no installer. A recognised installer suggests its own hardware, and you can change all of it before the machine is created.",
+                    ),
                 );
             }
             Category::RunningGuests => {
-                section(ui, "Closing the window");
+                section(ui, boxcraft_i18n::tr("Closing the window"));
                 if super::BACKGROUND_HOST {
                     let choices = OnClose::ALL.map(|choice| Entry::new(choice, choice.label()));
-                    Field::new("Guests that can run without the window")
+                    Field::new(boxcraft_i18n::tr("Guests that can run without the window"))
                         .layout(FieldLayout::Above)
                         .help(Help::Text(
-                            "Ask by default: closing the window asks whether to keep such a guest running or cut its power. Keep running leaves it running in the background without the question. A machine set to keep running in its own Settings always does. A guest that lives in this window still asks, because closing it cuts its power.".into(),
+                            boxcraft_i18n::tr("Ask by default: closing the window asks whether to keep such a guest running or cut its power. Keep running leaves it running in the background without the question. A machine set to keep running in its own Settings always does. A guest that lives in this window still asks, because closing it cuts its power.").into(),
                         ))
                         .show(ui, |ui, _| {
                             Segmented::new(
@@ -496,29 +673,42 @@ impl Desktop {
                 } else {
                     caption(
                         ui,
-                        "On this computer every guest runs inside the window, so closing it always asks before a guest loses power.",
+                        boxcraft_i18n::tr(
+                            "On this computer every guest runs inside the window, so closing it always asks before a guest loses power.",
+                        ),
                     );
                 }
                 ui.add_space(gaps(ui).section);
-                section(ui, "Activity overview");
-                let choices = boxcraft_engine::ActivityInterval::ALL.map(|choice| Entry::new(choice, choice.label()));
-                Field::new("Sample activity every")
+                section(ui, boxcraft_i18n::tr("Activity overview"));
+                let choices = boxcraft_engine::ActivityInterval::ALL
+                    .map(|choice| Entry::new(choice, boxcraft_i18n::tr(choice.label())));
+                Field::new(boxcraft_i18n::tr("Sample activity every"))
                     .layout(FieldLayout::Above)
-                    .help(Help::Text("Applies to the selected running machine's overview. Three seconds is the default; a longer interval asks the guest less often.".into()))
+                    .help(Help::Text(boxcraft_i18n::tr("Applies to the selected running machine's overview. Three seconds is the default; a longer interval asks the guest less often.").into()))
                     .show(ui, |ui, _| {
-                        Segmented::new("Sample activity every", Bind::bound(&mut draft.activity.interval), &choices).show(ui)
+                        Segmented::new(boxcraft_i18n::tr("Sample activity every"), Bind::bound(&mut draft.activity.interval), &choices).show(ui)
                     });
                 ui.add_space(gaps(ui).section);
-                section(ui, "Console");
-                let choices = ConsoleScaling::ALL.map(|choice| Entry::new(choice, choice.label()));
-                Field::new("Fit guest display to the window")
+                section(ui, boxcraft_i18n::tr("Console"));
+                let choices = ConsoleScaling::ALL.map(|choice| Entry::new(choice, boxcraft_i18n::tr(choice.label())));
+                Field::new(boxcraft_i18n::tr("Fit guest display to the window"))
                     .layout(FieldLayout::Above)
-                    .help(Help::Text("Always is the default. When the display is not fitted, it shows at actual size. The console's View menu can override the preference for that machine until BoxCraft closes or you change the preference.".into()))
+                    .help(Help::Text(
+                        boxcraft_i18n::tr(
+                            "Always is the default. When the display is not fitted, it shows at actual size. The console's View menu can override the preference for that machine until BoxCraft closes or you change the preference.",
+                        )
+                        .into(),
+                    ))
                     .show(ui, |ui, _| {
-                        Segmented::new("Fit guest display to the window", Bind::bound(&mut draft.console.scaling), &choices).show(ui)
+                        Segmented::new(
+                            boxcraft_i18n::tr("Fit guest display to the window"),
+                            Bind::bound(&mut draft.console.scaling),
+                            &choices,
+                        )
+                        .show(ui)
                     });
                 Checkbox::new(Bind::bound(&mut draft.console.capture_on_click))
-                    .label("Click the guest display to send it input")
+                    .label(boxcraft_i18n::tr("Click the guest display to send it input"))
                     .show(ui);
                 caption(
                     ui,
@@ -528,23 +718,25 @@ impl Desktop {
                 );
                 let choices = ConsoleReleaseShortcut::ALL
                     .map(|choice| Entry::new(choice, crate::commands::host_keys(choice.label())));
-                Field::new("Release input shortcut")
+                Field::new(boxcraft_i18n::tr("Release input shortcut"))
                     .layout(FieldLayout::Above)
-                    .help(Help::Text("Hold these keys together to take the keyboard and pointer back from the guest, or to return from the serial terminal.".into()))
+                    .help(Help::Text(boxcraft_i18n::tr("Hold these keys together to take the keyboard and pointer back from the guest, or to return from the serial terminal.").into()))
                     .show(ui, |ui, _| {
-                        Segmented::new("Release input shortcut", Bind::bound(&mut draft.console.release_shortcut), &choices).show(ui)
+                        Segmented::new(boxcraft_i18n::tr("Release input shortcut"), Bind::bound(&mut draft.console.release_shortcut), &choices).show(ui)
                     });
                 ui.add_space(gaps(ui).section);
-                section(ui, "Questions");
+                section(ui, boxcraft_i18n::tr("Questions"));
                 Checkbox::new(Bind::bound(&mut draft.confirmations.reset))
-                    .label("Ask before resetting a guest")
+                    .label(boxcraft_i18n::tr("Ask before resetting a guest"))
                     .show(ui);
                 Checkbox::new(Bind::bound(&mut draft.confirmations.power_off))
-                    .label("Ask before cutting a guest's power")
+                    .label(boxcraft_i18n::tr("Ask before cutting a guest's power"))
                     .show(ui);
                 caption(
                     ui,
-                    "On by default. Both lose the guest's unsaved work, and a power cut can damage its disk. Removing a machine, discarding a saved state and closing the window always ask.",
+                    boxcraft_i18n::tr(
+                        "On by default. Both lose the guest's unsaved work, and a power cut can damage its disk. Removing a machine, discarding a saved state and closing the window always ask.",
+                    ),
                 );
             }
         }
@@ -572,13 +764,56 @@ impl Desktop {
             (next, field) = (Ok(Preferences::default()), None);
         }
         let before = self.preferences.problem.clone();
-        if self.preferences.apply(next) && restore {
-            self.message = "Every preference is back at its default.".into();
+        self.preferences.apply(next);
+        // A store that already equals the defaults is a successful (no-op) restoration: apply()
+        // returns false without an error, and only an actual write failure leaves `problem` set.
+        let restored_ok = restore && self.preferences.problem.is_empty();
+        if restored_ok {
+            // Restoring defaults writes the saved language too, so a pending choice is resolved
+            // and live text must follow the restored language.
+            let restored = self.preferences.get().ui.language;
+            self.preferences.cancel_language();
+            if restored != current.ui.language {
+                boxcraft_i18n::init(restored.as_str());
+                self.host.refresh_diagnostics();
+                self.refresh_editor_locale();
+                crate::install_host(ui.ctx());
+                ui.ctx().request_repaint();
+            }
+            self.preferences.language_text = language_label(restored).to_owned();
+            self.message = boxcraft_i18n::tr("Every preference is back at its default.").into();
+        }
+        // Display-language writes go through their own path after the general draft. An unrelated
+        // save or a refused hardware number can neither carry nor clear a pending choice; only a
+        // fresh edit or an explicit Retry attempts the write.
+        let attempt = if restored_ok {
+            None
+        } else if self.preferences.retry_language {
+            self.preferences.retry_language = false;
+            self.preferences.pending_language
+        } else {
+            picked_language
+        };
+        if let Some(language) = attempt
+            && self.preferences.try_language(language)
+        {
+            boxcraft_i18n::init(language.as_str());
+            // Cached probe diagnostics and editor explanations were formatted in the old locale; rebuild them now.
+            self.host.refresh_diagnostics();
+            self.refresh_editor_locale();
+            // The options are rebuilt in the newly active locale; refresh the bound label too.
+            self.preferences.language_text = language_label(language).to_owned();
+            crate::install_host(ui.ctx());
+            ui.ctx().request_repaint();
         }
         self.preferences.field = if self.preferences.problem.is_empty() { None } else { field };
         // The general notice at the top announces itself. One under a field is read out here, once.
         if self.preferences.field.is_some() && self.preferences.problem != before {
-            announce(ui.ctx(), format!("Not changed. {}", self.preferences.problem), Politeness::Assertive);
+            announce(
+                ui.ctx(),
+                boxcraft_i18n::tf!("Not changed. {}", "未更改。{}", self.preferences.problem),
+                Politeness::Assertive,
+            );
         }
         if restore {
             self.preferences.confirm_restore = false;
@@ -599,12 +834,13 @@ impl Desktop {
 /// A refused hardware number in words, without the preference's key: the page names the field already.
 fn hardware_refusal(key: &str, text: &str, why: &str) -> String {
     if text.parse::<u64>().is_err() {
-        return "Type a whole number.".into();
+        return boxcraft_i18n::tr("Type a whole number.").into();
     }
     let words = why.strip_prefix(key).and_then(|rest| rest.strip_prefix(": ")).unwrap_or(why);
-    // The reader's own wording for a number wider than the field holds.
+    // serde_json's integer-deserialization error is always English; match that, not the
+    // translated wording, and give the reader their own wording for a number too wide.
     if words.starts_with("invalid value") {
-        return "That number is too large.".into();
+        return boxcraft_i18n::tr("That number is too large.").into();
     }
     words.to_owned()
 }
@@ -640,6 +876,22 @@ mod tests {
         let target = fixture.by_label(label).unwrap_or_else(|| panic!("{label} is not on the page"));
         fixture.click(&target);
         fixture.settle();
+    }
+
+    /// Make saving `config.toml` fail regardless of user privileges: a directory cannot be
+    /// overwritten as a file, even when running as root or on Windows.
+    fn block_writes(folder: &Path) {
+        let file = folder.join("config.toml");
+        if file.is_file() {
+            std::fs::remove_file(&file).unwrap();
+        }
+        if !file.exists() {
+            std::fs::create_dir(&file).unwrap();
+        }
+    }
+
+    fn allow_writes(folder: &Path) {
+        std::fs::remove_dir(folder.join("config.toml")).unwrap();
     }
 
     /// The names of the widgets that are switched off, as the walk's accessibility listing marks them.
@@ -750,6 +1002,135 @@ mod tests {
         });
         let saved = PreferenceStore::open_at(folder.path().join("preferences"));
         assert_eq!(*saved.get(), Preferences::default());
+    }
+
+    #[test]
+    fn a_failed_language_save_survives_unrelated_saves_and_refusals_until_retried_or_cancelled() {
+        let folder = tempfile::tempdir().unwrap();
+        let preferences = folder.path().join("preferences");
+        std::fs::create_dir_all(&preferences).unwrap();
+        let mut panel = Panel::new(PreferenceStore::open_at(&preferences));
+        let saved = panel.get().clone();
+        block_writes(&preferences);
+        assert!(!panel.try_language(LanguageChoice::ZhHans));
+        assert_eq!(panel.pending_language, Some(LanguageChoice::ZhHans));
+        assert!(!panel.language_problem.is_empty());
+        assert_eq!(panel.language_text, language_label(LanguageChoice::ZhHans));
+        assert_eq!(*panel.get(), saved);
+
+        // Reopening the page keeps the pending choice and its failure.
+        panel.show();
+        assert_eq!(panel.pending_language, Some(LanguageChoice::ZhHans));
+        assert!(!panel.language_problem.is_empty());
+        assert_eq!(panel.language_text, language_label(LanguageChoice::ZhHans));
+
+        // Storage recovers and an unrelated preference is saved: the language warning stays.
+        allow_writes(&preferences);
+        let mut other = saved.clone();
+        other.confirmations.power_off = false;
+        assert!(panel.apply(Ok(other)));
+        assert_eq!(panel.pending_language, Some(LanguageChoice::ZhHans));
+        assert!(!panel.language_problem.is_empty());
+        assert_eq!(panel.language_text, language_label(LanguageChoice::ZhHans));
+        assert!(!panel.get().confirmations.power_off);
+
+        // A refused hardware draft does not discard the pending choice either.
+        assert!(!panel.apply(Err("Type a whole number.".into())));
+        assert_eq!(panel.pending_language, Some(LanguageChoice::ZhHans));
+        assert!(!panel.language_problem.is_empty());
+        assert_eq!(panel.language_text, language_label(LanguageChoice::ZhHans));
+
+        // A failed unrelated write does not merge into the language notice, and cancelling the
+        // language leaves the unrelated problem intact for its own edit.
+        assert!(!panel.apply(Err("Preferences were not saved. disk full".into())));
+        assert!(panel.problem.contains("disk full"));
+        panel.cancel_language();
+        assert_eq!(panel.pending_language, None);
+        assert!(panel.language_problem.is_empty());
+        assert_eq!(panel.language_text, language_label(saved.ui.language));
+        assert!(panel.problem.contains("disk full"));
+
+        // Only an explicit retry resolves the pending language.
+        assert!(panel.try_language(LanguageChoice::ZhHans));
+        assert_eq!(panel.pending_language, None);
+        assert!(panel.language_problem.is_empty());
+        assert_eq!(panel.get().ui.language, LanguageChoice::ZhHans);
+    }
+
+    #[test]
+    fn the_pending_language_notice_stays_actionable_through_unrelated_edits() {
+        let (folder, app, mut fixture) = desktop("");
+        let preferences = folder.path().join("preferences");
+        let with = |app: &Rc<RefCell<Late>>, act: &dyn Fn(&mut Desktop)| act(app.borrow_mut().0.as_mut().unwrap());
+        fixture.chord(Chord::new(Mods::CMD, Key::Comma));
+        fixture.settle();
+
+        block_writes(&preferences);
+        with(&app, &|desktop| {
+            assert!(!desktop.preferences.try_language(LanguageChoice::ZhHans));
+        });
+        fixture.settle();
+        assert!(fixture.by_label("Retry").is_some());
+        assert!(fixture.by_label("Cancel").is_some());
+
+        // A refused hardware value also blanks the general notice; the language notice remains.
+        click(&mut fixture, "New machines");
+        with(&app, &|desktop| desktop.preferences.typed[0] = "0".into());
+        fixture.settle();
+        assert!(fixture.by_label("Retry").is_some());
+        assert!(fixture.by_label("Cancel").is_some());
+        with(&app, &|desktop| {
+            assert_eq!(desktop.preferences.field, Some(0));
+            assert_eq!(desktop.preferences.pending_language, Some(LanguageChoice::ZhHans));
+            assert!(!desktop.preferences.language_problem.is_empty());
+        });
+
+        // Restore write access and save an unrelated setting: the recovery actions stay with
+        // the pending language rather than disappearing with the general notice.
+        allow_writes(&preferences);
+        with(&app, &|desktop| desktop.preferences.typed[0] = "1".into());
+        fixture.settle();
+        fixture.window(egui::vec2(1000., 1600.));
+        fixture.settle();
+        click(&mut fixture, "Running guests");
+        click(&mut fixture, "Ask before cutting a guest's power");
+        with(&app, &|desktop| {
+            assert!(!desktop.preferences.get().confirmations.power_off);
+            assert_eq!(desktop.preferences.pending_language, Some(LanguageChoice::ZhHans));
+            assert!(!desktop.preferences.language_problem.is_empty());
+        });
+        fixture.settle();
+        assert!(fixture.by_label("Retry").is_some());
+        assert!(fixture.by_label("Cancel").is_some());
+
+        // Leaving and reopening the page keeps the pending choice and its recovery actions.
+        click(&mut fixture, "Back");
+        fixture.chord(Chord::new(Mods::CMD, Key::Comma));
+        fixture.settle();
+        with(&app, &|desktop| {
+            assert!(desktop.preferences.open);
+            assert_eq!(desktop.preferences.pending_language, Some(LanguageChoice::ZhHans));
+            assert!(!desktop.preferences.language_problem.is_empty());
+            assert_eq!(desktop.preferences.language_text, language_label(LanguageChoice::ZhHans));
+        });
+        assert!(fixture.by_label("Retry").is_some());
+        assert!(fixture.by_label("Cancel").is_some());
+
+        click(&mut fixture, "Cancel");
+        with(&app, &|desktop| {
+            assert_eq!(desktop.preferences.pending_language, None);
+            assert!(desktop.preferences.language_problem.is_empty());
+            assert_eq!(desktop.preferences.language_text, language_label(LanguageChoice::System));
+        });
+        fixture.settle();
+        assert!(fixture.by_label("Retry").is_none());
+    }
+
+    #[test]
+    fn an_integer_overflow_from_serde_is_reported_in_the_readers_words() {
+        let key = "new_machines.cpus";
+        let why = format!("{key}: invalid value: integer `65536`, expected u32");
+        assert_eq!(hardware_refusal(key, "65536", &why), boxcraft_i18n::tr("That number is too large."));
     }
 
     #[test]

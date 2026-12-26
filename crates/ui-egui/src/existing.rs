@@ -85,37 +85,60 @@ pub(super) fn choice(ui: &mut Ui, label: &'static str, chosen: bool) -> bool {
 /// The file types the dialog offers, as the engine tells them apart.
 pub(super) fn dialog() -> FileDialog {
     FileDialog::open()
-        .title("Add an existing machine or disk")
-        .filter("Machines and disks", &["boxcraft", "vbox", "vmx", "xml", "img", "raw", "qcow2", "vdi", "vhd", "vmdk"])
-        .filter("BoxCraft portable archive (.boxcraft)", &["boxcraft"])
-        .filter("VirtualBox machine (.vbox)", &["vbox"])
-        .filter("VMware machine (.vmx)", &["vmx"])
-        .filter("Libvirt / QEMU domain (.xml)", &["xml"])
-        .filter("Raw disk (.img, .raw)", &["img", "raw"])
-        .filter("Virtual disk (.qcow2, .vdi, .vhd, .vmdk)", &["qcow2", "vdi", "vhd", "vmdk"])
+        .title(boxcraft_i18n::tr("Add an existing machine or disk"))
+        .filter(
+            boxcraft_i18n::tr("Machines and disks"),
+            &["boxcraft", "vbox", "vmx", "xml", "img", "raw", "qcow2", "vdi", "vhd", "vmdk"],
+        )
+        .filter(boxcraft_i18n::tr("BoxCraft portable archive (.boxcraft)"), &["boxcraft"])
+        .filter(boxcraft_i18n::tr("VirtualBox machine (.vbox)"), &["vbox"])
+        .filter(boxcraft_i18n::tr("VMware machine (.vmx)"), &["vmx"])
+        .filter(boxcraft_i18n::tr("Libvirt / QEMU domain (.xml)"), &["xml"])
+        .filter(boxcraft_i18n::tr("Raw disk (.img, .raw)"), &["img", "raw"])
+        .filter(boxcraft_i18n::tr("Virtual disk (.qcow2, .vdi, .vhd, .vmdk)"), &["qcow2", "vdi", "vhd", "vmdk"])
 }
 
 fn import_scope_copy(kind: ExistingKind) -> (&'static str, &'static str) {
     match kind {
         ExistingKind::Archive => (
-            "Carried over: all disks, the offline snapshot tree and per-snapshot hardware metadata, sanitized portable machine settings, and any included UEFI variables, verified against the archive's SHA-256 manifest.",
-            "Not carried over: network attachment, port forwards, shared folders, clipboard sharing, TPM state, remote display and other host-local settings. The new machine arrives powered off and disconnected from the network.",
+            boxcraft_i18n::tr(
+                "Carried over: all disks, the offline snapshot tree and per-snapshot hardware metadata, sanitized portable machine settings, and any included UEFI variables, verified against the archive's SHA-256 manifest.",
+            ),
+            boxcraft_i18n::tr(
+                "Not carried over: network attachment, port forwards, shared folders, clipboard sharing, TPM state, remote display and other host-local settings. The new machine arrives powered off and disconnected from the network.",
+            ),
         ),
         ExistingKind::VirtualBox => (
-            "Carried over: the name, processor count, memory, firmware, a recorded guest OS hint, and the contents of the supported disks beside the settings file. The lowest-numbered disk slot becomes the system disk.",
-            "Not carried over: network adapters and port rules, shared folders, USB, sound and display settings, boot order, optical and floppy media. The new machine is powered off and disconnected from the network.",
+            boxcraft_i18n::tr(
+                "Carried over: the name, processor count, memory, firmware, a recorded guest OS hint, and the contents of the supported disks beside the settings file. The lowest-numbered disk slot becomes the system disk.",
+            ),
+            boxcraft_i18n::tr(
+                "Not carried over: network adapters and port rules, shared folders, USB, sound and display settings, boot order, optical and floppy media. The new machine is powered off and disconnected from the network.",
+            ),
         ),
         ExistingKind::Libvirt => (
-            "Carried over: the name, processor count, memory, firmware and the contents of up to four supported local disks referenced by the XML, including paths outside the XML's folder. An explicit disk boot order picks the system disk; otherwise the first listed disk is used.",
-            "Not carried over: network adapters and port rules, shared folders, USB, sound, display and TPM settings, libvirt NVRAM variables, optical and floppy media. The new machine is powered off and disconnected from the network.",
+            boxcraft_i18n::tr(
+                "Carried over: the name, processor count, memory, firmware and the contents of up to four supported local disks referenced by the XML, including paths outside the XML's folder. An explicit disk boot order picks the system disk; otherwise the first listed disk is used.",
+            ),
+            boxcraft_i18n::tr(
+                "Not carried over: network adapters and port rules, shared folders, USB, sound, display and TPM settings, libvirt NVRAM variables, optical and floppy media. The new machine is powered off and disconnected from the network.",
+            ),
         ),
         ExistingKind::Vmware => (
-            "Carried over: the name, processor count, memory, firmware and the contents of the one disk beside the settings file.",
-            "Not carried over: network adapters and port rules, shared folders, USB, sound and display settings, optical and floppy media, the guest type and further disks. The new machine is powered off and disconnected from the network.",
+            boxcraft_i18n::tr(
+                "Carried over: the name, processor count, memory, firmware and the contents of the one disk beside the settings file.",
+            ),
+            boxcraft_i18n::tr(
+                "Not carried over: network adapters and port rules, shared folders, USB, sound and display settings, optical and floppy media, the guest type and further disks. The new machine is powered off and disconnected from the network.",
+            ),
         ),
         ExistingKind::Disk => (
-            "Carried over: the contents of the disk. The new machine gets default processors and memory.",
-            "Not carried over: anything else, because a disk file records no machine settings. The new machine is powered off and disconnected from the network.",
+            boxcraft_i18n::tr(
+                "Carried over: the contents of the disk. The new machine gets default processors and memory.",
+            ),
+            boxcraft_i18n::tr(
+                "Not carried over: anything else, because a disk file records no machine settings. The new machine is powered off and disconnected from the network.",
+            ),
         ),
     }
 }
@@ -159,30 +182,35 @@ impl Review {
     /// True when the page should close.
     pub(super) fn show(&mut self, ui: &mut Ui, library: &Path, idle: bool) -> bool {
         let machine = self.found.kind != ExistingKind::Disk;
-        heading(ui, if machine { "Add existing machine" } else { "Add existing disk" });
-        caption(ui, &self.path.display().to_string());
+        heading(
+            ui,
+            if machine { boxcraft_i18n::tr("Add existing machine") } else { boxcraft_i18n::tr("Add existing disk") },
+        );
+        literal_caption(ui, &self.path.display().to_string());
         if self.importing() {
-            Text::new("Copying the virtual disk…").role(TypeRole::Title).show(ui);
-            caption(ui, "Large disks can take a few minutes. The source files will not be changed.");
+            Text::new(boxcraft_i18n::tr("Copying the virtual disk…")).role(TypeRole::Title).show(ui);
+            caption(ui, boxcraft_i18n::tr("Large disks can take a few minutes. The source files will not be changed."));
             return false;
         }
         caption(
             ui,
-            "Read from the file only: nothing was started, mounted, copied or changed. An import copies the disk into a new QEMU disk in your library and leaves the source as it is.",
+            boxcraft_i18n::tr(
+                "Read from the file only: nothing was started, mounted, copied or changed. An import copies the disk into a new QEMU disk in your library and leaves the source as it is.",
+            ),
         );
         ui.add_space(10.);
-        section(ui, "Found");
-        let unknown = "Not recorded in a disk file";
+        section(ui, boxcraft_i18n::tr("Found"));
+        let unknown = boxcraft_i18n::tr("Not recorded in a disk file");
         let (cpus, memory) =
             (self.found.cpus.map(|n| n.to_string()), self.found.memory_mib.map(|n| format!("{n} MiB")));
         for (key, value) in [
-            ("Source", self.found.kind.label()),
-            ("Name", if machine { self.found.name.as_str() } else { unknown }),
-            ("Firmware", self.found.firmware.map_or(unknown, Firmware::label)),
-            ("Guest OS", self.found.guest.as_deref().unwrap_or(unknown)),
-            ("Processors", cpus.as_deref().unwrap_or(unknown)),
-            ("Memory", memory.as_deref().unwrap_or(unknown)),
-            ("Disk size", &activity::bytes(self.found.disk_bytes)),
+            (boxcraft_i18n::tr("Source"), self.found.kind.label()),
+            (boxcraft_i18n::tr("Name"), if machine { self.found.name.as_str() } else { unknown }),
+            (boxcraft_i18n::tr("Firmware"), self.found.firmware.map_or(unknown, Firmware::label)),
+            (boxcraft_i18n::tr("Guest OS"), self.found.guest.as_deref().unwrap_or(unknown)),
+            (boxcraft_i18n::tr("Processors"), cpus.as_deref().unwrap_or(unknown)),
+            (boxcraft_i18n::tr("Memory"), memory.as_deref().unwrap_or(unknown)),
+            (boxcraft_i18n::tr("Disk size"), &activity::bytes(self.found.disk_bytes)),
         ] {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
@@ -193,11 +221,11 @@ impl Review {
             });
         }
         if !machine && !self.found.disk_bytes.is_multiple_of(1 << 30) {
-            caption(ui, "The managed disk capacity rounds up to a whole GiB.");
+            caption(ui, boxcraft_i18n::tr("The managed disk capacity rounds up to a whole GiB."));
         }
         for bytes in &self.found.data_disk_bytes {
             ui.horizontal(|ui| {
-                caption(ui, "Data disk");
+                caption(ui, boxcraft_i18n::tr("Data disk"));
                 Text::new(activity::bytes(*bytes)).show(ui);
             });
         }
@@ -208,31 +236,33 @@ impl Review {
             });
         }
         if !self.found.snapshot_names.is_empty() {
-            caption(ui, "Disk snapshots to preserve");
+            caption(ui, boxcraft_i18n::tr("Disk snapshots to preserve"));
             for name in &self.found.snapshot_names {
                 Text::new(name.clone()).show(ui);
             }
             Text::new(if self.found.kind == ExistingKind::Archive {
-                "Offline snapshot disk contents, branch relationships and saved snapshot hardware settings are kept."
+                boxcraft_i18n::tr("Offline snapshot disk contents, branch relationships and saved snapshot hardware settings are kept.")
             } else {
-                "Snapshot disk contents and branch relationships are kept. Saved RAM and past hardware settings are not imported."
+                boxcraft_i18n::tr("Snapshot disk contents and branch relationships are kept. Saved RAM and past hardware settings are not imported.")
             })
             .show(ui);
         }
         ui.add_space(8.);
-        section(ui, "What an import does");
+        section(ui, boxcraft_i18n::tr("What an import does"));
         let (carried_over, not_carried_over) = import_scope_copy(self.found.kind);
         Text::new(carried_over).show(ui);
         Text::new(not_carried_over).show(ui);
         ui.add_space(8.);
-        section(ui, "Import a copy");
+        section(ui, boxcraft_i18n::tr("Import a copy"));
         if APPLE_MANAGED_HOST {
-            caption(ui, IMPORT_ENGINE);
+            caption(ui, boxcraft_i18n::tr(IMPORT_ENGINE));
         }
-        TextField::new("Machine name", Bind::bound(&mut self.form.name)).placeholder("Machine name").show(ui);
+        TextField::new("Machine name", Bind::bound(&mut self.form.name))
+            .placeholder(boxcraft_i18n::tr("Machine name"))
+            .show(ui);
         ui.horizontal_wrapped(|ui| {
             // The VirtualBox Arm platform specifies Arm64; older x86 settings still need bitness.
-            Text::new("Architecture").show(ui);
+            Text::new(boxcraft_i18n::tr("Architecture")).show(ui);
             for &architecture in offered_architectures(&self.found) {
                 if choice(ui, architecture.label(), self.form.architecture == Some(architecture)) {
                     self.form.architecture = Some(architecture);
@@ -245,25 +275,32 @@ impl Review {
         });
         if !machine {
             ui.horizontal_wrapped(|ui| {
-                Text::new("Firmware").show(ui);
+                Text::new(boxcraft_i18n::tr("Firmware")).show(ui);
                 for firmware in [Firmware::Bios, Firmware::Uefi] {
                     if choice(ui, firmware.label(), self.form.firmware == Some(firmware)) {
                         self.form.firmware = Some(firmware);
                     }
                 }
             });
-            caption(ui, "Choose the firmware the disk was installed with. The other will not find its boot loader.");
-            TextField::new("Guest label", Bind::bound(&mut self.form.guest))
-                .placeholder("Guest label, such as Windows 11 or Debian")
+            caption(
+                ui,
+                boxcraft_i18n::tr(
+                    "Choose the firmware the disk was installed with. The other will not find its boot loader.",
+                ),
+            );
+            TextField::new(boxcraft_i18n::tr("Guest label"), Bind::bound(&mut self.form.guest))
+                .placeholder(boxcraft_i18n::tr("Guest label, such as Windows 11 or Debian"))
                 .show(ui);
             caption(
                 ui,
-                "Optional. On Arm64 the label chooses the disk devices: one that starts with Windows gets an NVMe disk and a USB disc drive, which Windows has drivers for, and any other gets VirtIO.",
+                boxcraft_i18n::tr(
+                    "Optional. On Arm64 the label chooses the disk devices: one that starts with Windows gets an NVMe disk and a USB disc drive, which Windows has drivers for, and any other gets VirtIO.",
+                ),
             );
         }
         if let (Some(architecture), Some(firmware)) = (self.form.architecture, self.form.firmware) {
             ui.add_space(6.);
-            section(ui, "Also not carried over");
+            section(ui, boxcraft_i18n::tr("Also not carried over"));
             for line in boxcraft_engine::import_notes_with_vars(
                 architecture,
                 firmware,
@@ -275,35 +312,36 @@ impl Review {
             ui.add_space(6.);
         }
         if self.form.needs_fresh_snapshot_firmware {
-            Text::new("UEFI boot entries, enrolled firmware keys and TPM state are not imported. Every imported snapshot will start with fresh QEMU firmware variables. You may need to repair the boot loader or provide a recovery key.").show(ui);
+            Text::new(boxcraft_i18n::tr("UEFI boot entries, enrolled firmware keys and TPM state are not imported. Every imported snapshot will start with fresh QEMU firmware variables. You may need to repair the boot loader or provide a recovery key.")).show(ui);
             Checkbox::new(Bind::bound(&mut self.form.fresh_snapshot_firmware))
-                .label("Import disk checkpoints with fresh firmware variables")
+                .label(boxcraft_i18n::tr("Import disk checkpoints with fresh firmware variables"))
                 .show(ui);
         }
         Checkbox::new(Bind::bound(&mut self.form.trusted))
             .label(if self.found.kind == ExistingKind::Archive {
-                "I reviewed this archive summary and trust its source"
+                boxcraft_i18n::tr("I reviewed this archive summary and trust its source")
             } else if machine {
-                "The source machine is shut down, and I trust its settings and disk"
+                boxcraft_i18n::tr("The source machine is shut down, and I trust its settings and disk")
             } else {
-                "No machine has this disk open, and I trust its source"
+                boxcraft_i18n::tr("No machine has this disk open, and I trust its source")
             })
             .show(ui);
         if !idle {
-            caption(ui, "End or detach the running session before importing.");
+            caption(ui, boxcraft_i18n::tr("End or detach the running session before importing."));
         }
         // The engine's own reason, shown before the copy is asked for and again if the import refuses.
         let refusal = self.host_refusal();
         if let Some(reason) = &refusal {
-            Text::new(format!("This import is not available here. {reason}")).show(ui);
+            Text::new(boxcraft_i18n::tf!("This import is not available here. {reason}", "此导入此处不可用。{reason}"))
+                .show(ui);
         }
         if !self.error.is_empty() {
-            Text::new(self.error.clone()).show(ui);
+            Text::new(boxcraft_i18n::tr_str(&self.error).to_owned()).show(ui);
         }
         let request = self.form.request(idle && refusal.is_none());
         let mut close = false;
         ui.horizontal_wrapped(|ui| {
-            if Button::new("Import")
+            if Button::new(boxcraft_i18n::tr("Import"))
                 .icon(IconId::new("drive"))
                 .enabled(request.is_some())
                 .variant(Variant::PRIMARY)
@@ -372,11 +410,11 @@ impl Desktop {
         let Some(result) = &review.result else { return };
         if ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.message = "Wait for the disk copy to finish before closing.".into();
+            self.message = boxcraft_i18n::tr("Wait for the disk copy to finish before closing.").into();
         }
         let outcome = match result.try_recv() {
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("The import worker stopped unexpectedly.".into()),
+            Err(TryRecvError::Disconnected) => Err(boxcraft_i18n::tr("The import worker stopped unexpectedly.").into()),
             Ok(outcome) => outcome,
         };
         review.result = None;
@@ -387,9 +425,14 @@ impl Desktop {
                     self.filter.clear();
                     self.select(Some(id));
                     self.message =
-                        "Machine added. It is powered off and disconnected from the network. Review its settings before starting.".into();
+                        boxcraft_i18n::tr("Machine added. It is powered off and disconnected from the network. Review its settings before starting.").into();
                 }
-                Err(error) => review.error = format!("The disk was imported. Reload the library to see it: {error}"),
+                Err(error) => {
+                    review.error = boxcraft_i18n::tf!(
+                        "The disk was imported. Reload the library to see it: {error}",
+                        "磁盘已导入。重新加载库以查看它：{error}"
+                    )
+                }
             },
             Err(error) => review.error = error,
         }

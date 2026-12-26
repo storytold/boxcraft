@@ -913,8 +913,9 @@ mod platform {
                 return Err(Error::Disk(IN_USE.into()));
             }
             if detail.contains("unrecognized option") || detail.contains("unknown option") {
-                return Err(Error::Disk(format!(
+                return Err(Error::Disk(boxcraft_i18n::tf!(
                     "The installed qemu-img does not support an option BoxCraft requested. {}",
+                    "已安装的 qemu-img 不支持 BoxCraft 请求的选项。{}",
                     detail.trim().chars().take(400).collect::<String>()
                 )));
             }
@@ -1095,8 +1096,9 @@ mod platform {
 
     pub fn free_space(root: &Path, required: u64) -> Result<(), Error> {
         if os::free_bytes(root)? < required {
-            return Err(Error::Disk(format!(
+            return Err(Error::Disk(boxcraft_i18n::tf!(
                 "Free at least {} MiB on the library filesystem before this operation",
+                "此操作前请在虚拟机库所在文件系统留出至少 {} MiB 空间",
                 required.div_ceil(1024 * 1024)
             )));
         }
@@ -1638,12 +1640,14 @@ mod platform {
         }
         if mode == super::CloneMode::FullHistory {
             if source.encrypted {
-                return Err(Error::Disk("An encrypted disk cannot be cloned yet".into()));
+                return Err(Error::Disk(boxcraft_i18n::tr("An encrypted disk cannot be cloned yet").into()));
             }
             if source.details.iter().any(|d| d.memory) {
                 return Err(Error::Disk(
+                    boxcraft_i18n::tr(
                     "Full-history clone copies offline disk checkpoints only. Delete live-memory snapshots first, or clone the current state instead."
-                        .into(),
+                )
+                .into(),
                 ));
             }
             if !source.snapshots.is_empty() {
@@ -1769,7 +1773,10 @@ mod platform {
         file.read_exact(&mut header)?;
         if !full_history_clone_header(&header) {
             return Err(Error::Disk(
-                "Full-history clone requires standalone QCOW2 v3 images without backing or external data files.".into(),
+                boxcraft_i18n::tr(
+                    "Full-history clone requires standalone QCOW2 v3 images without backing or external data files.",
+                )
+                .into(),
             ));
         }
         file.rewind()?;
@@ -2844,7 +2851,10 @@ mod platform {
     pub fn prepare_disposable(lease: &DiskLease) -> Result<super::DisposableOverlays, Error> {
         if lease.encrypted {
             return Err(Error::Disk(
-                "Disposable disk runs are not available for encrypted disks. Remove the disk encryption first.".into(),
+                boxcraft_i18n::tr(
+                    "Disposable disk runs are not available for encrypted disks. Remove the disk encryption first.",
+                )
+                .into(),
             ));
         }
         clean_disposable(&lease.dir)?;

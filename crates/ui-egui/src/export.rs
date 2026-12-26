@@ -38,16 +38,18 @@ impl Target {
             Some("ovf") => Kind::LooseOvf,
             Some("vdi" | "vhd" | "vmdk") => Kind::Disk,
             _ => {
-                return Err(
-                    "End the file name in .boxcraft, .ova, .ovf, .vdi, .vhd or .vmdk to choose the format.".into()
-                );
+                return Err(boxcraft_i18n::tr(
+                    "End the file name in .boxcraft, .ova, .ovf, .vdi, .vhd or .vmdk to choose the format.",
+                )
+                .into());
             }
         };
         // The engine writes a loose appliance as a new folder holding the descriptor and its disk.
         let path = if kind == Kind::LooseOvf { path.with_extension("") } else { path };
         if std::fs::symlink_metadata(&path).is_ok() {
-            return Err(format!(
+            return Err(boxcraft_i18n::tf!(
                 "{} already exists. An export never replaces anything. Choose a new name.",
+                "{} 已存在。导出不会替换任何文件，请选择新名称。",
                 path.display()
             ));
         }
@@ -56,18 +58,21 @@ impl Target {
 
     fn describe(&self) -> &'static str {
         match self.kind {
-            Kind::Archive => {
-                "One portable BoxCraft archive holding all disks, offline snapshots, portable settings and optional UEFI variables."
+            Kind::Archive => boxcraft_i18n::tr(
+                "One portable BoxCraft archive holding all disks, offline snapshots, portable settings and optional UEFI variables.",
+            ),
+            Kind::Ova => boxcraft_i18n::tr("One appliance file holding the disk and the basic hardware."),
+            Kind::LooseOvf => {
+                boxcraft_i18n::tr("A new folder with this name, holding appliance.ovf and its disk, disk.vmdk.")
             }
-            Kind::Ova => "One appliance file holding the disk and the basic hardware.",
-            Kind::LooseOvf => "A new folder with this name, holding appliance.ovf and its disk, disk.vmdk.",
-            Kind::Disk => "A standalone disk file with no machine settings.",
+            Kind::Disk => boxcraft_i18n::tr("A standalone disk file with no machine settings."),
         }
     }
 
     /// Run the export and say what was written, or return the engine's refusal.
     pub(super) fn run(self, manager: &Manager, id: MachineId) -> Result<String, String> {
-        self.write(manager, id).map_err(|reason| format!("The export did not finish. {reason}"))
+        self.write(manager, id)
+            .map_err(|reason| boxcraft_i18n::tf!("The export did not finish. {reason}", "导出未完成。{reason}"))
     }
 
     fn write(self, manager: &Manager, id: MachineId) -> Result<String, String> {
@@ -80,7 +85,12 @@ impl Target {
                     include_uefi_vars: self.include_uefi_vars,
                 },
             )?;
-            return Ok(format!("Portable archive exported to {}. {}", export.path.display(), export.carried.join(" ")));
+            return Ok(boxcraft_i18n::tf!(
+                "Portable archive exported to {path}. {carried}",
+                "便携归档已导出至 {path}。{carried}",
+                path = export.path.display(),
+                carried = export.carried.join(" "),
+            ));
         }
         let export = match self.kind {
             Kind::Archive => unreachable!(),
@@ -91,29 +101,34 @@ impl Target {
         // The page listed what is left out in full. The status line repeats it in short.
         let machine = manager.get(id).map_err(|error| error.to_string())?;
         let config = &machine.config;
-        let mut left = vec![
-            if self.kind == Kind::Disk { "machine settings, snapshots" } else { "snapshots, network settings" }
-                .to_owned(),
-        ];
+        let mut left: Vec<String> = vec![if self.kind == Kind::Disk {
+            boxcraft_i18n::tr("machine settings, snapshots").into()
+        } else {
+            boxcraft_i18n::tr("snapshots, network settings").into()
+        }];
         if self.kind == Kind::Disk && !machine.data_disks.is_empty() {
             left.push(if machine.data_disks.len() == 1 {
-                "1 attached data disk".into()
+                boxcraft_i18n::tr("1 attached data disk").into()
             } else {
-                format!("{} attached data disks", machine.data_disks.len())
+                boxcraft_i18n::tf!("{} attached data disks", "{} 个已附加数据盘", machine.data_disks.len())
             });
         }
         if config.firmware == Firmware::Uefi {
-            left.push("the UEFI variables (a copy starts through the fallback loader on the disk only)".into());
+            left.push(
+                boxcraft_i18n::tr("the UEFI variables (a copy starts through the fallback loader on the disk only)")
+                    .into(),
+            );
         }
         if config.tpm {
-            left.push("the TPM and its state".into());
+            left.push(boxcraft_i18n::tr("the TPM and its state").into());
         }
-        Ok(format!(
-            "{} exported as {} to {}. Not in it: {}.",
-            if self.kind == Kind::Disk { "Disk" } else { "Appliance" },
-            export.format.to_uppercase(),
-            export.path.display(),
-            left.join(", ")
+        Ok(boxcraft_i18n::tf!(
+            "{kind} exported as {format} to {path}. Not in it: {left}.",
+            "{kind}已导出为 {format} 格式，保存至 {path}。不包含：{left}。",
+            kind = if self.kind == Kind::Disk { boxcraft_i18n::tr("Disk") } else { boxcraft_i18n::tr("Appliance") },
+            format = export.format.to_uppercase(),
+            path = export.path.display(),
+            left = left.join(", "),
         ))
     }
 }
@@ -122,19 +137,19 @@ impl Target {
 fn suggested(name: &str) -> String {
     let stem: String = name.chars().map(|c| if c.is_alphanumeric() || " ._-".contains(c) { c } else { '-' }).collect();
     let stem = stem.trim_matches([' ', '.']);
-    format!("{}.ova", if stem.is_empty() { "Machine" } else { stem })
+    format!("{}.ova", if stem.is_empty() { boxcraft_i18n::tr("Machine") } else { stem })
 }
 
 pub(super) fn dialog(name: &str) -> FileDialog {
     FileDialog::save()
-        .title(format!("Export {name}"))
+        .title(boxcraft_i18n::tf!("Export {name}", "导出{name}"))
         .file_name(suggested(name))
-        .filter("BoxCraft portable archive (.boxcraft)", &["boxcraft"])
-        .filter("Appliance in one file (.ova)", &["ova"])
-        .filter("Appliance descriptor and disk (.ovf)", &["ovf"])
-        .filter("VDI disk (.vdi)", &["vdi"])
-        .filter("VHD disk (.vhd)", &["vhd"])
-        .filter("VMDK disk (.vmdk)", &["vmdk"])
+        .filter(boxcraft_i18n::tr("BoxCraft portable archive (.boxcraft)"), &["boxcraft"])
+        .filter(boxcraft_i18n::tr("Appliance in one file (.ova)"), &["ova"])
+        .filter(boxcraft_i18n::tr("Appliance descriptor and disk (.ovf)"), &["ovf"])
+        .filter(boxcraft_i18n::tr("VDI disk (.vdi)"), &["vdi"])
+        .filter(boxcraft_i18n::tr("VHD disk (.vhd)"), &["vhd"])
+        .filter(boxcraft_i18n::tr("VMDK disk (.vmdk)"), &["vmdk"])
 }
 
 #[derive(Default)]
@@ -165,21 +180,33 @@ impl Form {
     /// `engine` is the one this machine's disk belongs to. Only QEMU's disks can be exported, so
     /// another engine's disk is told so here instead of after a destination is chosen.
     pub(super) fn show(&mut self, ui: &mut Ui, machine: &Machine, engine: Option<DiskEngine>) -> Response {
-        heading(ui, &format!("Export   ·   {}", machine.config.name));
+        heading(ui, &boxcraft_i18n::tf!("Export   ·   {}", "导出 · {}", machine.config.name));
         caption(
             ui,
-            "Write a copy of this powered-off machine for another program or computer. The machine and its disk stay as they are.",
+            boxcraft_i18n::tr(
+                "Write a copy of this powered-off machine for another program or computer. The machine and its disk stay as they are.",
+            ),
         );
         ui.add_space(12.);
-        section(ui, "Formats");
+        section(ui, boxcraft_i18n::tr("Formats"));
         for (extension, about) in [
             (
                 ".boxcraft",
-                "A portable BoxCraft archive: all disks, offline snapshot tree, portable settings and optional UEFI variables.",
+                boxcraft_i18n::tr(
+                    "A portable BoxCraft archive: all disks, offline snapshot tree, portable settings and optional UEFI variables.",
+                ),
             ),
-            (".ova", "An appliance in one file: the disk, the architecture, the firmware and the basic hardware."),
-            (".ovf", "The same appliance as a new folder holding the descriptor and its disk file."),
-            (".vdi  .vhd  .vmdk", "The system disk alone, for a machine you set up yourself in the other program."),
+            (
+                ".ova",
+                boxcraft_i18n::tr(
+                    "An appliance in one file: the disk, the architecture, the firmware and the basic hardware.",
+                ),
+            ),
+            (".ovf", boxcraft_i18n::tr("The same appliance as a new folder holding the descriptor and its disk file.")),
+            (
+                ".vdi  .vhd  .vmdk",
+                boxcraft_i18n::tr("The system disk alone, for a machine you set up yourself in the other program."),
+            ),
         ] {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
@@ -191,7 +218,9 @@ impl Form {
         }
         caption(
             ui,
-            "Encrypted disks are refused. Machines with attached data disks can be exported as a .boxcraft archive (OVA/OVF holds one disk only; bare disk files write the system disk only).",
+            boxcraft_i18n::tr(
+                "Encrypted disks are refused. Machines with attached data disks can be exported as a .boxcraft archive (OVA/OVF holds one disk only; bare disk files write the system disk only).",
+            ),
         );
         ui.add_space(12.);
         // The engine's own account of this machine, for the format chosen so far.
@@ -205,32 +234,33 @@ impl Form {
         section(
             ui,
             if is_archive {
-                "In a portable archive of this machine"
+                boxcraft_i18n::tr("In a portable archive of this machine")
             } else if appliance {
-                "In an appliance of this machine"
+                boxcraft_i18n::tr("In an appliance of this machine")
             } else {
-                "In a disk file of this machine"
+                boxcraft_i18n::tr("In a disk file of this machine")
             },
         );
         for line in carried {
             Text::new(line).show(ui);
         }
         ui.add_space(8.);
-        section(ui, "Not exported");
+        section(ui, boxcraft_i18n::tr("Not exported"));
         for line in left {
             Text::new(line).show(ui);
         }
         ui.add_space(12.);
-        section(ui, "Destination");
+        section(ui, boxcraft_i18n::tr("Destination"));
         let mut result = Response::None;
         let foreign = engine.filter(|engine| *engine != DiskEngine::Qemu);
         if let Some(engine) = foreign {
-            Text::new(format!(
+            Text::new(boxcraft_i18n::tf!(
                 "This machine's disk belongs to {}, which BoxCraft does not convert. Only a QEMU disk can be exported.",
+                "此虚拟机的磁盘属于 {}，BoxCraft 不会转换它。仅可导出 QEMU 磁盘。",
                 engine.label()
             ))
             .show(ui);
-            return if Button::new("Back").show(ui).clicked() { Response::Back } else { result };
+            return if Button::new(boxcraft_i18n::tr("Back")).show(ui).clicked() { Response::Back } else { result };
         }
         match &self.target {
             Some(target) => {
@@ -238,7 +268,7 @@ impl Form {
                 Text::new(target.path.display().to_string()).elide(Elide::Path).show(ui);
                 caption(ui, target.describe());
             }
-            None => caption(ui, "No file chosen yet. The file name's ending chooses the format."),
+            None => caption(ui, boxcraft_i18n::tr("No file chosen yet. The file name's ending chooses the format.")),
         }
         if !self.error.is_empty() {
             problem(ui, &self.error);
@@ -246,29 +276,35 @@ impl Form {
         if is_archive && machine.config.firmware == Firmware::Uefi {
             ui.add_space(crate::gaps(ui).inline);
             Checkbox::new(Bind::bound(&mut self.include_uefi_vars))
-                .label("Include UEFI variables (boot entries and keys)")
+                .label(boxcraft_i18n::tr("Include UEFI variables (boot entries and keys)"))
                 .show(ui);
             caption(
                 ui,
-                "Off by default. Includes vars.fd and per-snapshot firmware variables so custom boot entries travel with the archive.",
+                boxcraft_i18n::tr(
+                    "Off by default. Includes vars.fd and per-snapshot firmware variables so custom boot entries travel with the archive.",
+                ),
             );
         }
         let tpm = machine.config.tpm;
         if tpm {
             ui.add_space(8.);
-            Checkbox::new(Bind::bound(&mut self.without_tpm)).label("Export without the TPM and its state").show(ui);
+            Checkbox::new(Bind::bound(&mut self.without_tpm))
+                .label(boxcraft_i18n::tr("Export without the TPM and its state"))
+                .show(ui);
             caption(
                 ui,
-                "TPM state is never exported, so this machine is exported only with this ticked. The copy arrives with the TPM off and its guest loses what is listed above. This machine keeps its TPM.",
+                boxcraft_i18n::tr(
+                    "TPM state is never exported, so this machine is exported only with this ticked. The copy arrives with the TPM off and its guest loses what is listed above. This machine keeps its TPM.",
+                ),
             );
         }
         ui.add_space(8.);
         ui.horizontal_wrapped(|ui| {
             let choose = if self.target.is_some() { Variant::SECONDARY } else { Variant::PRIMARY };
-            if action(ui, "Choose file…", "save", choose) {
+            if action(ui, boxcraft_i18n::tr("Choose file…"), "save", choose) {
                 result = Response::ChooseExport;
             }
-            if Button::new("Export")
+            if Button::new(boxcraft_i18n::tr("Export"))
                 .icon(IconId::new("drive"))
                 .variant(Variant::PRIMARY)
                 .enabled(self.target.is_some() && (!tpm || self.without_tpm))

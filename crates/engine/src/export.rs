@@ -34,8 +34,9 @@ fn fallback_loader(architecture: Architecture) -> &'static str {
 
 /// Why a UEFI machine that arrives without its variables file may not start, without claiming that it will.
 pub fn uefi_variables_note(architecture: Architecture) -> String {
-    format!(
+    boxcraft_i18n::tf!(
         "The UEFI variables file, which holds the boot entries, the boot order and Secure Boot keys. The machine an import makes gets new variables, so its firmware finds only the fallback loader on the disk, {}. Windows and most Linux installers put one there. BoxCraft has not looked for it on this disk: a guest that registered only its own boot entry will not start until its loader is copied there.",
+        "UEFI 变量文件保存启动项、启动顺序和安全启动密钥。导入后会生成新变量，固件只认磁盘上的备用启动程序 {}（Windows 和多数 Linux 安装器会写入）。BoxCraft 未检查此盘：仅注册自身启动项的客户机需先把启动程序复制到该位置才能启动。",
         fallback_loader(architecture)
     )
 }
@@ -43,8 +44,9 @@ pub fn uefi_variables_note(architecture: Architecture) -> String {
 /// What an appliance (`appliance`) or a bare disk export of this machine holds and leaves out.
 /// The export itself reports the same sentences.
 pub fn export_notes(config: &Definition, data_disks: usize, appliance: bool) -> (Vec<String>, Vec<String>) {
-    let mut carried =
-        vec!["The current contents of the system disk, compared with the source sector by sector.".into()];
+    let mut carried = vec![
+        boxcraft_i18n::tr("The current contents of the system disk, compared with the source sector by sector.").into(),
+    ];
     let mut left = Vec::new();
     if appliance {
         carried.push(format!(
@@ -59,21 +61,27 @@ pub fn export_notes(config: &Definition, data_disks: usize, appliance: bool) -> 
             config.architecture.resolved().label(),
             config.firmware.label()
         ));
-        left.push("Snapshots, the network setting and port rules, shared folders, discs and floppies, and every other hardware setting such as the display adapter, disk controller and sound. An import leaves the machine powered off and disconnected from the network.".into());
+        left.push(boxcraft_i18n::tr("Snapshots, the network setting and port rules, shared folders, discs and floppies, and every other hardware setting such as the display adapter, disk controller and sound. An import leaves the machine powered off and disconnected from the network.").into());
     } else {
-        left.push("The machine's settings: a disk file records none. Whoever imports it has to name the architecture, the firmware and, for a machine whose devices follow its guest label, the label.".into());
-        left.push("Snapshots.".into());
+        left.push(boxcraft_i18n::tr("The machine's settings: a disk file records none. Whoever imports it has to name the architecture, the firmware and, for a machine whose devices follow its guest label, the label.").into());
+        left.push(boxcraft_i18n::tr("Snapshots.").into());
         if data_disks == 1 {
-            left.push("1 attached data disk: a bare disk export writes the system disk only.".into());
+            left.push(
+                boxcraft_i18n::tr("1 attached data disk: a bare disk export writes the system disk only.").into(),
+            );
         } else if data_disks > 1 {
-            left.push(format!("{data_disks} attached data disks: a bare disk export writes the system disk only."));
+            left.push(boxcraft_i18n::tf!(
+                "{data_disks} attached data disks: a bare disk export writes the system disk only.",
+                "{data_disks} 个已附加数据盘：裸磁盘导出仅写入系统盘。",
+                data_disks = data_disks
+            ));
         }
     }
     if config.firmware == Firmware::Uefi {
         left.push(uefi_variables_note(config.architecture));
     }
     if !config.secure_boot.is_off() {
-        left.push("The Secure Boot setting. An imported machine has Secure Boot off.".into());
+        left.push(boxcraft_i18n::tr("The Secure Boot setting. An imported machine has Secure Boot off.").into());
     }
     if config.tpm {
         left.push(format!(
@@ -90,15 +98,21 @@ pub fn archive_export_notes(
     include_uefi_vars: bool,
 ) -> (Vec<String>, Vec<String>) {
     let disk_summary = if data_disks == 0 {
-        "The system disk".to_owned()
+        boxcraft_i18n::tr("The system disk").to_owned()
     } else if data_disks == 1 {
-        "The system disk and 1 attached data disk".to_owned()
+        boxcraft_i18n::tr("The system disk and 1 attached data disk").to_owned()
     } else {
-        format!("The system disk and {data_disks} attached data disks")
+        boxcraft_i18n::tf!(
+            "The system disk and {data_disks} attached data disks",
+            "系统盘和 {data_disks} 个已附加数据盘",
+            data_disks = data_disks
+        )
     };
     let mut carried = vec![
-        format!(
-            "{disk_summary}, with the full offline snapshot tree and per-snapshot hardware metadata, SHA-256 verified on import."
+        boxcraft_i18n::tf!(
+            "{disk_summary}, with the full offline snapshot tree and per-snapshot hardware metadata, SHA-256 verified on import.",
+            "{disk_summary}，以及完整的离线快照树和每个快照的硬件元数据，导入时通过 SHA-256 校验。",
+            disk_summary = disk_summary
         ),
         format!(
             "Sanitized portable machine settings: guest label ({}), {} processor{}, {} MiB of memory, {} architecture and {} firmware.",
@@ -224,7 +238,10 @@ impl Manager {
 
     #[cfg(not(qemu_host))]
     pub fn export_archive(&self, _: MachineId, _: &Path, _: ArchiveExportOptions) -> Result<Exported, String> {
-        Err("Portable archive export requires a QEMU disk, on Linux x86-64, an Apple silicon Mac or Windows x64".into())
+        Err(boxcraft_i18n::tr(
+            "Portable archive export requires a QEMU disk, on Linux x86-64, an Apple silicon Mac or Windows x64",
+        )
+        .into())
     }
 
     /// Import a verified `.boxcraft` portable archive into a new powered-off, disconnected machine
@@ -242,7 +259,10 @@ impl Manager {
                 all(target_os = "macos", target_arch = "aarch64")
             ))
         {
-            return Err("Importing archives with data disks requires Linux x86-64 or an Apple silicon Mac".into());
+            return Err(boxcraft_i18n::tr(
+                "Importing archives with data disks requires Linux x86-64 or an Apple silicon Mac",
+            )
+            .into());
         }
         super::storage::import_profile(summary.architecture, summary.firmware)?;
         let probe = Definition {
@@ -265,7 +285,10 @@ impl Manager {
 
     #[cfg(not(qemu_host))]
     pub fn import_archive(&mut self, _: &Path, _: Option<String>) -> Result<(MachineId, ArchiveSummary), String> {
-        Err("Portable archive import requires QEMU on Linux x86-64, an Apple silicon Mac or Windows x64".into())
+        Err(boxcraft_i18n::tr(
+            "Portable archive import requires QEMU on Linux x86-64, an Apple silicon Mac or Windows x64",
+        )
+        .into())
     }
 
     #[cfg(not(qemu_host))]
@@ -276,12 +299,16 @@ impl Manager {
         _: ApplianceExport,
         _: ExportOptions,
     ) -> Result<Exported, String> {
-        Err("Appliance export requires a QEMU disk, on Linux x86-64, an Apple silicon Mac or Windows x64".into())
+        Err(boxcraft_i18n::tr(
+            "Appliance export requires a QEMU disk, on Linux x86-64, an Apple silicon Mac or Windows x64",
+        )
+        .into())
     }
 
     #[cfg(not(qemu_host))]
     pub fn export_disk(&self, _: MachineId, _: &Path, _: ExportOptions) -> Result<Exported, String> {
-        Err("Disk export requires a QEMU disk, on Linux x86-64, an Apple silicon Mac or Windows x64".into())
+        Err(boxcraft_i18n::tr("Disk export requires a QEMU disk, on Linux x86-64, an Apple silicon Mac or Windows x64")
+            .into())
     }
 }
 

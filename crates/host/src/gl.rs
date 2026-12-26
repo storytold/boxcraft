@@ -413,25 +413,31 @@ pub(crate) fn evaluate(facts: Facts) -> Readiness3d {
             facts.software_env.as_deref().unwrap_or_default()
         )),
         _ if report.render_nodes.is_empty() => Some(
-            "This computer has no GPU render node in /dev/dri. 3D needs a GPU with a Linux graphics driver.".to_owned(),
+            boxcraft_i18n::tr(
+                "This computer has no GPU render node in /dev/dri. 3D needs a GPU with a Linux graphics driver.",
+            )
+            .to_owned(),
         ),
         _ if report.default_node.is_none() => {
             if report.render_nodes.iter().all(|n| n.software_driver) {
-                Some(format!(
+                Some(boxcraft_i18n::tf!(
                     "Only software or non-3D render nodes were found ({}). Hardware 3D acceleration requires a physical GPU driver.",
+                    "仅找到软件渲染或非 3D 渲染节点（{}）。硬件 3D 加速需要物理 GPU 驱动。",
                     report.render_nodes.iter().map(|n| n.path.as_str()).collect::<Vec<_>>().join(", ")
                 ))
             } else if let Some(failed) =
                 report.render_nodes.iter().find(|n| n.accessible && !n.software_driver && n.egl_ready == Some(false))
             {
-                let detail = failed.egl_error.as_deref().unwrap_or("EGL initialization failed");
-                Some(format!(
+                let detail = boxcraft_i18n::tr_str(failed.egl_error.as_deref().unwrap_or("EGL initialization failed"));
+                Some(boxcraft_i18n::tf!(
                     "QEMU egl-headless could not initialize any accessible hardware render node ({}: {detail}).",
+                    "QEMU egl-headless 无法初始化任何可访问的硬件渲染节点（{}：{detail}）。",
                     failed.path
                 ))
             } else {
-                Some(format!(
+                Some(boxcraft_i18n::tf!(
                     "BoxCraft cannot open any hardware render node ({}). Join the group that owns them, usually render: sudo usermod -aG render \"$USER\", then log out and in.",
+                    "BoxCraft 无法打开任何硬件渲染节点（{}）。请加入拥有这些节点的用户组，通常为 render：sudo usermod -aG render \"$USER\"，然后注销并重新登录。",
                     report.render_nodes.iter().map(|n| n.path.as_str()).collect::<Vec<_>>().join(", ")
                 ))
             }
@@ -556,16 +562,18 @@ pub(crate) fn args(config: &Definition, ready: &Readiness3d) -> Result<Option<Gl
 }
 
 /// The cached report, filled at the first ask. A report that refuses is read again before it is trusted.
-static CACHE: std::sync::Mutex<Option<Readiness3d>> = std::sync::Mutex::new(None);
+static CACHE: std::sync::Mutex<Option<(boxcraft_i18n::Locale, Readiness3d)>> = std::sync::Mutex::new(None);
 
 /// Whether a 3D display can start on this host. `fresh` reads everything again instead of the cached answer.
+/// Diagnostics are formatted for the active locale, so a language change invalidates the cached report.
 pub fn readiness_3d(fresh: bool) -> Readiness3d {
+    let locale = boxcraft_i18n::current();
     let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     match &*cache {
-        Some(report) if !fresh => report.clone(),
+        Some((cached, report)) if !fresh && *cached == locale => report.clone(),
         _ => {
             let report = probe();
-            *cache = Some(report.clone());
+            *cache = Some((locale, report.clone()));
             report
         }
     }

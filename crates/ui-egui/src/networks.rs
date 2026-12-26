@@ -89,12 +89,14 @@ impl Page {
 
     pub(super) fn show(&mut self, ui: &mut Ui, manager: &mut Manager) -> Option<Event> {
         let mut event = None;
-        heading(ui, "Virtual networks");
+        heading(ui, boxcraft_i18n::tr("Virtual networks"));
         caption(
             ui,
-            "Library-defined virtual networks for QEMU disk guests. NAT and Isolated networks use their own \
-             non-overlapping subnets, built-in DHCP and optional IPv6 or DNS domain. Internal networks isolate \
-             Linux QEMU guests on a private Layer-2 segment with no route to the host or LAN.",
+            boxcraft_i18n::tr(
+                "Library-defined virtual networks for QEMU disk guests. NAT and Isolated networks use their own \
+                 non-overlapping subnets, built-in DHCP and optional IPv6 or DNS domain. Internal networks isolate \
+                 Linux QEMU guests on a private Layer-2 segment with no route to the host or LAN.",
+            ),
         );
         ui.add_space(gaps(ui).stack);
 
@@ -102,8 +104,10 @@ impl Page {
         if networks.is_empty() {
             caption(
                 ui,
-                "No named virtual networks yet. Create one below, then choose Named network in a machine's Network \
-                 settings.",
+                boxcraft_i18n::tr(
+                    "No named virtual networks yet. Create one below, then choose Named network in a machine's Network \
+                     settings.",
+                ),
             );
         } else {
             for net in &networks {
@@ -131,15 +135,15 @@ impl Page {
     ) {
         ui.horizontal_wrapped(|ui| {
             Text::new(net.name.clone()).show(ui);
-            Badge::new(net.mode.label()).show(ui);
-            Badge::new(if net.active { "Active" } else { "Stopped" }).show(ui);
+            Badge::new(boxcraft_i18n::tr(net.mode.label())).show(ui);
+            Badge::new(boxcraft_i18n::tr(if net.active { "Active" } else { "Stopped" })).show(ui);
         });
         caption(ui, &network_summary(net));
         if attached.is_empty() {
-            caption(ui, "No machines attached.");
+            caption(ui, boxcraft_i18n::tr("No machines attached."));
         } else {
             ui.horizontal_wrapped(|ui| {
-                caption(ui, "Attached machines:");
+                caption(ui, boxcraft_i18n::tr("Attached machines:"));
                 for (id, name) in attached {
                     if Button::new(name.clone()).variant(Variant::GHOST).show(ui).clicked() {
                         *event = Some(Event::GoTo(*id));
@@ -149,17 +153,22 @@ impl Page {
         }
         ui.add_space(gaps(ui).inline);
         ui.horizontal_wrapped(|ui| {
-            if Button::new("Edit").variant(Variant::SECONDARY).show(ui).clicked() {
+            if Button::new(boxcraft_i18n::tr("Edit")).variant(Variant::SECONDARY).show(ui).clicked() {
                 self.load_for_edit(net);
             }
-            let toggle_label = if net.active { "Stop" } else { "Start" };
+            let toggle_label = boxcraft_i18n::tr(if net.active { "Stop" } else { "Start" });
             if Button::new(toggle_label).variant(Variant::SECONDARY).show(ui).clicked() {
                 match manager.set_network_active(&net.name, !net.active) {
                     Ok(updated) => {
                         self.error.clear();
-                        let state = if updated.active { "started" } else { "stopped" };
+                        let state = boxcraft_i18n::tr(if updated.active { "started" } else { "stopped" });
                         *event = Some(Event::Said {
-                            text: format!("Virtual network {} {state}.", updated.name),
+                            text: boxcraft_i18n::tf!(
+                                "Virtual network {} {state}.",
+                                "虚拟网络 {} {state}。",
+                                updated.name,
+                                state = state
+                            ),
                             renamed: None,
                         });
                     }
@@ -167,11 +176,14 @@ impl Page {
                 }
             }
             let can_delete = attached.is_empty();
-            let mut delete_btn =
-                Button::new("Delete…").icon(IconId::new("trash")).variant(Variant::DANGER).enabled(can_delete);
+            let mut delete_btn = Button::new(boxcraft_i18n::tr("Delete…"))
+                .icon(IconId::new("trash"))
+                .variant(Variant::DANGER)
+                .enabled(can_delete);
             if !can_delete {
-                delete_btn =
-                    delete_btn.tooltip(TooltipSpec::new("Detach every machine from this network before deleting it."));
+                delete_btn = delete_btn.tooltip(TooltipSpec::new(boxcraft_i18n::tr(
+                    "Detach every machine from this network before deleting it.",
+                )));
             }
             if delete_btn.show(ui).clicked() {
                 self.confirm_delete = Some(net.name.clone());
@@ -181,14 +193,20 @@ impl Page {
 
         if self.confirm_delete.as_deref() == Some(net.name.as_str()) {
             ui.add_space(gaps(ui).inline);
-            Text::new(format!("Delete virtual network {}?", net.name)).show(ui);
-            caption(ui, "This removes the network definition from this library and cannot be undone.");
+            Text::new(boxcraft_i18n::tf!("Delete virtual network {}?", "删除虚拟网络 {}？", net.name)).show(ui);
+            caption(
+                ui,
+                boxcraft_i18n::tr("This removes the network definition from this library and cannot be undone."),
+            );
             let focus = std::mem::take(&mut self.focus_question);
             let mut delete_now = false;
             let mut cancel_delete = false;
             ui.horizontal_wrapped(|ui| {
-                delete_now = action(ui, "Delete network", "trash", Variant::DANGER);
-                let stay = Button::new("Cancel").icon(IconId::new("x_circle")).variant(Variant::SECONDARY).show(ui);
+                delete_now = action(ui, boxcraft_i18n::tr("Delete network"), "trash", Variant::DANGER);
+                let stay = Button::new(boxcraft_i18n::tr("Cancel"))
+                    .icon(IconId::new("x_circle"))
+                    .variant(Variant::SECONDARY)
+                    .show(ui);
                 if focus {
                     stay.response.request_focus();
                 }
@@ -204,8 +222,10 @@ impl Page {
                         }
                         self.confirm_delete = None;
                         self.error.clear();
-                        *event =
-                            Some(Event::Said { text: format!("Deleted virtual network {}.", net.name), renamed: None });
+                        *event = Some(Event::Said {
+                            text: boxcraft_i18n::tf!("Deleted virtual network {}.", "已删除虚拟网络 {}。", net.name),
+                            renamed: None,
+                        });
                     }
                     Err(error) => {
                         self.confirm_delete = None;
@@ -217,15 +237,25 @@ impl Page {
     }
 
     fn editor_form(&mut self, ui: &mut Ui, manager: &mut Manager, event: &mut Option<Event>) {
-        section(ui, if self.editing.is_some() { "Edit virtual network" } else { "New virtual network" });
+        section(
+            ui,
+            boxcraft_i18n::tr(if self.editing.is_some() { "Edit virtual network" } else { "New virtual network" }),
+        );
         if let Some(original) = &self.editing {
-            caption(ui, &format!("Editing {original}. Renaming updates every attached machine atomically."));
+            caption(
+                ui,
+                &boxcraft_i18n::tf!(
+                    "Editing {original}. Renaming updates every attached machine atomically.",
+                    "正在编辑 {original}。重命名将以原子方式更新所有已附加的虚拟机。",
+                    original = original
+                ),
+            );
         }
         ui.horizontal_wrapped(|ui| {
-            Text::new("Mode").show(ui);
+            Text::new(boxcraft_i18n::tr("Mode")).show(ui);
             for mode in VirtualNetworkMode::ALL {
                 let selected = self.mode == mode;
-                if Button::new(mode.label())
+                if Button::new(boxcraft_i18n::tr(mode.label()))
                     .variant(if selected { Variant::PRIMARY } else { Variant::SECONDARY })
                     .selected(selected)
                     .show(ui)
@@ -238,19 +268,19 @@ impl Page {
         caption(ui, mode_note(self.mode));
         ui.add_space(gaps(ui).inline);
 
-        FieldGroup::new("Virtual network fields").show(ui, |ui, _| {
-            Field::new("Name").show(ui, |ui, _| {
-                TextField::new("Name", Bind::bound(&mut self.name))
+        FieldGroup::new(boxcraft_i18n::tr("Virtual network fields")).show(ui, |ui, _| {
+            Field::new(boxcraft_i18n::tr("Name")).show(ui, |ui, _| {
+                TextField::new(boxcraft_i18n::tr("Name"), Bind::bound(&mut self.name))
                     .id_salt("vnet_name")
                     .placeholder("lab-a")
                     .sizing(Sizing::Fill)
                     .show(ui)
             });
-            let ipv4_label = if self.mode == VirtualNetworkMode::Internal {
+            let ipv4_label = boxcraft_i18n::tr(if self.mode == VirtualNetworkMode::Internal {
                 "IPv4 subnet (optional label)"
             } else {
                 "IPv4 subnet (CIDR)"
-            };
+            });
             Field::new(ipv4_label).show(ui, |ui, _| {
                 TextField::new(ipv4_label, Bind::bound(&mut self.ipv4))
                     .id_salt("vnet_ipv4")
@@ -259,19 +289,19 @@ impl Page {
                     .show(ui)
             });
             if self.mode != VirtualNetworkMode::Internal {
-                Field::new("DHCP start (optional)").show(ui, |ui, _| {
-                    TextField::new("DHCP start (optional)", Bind::bound(&mut self.dhcp_start))
+                Field::new(boxcraft_i18n::tr("DHCP start (optional)")).show(ui, |ui, _| {
+                    TextField::new(boxcraft_i18n::tr("DHCP start (optional)"), Bind::bound(&mut self.dhcp_start))
                         .id_salt("vnet_dhcp")
                         .placeholder("192.168.100.15")
                         .sizing(Sizing::Fill)
                         .show(ui)
                 });
             }
-            let ipv6_label = if self.mode == VirtualNetworkMode::Internal {
+            let ipv6_label = boxcraft_i18n::tr(if self.mode == VirtualNetworkMode::Internal {
                 "IPv6 subnet (optional label)"
             } else {
                 "IPv6 subnet (optional)"
-            };
+            });
             Field::new(ipv6_label).show(ui, |ui, _| {
                 TextField::new(ipv6_label, Bind::bound(&mut self.ipv6))
                     .id_salt("vnet_ipv6")
@@ -280,8 +310,8 @@ impl Page {
                     .show(ui)
             });
             if self.mode != VirtualNetworkMode::Internal {
-                Field::new("DNS domain (optional)").show(ui, |ui, _| {
-                    TextField::new("DNS domain (optional)", Bind::bound(&mut self.dns_domain))
+                Field::new(boxcraft_i18n::tr("DNS domain (optional)")).show(ui, |ui, _| {
+                    TextField::new(boxcraft_i18n::tr("DNS domain (optional)"), Bind::bound(&mut self.dns_domain))
                         .id_salt("vnet_dns")
                         .placeholder("lab.internal")
                         .sizing(Sizing::Fill)
@@ -292,11 +322,11 @@ impl Page {
 
         if !self.error.is_empty() {
             ui.add_space(gaps(ui).inline);
-            problem(ui, &self.error);
+            problem(ui, boxcraft_i18n::tr_str(&self.error));
         }
         ui.add_space(gaps(ui).stack);
         ui.horizontal_wrapped(|ui| {
-            let submit = if self.editing.is_some() { "Save network" } else { "Create network" };
+            let submit = boxcraft_i18n::tr(if self.editing.is_some() { "Save network" } else { "Create network" });
             if action(ui, submit, "check", Variant::PRIMARY) {
                 let original = self.editing.clone();
                 let result = if let Some(ref original) = original {
@@ -307,17 +337,24 @@ impl Page {
                 };
                 match result {
                     Ok(saved) => {
-                        let verb = if original.is_some() { "Saved" } else { "Created" };
+                        let was_editing = original.is_some();
                         let renamed = original
                             .filter(|prev| !prev.eq_ignore_ascii_case(&saved.name) || prev != &saved.name)
                             .map(|prev| (prev, saved.name.clone()));
                         self.reset_form();
-                        *event = Some(Event::Said { text: format!("{verb} virtual network {}.", saved.name), renamed });
+                        let text = if was_editing {
+                            boxcraft_i18n::tf!("Saved virtual network {}.", "已保存虚拟网络 {}。", saved.name)
+                        } else {
+                            boxcraft_i18n::tf!("Created virtual network {}.", "已创建虚拟网络 {}。", saved.name)
+                        };
+                        *event = Some(Event::Said { text, renamed });
                     }
                     Err(error) => self.error = error.to_string(),
                 }
             }
-            if self.editing.is_some() && Button::new("Cancel edit").variant(Variant::SECONDARY).show(ui).clicked() {
+            if self.editing.is_some()
+                && Button::new(boxcraft_i18n::tr("Cancel edit")).variant(Variant::SECONDARY).show(ui).clicked()
+            {
                 self.reset_form();
             }
             if crate::cancel(ui) {
@@ -330,21 +367,23 @@ impl Page {
 pub(super) fn network_summary(net: &VirtualNetwork) -> String {
     let mut parts = Vec::new();
     if let Some(ipv4) = &net.ipv4_subnet {
-        parts.push(format!("IPv4 {ipv4}"));
+        parts.push(boxcraft_i18n::tf!("IPv4 {ipv4}", "IPv4 {ipv4}", ipv4 = ipv4));
     }
     if let Some(dhcp) = &net.dhcp_start {
-        parts.push(format!("DHCP from {dhcp}"));
+        parts.push(boxcraft_i18n::tf!("DHCP from {dhcp}", "DHCP 起始于 {dhcp}", dhcp = dhcp));
     }
     if let Some(ipv6) = &net.ipv6_subnet {
-        parts.push(format!("IPv6 {ipv6}"));
+        parts.push(boxcraft_i18n::tf!("IPv6 {ipv6}", "IPv6 {ipv6}", ipv6 = ipv6));
     }
     if let Some(domain) = &net.dns_domain {
-        parts.push(format!("DNS {domain}"));
+        parts.push(boxcraft_i18n::tf!("DNS {domain}", "DNS {domain}", domain = domain));
     }
     if parts.is_empty() {
         match net.mode {
-            VirtualNetworkMode::Internal => "Isolated Layer-2 Ethernet segment (no built-in DHCP).".into(),
-            _ => "No subnet details saved.".into(),
+            VirtualNetworkMode::Internal => {
+                boxcraft_i18n::tr("Isolated Layer-2 Ethernet segment (no built-in DHCP).").into()
+            }
+            _ => boxcraft_i18n::tr("No subnet details saved.").into(),
         }
     } else {
         parts.join("   ·   ")
@@ -352,7 +391,7 @@ pub(super) fn network_summary(net: &VirtualNetwork) -> String {
 }
 
 fn mode_note(mode: VirtualNetworkMode) -> &'static str {
-    match mode {
+    boxcraft_i18n::tr(match mode {
         VirtualNetworkMode::Nat => {
             "NAT: guests get DHCP on this subnet and reach the LAN and internet. Host reaches guests via port forwarding."
         }
@@ -362,7 +401,7 @@ fn mode_note(mode: VirtualNetworkMode) -> &'static str {
         VirtualNetworkMode::Internal => {
             "Internal: private Ethernet segment shared only by Linux QEMU guests attached to this network. No route to host or internet and no built-in DHCP."
         }
-    }
+    })
 }
 
 impl crate::Desktop {

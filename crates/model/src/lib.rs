@@ -53,7 +53,7 @@ impl std::str::FromStr for Network {
         Self::ALL
             .into_iter()
             .find(|mode| mode.label().eq_ignore_ascii_case(value))
-            .ok_or("choose disconnected, nat, host-only, internal, bridged or named")
+            .ok_or(boxcraft_i18n::tr("choose disconnected, nat, host-only, internal, bridged or named"))
     }
 }
 
@@ -834,7 +834,7 @@ impl Definition {
         }
         if self.network == Network::Named && self.virtual_network.is_empty() {
             return Err(Invalid::VirtualNetwork(
-                "Choose a named virtual network, or choose another network mode".into(),
+                boxcraft_i18n::tr("Choose a named virtual network, or choose another network mode").into(),
             ));
         }
         if let Some(remote) = &self.remote_display {

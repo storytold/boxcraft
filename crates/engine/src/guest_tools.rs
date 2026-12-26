@@ -215,6 +215,8 @@ impl CheckpointMode {
     }
 }
 
+/// Snapshot names must stay ASCII for both offline and running snapshot creation and for the
+/// rollback command printed in guidance, whatever the display language is.
 const DRIVER_CHECKPOINT_PREFIX: &str = "Before guest tools ";
 
 fn suggested_checkpoint_name() -> String {
@@ -243,7 +245,7 @@ fn latest_driver_checkpoint(tree: &crate::SnapshotTree) -> Option<String> {
 fn validate_checkpoint_note(text: &str) -> Result<String, String> {
     let trimmed = text.trim();
     if trimmed.chars().count() > 256 || text.chars().any(char::is_control) {
-        return Err("Use up to 256 characters on one line for a snapshot description.".into());
+        return Err(boxcraft_i18n::tr("Use up to 256 characters on one line for a snapshot description.").into());
     }
     Ok(trimmed.to_owned())
 }
@@ -321,7 +323,7 @@ impl Manager {
     fn driver_checkpoint_mode(&self, id: MachineId) -> Result<CheckpointMode, String> {
         let machine = self.get(id).map_err(|e| e.to_string())?;
         if machine.disk.is_none() {
-            return Err("Attach a disk before taking a pre-change checkpoint.".into());
+            return Err(boxcraft_i18n::tr("Attach a disk before taking a pre-change checkpoint.").into());
         }
         const QCOW_STORE_HOST: bool = cfg!(any(
             all(target_os = "linux", target_arch = "x86_64"),
@@ -329,7 +331,9 @@ impl Manager {
             target_os = "windows"
         ));
         if !QCOW_STORE_HOST {
-            return Err("Pre-change checkpoints require a host with QEMU QCOW2 snapshot support.".into());
+            return Err(
+                boxcraft_i18n::tr("Pre-change checkpoints require a host with QEMU QCOW2 snapshot support.").into()
+            );
         }
         match self.disk_engine(id) {
             Some(DiskEngine::Qemu) => {}

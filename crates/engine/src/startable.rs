@@ -4,11 +4,15 @@ use super::{Definition, MachineId, Manager};
 pub(crate) fn tpm_non_qemu_error(engine: crate::DiskEngine) -> String {
     match engine {
         crate::DiskEngine::Apple => {
-            "Apple's Virtualization framework does not provide a TPM. Turn the TPM off, or use a QEMU disk on an Arm64 machine."
-                .into()
+            boxcraft_i18n::tr(
+                "Apple's Virtualization framework does not provide a TPM. Turn the TPM off, or use a QEMU disk on an Arm64 machine.",
+            )
+            .into()
         }
-        _ => "BoxCraft provides a TPM for QEMU disks on Linux x86-64 and Arm64 on Apple silicon only. Turn the TPM off to use this disk."
-            .into(),
+        _ => boxcraft_i18n::tr(
+            "BoxCraft provides a TPM for QEMU disks on Linux x86-64 and Arm64 on Apple silicon only. Turn the TPM off to use this disk.",
+        )
+        .into(),
     }
 }
 

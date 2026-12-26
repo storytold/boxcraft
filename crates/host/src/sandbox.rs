@@ -28,6 +28,10 @@ use serde::{Deserialize, Serialize};
 const TRAMPOLINE_ARG: &str = "__boxcraft-landlock-exec";
 #[cfg(any(test, target_os = "linux"))]
 const TRAMPOLINE_ENV: &str = "BOXCRAFT_LANDLOCK_POLICY";
+/// The parent's resolved display language, so the fresh trampoline process formats diagnostics
+/// in the selected language even before the UI calls `boxcraft_i18n::init`.
+#[cfg(any(test, target_os = "linux"))]
+const TRAMPOLINE_LOCALE_ENV: &str = "BOXCRAFT_LANDLOCK_LOCALE";
 #[cfg(any(test, target_os = "linux"))]
 const MAX_POLICY_BYTES: usize = 64 * 1024;
 
@@ -326,9 +330,13 @@ fn build_ruleset(policy: &FsPolicy) -> Result<landlock::RulesetCreated, String> 
 
     let mut ruleset = Ruleset::default()
         .handle_access(AccessFs::from_all(TARGET_ABI))
-        .map_err(|e| format!("Landlock handle_access failed: {e}"))?
+        .map_err(|e| {
+            boxcraft_i18n::tf!("Landlock handle_access failed: {e}", "Landlock handle_access 失败：{e}", e = e)
+        })?
         .create()
-        .map_err(|e| format!("Landlock ruleset creation failed: {e}"))?;
+        .map_err(|e| {
+            boxcraft_i18n::tf!("Landlock ruleset creation failed: {e}", "Landlock 规则集创建失败：{e}", e = e)
+        })?;
 
     let add_entry = |ruleset: &mut RulesetCreated,
                      path: &Path,
@@ -339,17 +347,36 @@ fn build_ruleset(policy: &FsPolicy) -> Result<landlock::RulesetCreated, String> 
         let meta = match std::fs::metadata(path) {
             Ok(meta) => meta,
             Err(_) if !required => return Ok(()),
-            Err(e) => return Err(format!("Landlock cannot inspect required path {}: {e}", path.display())),
+            Err(e) => {
+                return Err(boxcraft_i18n::tf!(
+                    "Landlock cannot inspect required path {}: {e}",
+                    "Landlock 无法检查必需路径 {}：{e}",
+                    path.display(),
+                    e = e
+                ));
+            }
         };
         let fd = match PathFd::new(path) {
             Ok(fd) => fd,
             Err(_) if !required => return Ok(()),
-            Err(e) => return Err(format!("Landlock cannot open required path {}: {e}", path.display())),
+            Err(e) => {
+                return Err(boxcraft_i18n::tf!(
+                    "Landlock cannot open required path {}: {e}",
+                    "Landlock 无法打开必需路径 {}：{e}",
+                    path.display(),
+                    e = e
+                ));
+            }
         };
         let access = if meta.is_dir() { dir_access } else { file_access & AccessFs::from_file(TARGET_ABI) };
-        ruleset
-            .add_rule(PathBeneath::new(fd, access))
-            .map_err(|e| format!("Landlock rule failed for {}: {e}", path.display()))?;
+        ruleset.add_rule(PathBeneath::new(fd, access)).map_err(|e| {
+            boxcraft_i18n::tf!(
+                "Landlock rule failed for {}: {e}",
+                "Landlock 为 {} 添加规则失败：{e}",
+                path.display(),
+                e = e
+            )
+        })?;
         Ok(())
     };
 
@@ -387,9 +414,11 @@ fn build_ruleset(policy: &FsPolicy) -> Result<landlock::RulesetCreated, String> 
 #[cfg(target_os = "linux")]
 fn apply_landlock(policy: &FsPolicy) -> Result<(), String> {
     let ruleset = build_ruleset(policy)?;
-    let status = ruleset.restrict_self().map_err(|e| format!("Landlock restrict_self failed: {e}"))?;
+    let status = ruleset.restrict_self().map_err(|e| {
+        boxcraft_i18n::tf!("Landlock restrict_self failed: {e}", "Landlock restrict_self 失败：{e}", e = e)
+    })?;
     if matches!(status.ruleset, landlock::RulesetStatus::NotEnforced) {
-        return Err("Landlock ruleset was not enforced by the kernel".into());
+        return Err(boxcraft_i18n::tr("Landlock ruleset was not enforced by the kernel").into());
     }
     Ok(())
 }
@@ -405,7 +434,9 @@ fn build_trampoline_command(
     policy: &FsPolicy,
     tmpdir: Option<&Path>,
 ) -> Result<Command, String> {
-    let encoded = serde_json::to_string(policy).map_err(|e| format!("Cannot encode Landlock policy ({e})"))?;
+    let encoded = serde_json::to_string(policy).map_err(|e| {
+        boxcraft_i18n::tf!("Cannot encode Landlock policy ({e})", "无法编码 Landlock 策略（{e}）", e = e)
+    })?;
     if encoded.len() > MAX_POLICY_BYTES {
         return Err("Landlock policy exceeds size limit".into());
     }
@@ -427,6 +458,7 @@ fn build_trampoline_command(
         wrapped.env("TMPDIR", tmp);
     }
     wrapped.env(TRAMPOLINE_ENV, encoded);
+    wrapped.env(TRAMPOLINE_LOCALE_ENV, boxcraft_i18n::current().as_str());
     wrapped.arg(TRAMPOLINE_ARG).arg("--").arg(cmd.get_program()).args(cmd.get_args());
     Ok(wrapped)
 }
@@ -450,6 +482,12 @@ pub fn init_trampoline() {
         TRAMPOLINE_READY.store(true, Ordering::Relaxed);
         return;
     }
+    if let Some(locale) = std::env::var_os(TRAMPOLINE_LOCALE_ENV)
+        .and_then(|value| value.into_string().ok())
+        .and_then(|value| boxcraft_i18n::Locale::parse(&value))
+    {
+        boxcraft_i18n::set(locale);
+    }
 
     let fail = |code: i32, msg: &str| -> ! {
         eprintln!("boxcraft-landlock: {msg}");
@@ -457,25 +495,26 @@ pub fn init_trampoline() {
     };
 
     if args.next().as_deref() != Some(OsStr::new("--")) {
-        fail(126, "missing '--' separator before confined command");
+        fail(126, boxcraft_i18n::tr("missing '--' separator before confined command"));
     }
     let Some(program) = args.next() else {
-        fail(126, "missing executable path after '--'");
+        fail(126, boxcraft_i18n::tr("missing executable path after '--'"));
     };
-    let policy_str = raw_policy.to_str().unwrap_or_else(|| fail(126, "non-UTF-8 Landlock policy"));
+    let policy_str = raw_policy.to_str().unwrap_or_else(|| fail(126, boxcraft_i18n::tr("non-UTF-8 Landlock policy")));
     if policy_str.len() > MAX_POLICY_BYTES {
-        fail(126, "Landlock policy exceeds size limit");
+        fail(126, boxcraft_i18n::tr("Landlock policy exceeds size limit"));
     }
-    let policy: FsPolicy =
-        serde_json::from_str(policy_str).unwrap_or_else(|e| fail(126, &format!("invalid Landlock policy: {e}")));
+    let policy: FsPolicy = serde_json::from_str(policy_str).unwrap_or_else(|e| {
+        fail(126, &boxcraft_i18n::tf!("invalid Landlock policy: {e}", "无效的 Landlock 策略：{e}", e = e))
+    });
     if let Err(err) = apply_landlock(&policy) {
         fail(126, &err);
     }
 
     let mut target = Command::new(program);
-    target.args(args).env_remove(TRAMPOLINE_ENV);
+    target.args(args).env_remove(TRAMPOLINE_ENV).env_remove(TRAMPOLINE_LOCALE_ENV);
     let err = target.exec();
-    fail(127, &format!("exec failed: {err}"));
+    fail(127, &boxcraft_i18n::tf!("exec failed: {err}", "执行失败：{err}", err = err));
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -492,8 +531,13 @@ pub fn wrap_command(cmd: Command, policy: &FsPolicy, tmpdir: Option<&Path>) -> R
     if !TRAMPOLINE_READY.load(Ordering::Relaxed) || !landlock_available() {
         return Ok(cmd);
     }
-    let launcher =
-        std::env::current_exe().map_err(|e| format!("Cannot locate BoxCraft binary for Landlock confinement ({e})"))?;
+    let launcher = std::env::current_exe().map_err(|e| {
+        boxcraft_i18n::tf!(
+            "Cannot locate BoxCraft binary for Landlock confinement ({e})",
+            "无法找到用于 Landlock 隔离的 BoxCraft 可执行文件（{e}）",
+            e = e
+        )
+    })?;
     build_trampoline_command(&launcher, &cmd, policy, tmpdir)
 }
 
@@ -731,6 +775,9 @@ mod tests {
         assert!(envs.contains(&(OsStr::new("KEEP_VAR"), Some(OsStr::new("yes")))));
         assert!(envs.contains(&(OsStr::new("DROP_VAR"), None)));
         assert!(envs.contains(&(OsStr::new("TMPDIR"), Some(OsStr::new("/var/lib/boxcraft/vm-1")))));
+        assert!(
+            envs.contains(&(OsStr::new(TRAMPOLINE_LOCALE_ENV), Some(OsStr::new(boxcraft_i18n::current().as_str()))))
+        );
         let encoded = envs
             .iter()
             .find_map(|(k, v)| (*k == OsStr::new(TRAMPOLINE_ENV)).then_some(v.unwrap()))

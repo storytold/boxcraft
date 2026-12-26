@@ -49,7 +49,7 @@ impl FromStr for VirtualNetworkMode {
         Self::ALL
             .into_iter()
             .find(|mode| mode.label().eq_ignore_ascii_case(value))
-            .ok_or("choose nat, isolated or internal")
+            .ok_or(boxcraft_i18n::tr("choose nat, isolated or internal"))
     }
 }
 
@@ -92,7 +92,10 @@ impl VirtualNetwork {
             && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
         if !valid {
             return Err(Invalid::VirtualNetwork(
-                "Virtual network name must be 1–40 ASCII letters, digits, hyphens or underscores, starting with a letter or digit".into(),
+                boxcraft_i18n::tr(
+                    "Virtual network name must be 1–40 ASCII letters, digits, hyphens or underscores, starting with a letter or digit",
+                )
+                .into(),
             ));
         }
         Ok(())
@@ -114,7 +117,10 @@ impl VirtualNetwork {
             VirtualNetworkMode::Nat | VirtualNetworkMode::Isolated => {
                 let Some((net, prefix)) = ipv4 else {
                     return Err(Invalid::VirtualNetwork(
-                        "NAT and Isolated virtual networks require an IPv4 subnet such as 192.168.100.0/24".into(),
+                        boxcraft_i18n::tr(
+                            "NAT and Isolated virtual networks require an IPv4 subnet such as 192.168.100.0/24",
+                        )
+                        .into(),
                     ));
                 };
                 if let Some(start) = &self.dhcp_start {
@@ -127,7 +133,10 @@ impl VirtualNetwork {
             VirtualNetworkMode::Internal => {
                 if self.dhcp_start.is_some() || self.dns_domain.is_some() {
                     return Err(Invalid::VirtualNetwork(
-                        "Internal virtual networks are Layer-2 segments without DHCP or DNS; remove DHCP start and DNS domain".into(),
+                        boxcraft_i18n::tr(
+                        "Internal virtual networks are Layer-2 segments without DHCP or DNS; remove DHCP start and DNS domain",
+                    )
+                    .into(),
                     ));
                 }
             }
@@ -138,8 +147,9 @@ impl VirtualNetwork {
     /// Validate a complete library network list: valid entries, unique names, and non-overlapping IPv4/IPv6 pools.
     pub fn validate_all(networks: &[Self]) -> Result<(), Invalid> {
         if networks.len() > Self::MAX_NETWORKS {
-            return Err(Invalid::VirtualNetwork(format!(
+            return Err(Invalid::VirtualNetwork(boxcraft_i18n::tf!(
                 "A library holds at most {} named virtual networks",
+                "一个库最多容纳 {} 个命名虚拟网络",
                 Self::MAX_NETWORKS
             )));
         }
@@ -149,15 +159,21 @@ impl VirtualNetwork {
         for net in networks {
             net.validate()?;
             if !names.insert(net.name.to_ascii_lowercase()) {
-                return Err(Invalid::VirtualNetwork(format!("A virtual network named {} already exists", net.name)));
+                return Err(Invalid::VirtualNetwork(boxcraft_i18n::tf!(
+                    "A virtual network named {} already exists",
+                    "名为 {} 的虚拟网络已存在",
+                    net.name
+                )));
             }
             if let Some((addr, prefix)) = net.ipv4_cidr()? {
                 if let Some((other, _, _)) =
                     v4_pools.iter().find(|(_, o_addr, o_prefix)| ipv4_overlap((addr, prefix), (*o_addr, *o_prefix)))
                 {
-                    return Err(Invalid::VirtualNetwork(format!(
+                    return Err(Invalid::VirtualNetwork(boxcraft_i18n::tf!(
                         "Virtual network {} overlaps IPv4 subnet of {other}",
-                        net.name
+                        "虚拟网络 {} 与 {other} 的 IPv4 子网重叠",
+                        net.name,
+                        other = other
                     )));
                 }
                 v4_pools.push((&net.name, addr, prefix));
@@ -166,9 +182,11 @@ impl VirtualNetwork {
                 if let Some((other, _, _)) =
                     v6_pools.iter().find(|(_, o_addr, o_prefix)| ipv6_overlap((addr, prefix), (*o_addr, *o_prefix)))
                 {
-                    return Err(Invalid::VirtualNetwork(format!(
+                    return Err(Invalid::VirtualNetwork(boxcraft_i18n::tf!(
                         "Virtual network {} overlaps IPv6 subnet of {other}",
-                        net.name
+                        "虚拟网络 {} 与 {other} 的 IPv6 子网重叠",
+                        net.name,
+                        other = other
                     )));
                 }
                 v6_pools.push((&net.name, addr, prefix));
@@ -197,88 +215,109 @@ fn ipv6_overlap(a: (u128, u8), b: (u128, u8)) -> bool {
 }
 
 fn parse_ipv4_cidr(text: &str) -> Result<(u32, u8), Invalid> {
-    let (addr_str, prefix_str) = text
-        .split_once('/')
-        .ok_or_else(|| Invalid::VirtualNetwork("IPv4 subnet must use CIDR notation such as 192.168.100.0/24".into()))?;
-    let addr: Ipv4Addr =
-        addr_str.parse().map_err(|_| Invalid::VirtualNetwork("IPv4 subnet has an invalid IPv4 address".into()))?;
-    let prefix: u8 = prefix_str
+    let (addr_str, prefix_str) = text.split_once('/').ok_or_else(|| {
+        Invalid::VirtualNetwork(boxcraft_i18n::tr("IPv4 subnet must use CIDR notation such as 192.168.100.0/24").into())
+    })?;
+    let addr: Ipv4Addr = addr_str
         .parse()
-        .map_err(|_| Invalid::VirtualNetwork("IPv4 subnet prefix must be a number between 16 and 28".into()))?;
+        .map_err(|_| Invalid::VirtualNetwork(boxcraft_i18n::tr("IPv4 subnet has an invalid IPv4 address").into()))?;
+    let prefix: u8 = prefix_str.parse().map_err(|_| {
+        Invalid::VirtualNetwork(boxcraft_i18n::tr("IPv4 subnet prefix must be a number between 16 and 28").into())
+    })?;
     if !(16..=28).contains(&prefix) {
-        return Err(Invalid::VirtualNetwork("IPv4 subnet prefix must be between /16 and /28".into()));
+        return Err(Invalid::VirtualNetwork(
+            boxcraft_i18n::tr("IPv4 subnet prefix must be between /16 and /28").into(),
+        ));
     }
     let bits = u32::from(addr);
     let mask = ipv4_mask(prefix);
     if bits & !mask != 0 {
-        return Err(Invalid::VirtualNetwork(format!(
+        return Err(Invalid::VirtualNetwork(boxcraft_i18n::tf!(
             "IPv4 subnet {text} must use the network base address {}/{prefix}",
-            Ipv4Addr::from(bits & mask)
+            "IPv4 子网 {text} 必须使用网络基地址 {}/{prefix}",
+            Ipv4Addr::from(bits & mask),
+            text = text,
+            prefix = prefix
         )));
     }
     let first_octet = addr.octets()[0];
     if first_octet == 0 || first_octet == 127 || first_octet >= 224 {
         return Err(Invalid::VirtualNetwork(
-            "IPv4 subnet cannot use 0.0.0.0/8, loopback 127.0.0.0/8, multicast or reserved ranges".into(),
+            boxcraft_i18n::tr("IPv4 subnet cannot use 0.0.0.0/8, loopback 127.0.0.0/8, multicast or reserved ranges")
+                .into(),
         ));
     }
     Ok((bits, prefix))
 }
 
 fn validate_dhcp_start(start: &str, net: u32, prefix: u8) -> Result<(), Invalid> {
-    let addr: Ipv4Addr =
-        start.parse().map_err(|_| Invalid::VirtualNetwork("DHCP start must be an IPv4 address".into()))?;
+    let addr: Ipv4Addr = start
+        .parse()
+        .map_err(|_| Invalid::VirtualNetwork(boxcraft_i18n::tr("DHCP start must be an IPv4 address").into()))?;
     let bits = u32::from(addr);
     let mask = ipv4_mask(prefix);
     let broadcast = net | !mask;
     if (bits & mask) != net {
-        return Err(Invalid::VirtualNetwork(format!(
+        return Err(Invalid::VirtualNetwork(boxcraft_i18n::tf!(
             "DHCP start {start} must lie inside {}/{prefix}",
-            Ipv4Addr::from(net)
+            "DHCP 起始地址 {start} 必须位于 {}/{prefix} 内",
+            Ipv4Addr::from(net),
+            start = start,
+            prefix = prefix
         )));
     }
     // Match QEMU SLIRP's default gateway (`net | (0x0202 & ~mask)`) and DNS (`net | (0x0203 & ~mask)`).
     let gateway = net | (0x0202 & !mask);
     let dns = net | (0x0203 & !mask);
     if bits == net || bits == broadcast || bits == gateway || bits == dns {
-        return Err(Invalid::VirtualNetwork(format!(
+        return Err(Invalid::VirtualNetwork(boxcraft_i18n::tf!(
             "DHCP start {start} conflicts with the network, broadcast, gateway ({}) or DNS ({}) address",
+            "DHCP 起始地址 {start} 与网络地址、广播地址、网关（{}）或 DNS（{}）地址冲突",
             Ipv4Addr::from(gateway),
             Ipv4Addr::from(dns),
+            start = start
         )));
     }
     Ok(())
 }
 
 fn parse_ipv6_cidr(text: &str) -> Result<(u128, u8), Invalid> {
-    let (addr_str, prefix_str) = text
-        .split_once('/')
-        .ok_or_else(|| Invalid::VirtualNetwork("IPv6 subnet must use CIDR notation such as fd00:100::/64".into()))?;
-    let addr: Ipv6Addr =
-        addr_str.parse().map_err(|_| Invalid::VirtualNetwork("IPv6 subnet has an invalid IPv6 address".into()))?;
-    let prefix: u8 = prefix_str
+    let (addr_str, prefix_str) = text.split_once('/').ok_or_else(|| {
+        Invalid::VirtualNetwork(boxcraft_i18n::tr("IPv6 subnet must use CIDR notation such as fd00:100::/64").into())
+    })?;
+    let addr: Ipv6Addr = addr_str
         .parse()
-        .map_err(|_| Invalid::VirtualNetwork("IPv6 subnet prefix must be a number between 64 and 120".into()))?;
+        .map_err(|_| Invalid::VirtualNetwork(boxcraft_i18n::tr("IPv6 subnet has an invalid IPv6 address").into()))?;
+    let prefix: u8 = prefix_str.parse().map_err(|_| {
+        Invalid::VirtualNetwork(boxcraft_i18n::tr("IPv6 subnet prefix must be a number between 64 and 120").into())
+    })?;
     if !(64..=120).contains(&prefix) {
-        return Err(Invalid::VirtualNetwork("IPv6 subnet prefix must be between /64 and /120".into()));
+        return Err(Invalid::VirtualNetwork(
+            boxcraft_i18n::tr("IPv6 subnet prefix must be between /64 and /120").into(),
+        ));
     }
     let bits = u128::from(addr);
     let mask = ipv6_mask(prefix);
     if bits & !mask != 0 {
-        return Err(Invalid::VirtualNetwork(format!(
+        return Err(Invalid::VirtualNetwork(boxcraft_i18n::tf!(
             "IPv6 subnet {text} must use the network base address {}/{prefix}",
-            Ipv6Addr::from(bits & mask)
+            "IPv6 子网 {text} 必须使用网络基地址 {}/{prefix}",
+            Ipv6Addr::from(bits & mask),
+            text = text,
+            prefix = prefix
         )));
     }
     if addr.is_unspecified() || addr.is_loopback() || addr.is_multicast() {
-        return Err(Invalid::VirtualNetwork("IPv6 subnet cannot be unspecified, loopback or multicast".into()));
+        return Err(Invalid::VirtualNetwork(
+            boxcraft_i18n::tr("IPv6 subnet cannot be unspecified, loopback or multicast").into(),
+        ));
     }
     Ok((bits, prefix))
 }
 
 fn validate_dns_domain(domain: &str) -> Result<(), Invalid> {
     if domain.is_empty() || domain.len() > VirtualNetwork::MAX_DOMAIN_CHARS {
-        return Err(Invalid::VirtualNetwork("DNS domain must be 1–63 ASCII characters".into()));
+        return Err(Invalid::VirtualNetwork(boxcraft_i18n::tr("DNS domain must be 1–63 ASCII characters").into()));
     }
     let valid = domain.split('.').all(|label| {
         !label.is_empty()
@@ -288,7 +327,10 @@ fn validate_dns_domain(domain: &str) -> Result<(), Invalid> {
     });
     if !valid {
         return Err(Invalid::VirtualNetwork(
-            "DNS domain must use dot-separated ASCII letters, digits or hyphens (such as lab.internal)".into(),
+            boxcraft_i18n::tr(
+                "DNS domain must use dot-separated ASCII letters, digits or hyphens (such as lab.internal)",
+            )
+            .into(),
         ));
     }
     Ok(())

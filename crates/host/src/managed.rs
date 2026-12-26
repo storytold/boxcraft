@@ -1132,7 +1132,7 @@ fn guest_path(guest: &str) -> Result<(), String> {
         return Err("Enter the guest path for the file".into());
     }
     if guest.split(['/', '\\']).any(|part| part == "..") {
-        return Err("Guest path must not contain '..' parent-directory traversal.".into());
+        return Err(boxcraft_i18n::tr("Guest path must not contain '..' parent-directory traversal.").into());
     }
     Ok(())
 }
@@ -1140,17 +1140,19 @@ fn guest_path(guest: &str) -> Result<(), String> {
 fn guest_dir_path(guest_dir: &str) -> Result<String, String> {
     guest_path(guest_dir)?;
     if !guest_dir.starts_with('/') {
-        return Err("Directory transfer expects an absolute POSIX guest path starting with '/'.".into());
+        return Err(
+            boxcraft_i18n::tr("Directory transfer expects an absolute POSIX guest path starting with '/'.").into()
+        );
     }
     if guest_dir.contains('\\') {
-        return Err("Directory transfer expects a POSIX guest path without backslashes.".into());
+        return Err(boxcraft_i18n::tr("Directory transfer expects a POSIX guest path without backslashes.").into());
     }
     let trimmed = guest_dir.trim_end_matches('/');
     if trimmed.is_empty() {
-        return Err("Choose a subdirectory inside the guest rather than '/'.".into());
+        return Err(boxcraft_i18n::tr("Choose a subdirectory inside the guest rather than '/'.").into());
     }
     if trimmed[1..].split('/').any(|part| part.is_empty() || part == "." || part == "..") {
-        return Err("Guest directory path must not contain empty, '.', or '..' components.".into());
+        return Err(boxcraft_i18n::tr("Guest directory path must not contain empty, '.', or '..' components.").into());
     }
     Ok(trimmed.to_owned())
 }
@@ -1165,7 +1167,7 @@ struct DirectoryTree {
 fn collect_directory_tree(root: &Path) -> Result<DirectoryTree, String> {
     let root_meta = root.symlink_metadata().map_err(text)?;
     if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return Err("Choose a regular directory (not a symbolic link) to send.".into());
+        return Err(boxcraft_i18n::tr("Choose a regular directory (not a symbolic link) to send.").into());
     }
     let mut dirs = Vec::new();
     let mut files = Vec::new();
@@ -1186,33 +1188,61 @@ fn collect_directory_tree(root: &Path) -> Result<DirectoryTree, String> {
                 || name.contains(['/', '\\'])
                 || name.chars().any(char::is_control)
             {
-                return Err(format!("Refusing unsafe file name {name:?} inside the directory."));
+                return Err(boxcraft_i18n::tf!(
+                    "Refusing unsafe file name {name:?} inside the directory.",
+                    "拒绝传输目录内不安全的文件名 {name:?}。",
+                    name = name
+                ));
             }
             let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
             if ft.is_symlink() {
-                return Err(format!("Refusing to transfer symbolic link {rel:?} inside the directory."));
+                return Err(boxcraft_i18n::tf!(
+                    "Refusing to transfer symbolic link {rel:?} inside the directory.",
+                    "拒绝传输目录内的符号链接 {rel:?}。",
+                    rel = rel
+                ));
             }
             if ft.is_dir() {
                 let next_depth = depth + 1;
                 if next_depth > DIR_MAX_DEPTH {
-                    return Err(format!("Directory exceeds the maximum nesting depth of {DIR_MAX_DEPTH}."));
+                    return Err(boxcraft_i18n::tf!(
+                        "Directory exceeds the maximum nesting depth of {DIR_MAX_DEPTH}.",
+                        "目录嵌套层数超过上限 {DIR_MAX_DEPTH}。",
+                        DIR_MAX_DEPTH = DIR_MAX_DEPTH
+                    ));
                 }
                 if dirs.len() >= DIR_MAX_DIRS {
-                    return Err(format!("Directory exceeds the maximum of {DIR_MAX_DIRS} subdirectories."));
+                    return Err(boxcraft_i18n::tf!(
+                        "Directory exceeds the maximum of {DIR_MAX_DIRS} subdirectories.",
+                        "目录中的子目录超过上限 {DIR_MAX_DIRS} 个。",
+                        DIR_MAX_DIRS = DIR_MAX_DIRS
+                    ));
                 }
                 dirs.push(rel.clone());
                 stack.push((entry.path(), rel, next_depth));
             } else if ft.is_file() {
                 if files.len() >= DIR_MAX_FILES {
-                    return Err(format!("Directory exceeds the maximum of {DIR_MAX_FILES} files."));
+                    return Err(boxcraft_i18n::tf!(
+                        "Directory exceeds the maximum of {DIR_MAX_FILES} files.",
+                        "目录中的文件超过上限 {DIR_MAX_FILES} 个。",
+                        DIR_MAX_FILES = DIR_MAX_FILES
+                    ));
                 }
                 let size = entry.metadata().map_err(text)?.len();
                 total_bytes = total_bytes.checked_add(size).filter(|&sum| sum <= SEND_FILE_LIMIT).ok_or_else(|| {
-                    format!("Directory contents exceed the {} MiB transfer limit.", SEND_FILE_LIMIT >> 20)
+                    boxcraft_i18n::tf!(
+                        "Directory contents exceed the {} MiB transfer limit.",
+                        "目录内容超过 {} MiB 的传输限制。",
+                        SEND_FILE_LIMIT >> 20
+                    )
                 })?;
                 files.push((rel, entry.path(), size));
             } else {
-                return Err(format!("Refusing to transfer special file {rel:?} inside the directory."));
+                return Err(boxcraft_i18n::tf!(
+                    "Refusing to transfer special file {rel:?} inside the directory.",
+                    "拒绝传输目录内的特殊文件 {rel:?}。",
+                    rel = rel
+                ));
             }
         }
     }
@@ -1744,9 +1774,13 @@ fn transfer_directory_with_progress(
         if outcome.exit_code != Some(0) {
             let detail = outcome.stderr.trim();
             return Err(if detail.is_empty() {
-                "Could not create the target directory inside the guest.".to_owned()
+                boxcraft_i18n::tr("Could not create the target directory inside the guest.").to_owned()
             } else {
-                format!("Could not create the target directory inside the guest: {detail}")
+                boxcraft_i18n::tf!(
+                    "Could not create the target directory inside the guest: {detail}",
+                    "无法在客户机内创建目标目录：{detail}",
+                    detail = detail
+                )
             });
         }
     }
@@ -1756,13 +1790,21 @@ fn transfer_directory_with_progress(
         // Re-verify right before reading so a concurrent symlink swap cannot escape the directory.
         let meta = host_path.symlink_metadata().map_err(text)?;
         if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!("Refusing to transfer changed or symbolic-link entry {rel:?}."));
+            return Err(boxcraft_i18n::tf!(
+                "Refusing to transfer changed or symbolic-link entry {rel:?}.",
+                "拒绝传输已更改或为符号链接的条目 {rel:?}。",
+                rel = rel
+            ));
         }
         let remaining = SEND_FILE_LIMIT.saturating_sub(transferred_bytes);
         let mut data = Vec::new();
         File::open(host_path).map_err(text)?.take(remaining + 1).read_to_end(&mut data).map_err(text)?;
         if data.len() as u64 > remaining {
-            return Err(format!("Directory contents exceed the {} MiB transfer limit.", SEND_FILE_LIMIT >> 20));
+            return Err(boxcraft_i18n::tf!(
+                "Directory contents exceed the {} MiB transfer limit.",
+                "目录内容超过 {} MiB 的传输限制。",
+                SEND_FILE_LIMIT >> 20
+            ));
         }
         let target = format!("{guest_base}/{rel}");
         let base_done = transferred_bytes;
@@ -2606,10 +2648,10 @@ fn preflight_coreaudio(
 /// Why a guest with sound cannot start on Linux. `drivers` is the output of `qemu-system-x86_64 -audiodev help`.
 fn sound_backend(drivers: &str, server: bool) -> Result<(), String> {
     if !drivers.lines().any(|line| line.trim() == "pa") {
-        return Err("Sound is unavailable: this QEMU has no PulseAudio output. Install QEMU's PulseAudio audio module, or turn Sound off in Settings → Sound.".into());
+        return Err(boxcraft_i18n::tr("Sound is unavailable: this QEMU has no PulseAudio output. Install QEMU's PulseAudio audio module, or turn Sound off in Settings → Sound.").into());
     }
     if !server {
-        return Err("Sound is unavailable: no PulseAudio or PipeWire sound server is running for this user. Start pipewire-pulse or PulseAudio, or turn Sound off in Settings → Sound.".into());
+        return Err(boxcraft_i18n::tr("Sound is unavailable: no PulseAudio or PipeWire sound server is running for this user. Start pipewire-pulse or PulseAudio, or turn Sound off in Settings → Sound.").into());
     }
     Ok(())
 }
@@ -2617,7 +2659,7 @@ fn sound_backend(drivers: &str, server: bool) -> Result<(), String> {
 /// Why a guest with sound cannot start on a Mac. `drivers` is the output of `qemu-system-* -audiodev help`.
 fn coreaudio_backend(drivers: &str) -> Result<(), String> {
     if !drivers.lines().any(|line| line.trim() == "coreaudio") {
-        return Err("Sound is unavailable: this QEMU has no CoreAudio output. Install a QEMU built with CoreAudio, or turn Sound off in Settings → Sound.".into());
+        return Err(boxcraft_i18n::tr("Sound is unavailable: this QEMU has no CoreAudio output. Install a QEMU built with CoreAudio, or turn Sound off in Settings → Sound.").into());
     }
     Ok(())
 }
@@ -2757,6 +2799,7 @@ pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
 }
 
 fn disposable_notice(shares: &[Share]) -> &'static str {
+    // Keep the source key untranslated: the console translates it for the active locale on display.
     // A share the guest may write to is the one thing a disposable session still changes on this computer.
     if shares.iter().any(|share| !share.read_only) {
         "Disposable session: changes to the disks, the UEFI variables and the TPM are discarded when the guest stops. Shared folders the guest may write to still change on this computer."
@@ -2889,8 +2932,10 @@ fn unsupported_sound(linux: bool, macos: bool, sound: bool) -> Option<(&'static 
     (sound && !linux && !macos).then(|| {
         (
             "sound",
-            "Sound for a QEMU disk guest needs a Linux or macOS host so far. Turn Sound off in Settings → Sound."
-                .into(),
+            boxcraft_i18n::tr(
+                "Sound for a QEMU disk guest needs a Linux or macOS host so far. Turn Sound off in Settings → Sound.",
+            )
+            .into(),
         )
     })
 }
@@ -4674,9 +4719,11 @@ fn nat(forwards: &[Forward], host_only: bool) -> Result<String, String> {
 
 fn port_in_use_message(rule: &Forward) -> String {
     let protocol = rule.protocol.to_string().to_uppercase();
-    format!(
+    boxcraft_i18n::tf!(
         "{protocol} port {} on this computer is already in use, by another program or another guest, so the machine was not started. Stop what uses it, or choose another host port for the rule to guest port {} in Port forwarding.",
-        rule.host_port, rule.guest_port
+        "{protocol} 端口 {} 已在本机被其他程序或其他客户机占用，因此虚拟机未能启动。请停止占用者，或在「端口转发」中为该规则选择另一个主机端口以映射到客户机端口 {}。",
+        rule.host_port,
+        rule.guest_port
     )
 }
 

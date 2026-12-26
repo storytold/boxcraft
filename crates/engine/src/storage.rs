@@ -342,33 +342,55 @@ fn kept_definition(dir: &Path, id: MachineId) -> Result<Option<super::Machine>, 
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("Could not inspect saved {KEPT_DEFINITION}: {e}")),
+        Err(e) => {
+            return Err(boxcraft_i18n::tf!(
+                "Could not inspect saved {KEPT_DEFINITION}: {e}",
+                "无法检查已保存的 {KEPT_DEFINITION}：{e}",
+                KEPT_DEFINITION = KEPT_DEFINITION
+            ));
+        }
     };
     if !meta.is_file() {
-        return Err(format!(
-            "The saved {KEPT_DEFINITION} in this kept folder is not a regular file. Check the folder before restoring it."
+        return Err(boxcraft_i18n::tf!(
+            "The saved {KEPT_DEFINITION} in this kept folder is not a regular file. Check the folder before restoring it.",
+            "此保留文件夹中的 {KEPT_DEFINITION} 不是普通文件。请先检查该文件夹再恢复。",
+            KEPT_DEFINITION = KEPT_DEFINITION
         ));
     }
     if meta.len() > 1 << 20 {
-        return Err(format!(
-            "The saved {KEPT_DEFINITION} in this kept folder is larger than expected. Check the folder before restoring it."
+        return Err(boxcraft_i18n::tf!(
+            "The saved {KEPT_DEFINITION} in this kept folder is larger than expected. Check the folder before restoring it.",
+            "此保留文件夹中的 {KEPT_DEFINITION} 超出预期大小。请先检查该文件夹再恢复。",
+            KEPT_DEFINITION = KEPT_DEFINITION
         ));
     }
-    let bytes = std::fs::read(&path).map_err(|e| format!("Could not read saved {KEPT_DEFINITION}: {e}"))?;
+    let bytes = std::fs::read(&path).map_err(|e| {
+        boxcraft_i18n::tf!(
+            "Could not read saved {KEPT_DEFINITION}: {e}",
+            "无法读取已保存的 {KEPT_DEFINITION}：{e}",
+            KEPT_DEFINITION = KEPT_DEFINITION
+        )
+    })?;
     let saved: SavedDefinition = serde_json::from_slice(&bytes).map_err(|_| {
-        format!(
-            "The saved {KEPT_DEFINITION} in this kept folder could not be read. Check or remove {KEPT_DEFINITION} before restoring it."
+        boxcraft_i18n::tf!(
+            "The saved {KEPT_DEFINITION} in this kept folder could not be read. Check or remove {KEPT_DEFINITION} before restoring it.",
+            "无法读取此保留文件夹中的 {KEPT_DEFINITION}。请先检查或移除 {KEPT_DEFINITION} 再恢复。",
+            KEPT_DEFINITION = KEPT_DEFINITION
         )
     })?;
     if saved.version != 1 {
-        return Err(format!(
+        return Err(boxcraft_i18n::tf!(
             "The saved {KEPT_DEFINITION} in this kept folder uses format version {}, which this version of BoxCraft cannot read.",
-            saved.version
+            "此保留文件夹中的 {KEPT_DEFINITION} 使用了格式版本 {}，当前版本的 BoxCraft 无法读取。",
+            saved.version,
+            KEPT_DEFINITION = KEPT_DEFINITION
         ));
     }
     if saved.machine.id != id {
-        return Err(format!(
-            "The saved {KEPT_DEFINITION} in this kept folder belongs to a different machine. Check the folder before restoring it."
+        return Err(boxcraft_i18n::tf!(
+            "The saved {KEPT_DEFINITION} in this kept folder belongs to a different machine. Check the folder before restoring it.",
+            "此保留文件夹中的 {KEPT_DEFINITION} 属于另一台虚拟机。请先检查该文件夹再恢复。",
+            KEPT_DEFINITION = KEPT_DEFINITION
         ));
     }
     Ok(Some(saved.machine))
@@ -485,7 +507,11 @@ impl Manager {
             storage::kept_restored_hardware(&self.path, id).map_err(|e| e.to_string())?
         {
             hardware.apply_to(&mut machine.config);
-            notes.push(format!("Applied hardware settings from interrupted restore of snapshot “{snapshot}”."));
+            notes.push(boxcraft_i18n::tf!(
+                "Applied hardware settings from interrupted restore of snapshot “{snapshot}”.",
+                "已应用快照“{snapshot}”中断恢复中的硬件设置。",
+                snapshot = snapshot
+            ));
         }
         if let Some(name) = name {
             machine.config.name = name;
@@ -626,7 +652,7 @@ impl Manager {
         }
         if floppy.is_some_and(|(_, writable)| writable) && self.is_disposable(id) {
             return Err(
-                "A disposable session attaches floppy images read-only. Clear the writable option or shut the guest down first."
+                boxcraft_i18n::tr("A disposable session attaches floppy images read-only. Clear the writable option or shut the guest down first.")
                     .into(),
             );
         }
@@ -841,9 +867,10 @@ impl Manager {
     ) -> Result<MachineId, String> {
         let resolved = architecture.resolved();
         if !matches!(resolved, super::Architecture::X86 | super::Architecture::X86_64) {
-            return Err(
-                "VMware import supports x86 or x86_64 machines only; choose --architecture x86 or x86_64.".into()
-            );
+            return Err(boxcraft_i18n::tr(
+                "VMware import supports x86 or x86_64 machines only; choose --architecture x86 or x86_64.",
+            )
+            .into());
         }
         let (raw, settings) = storage::open_vmware(path).map_err(|err| err.to_string())?;
         self.register_import(
@@ -935,9 +962,14 @@ impl Manager {
             let mut historical = config.clone();
             historical.cpus = cpus;
             historical.memory_mib = memory_mib;
-            historical
-                .validate()
-                .map_err(|e| format!("VirtualBox snapshot “{snap_name}” has unsupported hardware settings: {e}"))?;
+            historical.validate().map_err(|e| {
+                boxcraft_i18n::tf!(
+                    "VirtualBox snapshot “{snap_name}” has unsupported hardware settings: {e}",
+                    "VirtualBox 快照“{snap_name}”包含不受支持的硬件设置：{e}",
+                    snap_name = snap_name,
+                    e = e
+                )
+            })?;
         }
         qemu_import(&config)?;
         let disk = Disk { id: MachineId::new_v4(), gib: config.disk_gib, architecture, firmware };

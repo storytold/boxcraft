@@ -490,7 +490,7 @@ pub(crate) fn check_send_file(source: &str, folder: &str) -> Result<u64, String>
         return Err("Enter an absolute guest folder such as /tmp".into());
     }
     if folder.split(['/', '\\']).any(|part| part == "..") {
-        return Err("Guest folder must not contain '..' parent-directory traversal.".into());
+        return Err(boxcraft_i18n::tr("Guest folder must not contain '..' parent-directory traversal.").into());
     }
     let meta = std::fs::metadata(source).map_err(|e| format!("Cannot read {source} ({e})"))?;
     if !meta.is_file() {

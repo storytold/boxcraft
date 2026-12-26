@@ -188,30 +188,39 @@ pub(super) fn show(
     memory: &VecDeque<u64>,
 ) {
     if let Some(current) = cpu.back() {
-        section(ui, "Guest CPU activity");
-        Text::new(format!("{current}% of virtual CPU capacity")).show(ui);
+        section(ui, boxcraft_i18n::tr("Guest CPU activity"));
+        Text::new(boxcraft_i18n::tf!("{}% of virtual CPU capacity", "虚拟 CPU 容量的 {}%", current)).show(ui);
         if cpu.len() > 1 {
             cpu_graph(ui, cpu);
             let samples = cpu.iter().map(|value| format!("{value}%")).collect::<Vec<_>>().join(" · ");
-            caption(ui, &format!("Recent samples, oldest first: {samples}"));
+            caption(
+                ui,
+                &boxcraft_i18n::tf!("Recent samples, oldest first: {samples}", "最近的采样（从旧到新）：{samples}"),
+            );
         }
     }
-    section(ui, "Disk activity");
-    Text::new(format!("{} read   ·   {} written", bytes(sample.read_bytes), bytes(sample.written_bytes))).show(ui);
+    section(ui, boxcraft_i18n::tr("Disk activity"));
+    Text::new(boxcraft_i18n::tf!(
+        "{} read   ·   {} written",
+        "{} 已读   ·   {} 已写",
+        bytes(sample.read_bytes),
+        bytes(sample.written_bytes)
+    ))
+    .show(ui);
     if !disk.is_empty() {
         let peak = disk.iter().map(|sample| sample.read.max(sample.write)).max().unwrap_or(0).max(1);
         if disk.len() > 1 {
-            caption(ui, &format!("Shared scale: 0 to {}/s", bytes(peak)));
+            caption(ui, &boxcraft_i18n::tf!("Shared scale: 0 to {}/s", "共享刻度：0 到 {}/s", bytes(peak)));
         }
         disk_series(ui, "Read", disk.iter().map(|sample| sample.read), peak);
         disk_series(ui, "Write", disk.iter().map(|sample| sample.write), peak);
     }
     if let Some(host) = host_memory(sample) {
-        section(ui, "Host memory");
+        section(ui, boxcraft_i18n::tr("Host memory"));
         Text::new(host).show(ui);
     }
     if let Some(guest) = guest_memory(sample) {
-        section(ui, "Guest memory");
+        section(ui, boxcraft_i18n::tr("Guest memory"));
         Text::new(guest).show(ui);
         memory_series(ui, memory, sample.memory_bytes);
     }
@@ -222,36 +231,55 @@ fn memory_series(ui: &mut Ui, samples: &VecDeque<u64>, configured: u64) {
         return;
     }
     let peak = samples.iter().copied().max().unwrap_or(0).max(configured).max(1);
-    caption(ui, &format!("Available in guest, 0 to {}", bytes(peak)));
+    caption(ui, &boxcraft_i18n::tf!("Available in guest, 0 to {}", "来宾可用，0 至 {}", bytes(peak)));
     graph(
         ui,
         samples.iter().map(|&available| available as f32 / peak as f32),
         samples.len(),
-        &format!("Available guest memory history, from 0 to {}", bytes(peak)),
+        &boxcraft_i18n::tf!(
+            "Available guest memory history, from 0 to {}",
+            "来宾可用内存历史，从 0 至 {}",
+            bytes(peak)
+        ),
     );
     let values = samples.iter().map(|&available| bytes(available)).collect::<Vec<_>>().join(" · ");
-    caption(ui, &format!("Available memory samples, oldest first: {values}"));
+    caption(
+        ui,
+        &boxcraft_i18n::tf!(
+            "Available memory samples, oldest first: {values}",
+            "可用内存采样，按时间从早到晚：{values}"
+        ),
+    );
 }
 
 fn disk_series(ui: &mut Ui, direction: &str, samples: impl Iterator<Item = u64>, peak: u64) {
     let samples: Vec<_> = samples.collect();
     let Some(current) = samples.last() else { return };
-    Text::new(format!("{direction}: {}/s", bytes(*current))).show(ui);
+    let label = boxcraft_i18n::tr_str(direction);
+    Text::new(boxcraft_i18n::tf!("{label}: {}/s", "{label}：{}/s", bytes(*current))).show(ui);
     if samples.len() > 1 {
         graph(
             ui,
             samples.iter().map(|&rate| rate as f32 / peak as f32),
             samples.len(),
-            &format!("Disk {direction} history, from 0 to {}/s", bytes(peak)),
+            &boxcraft_i18n::tf!("Disk {label} history, from 0 to {}/s", "磁盘{label}历史，从 0 到 {}/s", bytes(peak)),
         );
         let values = samples.iter().map(|&rate| format!("{}/s", bytes(rate))).collect::<Vec<_>>().join(" · ");
-        caption(ui, &format!("{direction} samples, oldest first: {values}"));
+        caption(
+            ui,
+            &boxcraft_i18n::tf!("{label} samples, oldest first: {values}", "{label}采样（从旧到新）：{values}"),
+        );
     }
 }
 
 /// Plot this overview's own vCPU samples. The adjacent text also gives every value and its order.
 fn cpu_graph(ui: &mut Ui, samples: &VecDeque<u8>) {
-    graph(ui, samples.iter().map(|&p| f32::from(p) / 100.), samples.len(), "CPU history from 0 to 100 percent");
+    graph(
+        ui,
+        samples.iter().map(|&p| f32::from(p) / 100.),
+        samples.len(),
+        boxcraft_i18n::tr("CPU history from 0 to 100 percent"),
+    );
 }
 
 // The caller names the scale and supplies matching text rather than encoding meaning in colour.
@@ -284,8 +312,9 @@ fn graph(ui: &mut Ui, samples: impl Iterator<Item = f32>, count: usize, label: &
 
 /// Resident host memory of the QEMU process against configured RAM, kept separate from guest balloon stats.
 fn host_memory(sample: &Activity) -> Option<String> {
-    Some(format!(
+    Some(boxcraft_i18n::tf!(
         "{} resident on host   ·   {} MiB configured",
+        "主机常驻 {}   ·   已配置 {} MiB",
         bytes(sample.host_rss_bytes?),
         sample.memory_bytes >> 20
     ))
@@ -293,9 +322,14 @@ fn host_memory(sample: &Activity) -> Option<String> {
 
 /// Configured against balloon-adjusted memory, for a session that has a balloon.
 fn guest_memory(sample: &Activity) -> Option<String> {
-    let mut line = format!("{} of {} MiB in the guest", sample.balloon_bytes? >> 20, sample.memory_bytes >> 20);
+    let mut line = boxcraft_i18n::tf!(
+        "{} of {} MiB in the guest",
+        "客户机中的 {} 的 {} MiB",
+        sample.balloon_bytes? >> 20,
+        sample.memory_bytes >> 20
+    );
     if let Some(available) = sample.guest_available_bytes {
-        line += &format!("   ·   {} MiB available inside", available >> 20);
+        line += &boxcraft_i18n::tf!("   ·   {} MiB available inside", "   · 内部可用 {} MiB", available >> 20);
     }
     Some(line)
 }
