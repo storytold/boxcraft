@@ -2,11 +2,11 @@
 use super::{BOXCRAFT_NS, RASD_NS, TPM_LEFT_OUT, VMW_NS};
 use crate::Error;
 use boxcraft_model::{Architecture, Definition, Disk, Firmware};
-use std::io::{self, Read, Write};
+use craft_tar::{MAX_USTAR_FILE_SIZE as MAX_USTAR_MEMBER, UstarWriteError, UstarWriter};
+use std::io::{Read, Write};
 
 pub(crate) const DESCRIPTOR_NAME: &str = "appliance.ovf";
 pub(crate) const DISK_NAME: &str = "disk.vmdk";
-const MAX_USTAR_MEMBER: u64 = 0o77_777_777_777;
 
 /// `disk` gives the architecture and firmware the disk was installed with. `tpm_left_out` records
 /// that the source machine had a TPM whose state is not in the appliance.
@@ -127,36 +127,25 @@ const SATA: &str = "        <rasd:ElementName>SATA Controller</rasd:ElementName>
         <rasd:ResourceSubType>AHCI</rasd:ResourceSubType>
         <rasd:ResourceType>20</rasd:ResourceType>";
 
-pub(crate) fn write_archive(mut output: impl Write, ovf: &[u8], image: impl Read, length: u64) -> Result<(), Error> {
+fn map_tar_error(err: UstarWriteError) -> Error {
+    match err {
+        UstarWriteError::FileTooLarge { .. } => {
+            Error::Appliance("The compressed VMDK exceeds the OVA ustar member limit")
+        }
+        UstarWriteError::TruncatedInput { .. } => Error::Appliance("The staged OVA member was truncated"),
+        UstarWriteError::Io(io_err) => Error::File(io_err),
+        _ => Error::Appliance("Failed to write OVA archive"),
+    }
+}
+
+pub(crate) fn write_archive(output: impl Write, ovf: &[u8], image: impl Read, length: u64) -> Result<(), Error> {
     if length == 0 || length > MAX_USTAR_MEMBER {
         return Err(Error::Appliance("The compressed VMDK exceeds the OVA ustar member limit"));
     }
-    member(&mut output, DESCRIPTOR_NAME, ovf, ovf.len() as u64)?;
-    member(&mut output, DISK_NAME, image, length)?;
-    output.write_all(&[0; 1024])?;
-    Ok(())
-}
-
-// craft-tar currently reads archives. Write only the fixed regular-file names
-// above, with no extensions or variable owner, path, or device data.
-fn member(out: &mut impl Write, name: &str, content: impl Read, length: u64) -> Result<(), Error> {
-    let mut header = [0; 512];
-    header[..name.len()].copy_from_slice(name.as_bytes());
-    header[100..108].copy_from_slice(b"0000600\0");
-    header[108..116].copy_from_slice(b"0000000\0");
-    header[116..124].copy_from_slice(b"0000000\0");
-    header[124..136].copy_from_slice(format!("{length:011o}\0").as_bytes());
-    header[136..148].copy_from_slice(b"00000000000\0");
-    header[148..156].fill(b' ');
-    header[156] = b'0';
-    header[257..265].copy_from_slice(b"ustar\x0000");
-    let sum = header.iter().map(|&b| u32::from(b)).sum::<u32>();
-    header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    out.write_all(&header)?;
-    if io::copy(&mut content.take(length), out)? != length {
-        return Err(Error::Appliance("The staged OVA member was truncated"));
-    }
-    out.write_all(&[0; 512][..((512 - length % 512) % 512) as usize])?;
+    let mut writer = UstarWriter::new(output);
+    writer.append_file(DESCRIPTOR_NAME, 0o600, ovf, ovf.len() as u64).map_err(map_tar_error)?;
+    writer.append_file(DISK_NAME, 0o600, image, length).map_err(map_tar_error)?;
+    let _ = writer.finish().map_err(map_tar_error)?;
     Ok(())
 }
 

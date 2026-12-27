@@ -711,6 +711,9 @@ version = "0.1.0"
 dependencies = [
  "boxcraft-model",
  "craft-atomic",
+ "craft-cpio",
+ "craft-iso9660",
+ "craft-osinfo",
  "craft-pcap",
  "craft-png",
  "craft-tar",
@@ -721,7 +724,6 @@ dependencies = [
  "directories",
  "flate2",
  "lzma-rs",
- "png",
  "proptest",
  "rust-fs-core",
  "rust-img-vmdk",
@@ -1296,6 +1298,14 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
 
 [[package]]
+name = "craft-cpio"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
+dependencies = [
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "craft-design-lint"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
@@ -1468,6 +1478,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-iso9660"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
+
+[[package]]
 name = "craft-jsonrpc"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
@@ -1533,6 +1548,16 @@ source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9
 dependencies = [
  "uds_windows",
  "winsafe",
+]
+
+[[package]]
+name = "craft-osinfo"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
+dependencies = [
+ "craft-http-url",
+ "craft-xml",
+ "thiserror 2.0.24",
 ]
 
 [[package]]

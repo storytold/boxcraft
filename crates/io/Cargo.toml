@@ -17,6 +17,9 @@ craft-pcap.workspace = true
 # Catalog downloads: resumed with HTTP range requests and checked against the pinned SHA-256.
 craft-update.workspace = true
 craft-tar.workspace = true
+craft-cpio.workspace = true
+craft-iso9660.workspace = true
+craft-osinfo.workspace = true
 craft-xml.workspace = true
 directories.workspace = true
 serde.workspace = true
@@ -35,7 +38,6 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 rust-img-vmdk = { version = "=0.8.0", default-features = false } # MIT
 rust-fs-core = { version = "=0.7.1", default-features = false } # MIT
 craft-png.workspace = true
-png = "0.18"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs", "process"] }
