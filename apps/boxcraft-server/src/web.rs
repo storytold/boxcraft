@@ -8,7 +8,7 @@ use boxcraft_remote::{
     MAX_REPLY, MAX_REQUEST, PAIR_PATH, PROTOCOL_VERSION, PairReply, PairRequest, RPC_PATH, Reply, Request, ServerUrl,
 };
 use craft_http_server::{
-    DEFAULT_MAX_HEAD_BYTES as MAX_HEAD, RequestError, Response as HttpResponse, TokenError, host_matches_loopback,
+    DEFAULT_MAX_HEAD_BYTES as MAX_HEAD, RequestError, Response as HttpResponse, host_matches_loopback,
     sanitize_log_line, static_content_type as content_type_for, token_matches,
 };
 use serde_json::{Value, json};
@@ -213,32 +213,11 @@ fn ensure_secret_outside_static(secret_file: &Path, static_root: &Path, flag: &s
 }
 
 fn load_or_create_token(path: &Path) -> Result<Zeroizing<String>, Failure> {
-    craft_http_server::load_or_create_token(path).map_err(|err| match err {
-        TokenError::Random(detail) => format!("No random source for the token: {detail}").into(),
-        TokenError::InsecurePermissions => {
-            "The token file must be a regular file that only you can read (chmod 600)".into()
-        }
-        TokenError::InvalidFormat => "The token file must hold one line of 32 to 512 printable ASCII characters".into(),
-        TokenError::UnsupportedPlatform => "Private token file permissions are not supported on this platform".into(),
-        TokenError::Io(io_err) => format!("Cannot access the token file: {io_err}").into(),
-        other => other.to_string().into(),
-    })
+    Ok(craft_http_server::load_or_create_token(path)?)
 }
 
 fn map_request_error(err: RequestError) -> Response {
-    let message = match err {
-        RequestError::Timeout => "The request took too long",
-        RequestError::Incomplete => "Incomplete request",
-        RequestError::Malformed => "Malformed request",
-        RequestError::HeadersTooLarge => "Request headers are too large",
-        RequestError::TooManyHeaders => "Too many request headers",
-        RequestError::RepeatedHeader => "Repeated header",
-        RequestError::TransferEncodingUnsupported => "Send the body with Content-Length",
-        RequestError::InvalidContentLength => "Invalid Content-Length",
-        RequestError::BodyTooLarge { .. } => "The request body is too large",
-        _ => "Malformed request",
-    };
-    Response::error(err.status_code(), message, None)
+    Response::error(err.status_code(), &err.to_string(), None)
 }
 
 fn write_response(stream: &mut TcpStream, response: &Response, timeout: Duration, drain: bool) {
@@ -620,12 +599,15 @@ mod tests {
         let mut manager = Manager::open(Some(library.clone())).unwrap();
         let id = manager.create(Definition { name: "Web Guest".into(), ..Default::default() }).unwrap();
         let token_file = dir.path().join("token");
-        fs::write(&token_file, format!("{TOKEN}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        // Create with owner-only permissions on both Unix and Windows, then write the test token in place.
+        load_or_create_token(&token_file).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&token_file)
+            .unwrap()
+            .write_all(format!("{TOKEN}\n").as_bytes())
+            .unwrap();
         let static_dir = if with_static {
             let web = dir.path().join("web");
             fs::create_dir(&web).unwrap();
@@ -995,12 +977,8 @@ mod tests {
         assert_eq!(load_or_create_token(&token_path).unwrap().as_str(), generated.as_str());
 
         let short_path = dir.path().join("short.token");
-        fs::write(&short_path, "too-short\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&short_path, fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        load_or_create_token(&short_path).unwrap();
+        fs::OpenOptions::new().write(true).truncate(true).open(&short_path).unwrap().write_all(b"too-short\n").unwrap();
         assert!(load_or_create_token(&short_path).is_err());
 
         #[cfg(unix)]

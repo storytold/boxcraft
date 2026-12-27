@@ -66,30 +66,15 @@ fn bind(port: u16) -> Result<TcpListener, Failure> {
 /// Create the file with a new random token, or read an existing private one.
 fn token(path: &Path) -> Result<Zeroizing<String>, Failure> {
     craft_http_server::load_or_create_token(path).map_err(|err| match err {
-        TokenError::Random(detail) => format!("No random source for the token: {detail}").into(),
         TokenError::InsecurePermissions => {
             "The token file must be a regular file that only you can read (chmod 600)".into()
         }
-        TokenError::InvalidFormat => "The token file must hold one line of 32 to 512 printable ASCII characters".into(),
-        TokenError::UnsupportedPlatform => "Private token file permissions are not supported on this platform".into(),
-        TokenError::Io(io_err) => format!("Cannot access the token file: {io_err}").into(),
         other => other.to_string().into(),
     })
 }
 
 fn map_request_error(err: RequestError) -> Reply {
-    match err {
-        RequestError::Timeout => error(408, "The request took too long"),
-        RequestError::Incomplete => error(400, "Incomplete request"),
-        RequestError::Malformed => error(400, "Malformed request"),
-        RequestError::HeadersTooLarge => error(431, "Request headers are too large"),
-        RequestError::TooManyHeaders => error(431, "Too many request headers"),
-        RequestError::RepeatedHeader => error(400, "Repeated header"),
-        RequestError::TransferEncodingUnsupported => error(400, "Send the body with Content-Length"),
-        RequestError::InvalidContentLength => error(400, "Invalid Content-Length"),
-        RequestError::BodyTooLarge { .. } => error(413, "The request body is too large"),
-        _ => error(400, "Malformed request"),
-    }
+    error(err.status_code(), &err.to_string())
 }
 
 fn respond(stream: &mut TcpStream, (status, body): Reply, timeout: Duration) {
@@ -454,12 +439,14 @@ mod tests {
         assert_eq!(*super::token(&path).unwrap(), *created);
         assert_ne!(*super::token(&dir.path().join("other")).unwrap(), *created);
         let short = dir.path().join("short");
-        std::fs::write(&short, "too-short\n").unwrap();
+        // Create private first (0600 on Unix, owner-only ACL on Windows), then overwrite in place
+        // so format validation runs instead of failing the permissions check.
+        let _ = super::token(&short).unwrap();
+        std::fs::OpenOptions::new().write(true).truncate(true).open(&short).unwrap().write_all(b"too-short\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-            std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o600)).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert!(super::token(&path).unwrap_err().to_string().contains("only you"));
         }

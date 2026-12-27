@@ -586,14 +586,19 @@ fn receive(
             _ => {}
         })
         .map_err(map_rfb_error)?;
-        if summary.resized {
+        // A resize or a single-frame capture that only got pseudo-rectangles (such as QEMU's
+        // initial unchanged-size ExtendedDesktopSize confirmation) needs a full non-incremental
+        // Raw frame before anything is published or returned.
+        if summary.resized || (latest.is_none() && summary.dirty.is_none()) {
             incremental = false;
         }
-        if summary.picture_rectangles > 0 && incremental {
+        if let Some(rect) = summary.dirty
+            && incremental
+        {
             let Some(publish) = latest else {
                 return Ok(Frame { width: frame.width, height: frame.height, pixels: frame.pixels });
             };
-            let dirty = summary.dirty.map(|r| DirtyRect { x: r.x, y: r.y, width: r.width, height: r.height });
+            let dirty = Some(DirtyRect { x: rect.x, y: rect.y, width: rect.width, height: rect.height });
             let host_frame =
                 Frame { width: frame.width, height: frame.height, pixels: std::mem::take(&mut frame.pixels) };
             publish(&host_frame, dirty);
@@ -834,10 +839,35 @@ fn guest_clipboard_messages_are_text_only_and_bounded() {
     );
     let over = vec![b'a'; Clipboard::MAX_BYTES + 1];
     assert!(matches!(guest_cut(&provide(&over)), Cut::Tell(Notice::Message { .. })));
+    assert!(matches!(guest_cut(&provide(b"left\0right")), Cut::Tell(Notice::Message { .. })));
     // A declared length beyond the payload is dropped, not read out of bounds.
     let mut lying = vec![0x10, 0, 0, 1];
     lying.extend(craft_gzip::deflate_zlib(&[0, 0, 1, 0, b'a'], craft_gzip::Level::Fast).unwrap());
     assert!(matches!(guest_cut(&lying), Cut::Ignore));
+}
+
+#[test]
+fn capture_re_requests_a_full_frame_after_an_initial_same_size_extended_desktop_confirmation() {
+    let (viewer, mut peer) = UnixStream::pair().unwrap();
+    let timeout = Some(Duration::from_secs(2));
+    viewer.set_read_timeout(timeout).unwrap();
+    peer.set_read_timeout(timeout).unwrap();
+    let reader = thread::spawn(move || receive(viewer, 2, 1, None, None, &Mutex::new(()), false));
+
+    // First non-incremental request receives only an ExtendedDesktopSize confirmation at the same 2x1 size.
+    assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 0, 0, 0, 0, 0, 0, 2, 0, 1]);
+    let same_size_eds =
+        [vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1, 255, 255, 254, 204, 1, 0, 0, 0], vec![0; 16]].concat();
+    peer.write_all(&same_size_eds).unwrap();
+
+    // Capture must ask for another non-incremental full frame rather than returning blank pixels.
+    assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 0, 0, 0, 0, 0, 0, 2, 0, 1]);
+    peer.write_all(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0]).unwrap();
+    peer.write_all(&[10, 20, 200, 0, 30, 40, 210, 0]).unwrap();
+
+    let captured = reader.join().unwrap().unwrap();
+    assert_eq!((captured.width, captured.height), (2, 1));
+    assert_eq!(captured.pixels, [10, 20, 200, 255, 30, 40, 210, 255]);
 }
 
 #[test]
