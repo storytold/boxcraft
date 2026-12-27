@@ -189,25 +189,24 @@ pub(crate) fn attach(
     let notify = events.clone();
     thread::spawn(move || {
         for line in BufReader::new(output).lines().map_while(Result::ok) {
-            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-            let event = if let Some(err) = v["error"]["desc"].as_str() {
-                Notice::Error(err.to_owned())
-            } else if v.get("return").is_some() {
-                match v["id"].as_str() {
+            let Some(msg) = craft_qmp::parse_message(&line) else { continue };
+            let event = match msg {
+                craft_qmp::Message::Error { desc, .. } if !desc.is_empty() => Notice::Error(desc),
+                craft_qmp::Message::Return { id, .. } => match id.as_ref().and_then(Value::as_str) {
                     Some("eject") => Notice::message("Ejected installer media".into()),
                     Some("link-up") => Notice::message("Network connected".into()),
                     Some("link-down") => Notice::message("Network disconnected".into()),
                     _ => continue,
-                }
-            } else {
-                match v["event"].as_str() {
-                    Some("STOP") => Notice::Paused,
-                    Some("RESUME") => Notice::Running { at: std::time::Instant::now() },
-                    Some("RESET") => Notice::message("Guest reset".into()),
-                    Some("POWERDOWN") => Notice::message("Power button sent. Waiting for guest shutdown…".into()),
-                    Some("SHUTDOWN") => Notice::message("Guest shutting down…".into()),
+                },
+                craft_qmp::Message::Event { name, .. } => match name.as_str() {
+                    "STOP" => Notice::Paused,
+                    "RESUME" => Notice::Running { at: std::time::Instant::now() },
+                    "RESET" => Notice::message("Guest reset".into()),
+                    "POWERDOWN" => Notice::message("Power button sent. Waiting for guest shutdown…".into()),
+                    "SHUTDOWN" => Notice::message("Guest shutting down…".into()),
                     _ => continue,
-                }
+                },
+                _ => continue,
             };
             if notify.send(event).is_err() {
                 break;
@@ -218,7 +217,7 @@ pub(crate) fn attach(
         let _guard = guard;
         let result = (|| -> io::Result<()> {
             if initial.is_none() {
-                writeln!(input, "{}", json!({"execute":"qmp_capabilities"}))?;
+                writeln!(input, "{}", craft_qmp::capabilities())?;
             }
             let mut display = open()?;
             let heads = Arc::new(Heads::default());
@@ -283,19 +282,17 @@ pub(crate) fn attach(
             if let Some(status) = initial {
                 let _ = events.send(status);
             } else {
-                writeln!(input, "{}", json!({"execute":"cont"}))?;
+                writeln!(input, "{}", craft_qmp::command("cont"))?;
             }
             // The buttons last sent with movement, which QMP takes as presses and releases.
             let mut held = 0;
-            let mut letters = Letters::default();
+            let mut letters = craft_rfb::ShiftLetterState::default();
             while let Ok(cmd) = rx.recv() {
                 use Control::*;
                 let request = match cmd {
                     Key(sym, down) => {
-                        let sym = letters.sym(sym, down);
-                        let mut msg = [4, down as u8, 0, 0, 0, 0, 0, 0];
-                        msg[4..].copy_from_slice(&sym.to_be_bytes());
-                        display.write_all(&msg)?;
+                        let sym = letters.translate(sym, down);
+                        display.write_all(&craft_rfb::key_event(sym, down))?;
                         continue;
                     }
                     Pointer(x, y, buttons) => {
@@ -303,11 +300,13 @@ pub(crate) fn attach(
                         let drawn = heads.second_drawn.load(Ordering::Relaxed);
                         let second = if drawn { heads.size(1) } else { (0, 0) };
                         let (x, y) = spanned((x, y), shown, [heads.size(0), second]);
-                        let [a, b] = x.to_be_bytes();
-                        let [c, d] = y.to_be_bytes();
                         // A position would read as a jump to a guest on a PS/2 mouse. Send the buttons only.
-                        let [a, b, c, d] = if heads.relative.load(Ordering::Relaxed) { STILL } else { [a, b, c, d] };
-                        display.write_all(&[5, buttons, a, b, c, d])?;
+                        let msg = if heads.relative.load(Ordering::Relaxed) {
+                            craft_rfb::relative_pointer_buttons_event(buttons)
+                        } else {
+                            craft_rfb::pointer_event(x, y, buttons)
+                        };
+                        display.write_all(&msg)?;
                         continue;
                     }
                     Motion(dx, dy, buttons) => {
@@ -331,9 +330,8 @@ pub(crate) fn attach(
                             }
                             // Frames of a hidden monitor are read and dropped. Ask for the whole picture again.
                             let (w, h) = heads.size(head);
-                            let ([a, b], [c, d]) = ((w as u16).to_be_bytes(), (h as u16).to_be_bytes());
                             let _turn = gate.lock();
-                            stream.write_all(&[3, 0, 0, 0, 0, 0, a, b, c, d])?;
+                            stream.write_all(&craft_rfb::framebuffer_update_request(false, w as u16, h as u16))?;
                         }
                         continue;
                     }
@@ -351,14 +349,12 @@ pub(crate) fn attach(
                         }
                         continue;
                     }
-                    CtrlAltDel => {
-                        json!({"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ctrl"},{"type":"qcode","data":"alt"},{"type":"qcode","data":"delete"}]}})
-                    }
-                    Pause => json!({"execute":"stop"}),
-                    Resume => json!({"execute":"cont"}),
-                    Shutdown => json!({"execute":"system_powerdown"}),
-                    Reset => json!({"execute":"system_reset"}),
-                    PowerOff => json!({"execute":"quit"}),
+                    CtrlAltDel => craft_qmp::send_key(&["ctrl", "alt", "delete"], None),
+                    Pause => craft_qmp::command("stop"),
+                    Resume => craft_qmp::command("cont"),
+                    Shutdown => craft_qmp::command("system_powerdown"),
+                    Reset => craft_qmp::command("system_reset"),
+                    PowerOff => craft_qmp::command("quit"),
                     // Files reach a QEMU guest through its agent socket, not
                     // this console. One queued here anyway is refused out
                     // loud rather than dropped after the console said the
@@ -415,18 +411,21 @@ pub(crate) fn attach(
 }
 
 pub(crate) fn eject() -> Value {
-    json!({"execute":"eject","arguments":{"device":"optical2"},"id":"eject"})
+    craft_qmp::command_with_id("eject", json!({"device":"optical2"}), "eject")
 }
 pub(crate) fn eject_floppy() -> Value {
-    json!({"execute":"eject","arguments":{"device":"floppy0","force":true},"id":"floppy"})
+    craft_qmp::command_with_id("eject", json!({"device":"floppy0","force":true}), "floppy")
 }
 pub(crate) fn insert_floppy(file: &str, writable: bool) -> Value {
     let mode = if writable { "read-write" } else { "read-only" };
-    json!({"execute":"blockdev-change-medium","id":"floppy",
-        "arguments":{"device":"floppy0","filename":file,"format":"raw","read-only-mode":mode}})
+    craft_qmp::command_with_id(
+        "blockdev-change-medium",
+        json!({"device":"floppy0","filename":file,"format":"raw","read-only-mode":mode}),
+        "floppy",
+    )
 }
 pub(crate) fn link(up: bool) -> Value {
-    json!({"execute":"set_link","arguments":{"name":"nic0","up":up},"id":if up{"link-up"}else{"link-down"}})
+    craft_qmp::command_with_id("set_link", json!({"name":"nic0","up":up}), if up { "link-up" } else { "link-down" })
 }
 
 fn connect(path: &Path) -> io::Result<UnixStream> {
@@ -441,74 +440,32 @@ fn connect(path: &Path) -> io::Result<UnixStream> {
     Err(io::Error::new(io::ErrorKind::TimedOut, "QEMU display unavailable"))
 }
 
+#[cfg(test)]
 fn bytes<const N: usize>(s: &mut impl Read) -> io::Result<[u8; N]> {
     let mut buf = [0; N];
     s.read_exact(&mut buf)?;
     Ok(buf)
 }
-fn word(s: &mut impl Read) -> io::Result<usize> {
-    Ok(u16::from_be_bytes(bytes(s)?) as usize)
+
+fn map_rfb_error(err: io::Error) -> io::Error {
+    if err.kind() == io::ErrorKind::InvalidData && err.to_string().contains("unsupported RFB") {
+        io::Error::new(io::ErrorKind::InvalidData, "Unsupported QEMU display response")
+    } else {
+        err
+    }
 }
-fn check(valid: bool) -> io::Result<()> {
-    if valid { Ok(()) } else { Err(io::Error::new(io::ErrorKind::InvalidData, "Unsupported QEMU display response")) }
-}
-fn skip_string(s: &mut impl Read) -> io::Result<()> {
-    let len = u32::from_be_bytes(bytes(s)?) as usize;
-    check(len <= 1024 * 1024)?;
-    s.read_exact(&mut vec![0; len])
-}
-/// QEMU's pointer type change extension (-257): while the guest's pointer is relative, a pointer message
-/// carries movement as an offset from 0x7fff on each axis instead of a position. This is no movement.
-const STILL: [u8; 4] = [0x7f, 0xff, 0x7f, 0xff];
 
 /// Movement for the guest's mouse with the buttons that changed, as one QMP request so that a click cannot
 /// overtake the move before it. QEMU hands movement to the PS/2 mouse even while a tablet takes positions.
 fn movement(dx: i16, dy: i16, buttons: u8, changed: u8) -> Option<Value> {
-    let moves = [("x", dx), ("y", dy)].into_iter().filter(|&(_, by)| by != 0);
-    let moves = moves.map(|(axis, by)| json!({"type":"rel","data":{"axis":axis,"value":by}}));
-    let names = [(1, "left"), (2, "middle"), (4, "right"), (8, "wheel-up"), (16, "wheel-down")];
-    let presses = names.into_iter().filter(|&(bit, _)| changed & bit != 0);
-    let presses = presses.map(|(bit, button)| json!({"type":"btn","data":{"down":buttons & bit != 0,"button":button}}));
-    let events: Vec<_> = moves.chain(presses).collect();
-    (!events.is_empty()).then(|| json!({"execute":"input-send-event","arguments":{"events":events}}))
-}
-
-/// The case of the letters sent to QEMU's display. QEMU compares a letter's case with Shift to guess the
-/// guest's Caps Lock, and presses Caps Lock in the guest when the two disagree. The console names a letter key
-/// by its lowercase letter, so with Shift held the capital is sent, and the same one is released later.
-#[derive(Default)]
-struct Letters {
-    /// Which Shift keys are down: left, right.
-    shift: [bool; 2],
-    /// One bit for each letter that went down as a capital.
-    capitals: u32,
-}
-
-impl Letters {
-    fn sym(&mut self, sym: u32, down: bool) -> u32 {
-        const SHIFTS: [u32; 2] = [0xffe1, 0xffe2];
-        if let Some(side) = SHIFTS.iter().position(|shift| *shift == sym) {
-            self.shift[side] = down;
-            return sym;
-        }
-        let Some(bit) = sym.checked_sub(u32::from(b'a')).filter(|letter| *letter < 26).map(|letter| 1 << letter) else {
-            return sym;
-        };
-        let capital = if down { self.shift.contains(&true) } else { self.capitals & bit != 0 };
-        if down && capital {
-            self.capitals |= bit;
-        } else if !down {
-            self.capitals &= !bit;
-        }
-        if capital { sym - 32 } else { sym }
-    }
+    craft_qmp::relative_pointer_event(dx, dy, buttons, changed)
 }
 
 #[test]
 fn a_letter_typed_with_shift_reaches_qemu_as_its_capital_and_is_released_as_one() {
     const SHIFT: u32 = 0xffe1;
-    let mut letters = Letters::default();
-    let mut sent = |sym: u32, down: bool| letters.sym(sym, down);
+    let mut letters = craft_rfb::ShiftLetterState::default();
+    let mut sent = |sym: u32, down: bool| letters.translate(sym, down);
     assert_eq!([sent(0x61, true), sent(0x61, false)], [0x61, 0x61]);
     // Shift and a letter: a lowercase letter here would make QEMU press Caps Lock in the guest.
     assert_eq!([sent(SHIFT, true), sent(0x72, true)], [SHIFT, 0x52]);
@@ -524,49 +481,21 @@ fn a_letter_typed_with_shift_reaches_qemu_as_its_capital_and_is_released_as_one(
 }
 
 fn handshake(s: &mut UnixStream, clipboard: bool) -> io::Result<(usize, usize)> {
-    let version = b"RFB 003.008\n";
-    check(bytes::<12>(s)? == *version)?;
-    s.write_all(version)?;
-    // This endpoint is created by this child only and must offer exactly None.
-    check(bytes::<2>(s)? == [1, 1])?;
-    s.write_all(&[1])?;
-    check(bytes::<4>(s)? == [0; 4])?;
-    // All viewers are shared. A separate lease controls who can send input.
-    s.write_all(&[1])?;
-    let w = word(s)?;
-    let h = word(s)?;
-    bytes::<16>(s)?;
-    skip_string(s)?;
-    s.write_all(&[0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0])?;
-    // Raw, DesktopSize (-223), ExtendedDesktopSize (-308) and QEMU's pointer type change (-257). No compressed
-    // or cursor extensions. QEMU only reports guest clipboard text to a viewer that asks for its extended
-    // clipboard (0xC0A1E5CE).
-    let mut encodings = vec![2, 0, 0, 4, 0, 0, 0, 0, 255, 255, 255, 33, 255, 255, 254, 204, 255, 255, 254, 255];
-    if clipboard {
-        encodings[3] = 5;
-        encodings.extend([0xc0, 0xa1, 0xe5, 0xce]);
-    }
-    s.write_all(&encodings)?;
+    let dims = craft_rfb::handshake_none(s, craft_rfb::HandshakeOptions::new(clipboard)).map_err(map_rfb_error)?;
     s.set_read_timeout(None)?;
-    Ok((w, h))
+    Ok(dims)
 }
 fn fits(width: usize, height: usize) -> bool {
-    width > 0 && height > 0 && width <= 8192 && height <= 8192 && width * height <= 16_777_216
+    craft_rfb::dimensions_valid(width, height)
 }
+#[cfg(test)]
 fn canvas(width: usize, height: usize) -> io::Result<Frame> {
-    check(fits(width, height))?;
-    Ok(Frame { width, height, pixels: vec![0; width * height * 4] })
+    let frame = craft_rfb::Frame::new_checked(width, height).map_err(map_rfb_error)?;
+    Ok(Frame { width: frame.width, height: frame.height, pixels: frame.pixels })
 }
 /// RFB SetDesktopSize for one screen, or nothing for a size the reader would refuse to draw.
 fn resize_request(w: u16, h: u16) -> Option<[u8; 24]> {
-    let mut msg = [0; 24];
-    msg[0] = 251;
-    msg[6] = 1;
-    for at in [2, 16] {
-        msg[at..at + 2].copy_from_slice(&w.to_be_bytes());
-        msg[at + 2..at + 4].copy_from_slice(&h.to_be_bytes());
-    }
-    fits(w as usize, h as usize).then_some(msg)
+    craft_rfb::set_desktop_size_request(w, h)
 }
 
 /// Read a full non-incremental frame without opening an input or control channel.
@@ -585,41 +514,21 @@ enum Cut {
 /// One extended clipboard message from QEMU: flags, then for a provide the deflated
 /// length-prefixed text. Text is the only format read and oversized text is refused whole.
 fn guest_cut(data: &[u8]) -> Cut {
-    const TEXT: u32 = 1;
-    const CAPS: u32 = 1 << 24;
-    const NOTIFY: u32 = 1 << 27;
-    const PROVIDE: u32 = 1 << 28;
-    let Some((flags, packed)) = data.split_first_chunk::<4>() else { return Cut::Ignore };
-    let flags = u32::from_be_bytes(*flags);
-    if flags & CAPS != 0 || flags & TEXT == 0 {
-        return Cut::Ignore;
-    }
-    if flags & NOTIFY != 0 {
-        return Cut::Request;
-    }
-    if flags & PROVIDE == 0 {
-        return Cut::Ignore;
-    }
-    let mut plain = Vec::new();
-    let limit = Clipboard::MAX_BYTES + 4;
-    if flate2::read::ZlibDecoder::new(packed).take(limit as u64 + 1).read_to_end(&mut plain).is_err() {
-        return Cut::Ignore;
-    }
-    if plain.len() > limit {
-        return Cut::Tell(Notice::message("The guest clipboard text is larger than 64 KiB and was not copied".into()));
-    }
-    let Some((len, text)) = plain.split_first_chunk::<4>() else { return Cut::Ignore };
-    let Some(text) = text.get(..u32::from_be_bytes(*len) as usize) else { return Cut::Ignore };
-    let text = String::from_utf8_lossy(text);
-    let text = text.trim_end_matches('\0');
-    if text.is_empty() {
-        Cut::Ignore
-    } else if text.contains('\0') {
-        // A host clipboard may cut the text at the NUL. Refuse it whole
-        // rather than copy a truncation over the host's own text.
-        Cut::Tell(Notice::message("The guest clipboard text holds a NUL character and was not copied".into()))
-    } else {
-        Cut::Tell(Notice::Clipboard { text: text.to_owned(), at: std::time::Instant::now() })
+    match craft_rfb::parse_extended_clipboard(data, Clipboard::MAX_BYTES) {
+        craft_rfb::ClipboardEvent::Ignore => Cut::Ignore,
+        craft_rfb::ClipboardEvent::NotifyTextAvailable => Cut::Request,
+        craft_rfb::ClipboardEvent::ProvideText(text) => {
+            Cut::Tell(Notice::Clipboard { text, at: std::time::Instant::now() })
+        }
+        craft_rfb::ClipboardEvent::TooLarge { .. } => {
+            Cut::Tell(Notice::message("The guest clipboard text is larger than 64 KiB and was not copied".into()))
+        }
+        craft_rfb::ClipboardEvent::ContainsNul => {
+            // A host clipboard may cut the text at the NUL. Refuse it whole
+            // rather than copy a truncation over the host's own text.
+            Cut::Tell(Notice::message("The guest clipboard text holds a NUL character and was not copied".into()))
+        }
+        _ => Cut::Ignore,
     }
 }
 
@@ -634,32 +543,24 @@ fn receive(
     gate: &Mutex<()>,
     guest_text: bool,
 ) -> io::Result<Frame> {
-    let mut frame = canvas(w, h)?;
+    let mut frame = craft_rfb::Frame::new_checked(w, h).map_err(map_rfb_error)?;
     let mut incremental = false;
     loop {
-        let [a, b] = (frame.width as u16).to_be_bytes();
-        let [c, d] = (frame.height as u16).to_be_bytes();
         {
             let _turn = gate.lock();
-            s.write_all(&[3, incremental as u8, 0, 0, 0, 0, a, b, c, d])?;
+            s.write_all(&craft_rfb::framebuffer_update_request(incremental, frame.width as u16, frame.height as u16))?;
         }
         incremental = true;
         loop {
-            match bytes::<1>(&mut s)?[0] {
-                0 => break,
-                2 => continue,
-                3 => {
-                    bytes::<3>(&mut s)?;
-                    // A negative length marks an extended clipboard message.
-                    let len = i32::from_be_bytes(bytes(&mut s)?);
-                    check(len.unsigned_abs() <= 1024 * 1024)?;
-                    let mut data = vec![0; len.unsigned_abs() as usize];
-                    s.read_exact(&mut data)?;
+            match craft_rfb::read_server_message(&mut s).map_err(map_rfb_error)? {
+                craft_rfb::ServerMessage::FramebufferUpdate => break,
+                craft_rfb::ServerMessage::Bell => continue,
+                craft_rfb::ServerMessage::ServerCutText { len, data } => {
                     let reply = if len < 0 { guest_cut(&data) } else { Cut::Ignore };
                     match (reply, notes.filter(|_| guest_text)) {
                         (Cut::Request, Some(_)) => {
                             let _turn = gate.lock();
-                            s.write_all(&[6, 0, 0, 0, 255, 255, 255, 252, 2, 0, 0, 1])?;
+                            s.write_all(&craft_rfb::extended_clipboard_request_text())?;
                         }
                         (Cut::Tell(notice), Some(tell)) => tell(notice),
                         _ => {}
@@ -668,67 +569,35 @@ fn receive(
                 _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Unexpected RFB message")),
             }
         }
-        bytes::<1>(&mut s)?;
-        let count = word(&mut s)?;
-        // An update that only carries a note about the pointer has no picture to publish.
-        let mut pictures = count;
-        let mut dirty: Option<DirtyRect> = None;
-        for _ in 0..count {
-            let x = word(&mut s)?;
-            let y = word(&mut s)?;
-            let w = word(&mut s)?;
-            let h = word(&mut s)?;
-            match i32::from_be_bytes(bytes(&mut s)?) {
-                // x is 1 while the guest's pointer takes positions and 0 while it takes movement only.
-                -257 => {
-                    pictures -= 1;
-                    if let Some(tell) = notes {
-                        tell(Notice::Relative(x == 0));
-                    }
+        let summary = craft_rfb::read_framebuffer_update(&mut s, &mut frame, &mut |event| match event {
+            craft_rfb::RectangleEvent::PointerMode { relative } => {
+                if let Some(tell) = notes {
+                    tell(Notice::Relative(relative));
                 }
-                -223 => {
-                    frame = canvas(w, h)?;
-                    dirty = None;
-                    incremental = false;
-                }
-                -308 => {
-                    let screens = bytes::<4>(&mut s)?[0] as usize;
-                    s.read_exact(&mut vec![0; screens * 16])?;
-                    // x is 1 for an answer to our request, and y is then its status. QEMU answers 4 after
-                    // passing the size to the guest; a new size arrives later as a change with y 0.
-                    if y == 0 {
-                        frame = canvas(w, h)?;
-                        dirty = None;
-                        incremental = false;
-                    } else if x == 1
-                        && y != 4
-                        && let Some(tell) = notes
-                    {
-                        tell(Notice::Error(
-                            "Standard VGA cannot follow the console size. Power the guest off and choose VirtIO under Settings → Display."
-                                .into(),
-                        ));
-                    }
-                }
-                0 => {
-                    check(x + w <= frame.width && y + h <= frame.height)?;
-                    let rect = DirtyRect { x, y, width: w, height: h };
-                    dirty = Some(dirty.map_or(rect, |prev| prev.union(rect)));
-                    for line in y..y + h {
-                        let offset = (line * frame.width + x) * 4;
-                        let dst = &mut frame.pixels[offset..offset + w * 4];
-                        s.read_exact(dst)?;
-                        for alpha in dst.iter_mut().skip(3).step_by(4) {
-                            *alpha = 255;
-                        }
-                    }
-                }
-                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Unexpected RFB message")),
             }
+            craft_rfb::RectangleEvent::ResizeRejected { .. } => {
+                if let Some(tell) = notes {
+                    tell(Notice::Error(
+                        "Standard VGA cannot follow the console size. Power the guest off and choose VirtIO under Settings → Display."
+                            .into(),
+                    ));
+                }
+            }
+            _ => {}
+        })
+        .map_err(map_rfb_error)?;
+        if summary.resized {
+            incremental = false;
         }
-        if pictures > 0 && incremental {
-            let Some(publish) = latest else { return Ok(frame) };
-            publish(&frame, dirty);
+        if summary.picture_rectangles > 0 && incremental {
+            let Some(publish) = latest else {
+                return Ok(Frame { width: frame.width, height: frame.height, pixels: frame.pixels });
+            };
+            let dirty = summary.dirty.map(|r| DirtyRect { x: r.x, y: r.y, width: r.width, height: r.height });
+            let host_frame =
+                Frame { width: frame.width, height: frame.height, pixels: std::mem::take(&mut frame.pixels) };
+            publish(&host_frame, dirty);
+            frame.pixels = host_frame.pixels;
         }
         thread::sleep(Duration::from_millis(16));
     }
@@ -942,10 +811,11 @@ fn size_requests_stay_within_the_canvas_and_refusals_are_reported() {
 #[test]
 fn guest_clipboard_messages_are_text_only_and_bounded() {
     let provide = |text: &[u8]| {
-        let mut packed = flate2::write::ZlibEncoder::new(vec![0x10, 0, 0, 1], flate2::Compression::fast());
-        packed.write_all(&(text.len() as u32).to_be_bytes()).unwrap();
-        packed.write_all(text).unwrap();
-        packed.finish().unwrap()
+        let mut raw = (text.len() as u32).to_be_bytes().to_vec();
+        raw.extend_from_slice(text);
+        let mut out = vec![0x10, 0, 0, 1];
+        out.extend(craft_gzip::deflate_zlib(&raw, craft_gzip::Level::Fast).unwrap());
+        out
     };
     // QEMU's capability list names every action. It is not a notification.
     assert!(matches!(guest_cut(&[0x1b, 0, 0, 1, 0, 0, 0, 0]), Cut::Ignore));
@@ -965,9 +835,9 @@ fn guest_clipboard_messages_are_text_only_and_bounded() {
     let over = vec![b'a'; Clipboard::MAX_BYTES + 1];
     assert!(matches!(guest_cut(&provide(&over)), Cut::Tell(Notice::Message { .. })));
     // A declared length beyond the payload is dropped, not read out of bounds.
-    let mut lying = flate2::write::ZlibEncoder::new(vec![0x10, 0, 0, 1], flate2::Compression::fast());
-    lying.write_all(&[0, 0, 1, 0, b'a']).unwrap();
-    assert!(matches!(guest_cut(&lying.finish().unwrap()), Cut::Ignore));
+    let mut lying = vec![0x10, 0, 0, 1];
+    lying.extend(craft_gzip::deflate_zlib(&[0, 0, 1, 0, b'a'], craft_gzip::Level::Fast).unwrap());
+    assert!(matches!(guest_cut(&lying), Cut::Ignore));
 }
 
 #[test]

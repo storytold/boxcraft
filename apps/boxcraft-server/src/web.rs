@@ -7,18 +7,20 @@ use crate::grants;
 use boxcraft_remote::{
     MAX_REPLY, MAX_REQUEST, PAIR_PATH, PROTOCOL_VERSION, PairReply, PairRequest, RPC_PATH, Reply, Request, ServerUrl,
 };
+use craft_http_server::{
+    DEFAULT_MAX_HEAD_BYTES as MAX_HEAD, RequestError, Response as HttpResponse, TokenError, host_matches_loopback,
+    sanitize_log_line, static_content_type as content_type_for, token_matches,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-const MAX_HEAD: usize = 8 * 1024;
+const MAX_HEADERS: usize = 32;
 const MAX_CONNECTIONS: usize = 16;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_STATIC_BYTES: u64 = 32 * 1024 * 1024;
@@ -211,148 +213,53 @@ fn ensure_secret_outside_static(secret_file: &Path, static_root: &Path, flag: &s
 }
 
 fn load_or_create_token(path: &Path) -> Result<Zeroizing<String>, Failure> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    // Generate random bytes before creating the file so an RNG failure never leaves an empty file behind.
-    let mut bytes = Zeroizing::new([0u8; 32]);
-    getrandom::fill(&mut *bytes).map_err(|error| format!("No random source for the token: {error}"))?;
-    let generated = Zeroizing::new(bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
-    match options.open(path) {
-        Ok(mut file) => {
-            if let Err(error) = file.write_all(generated.as_bytes()).and_then(|()| file.write_all(b"\n")) {
-                drop(file);
-                let _ = fs::remove_file(path);
-                return Err(error.into());
-            }
-            Ok(generated)
+    craft_http_server::load_or_create_token(path).map_err(|err| match err {
+        TokenError::Random(detail) => format!("No random source for the token: {detail}").into(),
+        TokenError::InsecurePermissions => {
+            "The token file must be a regular file that only you can read (chmod 600)".into()
         }
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            let file = fs::File::open(path)?;
-            let metadata = file.metadata()?;
-            #[cfg(unix)]
-            let private = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o077 == 0;
-            #[cfg(not(unix))]
-            let private = true;
-            if !metadata.is_file() || !private {
-                return Err("The token file must be a regular file that only you can read (chmod 600)".into());
-            }
-            let mut text = Zeroizing::new(String::new());
-            file.take(1024).read_to_string(&mut text)?;
-            let token = text.trim();
-            if !(32..=512).contains(&token.len()) || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
-                return Err("The token file must hold one line of 32 to 512 printable ASCII characters".into());
-            }
-            Ok(Zeroizing::new(token.to_owned()))
-        }
-        Err(error) => Err(format!("Cannot create the token file: {error}").into()),
-    }
+        TokenError::InvalidFormat => "The token file must hold one line of 32 to 512 printable ASCII characters".into(),
+        TokenError::UnsupportedPlatform => "Private token file permissions are not supported on this platform".into(),
+        TokenError::Io(io_err) => format!("Cannot access the token file: {io_err}").into(),
+        other => other.to_string().into(),
+    })
 }
 
-fn header<'a>(request: &httparse::Request<'_, 'a>, name: &str) -> Result<Option<&'a [u8]>, Response> {
-    let mut found = request.headers.iter().filter(|header| header.name.eq_ignore_ascii_case(name));
-    let first = found.next().map(|header| header.value);
-    if found.next().is_some() { Err(Response::error(400, "Repeated header", None)) } else { Ok(first) }
-}
-
-fn read_some(stream: &mut TcpStream, buffer: &mut Vec<u8>, deadline: Instant) -> Result<(), Response> {
-    let slow = || Response::error(408, "The request took too long", None);
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
-        return Err(slow());
-    }
-    let mut chunk = [0u8; 1024];
-    match stream.read(&mut chunk) {
-        Ok(0) => Err(Response::error(400, "Incomplete request", None)),
-        Ok(count) => {
-            buffer.extend_from_slice(&chunk[..count]);
-            Ok(())
-        }
-        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Err(slow()),
-        Err(_) => Err(Response::error(400, "Incomplete request", None)),
-    }
+fn map_request_error(err: RequestError) -> Response {
+    let message = match err {
+        RequestError::Timeout => "The request took too long",
+        RequestError::Incomplete => "Incomplete request",
+        RequestError::Malformed => "Malformed request",
+        RequestError::HeadersTooLarge => "Request headers are too large",
+        RequestError::TooManyHeaders => "Too many request headers",
+        RequestError::RepeatedHeader => "Repeated header",
+        RequestError::TransferEncodingUnsupported => "Send the body with Content-Length",
+        RequestError::InvalidContentLength => "Invalid Content-Length",
+        RequestError::BodyTooLarge { .. } => "The request body is too large",
+        _ => "Malformed request",
+    };
+    Response::error(err.status_code(), message, None)
 }
 
 fn write_response(stream: &mut TcpStream, response: &Response, timeout: Duration, drain: bool) {
-    let reason = match response.status {
-        200 => "OK",
-        204 => "No Content",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        408 => "Request Timeout",
-        409 => "Conflict",
-        413 => "Content Too Large",
-        415 => "Unsupported Media Type",
-        429 => "Too Many Requests",
-        431 => "Request Header Fields Too Large",
-        _ => "Service Unavailable",
-    };
-    let mut head = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\nX-Content-Type-Options: nosniff\r\n",
-        response.status,
-        response.content_type,
-        response.body.len(),
-        response.cache_control,
-    );
-    if response.status == 401 {
-        head.push_str("WWW-Authenticate: Bearer\r\n");
-    }
+    let mut http = HttpResponse::new(response.status, response.content_type, response.body.clone())
+        .with_cache_control(response.cache_control);
     if let Some(fingerprint) = &response.host_fingerprint {
-        head.push_str(&format!("{}: {fingerprint}\r\n", grants::HOST_FINGERPRINT_HEADER));
+        http = http.with_header(grants::HOST_FINGERPRINT_HEADER, fingerprint.clone());
     }
     if let Some(origin) = &response.cors_origin {
-        head.push_str(&format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"));
+        http = http.with_header("Access-Control-Allow-Origin", origin.clone()).with_header("Vary", "Origin");
         if response.host_fingerprint.is_some() {
-            head.push_str(&format!("Access-Control-Expose-Headers: {}\r\n", grants::HOST_FINGERPRINT_HEADER));
+            http = http.with_header("Access-Control-Expose-Headers", grants::HOST_FINGERPRINT_HEADER);
         }
         if response.preflight {
-            head.push_str(
-                "Access-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Max-Age: 600\r\n",
-            );
+            http = http
+                .with_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+                .with_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                .with_header("Access-Control-Max-Age", "600");
         }
     }
-    head.push_str("Connection: close\r\n\r\n");
-    let _ = stream.set_write_timeout(Some(timeout));
-    if stream.write_all(head.as_bytes()).is_ok()
-        && stream.write_all(&response.body).is_ok()
-        && stream.shutdown(Shutdown::Write).is_ok()
-        && drain
-    {
-        let deadline = Instant::now() + Duration::from_millis(200);
-        let mut drained = 0usize;
-        let mut buf = [0u8; 4096];
-        while drained < 64 * 1024 {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
-                break;
-            }
-            match stream.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(count) => drained += count,
-            }
-        }
-    }
-}
-
-/// The token of a `Bearer` authorization. The name of the scheme has no case (RFC 9110, section 11.1).
-fn bearer_token(value: &[u8]) -> Option<&[u8]> {
-    let (scheme, token) = value.split_at_checked(b"Bearer ".len())?;
-    scheme.eq_ignore_ascii_case(b"Bearer ").then_some(token)
-}
-
-fn host_matches_loopback(host: &str, port: u16) -> bool {
-    let lower = host.to_ascii_lowercase();
-    let suffix = format!(":{port}");
-    let stripped = lower.strip_suffix(&suffix).unwrap_or(&lower);
-    // An address literal cannot be forged by DNS rebinding, so any loopback one is as safe as 127.0.0.1.
-    let v6 = stripped.strip_prefix('[').and_then(|rest| rest.strip_suffix(']'));
-    stripped == "localhost"
-        || stripped.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
-        || v6.is_some_and(|ip| ip.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback()))
+    let _ = craft_http_server::write_response(stream, &http, timeout, drain);
 }
 
 fn origin_matches_host(origin: &str, host: &str) -> bool {
@@ -360,21 +267,6 @@ fn origin_matches_host(origin: &str, host: &str) -> bool {
     let expected_http = format!("http://{}", host.to_ascii_lowercase());
     let expected_https = format!("https://{}", host.to_ascii_lowercase());
     parsed.eq_ignore_ascii_case(&expected_http) || parsed.eq_ignore_ascii_case(&expected_https)
-}
-
-fn content_type_for(path: &Path) -> (&'static str, &'static str) {
-    match path.extension().and_then(|ext| ext.to_str()) {
-        Some("html") => ("text/html; charset=utf-8", "no-cache"),
-        Some("js") => ("text/javascript; charset=utf-8", "public, max-age=31536000, immutable"),
-        Some("wasm") => ("application/wasm", "public, max-age=31536000, immutable"),
-        Some("css") => ("text/css; charset=utf-8", "public, max-age=31536000, immutable"),
-        Some("png") => ("image/png", "public, max-age=86400"),
-        Some("svg") => ("image/svg+xml", "public, max-age=86400"),
-        Some("ico") => ("image/x-icon", "public, max-age=86400"),
-        Some("txt") => ("text/plain; charset=utf-8", "no-cache"),
-        Some("json") => ("application/json", "no-cache"),
-        _ => ("application/octet-stream", "no-cache"),
-    }
 }
 
 impl Server {
@@ -428,7 +320,7 @@ impl Server {
             }
         }
         if let Some(token) = &self.token
-            && bool::from(sent.ct_eq(token.as_bytes()))
+            && token_matches(sent, token.as_bytes())
         {
             return Some((self.permissions.clone(), self.host_fingerprint.clone()));
         }
@@ -438,72 +330,29 @@ impl Server {
     fn exchange(&self, stream: &mut TcpStream, line: &mut String) -> Result<Response, Response> {
         let deadline = Instant::now() + self.timeout;
         let mut buffer = Vec::new();
-        let (head, length, method, path, host, origin, bearer, json_body) = loop {
-            let mut headers = [httparse::EMPTY_HEADER; 32];
-            let mut request = httparse::Request::new(&mut headers);
-            match request.parse(&buffer) {
-                Ok(httparse::Status::Complete(head)) => {
-                    let method = request.method.unwrap_or_default().to_owned();
-                    let raw_path = request.path.unwrap_or_default();
-                    let path = raw_path.split('?').next().unwrap_or(raw_path).to_owned();
-                    *line = format!("{method} {path}")
-                        .chars()
-                        .take(100)
-                        .map(|c| if c.is_ascii_alphanumeric() || " /-._".contains(c) { c } else { '?' })
-                        .collect();
-                    let host = header(&request, "host")?
-                        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                        .unwrap_or_default()
-                        .to_owned();
-                    if self.loopback_only && !host_matches_loopback(&host, self.port) {
-                        return Err(Response::error(
-                            403,
-                            "The Host header must name a loopback address or localhost",
-                            None,
-                        ));
-                    }
-                    let origin = header(&request, "origin")?
-                        .map(|bytes| {
-                            std::str::from_utf8(bytes)
-                                .map(str::to_owned)
-                                .map_err(|_| Response::error(400, "Invalid Origin header", None))
-                        })
-                        .transpose()?;
-                    let bearer = header(&request, "authorization")?
-                        .and_then(bearer_token)
-                        .map(|sent| Zeroizing::new(sent.to_vec()));
-                    if header(&request, "transfer-encoding")?.is_some() {
-                        return Err(Response::error(400, "Send the body with Content-Length", None));
-                    }
-                    let length = match header(&request, "content-length")? {
-                        None => 0,
-                        Some(value) => std::str::from_utf8(value)
-                            .ok()
-                            .filter(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
-                            .and_then(|text| text.parse::<usize>().ok())
-                            .ok_or_else(|| Response::error(400, "Invalid Content-Length", None))?,
-                    };
-                    if length > MAX_REQUEST {
-                        return Err(Response::error(413, "The request body is too large", None));
-                    }
-                    let json_body = header(&request, "content-type")?
-                        .is_some_and(|value| value.to_ascii_lowercase().starts_with(b"application/json"));
-                    break (head, length, method, path, host, origin, bearer, json_body);
-                }
-                Ok(httparse::Status::Partial) if buffer.len() >= MAX_HEAD => {
-                    return Err(Response::error(431, "Request headers are too large", None));
-                }
-                Ok(httparse::Status::Partial) => read_some(stream, &mut buffer, deadline)?,
-                Err(httparse::Error::TooManyHeaders) => {
-                    return Err(Response::error(431, "Too many request headers", None));
-                }
-                Err(_) => return Err(Response::error(400, "Malformed request", None)),
-            }
-        };
-        while buffer.len() < head + length {
-            read_some(stream, &mut buffer, deadline)?;
+        let (head, head_end) = craft_http_server::read_head(stream, &mut buffer, MAX_HEAD, MAX_HEADERS, deadline)
+            .map_err(map_request_error)?;
+        let method = head.method.clone();
+        let path = head.path.split('?').next().unwrap_or(&head.path).to_owned();
+        *line = sanitize_log_line(&method, &path, 100);
+        let host = head.header_str("host").map_err(map_request_error)?.unwrap_or_default().to_owned();
+        if self.loopback_only && !host_matches_loopback(&host, self.port) {
+            return Err(Response::error(403, "The Host header must name a loopback address or localhost", None));
         }
-        let body = &buffer[head..head + length];
+        let origin = head
+            .header("origin")
+            .map_err(map_request_error)?
+            .map(|bytes| {
+                std::str::from_utf8(bytes)
+                    .map(str::to_owned)
+                    .map_err(|_| Response::error(400, "Invalid Origin header", None))
+            })
+            .transpose()?;
+        let bearer = head.bearer_token().map_err(map_request_error)?.map(|sent| Zeroizing::new(sent.to_vec()));
+        let length = head.content_length(MAX_REQUEST).map_err(map_request_error)?;
+        let json_body = head.is_json_content_type().map_err(map_request_error)?;
+        let body =
+            craft_http_server::read_body(stream, &mut buffer, head_end, length, deadline).map_err(map_request_error)?;
         if path == RPC_PATH {
             return self.handle_rpc(
                 &method,
@@ -511,14 +360,14 @@ impl Server {
                 origin.as_deref(),
                 bearer.as_deref().map(Vec::as_slice),
                 json_body,
-                body,
+                &body,
             );
         }
         if path == PAIR_PATH {
-            return self.handle_pair(&method, &host, origin.as_deref(), json_body, body);
+            return self.handle_pair(&method, &host, origin.as_deref(), json_body, &body);
         }
         if self.static_dir.is_some() {
-            return self.handle_static(&method, &path, body);
+            return self.handle_static(&method, &path, &body);
         }
         Err(Response::error(404, "No such resource", None))
     }
@@ -745,6 +594,7 @@ mod tests {
     use super::*;
     use boxcraft_engine::{Definition, Manager};
     use boxcraft_remote::{Operation, Power};
+    use std::io::{Read, Write};
     use std::net::{IpAddr, Ipv4Addr};
     use tempfile::TempDir;
 

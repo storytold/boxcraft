@@ -19,7 +19,7 @@ use std::os::unix::{
 };
 use std::{
     fs::{self, File},
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -383,37 +383,17 @@ fn a_control_channel_that_does_not_answer_is_described_without_the_bare_os_error
 }
 
 fn read_message(reader: &mut Monitor) -> io::Result<Value> {
-    read_limited(reader, 1024 * 1024)
-}
-fn read_limited(reader: &mut Monitor, limit: u64) -> io::Result<Value> {
-    let mut bytes = Vec::new();
-    reader.take(limit).read_until(b'\n', &mut bytes)?;
-    if bytes.is_empty() {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
-    if !bytes.ends_with(b"\n") {
-        return Err(io::Error::other("Incomplete QMP response"));
-    }
-    Ok(serde_json::from_slice(&bytes)?)
+    craft_qmp::read_message(reader)
 }
 
 fn request(reader: &mut Monitor, name: &str) -> io::Result<Value> {
-    execute(reader, json!({"execute":name}))
+    execute(reader, craft_qmp::command(name))
 }
 fn execute(reader: &mut Monitor, body: Value) -> io::Result<Value> {
-    execute_limited(reader, body, 1024 * 1024)
+    craft_qmp::execute(reader, &body)
 }
 fn execute_limited(reader: &mut Monitor, body: Value, limit: u64) -> io::Result<Value> {
-    writeln!(reader.get_mut(), "{body}")?;
-    loop {
-        let mut msg = read_limited(reader, limit)?;
-        if let Some(err) = msg["error"]["desc"].as_str() {
-            return Err(io::Error::other(err.to_owned()));
-        }
-        if let Some(value) = msg.get_mut("return") {
-            return Ok(value.take());
-        }
-    }
+    craft_qmp::execute_limited(reader, &body, limit)
 }
 
 // The USB keyboard QEMU gives a guest holds 16 key events and hands the guest one each time it
@@ -462,14 +442,7 @@ fn type_keys(stream: &mut Monitor, keys: &[(&str, bool)], gap: Duration) -> Resu
 /// QMP `input-send-event` payload releasing all modifier keys and pointer buttons so a remote
 /// disconnect or focus loss cannot leave held input stuck in the guest.
 fn release_input_events() -> Value {
-    let mut events: Vec<Value> = ["ctrl", "ctrl_r", "alt", "alt_r", "shift", "shift_r", "meta_l", "meta_r"]
-        .into_iter()
-        .map(|code| json!({"type":"key","data":{"down":false,"key":{"type":"qcode","data":code}}}))
-        .collect();
-    for button in ["left", "middle", "right"] {
-        events.push(json!({"type":"btn","data":{"down":false,"button":button}}));
-    }
-    json!({"execute":"input-send-event","arguments":{"events":events}})
+    craft_qmp::release_all_input_events()
 }
 
 #[test]
@@ -727,9 +700,7 @@ impl Instance {
         if request(&mut stream, "query-status").map_err(channel)?["status"] != "running" {
             return Err("Guest input requires a running VM".into());
         }
-        let keys: Vec<_> = key.codes().iter().map(|code| json!({"type":"qcode","data":code})).collect();
-        execute(&mut stream, json!({"execute":"send-key","arguments":{"keys":keys,"hold-time":60}}))
-            .map_err(channel)?;
+        execute(&mut stream, craft_qmp::send_key(key.codes(), Some(60))).map_err(channel)?;
         Ok(())
     }
     /// Release all modifier keys and pointer buttons on a running guest so focus loss or disconnect

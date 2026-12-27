@@ -659,12 +659,10 @@ dependencies = [
  "boxcraft-mcp",
  "boxcraft-provider",
  "clap",
+ "craft-http-server",
  "craft-jsonrpc",
  "craft-png",
- "getrandom 0.4.4",
- "httparse",
  "serde_json",
- "subtle",
  "tempfile",
  "zeroize",
 ]
@@ -678,6 +676,7 @@ dependencies = [
  "boxcraft-model",
  "chrono",
  "craft-settings",
+ "craft-vt100",
  "craft-zip",
  "serde",
  "serde_json",
@@ -692,7 +691,9 @@ version = "0.1.0"
 dependencies = [
  "boxcraft-model",
  "chrono",
- "flate2",
+ "craft-gzip",
+ "craft-qmp",
+ "craft-rfb",
  "kvm-ioctls",
  "landlock",
  "loom",
@@ -806,8 +807,8 @@ dependencies = [
  "boxcraft-provider",
  "boxcraft-remote",
  "clap",
+ "craft-http-server",
  "getrandom 0.4.4",
- "httparse",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -1455,6 +1456,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-http-server"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
+dependencies = [
+ "craft-platform",
+ "getrandom 0.4.4",
+ "httparse",
+ "subtle",
+ "thiserror 2.0.24",
+ "zeroize",
+]
+
+[[package]]
 name = "craft-http-url"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
@@ -1694,6 +1708,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-qmp"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "craft-quit"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
@@ -1704,6 +1726,14 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "craft-rfb"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
+dependencies = [
+ "craft-gzip",
 ]
 
 [[package]]
@@ -2068,6 +2098,11 @@ source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9
 dependencies = [
  "thiserror 2.0.24",
 ]
+
+[[package]]
+name = "craft-vt100"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
 
 [[package]]
 name = "craft-wayland"
