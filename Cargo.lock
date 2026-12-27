@@ -712,21 +712,27 @@ dependencies = [
  "boxcraft-model",
  "craft-atomic",
  "craft-cpio",
+ "craft-gzip",
  "craft-iso9660",
+ "craft-libvirt-xml",
  "craft-osinfo",
+ "craft-ovf",
  "craft-pcap",
  "craft-png",
+ "craft-qcow2",
  "craft-tar",
  "craft-testkit",
  "craft-update",
+ "craft-vbox",
+ "craft-vdi",
+ "craft-vhd",
+ "craft-vmdk",
+ "craft-vmx",
  "craft-xml",
  "craft-zip",
  "directories",
- "flate2",
  "lzma-rs",
  "proptest",
- "rust-fs-core",
- "rust-img-vmdk",
  "rustix 1.1.7",
  "serde",
  "serde_json",
@@ -1426,6 +1432,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-gzip"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
+dependencies = [
+ "flate2",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "craft-host"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
@@ -1506,6 +1521,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-libvirt-xml"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
+dependencies = [
+ "craft-xml",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "craft-mcp"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
@@ -1556,6 +1580,16 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
 dependencies = [
  "craft-http-url",
+ "craft-xml",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "craft-ovf"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
+dependencies = [
+ "craft-tar",
  "craft-xml",
  "thiserror 2.0.24",
 ]
@@ -1647,6 +1681,15 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
 dependencies = [
  "png",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "craft-qcow2"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
+dependencies = [
+ "craft-gzip",
  "thiserror 2.0.24",
 ]
 
@@ -1981,6 +2024,49 @@ dependencies = [
  "winreg",
  "winsafe",
  "zip",
+]
+
+[[package]]
+name = "craft-vbox"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
+dependencies = [
+ "craft-xml",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "craft-vdi"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
+dependencies = [
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "craft-vhd"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
+dependencies = [
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "craft-vmdk"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
+dependencies = [
+ "rust-fs-core",
+ "rust-img-vmdk",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "craft-vmx"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=7bff306ceab5b2a1d510a9372bb3ca81fb74c006#7bff306ceab5b2a1d510a9372bb3ca81fb74c006"
+dependencies = [
+ "thiserror 2.0.24",
 ]
 
 [[package]]

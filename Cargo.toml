@@ -38,8 +38,17 @@ craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "7bff30
 craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "7bff306ceab5b2a1d510a9372bb3ca81fb74c006", features = ["egui"] }
 craft-tar = { git = "https://github.com/storytold/craft-libs", rev = "7bff306ceab5b2a1d510a9372bb3ca81fb74c006" }
 craft-cpio = { git = "https://github.com/storytold/craft-libs", rev = "7bff306ceab5b2a1d510a9372bb3ca81fb74c006" }
+craft-gzip = { git = "https://github.com/storytold/craft-libs", rev = "7bff306ceab5b2a1d510a9372bb3ca81fb74c006" }
 craft-iso9660 = { git = "https://github.com/storytold/craft-libs", rev = "7bff306ceab5b2a1d510a9372bb3ca81fb74c006" }
 craft-osinfo = { git = "https://github.com/storytold/craft-libs", rev = "7bff306ceab5b2a1d510a9372bb3ca81fb74c006" }
+craft-ovf = { git = "https://github.com/storytold/craft-libs", rev = "7bff306ceab5b2a1d510a9372bb3ca81fb74c006" }
+craft-qcow2 = { git = "https://github.com/storytold/craft-libs", rev = "7bff306ceab5b2a1d510a9372bb3ca81fb74c006" }
+craft-vdi = { git = "https://github.com/storytold/craft-libs", rev = "7bff306ceab5b2a1d510a9372bb3ca81fb74c006" }
+craft-vhd = { git = "https://github.com/storytold/craft-libs", rev = "7bff306ceab5b2a1d510a9372bb3ca81fb74c006" }
+craft-vmdk = { git = "https://github.com/storytold/craft-libs", rev = "7bff306ceab5b2a1d510a9372bb3ca81fb74c006" }
+craft-vmx = { git = "https://github.com/storytold/craft-libs", rev = "7bff306ceab5b2a1d510a9372bb3ca81fb74c006" }
+craft-libvirt-xml = { git = "https://github.com/storytold/craft-libs", rev = "7bff306ceab5b2a1d510a9372bb3ca81fb74c006" }
+craft-vbox = { git = "https://github.com/storytold/craft-libs", rev = "7bff306ceab5b2a1d510a9372bb3ca81fb74c006" }
 craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "7bff306ceab5b2a1d510a9372bb3ca81fb74c006" }
 craft-png = { git = "https://github.com/storytold/craft-libs", rev = "7bff306ceab5b2a1d510a9372bb3ca81fb74c006" }
 craft-xml = { git = "https://github.com/storytold/craft-libs", rev = "7bff306ceab5b2a1d510a9372bb3ca81fb74c006" }
