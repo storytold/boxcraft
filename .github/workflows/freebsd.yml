@@ -34,3 +34,5 @@ jobs:
       run-package-check: true
       # Keep in step with packaging/freebsd/runtime-deps, which the release packages depend on.
       runtime-packages: dbus fontconfig libX11 libXcursor libXi libXrandr libxkbcommon mesa-dri mesa-libs vulkan-loader wayland
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      egress-policy: block

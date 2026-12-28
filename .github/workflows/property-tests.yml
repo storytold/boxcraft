@@ -38,3 +38,5 @@ jobs:
       # No lint legs: ci.yml lints every change.
       lint-command: ""
       command: cargo test --locked -p boxcraft-io -p boxcraft-model -p boxcraft-remote
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      egress-policy: block

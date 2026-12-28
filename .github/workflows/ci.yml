@@ -47,3 +47,5 @@ jobs:
         cargo fmt --all --check
         cargo clippy --locked --workspace --all-targets -- -D warnings
       command: scripts/ci.sh
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      egress-policy: block
