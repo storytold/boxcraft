@@ -228,7 +228,7 @@ engines. See [Status](#status) for host-specific capabilities and the remaining 
 
 <table>
   <tr>
-    <td width="50%" valign="top"><img alt="BoxCraft manager showing the selected machine, hardware summary and a live preview of the Debian installer" src="docs/manager.png"><br><sub>The manager: library, hardware summary and a live preview of the running guest</sub></td>
+    <td width="50%" valign="top"><img alt="BoxCraft on macOS showing the Debian installer preview, disk activity graphs and collapsed guest tools guides" src="docs/manager.png"><br><sub>Machine details and live activity, with guest tools instructions and sample values available on demand</sub></td>
     <td width="50%" valign="top"><img alt="BoxCraft proposing editable hardware for a verified Debian installer based on its ISO volume label" src="docs/guided-setup.png"><br><sub>Suggested hardware for a verified installer, before anything is written</sub></td>
   </tr>
   <tr>

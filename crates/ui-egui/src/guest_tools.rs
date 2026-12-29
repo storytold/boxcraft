@@ -65,6 +65,18 @@ pub(super) fn show(
             Text::new(value).show(ui);
         });
     }
+    overview_section("Installation instructions").show(ui, |ui, _| installation(ui, guest));
+    let create_checkpoint = rollback.is_some_and(|rollback| {
+        overview_section("Checkpoints and recovery")
+            .show(ui, |ui, _| recovery(ui, rollback, idle))
+            .inner
+            .unwrap_or_default()
+    });
+    ui.add_space(gaps(ui).section);
+    create_checkpoint
+}
+
+fn installation(ui: &mut Ui, guest: &str) {
     for (name, purpose) in GUEST_PACKAGES {
         caption(ui, &format!("{name} {purpose}."));
     }
@@ -87,11 +99,9 @@ pub(super) fn show(
         ),
     }
     caption(ui, GUEST_TOOLS_SCOPE);
-    let Some(rollback) = rollback else {
-        return false;
-    };
-    ui.add_space(crate::gaps(ui).inline);
-    Text::new("Driver and guest-tools rollback").role(TypeRole::BodyStrong).show(ui);
+}
+
+fn recovery(ui: &mut Ui, rollback: &boxcraft_engine::DriverRollbackGuidance, idle: bool) -> bool {
     let mut create_checkpoint = false;
     if rollback.checkpoint_supported {
         if let Some(scope) = rollback.checkpoint_scope {
@@ -118,6 +128,39 @@ pub(super) fn show(
         caption(ui, &format!("• {step}"));
     }
     create_checkpoint
+}
+
+#[test]
+fn guest_status_stays_visible_while_the_keyboard_opens_and_closes_installation_help() {
+    let agent = Ok(boxcraft_engine::GuestInfo { hostname: "lab".into(), ..Default::default() });
+    let mut fixture = craft_ui::testing::Fixture::new(move |ui| {
+        assert!(!show(ui, "Debian 13", Some(&agent), None, true));
+    });
+    fixture.settle();
+    assert!(fixture.by_label("lab").is_some());
+    assert!(fixture.by_label("Copy commands").is_none());
+    assert!(fixture.by_label("Checkpoints and recovery").is_none());
+    fixture.key(egui::Key::Tab, egui::Modifiers::NONE).settle();
+    let toggle = fixture.tree().focused_key();
+    assert_eq!(fixture.tree().name_of(toggle), Some("Installation instructions"));
+    assert_eq!(fixture.tree().expanded_of(toggle), Some(false));
+    fixture.key(egui::Key::Space, egui::Modifiers::NONE).settle();
+    assert_eq!(fixture.tree().expanded_of(toggle), Some(true));
+    assert!(fixture.by_label("Copy commands").is_some());
+    fixture.key(egui::Key::Enter, egui::Modifiers::NONE).advance(1.).settle();
+    assert_eq!(fixture.tree().focused_key(), toggle);
+    assert_eq!(fixture.tree().expanded_of(toggle), Some(false));
+    assert!(fixture.by_label("Copy commands").is_none());
+    assert!(fixture.by_label("lab").is_some());
+}
+
+#[cfg(test)]
+fn open_recovery(fixture: &mut craft_ui::testing::Fixture) {
+    assert!(fixture.by_label("Create pre-change checkpoint").is_none());
+    let recovery = fixture.by_label("Checkpoints and recovery").expect("recovery section");
+    fixture.click(&recovery);
+    fixture.settle();
+    assert!(fixture.by_label("Copy commands").is_none(), "installation help stays closed");
 }
 
 #[test]
@@ -154,6 +197,7 @@ fn rollback_guidance_offers_checkpoint_action_when_supported_and_explains_when_n
     });
     fixture.window(egui::vec2(720., 760.));
     fixture.settle();
+    open_recovery(&mut fixture);
     let button = fixture.by_label("Create pre-change checkpoint").expect("checkpoint button");
     assert!(
         !fixture.tree().is_disabled_key(
@@ -179,6 +223,7 @@ fn rollback_guidance_offers_checkpoint_action_when_supported_and_explains_when_n
     });
     busy_fixture.window(egui::vec2(720., 760.));
     busy_fixture.settle();
+    open_recovery(&mut busy_fixture);
     let busy_key = busy_fixture
         .tree()
         .keys()
@@ -208,6 +253,7 @@ fn rollback_guidance_offers_checkpoint_action_when_supported_and_explains_when_n
     });
     unsupported_fixture.window(egui::vec2(720., 760.));
     unsupported_fixture.settle();
+    open_recovery(&mut unsupported_fixture);
     assert!(unsupported_fixture.by_label("Create pre-change checkpoint").is_none());
     let labels: Vec<String> = unsupported_fixture
         .tree()
@@ -277,6 +323,7 @@ fn desktop_details_caches_rollback_guidance_and_creates_driver_checkpoint() {
             assert_eq!(cached.key.id, disk_id);
             assert!(cached.guidance.checkpoint_supported);
         }
+        open_recovery(&mut fixture2);
         let button = fixture2.by_label("Create pre-change checkpoint").expect("Create pre-change checkpoint button");
         fixture2.click(&button);
         // Poll frames until the background checkpoint job completes (typically < 100ms).

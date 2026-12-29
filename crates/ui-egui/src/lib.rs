@@ -1142,7 +1142,8 @@ impl Desktop {
                 self.handle_editor_event(event);
             }
         } else if let Some(id) = self.selection {
-            self.details(ui, id);
+            // Opening help or sample history on one machine leaves the others collapsed.
+            ui.push_id(id, |ui| self.details(ui, id));
         } else {
             self.welcome(ui)
         }
@@ -1685,6 +1686,13 @@ fn problem(ui: &mut Ui, message: &str) {
 fn section(ui: &mut Ui, value: &'static str) {
     Text::new(value).role(TypeRole::SectionCaption).show(ui);
     ui.add_space(gaps(ui).inline);
+}
+
+fn overview_section(title: &'static str) -> craft_ui::sections::Section<'static> {
+    craft_ui::sections::Section::new(craft_i18n::Word::plain(title))
+        .id_salt(title)
+        .strength(craft_ui::sections::HeaderStrength::Subheading)
+        .initially_open(false)
 }
 
 fn heading(ui: &mut Ui, value: &str) {

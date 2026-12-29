@@ -292,9 +292,8 @@ pub(super) fn show(
         Text::new(format!("{current}% of virtual CPU capacity")).show(ui);
         if cpu.len() > 1 {
             cpu_graph(ui, cpu);
-            let samples = cpu.iter().map(|value| format!("{value}%")).collect::<Vec<_>>().join(" · ");
-            caption(ui, &format!("Recent samples, oldest first: {samples}"));
         }
+        ui.add_space(gaps(ui).item);
     }
     section(ui, "Disk activity");
     Text::new(format!("{} read   ·   {} written", bytes(sample.read_bytes), bytes(sample.written_bytes))).show(ui);
@@ -307,20 +306,44 @@ pub(super) fn show(
         disk_series(ui, "Write", disk.iter().map(|sample| sample.write), peak);
     }
     if let Some(host) = host_memory(sample) {
+        ui.add_space(gaps(ui).item);
         section(ui, "Host memory");
         Text::new(host).show(ui);
     }
-    if let Some(guest) = guest_memory(sample) {
+    let guest = guest_memory(sample);
+    let memory_graph = guest.is_some() && memory.len() > 1;
+    if let Some(guest) = guest {
+        ui.add_space(gaps(ui).item);
         section(ui, "Guest memory");
         Text::new(guest).show(ui);
-        memory_series(ui, memory, sample.memory_bytes);
+        if memory_graph {
+            memory_series(ui, memory, sample.memory_bytes);
+        }
+    }
+    if cpu.len() > 1 || disk.len() > 1 || memory_graph {
+        overview_section("Recent samples").show(ui, |ui, _| {
+            Text::new(craft_i18n::Word::plain("Oldest first")).shade(Shade::Muted).show(ui);
+            if cpu.len() > 1 {
+                sample_line(ui, "CPU", cpu.iter().map(|value| format!("{value}%")));
+            }
+            if disk.len() > 1 {
+                sample_line(ui, "Disk read", disk.iter().map(|rate| format!("{}/s", bytes(rate.read))));
+                sample_line(ui, "Disk write", disk.iter().map(|rate| format!("{}/s", bytes(rate.write))));
+            }
+            if memory_graph {
+                sample_line(ui, "Available guest memory", memory.iter().copied().map(bytes));
+            }
+        });
+        ui.add_space(gaps(ui).section);
     }
 }
 
+fn sample_line(ui: &mut Ui, label: &'static str, values: impl Iterator<Item = String>) {
+    Text::new(craft_i18n::Word::plain(label)).role(TypeRole::BodyStrong).show(ui);
+    caption(ui, &values.collect::<Vec<_>>().join(" · "));
+}
+
 fn memory_series(ui: &mut Ui, samples: &VecDeque<u64>, configured: u64) {
-    if samples.len() < 2 {
-        return;
-    }
     let peak = samples.iter().copied().max().unwrap_or(0).max(configured).max(1);
     caption(ui, &format!("Available in guest, 0 to {}", bytes(peak)));
     graph(
@@ -329,8 +352,6 @@ fn memory_series(ui: &mut Ui, samples: &VecDeque<u64>, configured: u64) {
         samples.len(),
         &format!("Available guest memory history, from 0 to {}", bytes(peak)),
     );
-    let values = samples.iter().map(|&available| bytes(available)).collect::<Vec<_>>().join(" · ");
-    caption(ui, &format!("Available memory samples, oldest first: {values}"));
 }
 
 fn disk_series(ui: &mut Ui, direction: &str, samples: impl Iterator<Item = u64>, peak: u64) {
@@ -344,12 +365,10 @@ fn disk_series(ui: &mut Ui, direction: &str, samples: impl Iterator<Item = u64>,
             samples.len(),
             &format!("Disk {direction} history, from 0 to {}/s", bytes(peak)),
         );
-        let values = samples.iter().map(|&rate| format!("{}/s", bytes(rate))).collect::<Vec<_>>().join(" · ");
-        caption(ui, &format!("{direction} samples, oldest first: {values}"));
     }
 }
 
-/// Plot this overview's own vCPU samples. The adjacent text also gives every value and its order.
+/// Plot this overview's own vCPU samples. The Recent samples section lists every value in order.
 fn cpu_graph(ui: &mut Ui, samples: &VecDeque<u8>) {
     graph(ui, samples.iter().map(|&p| f32::from(p) / 100.), samples.len(), "CPU history from 0 to 100 percent");
 }
@@ -462,9 +481,8 @@ mod tests {
         assert_eq!(bytes(1 << 40), "1.0 TiB");
     }
 
-    #[test]
-    fn host_and_guest_memory_lines_stay_separate() {
-        let mut sample = Activity {
+    fn running_sample() -> Activity {
+        Activity {
             state: "running".into(),
             cpus: 2,
             vcpu_time_ns: None,
@@ -479,7 +497,42 @@ mod tests {
             read_bytes: 0,
             written_bytes: 0,
             remote_display: None,
+        }
+    }
+
+    #[test]
+    fn activity_keeps_current_values_visible_and_reveals_graph_samples_in_order() {
+        let mut sample = running_sample();
+        sample.balloon_bytes = Some(sample.memory_bytes);
+        sample.guest_available_bytes = Some(700 << 20);
+        let mut fixture = craft_ui::testing::Fixture::new(move |ui| {
+            let disk = [DiskRate { read: 10, write: 20 }, DiskRate { read: 30, write: 40 }];
+            show(ui, &sample, &[80, 25].into(), &disk.into(), &[600 << 20, 700 << 20].into());
+        });
+        fixture.settle();
+        let has = |fixture: &craft_ui::testing::Fixture, text: &str| {
+            let tree = fixture.tree();
+            tree.keys().into_iter().filter_map(|key| tree.name_of(key)).any(|name| name.contains(text))
         };
+        assert!(has(&fixture, "25%"));
+        assert!(has(&fixture, "30 B/s"));
+        assert!(has(&fixture, "40 B/s"));
+        assert!(has(&fixture, "700 MiB available"));
+        let histories = ["80% · 25%", "10 B/s · 30 B/s", "20 B/s · 40 B/s", "600.0 MiB · 700.0 MiB"];
+        assert!(histories.iter().all(|values| !has(&fixture, values)));
+        fixture.key(egui::Key::Tab, egui::Modifiers::NONE).settle();
+        let toggle = fixture.tree().focused_key();
+        assert_eq!(fixture.tree().name_of(toggle), Some("Recent samples"));
+        fixture.key(egui::Key::Enter, egui::Modifiers::NONE).settle();
+        assert_eq!(fixture.tree().expanded_of(toggle), Some(true));
+        for values in histories {
+            assert!(has(&fixture, values), "{values}");
+        }
+    }
+
+    #[test]
+    fn host_and_guest_memory_lines_stay_separate() {
+        let mut sample = running_sample();
         assert_eq!((host_memory(&sample), guest_memory(&sample)), (None, None));
         sample.host_rss_bytes = Some(512 << 20);
         assert_eq!(host_memory(&sample).as_deref(), Some("512.0 MiB resident on host   ·   2048 MiB configured"));

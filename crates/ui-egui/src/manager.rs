@@ -2047,15 +2047,12 @@ impl Desktop {
             self.begin(id, Request::DriverCheckpoint);
             return;
         }
-        if running.is_some() {
+        if live {
             if width < 570.
                 && let Some(sample) = &sample
             {
                 activity::show(ui, sample, &cpu, &disk, &memory);
             }
-            return;
-        }
-        if background {
             return;
         }
         if let Err(reason) = firmware {

@@ -27,6 +27,8 @@ A step that cannot find its widget stops the run and names the widget. Fix [the 
 
 The pictures are 1000 × 700 at 1× scale in the dark theme, with no window frame, which is what a window without decorations shows. File dialogs are not drawn, so no picture shows one. Windows and macOS windows cannot be captured this way from Linux: capture those on their own hosts, and never caption a Linux picture as another platform.
 
+The current `manager.png` and `guest-info.png` are native macOS window captures from a temporary library using QEMU software emulation. For the manager, boot the Debian 13.8 installer with networking disconnected at a window size of 1100 × 790. For guest info, boot Alpine Linux 3.25.1 Standard with NAT and a blank disk at 1160 × 870. Start qemu-guest-agent in the live session and read from the disk to show activity. Check the accessibility tree against the visible controls in each window.
+
 ## Installed Ubuntu guest
 
 With `--ubuntu` the script installs Ubuntu Server 24.04.5 with [Guided setup](GUIDED-SETUP.md) through the CLI, with the synthetic account `demo` on the host `boxcraft`. The first start from disk signs in, runs `touch ~/persistent` and shuts down. The second start signs in and shows the OS, login, virtualization type, root disk, address and the saved file, then opens the Console menu for `guest-ubuntu.png`. Check that the menu does not cover the guest results. It then installs qemu-guest-agent from Ubuntu's servers over NAT for `guest-info.png`, so that picture needs internet access.
@@ -43,14 +45,14 @@ With `--ubuntu` the script installs Ubuntu Server 24.04.5 with [Guided setup](GU
 | guest-debian.png, guest-freedos.png | Real boot menus, captured input hint and entire power toolbar are visible. |
 | guest-ubuntu.png | The Console menu with its shortcuts beside the guest's answers. |
 | paused.png | The installer stays visible under a dim overlay. Resume remains reachable. |
-| manager.png | The active row, hardware, live preview and Show console agree. |
+| manager.png | The active row, hardware, live preview and Show console agree. Guest tools instructions start closed. |
 | machine-menu.png | The whole context menu of a powered-off disk machine fits. |
 | settings-general.png, settings-system.png, settings-display.png, settings-storage.png, settings-network.png | The category named is selected in the list on the left, its sections are in view, and no row is cut at the right edge. |
 | snapshots.png, port-forwarding.png, shared-folders.png, disk-encryption.png, remote-display.png | The page shows its populated state: two snapshots as a tree with **Current state** below the second, two rules, one folder. Encryption and remote display show their warnings and stay off. The snapshots.png in docs predates the tree and still needs a recapture on Linux. |
 | snapshot-tree.png | Captured on an Apple silicon Mac with the offscreen walk, from a scratch library with an emulated x86-64 BIOS machine: a branch, a selected row with **Restore**, **Rename** and **Delete**, and **Current state** with **You are here**. |
 | traffic-capture.png, traffic-captures.png | The header shows **Capturing traffic** with a size, and the page lists the file. |
 | disks-and-media.png | The **Virtual disks** section with a kept Apple Virtualization disk selected: its path, the sentence saying how much deleting it frees, and **Restore as a machine…** and **Delete…**. There is no Trash tab, because the library has no old Trash folder. Taken with the offscreen walk on a Mac, so the row where Linux and Windows draw the menu is empty. |
-| guest-info.png | **Guest agent Detected** with the reported OS, hostname and addresses. |
+| guest-info.png | **Guest agent Detected** with the reported OS, hostname and addresses. Both guest tools guides and **Recent samples** are closed, with the graphs visible. |
 | third-party.png | The page for a build without a bundled QEMU. A packaged build lists the bundle instead. |
 | debian-installer.png, freedos-shell.png | The app's Screenshot action captured only guest pixels. Check the installer language picker and the output of ver and dir. |
 

@@ -211,20 +211,16 @@ class TrustedSourcePreparation(unittest.TestCase):
 
     def test_nightly_triggers_and_schedule_match_reviewed_contract(self):
         expected_triggers = {
-            "nightly.yml": ["  workflow_dispatch:"],
+            "nightly.yml": ["  schedule:", "    - cron: '0 9 * * *'", "  workflow_dispatch:"],
             "nightly-sign.yml": ["  workflow_dispatch:"],
         }
         for name, expected in expected_triggers.items():
             source = (ROOT / ".github/workflows" / name).read_text()
             events = source.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
-            triggers = [
-                line
-                for line in events.splitlines()
-                if line.startswith("  ")
-                and not line.startswith("   ")
-                and line.strip()
-                and not line.lstrip().startswith("#")
-            ]
+            triggers = [line for line in events.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+            if name == "nightly-sign.yml":
+                # The signer's dispatch inputs are separate from its trigger.
+                triggers = [line for line in triggers if not line.startswith("   ")]
             with self.subTest(workflow=name):
                 self.assertEqual(triggers, expected, "triggers/schedule need explicit review")
 
