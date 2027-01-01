@@ -2371,7 +2371,7 @@ fn native_layout(
     };
     let at = menus.len() - 1;
     menus.splice(at..at, middle);
-    mac_layout(&MenuBar::new(menus), &LayoutOptions::new("BoxCraft"))
+    mac_layout(&MenuBar::new(menus), &LayoutOptions::new(app_title))
 }
 
 /// The host folders the guest may mount, each with its access, and the button that changes them.
@@ -2605,6 +2605,25 @@ fn native_menu_keeps_system_items_and_disables_unavailable_actions() {
     assert!(blocked.bar.items().iter().any(|item| item.command.id == "boxcraft.download" && !item.enabled));
     let available = native_layout(ToolbarState { available: true, console: true, ..Default::default() }, None);
     assert!(available.bar.items().iter().any(|item| item.command.id == "boxcraft.console" && item.enabled));
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn nightly_native_menu_names_match_the_running_app() {
+    use craft_menu::{Builtin, MenuRole};
+
+    for (nightly, name) in [(false, "BoxCraft"), (true, "BoxCraft Nightly")] {
+        let layout = native_layout(ToolbarState { nightly, available: true, ..Default::default() }, None);
+        let app = layout.bar.menus.first().expect("app menu");
+        assert_eq!(app.role, MenuRole::App);
+        assert_eq!(app.title, name);
+        let items = layout.bar.items();
+        let about = items.iter().find(|item| item.command.id == "boxcraft.about").expect("About item");
+        let quit =
+            items.iter().find(|item| matches!(Builtin::of(&item.command), Some(Builtin::Quit))).expect("Quit item");
+        assert_eq!(about.label, format!("About {name}"));
+        assert_eq!(quit.label, format!("Quit {name}"));
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
