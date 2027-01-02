@@ -160,6 +160,7 @@ pub fn sanitize_definition(config: &Definition, architecture: Architecture, firm
     portable.virtual_network.clear();
     portable.render_node = None;
     portable.usb_devices.clear();
+    portable.cpu_affinity.clear();
     portable.clipboard = Clipboard::default();
     portable.microphone = false;
     portable.tpm = false;
@@ -582,7 +583,7 @@ pub(super) fn export_archive(
     };
 
     let mut exclusions = vec![
-        "Host-local network mode, port forwarding rules, shared folders, optical/floppy paths, remote display, render node, autostart, logs, traffic captures, and suspend state.".to_owned(),
+        "Host-local network mode, port forwarding rules, shared folders, optical/floppy paths, remote display, render node, CPU affinity, autostart, logs, traffic captures, and suspend state.".to_owned(),
     ];
     if config.tpm {
         exclusions.push("TPM 2.0 secrets and state (imported machine has TPM disabled).".to_owned());
@@ -1089,6 +1090,7 @@ mod tests {
             gpu_partition: true,
             sound: true,
             microphone: true,
+            cpu_affinity: vec![4, 5],
             ..Definition::default()
         };
         let clean = sanitize_definition(&raw, Architecture::X86_64, Firmware::Uefi);
@@ -1106,6 +1108,7 @@ mod tests {
         assert_eq!(clean.clipboard, Clipboard::default());
         assert!(clean.sound, "portable hardware settings are preserved");
         assert!(!clean.microphone, "host microphone permission is never exported");
+        assert!(clean.cpu_affinity.is_empty(), "CPU numbers mean nothing on another computer");
         assert_eq!((clean.cpus, clean.memory_mib, clean.disk_gib), (4, 4096, 20));
     }
 
