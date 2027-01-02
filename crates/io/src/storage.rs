@@ -801,7 +801,9 @@ mod platform {
 
         fn recheck(&self) -> Result<(), Error> {
             let stamp_now = stamp(&self.file)?;
-            if stamp_now != self.reference.stamp || stamp_now != stamp(&source_file(&self.reference.path)?)? {
+            if !stamp_now.matches_saved(&self.reference.stamp)
+                || stamp_now != stamp(&source_file(&self.reference.path)?)?
+            {
                 return Err(Error::Disk(
                     "The linked disk was edited or replaced. Use the original, unchanged disk.".into(),
                 ));
@@ -3930,8 +3932,8 @@ mod platform {
         #[test]
         fn linked_raw_disk_refuses_ordinary_leases_mutation_and_replacement() {
             use super::{
-                LinkedBase, delete_unlisted, grow, hold_linked_for_edit, import_linked_disk, lease, linked_source,
-                linked_start,
+                LinkedBase, SPEC, delete_unlisted, directory, grow, hold_linked_for_edit, import_linked_disk, lease,
+                linked_source, linked_start,
             };
             if boxcraft_model::tools::find(boxcraft_model::tools::Tool::QemuImg).is_none() {
                 eprintln!("qemu-img is not installed; disk-tool fixture unavailable");
@@ -3961,6 +3963,15 @@ mod platform {
             assert!(linked_start(&library, machine).is_err(), "a second process may not start the same overlay");
             assert!(hold_linked_for_edit(&library, machine).is_err(), "cannot edit while linked start holds lock");
             drop(open);
+            // A remount can give the same, untouched file another device number.
+            let spec = directory(&library, id).unwrap().join(SPEC);
+            let saved = fs::read(&spec).unwrap();
+            let mut remounted: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+            let device = &mut remounted["linked"]["stamp"]["identity"][0];
+            *device = (device.as_u64().unwrap() + 1).into();
+            fs::write(&spec, serde_json::to_vec(&remounted).unwrap()).unwrap();
+            linked_start(&library, machine).unwrap();
+            fs::write(&spec, saved).unwrap();
             assert!(lease(&library, machine).unwrap_err().to_string().contains("read-only"));
             let mut larger = after.clone();
             larger.machines[0].config.disk_gib = 2;

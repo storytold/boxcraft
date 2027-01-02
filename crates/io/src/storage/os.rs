@@ -16,6 +16,13 @@ impl FileStamp {
     pub(super) fn same_file(&self, other: &Self) -> bool {
         self.identity == other.identity
     }
+
+    /// Whether this is still the file a stamp saved earlier describes. The device number is left out: Btrfs
+    /// and removable drives can get another one at each mount.
+    #[cfg(target_os = "linux")]
+    pub(super) fn matches_saved(&self, saved: &Self) -> bool {
+        (self.length, self.identity[1], self.times) == (saved.length, saved.identity[1], saved.times)
+    }
 }
 
 /// A private staging file at a known, deterministic path inside a leased folder.
