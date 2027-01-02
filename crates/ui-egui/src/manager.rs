@@ -319,6 +319,8 @@ struct ToolbarState {
     no_console: bool,
     /// A macOS guest with no disk yet. Apple's restore image installs it, never an ISO.
     macos: bool,
+    /// The disk is a raw image left in its place. The engine starts it and refuses every other disk operation.
+    linked: bool,
 }
 
 impl ToolbarState {
@@ -369,6 +371,7 @@ impl ToolbarState {
             remote_display,
             log,
             macos,
+            linked,
         } = self;
         [
             ("boxcraft.new", "New…", New, available),
@@ -383,7 +386,13 @@ impl ToolbarState {
                 "boxcraft.start-disposable",
                 "Start disposable",
                 StartDisposable,
-                start && disk && !no_console && !suspended && MANAGED_DISK_HOST && !cfg!(target_os = "windows"),
+                start
+                    && disk
+                    && !linked
+                    && !no_console
+                    && !suspended
+                    && MANAGED_DISK_HOST
+                    && !cfg!(target_os = "windows"),
             ),
             // Listed on every host. Where no guest outlives its console the item is off and says why.
             (
@@ -417,12 +426,12 @@ impl ToolbarState {
             // A paused guest cannot answer the ACPI button.
             ("boxcraft.shutdown", "Shut down", Shutdown, connect && !paused),
             // The engine saves the memory of a QEMU disk guest and says why for any other.
-            ("boxcraft.suspend", "Suspend", Suspend, (connect || running) && disk),
+            ("boxcraft.suspend", "Suspend", Suspend, (connect || running) && disk && !linked),
             ("boxcraft.reset", "Reset…", Reset, connect),
             ("boxcraft.power-off", "Power off…", PowerOff, connect || running),
             ("boxcraft.discard-state", "Discard saved state…", DiscardState, idle && suspended),
             ("boxcraft.settings", "Settings…", Settings, settings),
-            ("boxcraft.media", "Choose ISO…", Media, idle && !macos),
+            ("boxcraft.media", "Choose ISO…", Media, idle && !macos && !linked),
             ("boxcraft.eject", "Clear ISO", Eject, idle && media),
             ("boxcraft.forwarding", "Port forwarding…", Forwarding, idle && forwarding),
             ("boxcraft.shares", "Shared folders…", Shares, idle && SHARES_HOST),
@@ -431,11 +440,11 @@ impl ToolbarState {
             ("boxcraft.raw-config", "Configuration…", RawConfig, settings),
             // Only Hyper-V has GPU partitions. The engine says so when the machine has none.
             ("boxcraft.gpu-drivers", "Copy GPU driver to guest", GpuDrivers, running && disk && HYPERV_MANAGED_HOST),
-            ("boxcraft.snapshots", "Snapshots…", Snapshots, (manage || connect) && snapshots),
-            ("boxcraft.clone", "Clone…", Clone, manage && disk && clone),
+            ("boxcraft.snapshots", "Snapshots…", Snapshots, (manage || connect) && snapshots && !linked),
+            ("boxcraft.clone", "Clone…", Clone, manage && disk && clone && !linked),
             // Any powered-off machine with a disk. The engine says which disks and firmware it exports.
-            ("boxcraft.export", "Export…", Export, idle && disk),
-            ("boxcraft.encryption", "Disk encryption…", Encryption, manage && PERSISTENT_HOST),
+            ("boxcraft.export", "Export…", Export, idle && disk && !linked),
+            ("boxcraft.encryption", "Disk encryption…", Encryption, manage && PERSISTENT_HOST && !linked),
             ("boxcraft.reveal", "Show disk folder", Reveal, available && disk),
             ("boxcraft.captures", "Traffic captures…", Captures, available && disk && PERSISTENT_HOST),
             ("boxcraft.log", "Troubleshooting log…", Log, available && disk && log),
@@ -463,6 +472,7 @@ impl ToolbarState {
             | Support | Detach | Preferences => {
                 return None;
             }
+            StartDisposable | Suspend | Media | Snapshots | Clone | Export | Encryption if self.linked => LINKED_DISK,
             Pause | Shutdown | Reset | Connect if running => "This guest runs in this window. Use its console.",
             Pause | Shutdown | Reset | PowerOff | Connect if !live => "Select a machine that runs in the background.",
             Console if !self.console => "No guest runs in this window.",
@@ -545,6 +555,8 @@ impl ToolbarState {
 }
 
 /// Shown for a guest that runs outside this window and has no console to open, as a detached Apple guest.
+/// Why a machine whose disk is a raw image left in its place offers little more than a start.
+const LINKED_DISK: &str = "This machine uses a linked disk: BoxCraft only reads the original, so this is not available. Import a copy of the original for a machine that has it.";
 /// The start action of a macOS guest with no disk: it opens the review of Apple's restore image.
 const MACOS_INSTALL: &str = "Install macOS…";
 const MACOS_INSTALL_NOTE: &str =
@@ -935,6 +947,7 @@ impl Desktop {
             suspended: idle && selection.is_some_and(|id| self.suspended.contains(&id)),
             // Not QEMU's: Apple's framework here. Only a QEMU session has a console to open later.
             no_console: engine.is_some_and(|engine| engine != boxcraft_engine::DiskEngine::Qemu),
+            linked: disk && selection.is_some_and(|id| self.manager.has_linked_disk(id).unwrap_or(false)),
             macos: APPLE_MANAGED_HOST
                 && machine.is_some_and(|m| boxcraft_engine::is_macos(&m.config) && m.disk.is_none()),
             snapshots: machine.is_some_and(|m| snapshots_supported(m, engine)),
@@ -1126,7 +1139,7 @@ impl Desktop {
                 ("Download ISO", "arrow_line_down", Download, available),
                 ("Inspect appliance", "file_text", Inspect, available),
                 ("Settings", "settings", Settings, state.settings()),
-                ("Choose ISO", "folder_open", Media, idle && !state.macos),
+                ("Choose ISO", "folder_open", Media, idle && !state.macos && !state.linked),
             ] {
                 let mut button = Button::new(name).icon(IconId::new(icon)).variant(Variant::GHOST).enabled(enabled);
                 // A control that is off says why when pointed at.
@@ -1637,6 +1650,9 @@ impl Desktop {
                 }
                 if disk_actions {
                     let off = state.unavailable(Command::Install);
+                    // Snapshots and Clone wait for the same things, and a linked disk never has them.
+                    let copies = state.manage && !state.linked;
+                    let no_copies = if state.linked { Some(LINKED_DISK) } else { off };
                     if pending {
                         if offer(ui, "Recover disk", "drive", Variant::SECONDARY, state.manage, off) {
                             choice = Some(Choice::Recover);
@@ -1648,13 +1664,13 @@ impl Desktop {
                             choice = Some(Choice::Run(Command::Install));
                         }
                     }
-                    if snapshots && offer(ui, "Snapshots", "camera", Variant::SECONDARY, state.manage, off) {
+                    if snapshots && offer(ui, "Snapshots", "camera", Variant::SECONDARY, copies, no_copies) {
                         choice = Some(Choice::Run(Command::Snapshots));
                     }
                     // Clone copies the system disk and any attached data disks (not offered for Apple Virtualization disks).
                     if clone_supported(engine)
                         && attached
-                        && offer(ui, "Clone…", "cube", Variant::SECONDARY, state.manage, off)
+                        && offer(ui, "Clone…", "cube", Variant::SECONDARY, copies, no_copies)
                     {
                         choice = Some(Choice::Run(Command::Clone));
                     }
@@ -2856,6 +2872,40 @@ fn a_disposable_start_is_offered_for_a_powered_off_qemu_disk_and_says_why_elsewh
     // A machine with no disk has nothing to protect, so the item is not listed at all.
     let empty = ToolbarState { disk: false, ..off };
     assert!(!offered(empty) && shown_off(empty).is_none());
+}
+
+#[test]
+fn a_linked_disk_starts_but_says_why_it_offers_nothing_that_needs_a_managed_disk() {
+    let managed = ToolbarState {
+        available: true,
+        idle: true,
+        disk: true,
+        start: true,
+        manage: true,
+        snapshots: true,
+        clone: true,
+        ..Default::default()
+    };
+    let linked = ToolbarState { linked: true, ..managed };
+    let offered = |state: ToolbarState| state.context_items().map(|item| item.1).collect::<Vec<_>>();
+    let refused = [
+        Command::StartDisposable,
+        Command::Media,
+        Command::Snapshots,
+        Command::Clone,
+        Command::Export,
+        Command::Encryption,
+    ];
+    let lost: Vec<_> = offered(managed).into_iter().filter(|command| !offered(linked).contains(command)).collect();
+    assert!(!lost.is_empty() && lost.iter().all(|command| refused.contains(command)), "{lost:?}");
+    for command in refused {
+        assert!(!offered(linked).contains(&command), "{command:?}");
+        assert!(linked.unavailable(command).is_some_and(|why| why.contains("linked disk")), "{command:?}");
+    }
+    // A running one is shut down, not suspended.
+    let running = ToolbarState { idle: false, background: true, connect: true, ..linked };
+    assert!(!offered(running).contains(&Command::Suspend) && offered(running).contains(&Command::Shutdown));
+    assert!(running.unavailable(Command::Suspend).is_some_and(|why| why.contains("linked disk")));
 }
 
 #[test]

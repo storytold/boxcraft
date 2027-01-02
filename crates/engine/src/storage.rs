@@ -646,7 +646,8 @@ impl Manager {
         Ok((dir, bytes))
     }
 
-    pub(crate) fn has_linked_disk(&self, id: MachineId) -> Result<bool, String> {
+    /// Whether this machine runs from a raw disk that `link_raw_disk` left in its place and only reads.
+    pub fn has_linked_disk(&self, id: MachineId) -> Result<bool, String> {
         let machine = self.get(id).map_err(|e| e.to_string())?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if machine.disk.is_some() {
