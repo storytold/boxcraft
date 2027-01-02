@@ -1084,7 +1084,24 @@ pub(crate) fn processor_args(config: &Definition, extension: Option<&str>) -> Re
         matches!(config.processor.model, boxcraft_model::CpuModel::HostModel | boxcraft_model::CpuModel::Named(_))
             || config.processor.mitigations;
     let report = if needs_probe { Some(crate::cpu::probe()) } else { None };
-    processor_args_with_report(config, extension, report.as_ref())
+    let (cpu, smp) = processor_args_with_report(config, extension, report.as_ref())?;
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    Ok((with_threads(cpu, config, &cpuinfo), smp))
+}
+
+/// `cpu` with AMD's `topoext` when the guest gets two threads per core of the host's own CPU. QEMU leaves
+/// it out of `-cpu host`, and without it an AMD guest sees every thread as a core. Only AMD CPUs list it.
+#[cfg(all(qemu_host, not(target_os = "macos")))]
+fn with_threads(cpu: String, config: &Definition, cpuinfo: &str) -> String {
+    let processor = &config.processor;
+    let listed = || {
+        let flags = cpuinfo.lines().find(|line| line.starts_with("flags"));
+        flags.is_some_and(|line| line.split_whitespace().any(|flag| flag == "topoext"))
+    };
+    if processor.threads > 1 && processor.model == boxcraft_model::CpuModel::Host && listed() {
+        return cpu + ",topoext=on";
+    }
+    cpu
 }
 
 #[cfg(all(qemu_host, not(target_os = "macos")))]
@@ -1157,7 +1174,18 @@ fn processor_settings_pick_the_qemu_cpu_and_topology() {
     let smt = Processor { sockets: 1, threads: 2, ..untouched.clone() };
     assert_eq!(args(x64, smt, None).1, "4,sockets=1,cores=2,threads=2");
     let both = Processor { sockets: 2, threads: 2, ..untouched.clone() };
-    assert_eq!(args(x64, both, None).1, "4,sockets=2,cores=1,threads=2");
+    assert_eq!(args(x64, both.clone(), None).1, "4,sockets=2,cores=1,threads=2");
+    // AMD's host passthrough hides the threads from the guest until topoext is asked for. Models that
+    // name a CPU carry it themselves, and one thread per core has nothing to report.
+    let amd = |processor| {
+        let config = Definition { cpus: 4, architecture: x64, processor, ..Default::default() };
+        with_threads("host".into(), &config, "vendor_id\t: AuthenticAMD\nflags\t\t: fpu svm topoext\n")
+    };
+    assert_eq!(amd(both.clone()), "host,topoext=on");
+    assert_eq!(amd(untouched.clone()), "host");
+    assert_eq!(amd(Processor { model: CpuModel::Baseline, ..both.clone() }), "host");
+    let config = Definition { cpus: 4, architecture: x64, processor: both, ..Default::default() };
+    assert_eq!(with_threads("host".into(), &config, "vendor_id\t: GenuineIntel\nflags\t\t: fpu vmx ht\n"), "host");
     let hidden = Processor { nested: Some(false), ..untouched.clone() };
     assert_eq!(args(x86, hidden.clone(), Some("vmx")).0, "host,-lm,vmx=off");
     // Without a usable extension there is nothing to hide, and asking for it is refused before launch.
