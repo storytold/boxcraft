@@ -355,6 +355,9 @@ impl Manager {
             }
         }
         self.without_tpm(id, "Pre-change checkpoints")?;
+        if self.has_linked_disk(id)? {
+            return Err("Pre-change checkpoints are unavailable for a linked disk, which has no snapshots. Back up its disk folder before changing drivers or guest tools.".into());
+        }
         self.without_encryption(id, "A pre-change checkpoint")?;
         self.not_suspended(id)?;
         self.without_writable_floppy(id)?;
@@ -434,6 +437,8 @@ impl Manager {
         };
         let pre_change_command = checkpoint_supported.then(|| format!("boxcraft-cli guest-tools {id} --checkpoint"));
         let restore = existing.as_deref().map(|name| restore_command(id, name));
+        // A linked disk is QEMU's too, but it never had a checkpoint to go back to.
+        let engine = engine.filter(|_| !self.has_linked_disk(id).unwrap_or(false));
         let steps = recovery_steps(id, &machine.config, existing.as_deref(), checkpoint_supported, engine);
         Ok(DriverRollbackGuidance {
             checkpoint_supported,

@@ -2236,6 +2236,10 @@ mod tests {
         assert!(manager.resize_disk(id, 2).unwrap_err().contains("read-only"));
         assert!(manager.add_data_disk(id, 1).unwrap_err().contains("linked disk"));
         assert!(manager.snapshots(id).unwrap_err().contains("read-only"));
+        let checkpoint = manager.driver_rollback_guidance(id).unwrap();
+        assert!(!checkpoint.checkpoint_supported && checkpoint.pre_change_command.is_none(), "{checkpoint:?}");
+        assert!(checkpoint.checkpoint_unavailable_reason.unwrap().contains("linked disk"));
+        assert!(!checkpoint.recovery_steps.iter().any(|step| step.contains(" restore ")), "a restore it cannot do");
         assert!(manager.clone_machine(id, "Copy".into()).unwrap_err().contains("read-only"));
         assert!(
             manager.export_disk(id, &dir.path().join("out.vdi"), Default::default()).unwrap_err().contains("read-only")
