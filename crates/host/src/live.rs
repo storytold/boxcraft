@@ -1028,7 +1028,10 @@ fn command_with(
     // Explicit raw + an absolute local path prevent format and URI probing.
     let media =
         format!("media=cdrom,readonly=on,format=raw,file={}{}", path.replace(',', ",,"), crate::portal_lock(path));
-    let (cpu, smp) = processor_args(config, crate::nested_virtualization().ok())?;
+    let (mut cpu, smp) = processor_args(config, crate::nested_virtualization().ok())?;
+    if accel == "kvm" {
+        cpu.push_str(&hyperv_flags_here(config));
+    }
     let mut machine = String::from(if config.legacy_pc() { "pc" } else { "q35" });
     if let Some(memory) = gl.and_then(|gl| gl.memory.as_deref()) {
         machine.push_str(&format!(",memory-backend={}", crate::gl::MEMORY_ID));
@@ -1065,6 +1068,77 @@ fn command_with(
     .stdin(Stdio::null())
     .stdout(Stdio::null());
     Ok(cmd)
+}
+
+/// The Hyper-V enlightenments QEMU's documentation recommends for Windows guests under KVM, as `-cpu`
+/// properties. Windows then uses KVM's paravirtual timers, interrupts and TLB flushes instead of
+/// emulated hardware. Each needs the ones before it: `hv-synic` needs `hv-vpindex`, `hv-stimer` needs
+/// `hv-synic` and `hv-time`, and `hv-tlbflush` and `hv-ipi` need `hv-vpindex`. Never `hv-passthrough`,
+/// which gives the guest whatever this computer's KVM has, so a saved state would depend on the computer.
+#[cfg(qemu_host)]
+const HYPERV: &str = ",hv-relaxed,hv-vapic,hv-spinlocks=0x1fff,hv-time,hv-vpindex,hv-runtime,hv-synic,hv-stimer,\
+hv-frequencies,hv-tlbflush,hv-ipi";
+
+/// The oldest kernel whose KVM has every enlightenment in [`HYPERV`]: `hv-ipi` came in 4.20.
+#[cfg(qemu_host)]
+const HYPERV_KERNEL: (u32, u32) = (5, 0);
+
+/// The Hyper-V enlightenments for `config` under KVM, to append to its `-cpu` value: [`HYPERV`] for a
+/// 64-bit Windows guest, with `hv-evmcs` when it has Intel's nested virtualization (`extension` is `vmx`),
+/// and nothing for other guests or on a kernel older than [`HYPERV_KERNEL`], where QEMU would refuse to
+/// start. `kernel` is the release in `/proc/sys/kernel/osrelease`; one that cannot be read counts as new.
+#[cfg(qemu_host)]
+pub(crate) fn hyperv_flags(config: &Definition, extension: Option<&str>, kernel: Option<&str>) -> String {
+    let windows = config.architecture.resolved() == Architecture::X86_64 && config.guest.starts_with("Windows");
+    let version = kernel.and_then(|release| {
+        let mut parts = release.trim().split(|c: char| !c.is_ascii_digit()).map(str::parse::<u32>);
+        Some((parts.next()?.ok()?, parts.next()?.ok()?))
+    });
+    if !windows || version.is_some_and(|version| version < HYPERV_KERNEL) {
+        return String::new();
+    }
+    let mut flags = HYPERV.to_owned();
+    if config.processor.nested == Some(true) && extension == Some("vmx") {
+        flags.push_str(",hv-evmcs");
+    }
+    flags
+}
+
+/// [`hyperv_flags`] for this computer's kernel and nested virtualization.
+#[cfg(qemu_host)]
+pub(crate) fn hyperv_flags_here(config: &Definition) -> String {
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok();
+    hyperv_flags(config, crate::nested_virtualization().ok(), kernel.as_deref())
+}
+
+#[cfg(all(test, qemu_host))]
+#[test]
+fn windows_guests_get_the_hyperv_enlightenments_and_others_do_not() {
+    use boxcraft_model::Processor;
+    let guest = |guest: &str, architecture, nested| Definition {
+        guest: guest.into(),
+        architecture,
+        processor: Processor { nested, ..Processor::default() },
+        ..Default::default()
+    };
+    let windows = guest("Windows 11", Architecture::X86_64, None);
+    let flags = hyperv_flags(&windows, Some("vmx"), Some("6.8.0-45-generic"));
+    // Each enlightenment that needs another comes with it.
+    for needs in
+        [["hv-synic", "hv-vpindex"], ["hv-stimer", "hv-synic"], ["hv-stimer", "hv-time"], ["hv-ipi", "hv-vpindex"]]
+    {
+        assert!(needs.iter().all(|flag| flags.contains(&format!(",{flag}"))), "{needs:?} in {flags}");
+    }
+    assert!(!flags.contains("hv-passthrough") && !flags.contains("hv-evmcs"), "{flags}");
+    let nested = hyperv_flags(&guest("Windows Server 2022", Architecture::X86_64, Some(true)), Some("vmx"), None);
+    assert!(nested.starts_with(&flags) && nested.ends_with(",hv-evmcs"), "{nested}");
+    // Enlightened VMCS is Intel's.
+    assert_eq!(hyperv_flags(&guest("Windows 11", Architecture::X86_64, Some(true)), Some("svm"), None), flags);
+    for other in [guest("Debian 13", Architecture::X86_64, None), guest("Windows 98", Architecture::X86, None)] {
+        assert_eq!(hyperv_flags(&other, Some("vmx"), None), "", "{}", other.guest);
+    }
+    assert_eq!(hyperv_flags(&windows, None, Some("4.19.0")), "", "a kernel without hv-ipi");
+    assert_eq!(hyperv_flags(&windows, None, Some("not a release")), flags);
 }
 
 /// A start that asks for nested virtualization is refused with the host's reason when the kernel forbids it.
