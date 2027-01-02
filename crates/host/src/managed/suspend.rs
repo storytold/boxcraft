@@ -185,6 +185,12 @@ impl Launch {
         Definition { guest_agent: config.guest_agent.or(Some(had)), ..config.clone() }
     }
 
+    /// Whether this start's balloon took the pages the guest reports free. A guest suspended before BoxCraft
+    /// asked for that resumes with the device it had.
+    pub(super) fn page_reporting(&self) -> bool {
+        self.args.iter().any(|arg| arg.starts_with("virtio-balloon-pci,") && arg.ends_with(super::PAGE_REPORTING))
+    }
+
     /// Best effort: a session without this record still runs, and says so when asked to suspend.
     pub(super) fn record(&self, dir: &Path) {
         if let Err(error) = write(dir, LAUNCH, self) {
@@ -581,6 +587,15 @@ fn a_resumed_guest_keeps_the_agent_channel_its_label_had_when_it_was_suspended()
         let chosen = Definition { guest_agent: Some(false), ..config };
         assert!(!launch(&super::AGENT).agent_kept(&chosen).agent_channel(), "{guest}");
     }
+}
+
+#[test]
+fn a_resumed_guest_keeps_the_balloon_it_was_suspended_with() {
+    let device = |options: &str| format!("virtio-balloon-pci,id=balloon0{options}");
+    assert!(launch(&["qemu", "-device", &device(super::PAGE_REPORTING)]).page_reporting());
+    // A guest suspended before BoxCraft asked for free pages, and one with no balloon.
+    assert!(!launch(&["qemu", "-device", &device(",guest-stats-polling-interval=5")]).page_reporting());
+    assert!(!launch(&["qemu", "-name", "x,free-page-reporting=on"]).page_reporting());
 }
 
 #[test]

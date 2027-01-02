@@ -120,6 +120,9 @@ pub struct Instance {
     /// This QEMU process has a memory balloon device.
     #[serde(default)]
     pub balloon: bool,
+    /// Its balloon takes the pages the guest reports free, and QEMU gives them back to the host.
+    #[serde(default)]
+    pub page_reporting: bool,
     /// This QEMU process was started under Linux Landlock confinement (no access to `/dev/bus/usb`).
     #[serde(default)]
     pub confined: bool,
@@ -2758,6 +2761,9 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
 
 // The stats need the guest's driver. Polling costs the guest one small virtqueue message every five seconds.
 const BALLOON: [&str; 2] = ["-device", "virtio-balloon-pci,id=balloon0,guest-stats-polling-interval=5"];
+/// Appended to [`BALLOON`]'s device: the guest's driver reports free pages (Linux 5.7 and later), and QEMU
+/// discards them, so host memory falls back when the guest frees what it used. QEMU 5.1 and later have it.
+const PAGE_REPORTING: &str = ",free-page-reporting=on";
 const BALLOON_PATH: &str = "/machine/peripheral/balloon0";
 
 #[test]
@@ -4235,7 +4241,9 @@ fn command_with_backing_and_usb(
         cmd.arg("-audiodev").arg(sound_arg(std::env::var("PULSE_SERVER").ok().as_deref(), cfg.microphone)).args(sound);
     }
     if run.balloon {
-        cmd.args(BALLOON);
+        let [flag, device] = BALLOON;
+        let reporting = if run.page_reporting { PAGE_REPORTING } else { "" };
+        cmd.arg(flag).arg(format!("{device}{reporting}"));
     }
     let mut uses_bridge_helper = false;
     if run.network {
@@ -4402,6 +4410,7 @@ fn unstarted(plan: &Boot<'_>) -> Instance {
         disposable: false,
         emulated: false,
         balloon: plan.config.balloon,
+        page_reporting: plan.config.balloon,
         confined: false,
         usb_bus: "pointer.0".into(),
     }
@@ -4506,6 +4515,8 @@ fn launch(
         // An x86 disk guest on an Apple silicon Mac. Saved with the session, so a client that reconnects says so too.
         emulated: crate::emulates(cfg),
         balloon: cfg.balloon && plan.setup.is_none(),
+        // Saved memory needs the same device, so a guest suspended without free page reporting resumes without it.
+        page_reporting: cfg.balloon && plan.setup.is_none() && saved.is_none_or(|saved| saved.launch.page_reporting()),
         confined: false,
         usb_bus: usb_bus.into(),
     };
@@ -4716,6 +4727,7 @@ fn every_linux_only_setting_the_definition_asks_for_is_refused_off_linux_under_i
             disposable: false,
             emulated: false,
             balloon: config.balloon,
+            page_reporting: config.balloon,
             confined: false,
             usb_bus: "pointer.0".into(),
         };
@@ -5064,6 +5076,7 @@ pub(crate) fn headless(
         disposable: false,
         emulated,
         balloon: false,
+        page_reporting: false,
         confined: false,
         usb_bus: "pointer.0".into(),
     };
@@ -5121,6 +5134,7 @@ fn live_startup_ready_requires_both_running_process_and_answering_display_socket
         disposable: false,
         emulated: false,
         balloon: false,
+        page_reporting: false,
         confined: false,
         usb_bus: "pointer.0".into(),
     };
@@ -6004,6 +6018,55 @@ fn a_saved_kernel_is_only_used_for_an_ordinary_bios_boot() {
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 #[test]
+fn a_balloon_takes_free_pages_unless_the_guest_resumes_without_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("disk.qcow2");
+    let balloon = Definition {
+        guest: "Debian 13".into(),
+        architecture: Architecture::X86_64,
+        firmware: boxcraft_model::Firmware::Bios,
+        network: Network::Nat,
+        balloon: true,
+        ..Default::default()
+    };
+    let without = Definition { balloon: false, ..balloon.clone() };
+    let devices = |cfg: &Definition, resumed_without: bool| {
+        let plan = Boot {
+            id: MachineId::nil(),
+            config: cfg,
+            dir: dir.path(),
+            image: &image,
+            key: None,
+            data: &[],
+            forwards: &[],
+            shares: &[],
+            efi: None,
+            devices: &Passthrough::default(),
+            optical: None,
+            installer: false,
+            disc_prompt: false,
+            floppy: None,
+            kernel: None,
+            setup: None,
+            virtual_network: None,
+        };
+        let run = unstarted(&plan);
+        let run = Instance { page_reporting: run.page_reporting && !resumed_without, ..run };
+        let cmd = command_with_backing_and_usb(&plan, &run, None, false, &[]).unwrap();
+        let args: Vec<String> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        args.windows(2).filter(|pair| pair[0] == "-device").map(|pair| pair[1].clone()).collect::<Vec<_>>()
+    };
+    let started = devices(&balloon, false);
+    assert!(started.iter().any(|device| *device == format!("{}{PAGE_REPORTING}", BALLOON[1])), "{started:?}");
+    // A guest suspended before BoxCraft asked for free pages resumes with the device it had.
+    let resumed = devices(&balloon, true);
+    assert!(resumed.iter().any(|device| device == BALLOON[1]), "{resumed:?}");
+    assert!(!resumed.iter().any(|device| device.contains("free-page-reporting")), "{resumed:?}");
+    assert!(!devices(&without, false).iter().any(|device| device.contains("balloon")));
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
 fn pxe_uses_one_network_boot_without_changing_the_default_disk_order() {
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("disk.qcow2");
@@ -6444,6 +6507,7 @@ fn disposable_command_wires_read_only_backing_nodes_and_notice() {
         disposable: true,
         emulated: false,
         balloon: false,
+        page_reporting: false,
         confined: false,
         usb_bus: "pointer.0".into(),
     };
@@ -6598,6 +6662,7 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
             disposable: false,
             emulated: false,
             balloon: setup.is_none(),
+            page_reporting: setup.is_none(),
             confined: false,
             usb_bus: "pointer.0".into(),
         };
@@ -6661,6 +6726,7 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
             disposable: false,
             emulated: false,
             balloon: false,
+            page_reporting: false,
             confined: false,
             usb_bus: "pointer.0".into(),
         };
@@ -6709,7 +6775,7 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
         assert!(!setup_args.iter().any(|arg| arg.contains("audiodev") || arg.contains("hda")));
     }
     // Only a session started with a balloon has the device.
-    assert!(has(&disk, BALLOON[0], BALLOON[1]));
+    assert!(has(&disk, BALLOON[0], &format!("{}{PAGE_REPORTING}", BALLOON[1])));
     assert!(!argv(Network::Nat, Some(true)).iter().any(|arg| arg.contains("balloon")));
     // The saved delay is one filter-buffer on the adapter, in microseconds, and never part of an install.
     let filter = r#"{"id":"delay0","interval":50000,"netdev":"nat0","position":"head","qom-type":"filter-buffer","queue":"all"}"#;
@@ -7116,6 +7182,7 @@ fn managed_fs_policy_covers_setup_shares_tap_and_opts_out_incompatible_modes() {
         disposable: false,
         emulated: false,
         balloon: false,
+        page_reporting: false,
         confined: false,
         usb_bus: "pointer.0".into(),
     };
