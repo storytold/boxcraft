@@ -2655,7 +2655,7 @@ impl Editor {
                 choices(ui, "Network card", &mut self.network_card, NetworkCard::ALL, NetworkCard::label);
                 caption(
                     ui,
-                    "Intel e1000 by default. AMD PCnet is for DOS and other systems from before about 2001, which have no e1000 driver. It applies at the next start from disk. Guided Ubuntu setup prepares the network for the e1000 only.",
+                    "Intel e1000 by default. AMD PCnet is for DOS and other systems from before about 2001, which have no e1000 driver. VirtIO is faster and needs the guest's driver: Linux and the BSDs have one, Windows gets it from the VirtIO drivers. It applies at the next start from disk. Guided setup installs with the e1000, and guided Ubuntu setup prepares the network for it only.",
                 );
             }
             if self.id.is_some()

@@ -2705,6 +2705,13 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
             bus.label()
         ));
     }
+    // Guided Ubuntu's network configuration names the e1000's driver, and Windows Setup has none for VirtIO.
+    if guided
+        && cfg.network_card == boxcraft_model::NetworkCard::Virtio
+        && cfg.architecture.resolved() != Architecture::Aarch64
+    {
+        return Err("Guided setup installs with the Intel e1000 network card. Choose it under Settings → Network → Network card for the installation, then VirtIO, or install manually with VirtIO.".into());
+    }
     crate::cpus_fit(cfg)?;
     crate::memory_exists(cfg)?;
     crate::qemu_disk(cfg)?;
@@ -6380,15 +6387,28 @@ fn virtio_and_nvme_disks_and_the_random_number_generator_keep_their_pci_slots() 
             balloon: true,
             ..x86(controller)
         };
-        let busy = start_with(busier, false, &busy_run);
+        let busy = start_with(busier.clone(), false, &busy_run);
         assert!(devices(&busy).iter().any(|d| d.starts_with("e1000")), "{busy:?}");
         assert!(devices(&busy).iter().any(|d| d.contains("balloon")), "{busy:?}");
         assert_eq!(pinned(&busy), pinned(&plain));
+        // A VirtIO network card takes a free slot as the e1000 does.
+        let virtio_net = Definition { network_card: boxcraft_model::NetworkCard::Virtio, ..busier };
+        let virtio_net = start_with(virtio_net, false, &busy_run);
+        assert!(devices(&virtio_net).iter().any(|d| d.starts_with("virtio-net-pci-non-transitional,id=nic0")));
+        assert_eq!(pinned(&virtio_net), pinned(&plain));
         // Guided setup's answers name a SATA disk, so it is refused before anything is made.
         assert!(preflight(&Definition { name: "Lab".into(), ..x86(controller) }, true).unwrap_err().contains("SATA"));
         let quieter = Definition { guest_agent: Some(false), rng: false, ..x86(controller) };
         assert_eq!(pinned(&args(quieter)), pinned(&plain)[1..]);
     }
+    // Guided setup installs with the e1000, which its Ubuntu network configuration names.
+    let virtio_net = Definition {
+        name: "Lab".into(),
+        network_card: boxcraft_model::NetworkCard::Virtio,
+        ..x86(DiskController::Sata)
+    };
+    assert!(preflight(&virtio_net, true).unwrap_err().contains("Intel e1000"));
+    assert!(!preflight(&virtio_net, false).is_err_and(|why| why.contains("e1000")));
     // A new machine has the generator, ahead of every device that takes a free slot.
     let sata = args(x86(DiskController::Sata));
     assert_eq!(devices(&sata)[0], "virtio-rng-pci-non-transitional,rng=rng0,addr=0x04");
@@ -6629,6 +6649,11 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     // The card is the e1000 until the machine names another.
     card.set(boxcraft_model::NetworkCard::Pcnet);
     assert!(argv(Network::Nat, None).iter().any(|arg| arg.starts_with("pcnet,id=nic0,netdev=nat0,mac=")));
+    card.set(boxcraft_model::NetworkCard::Virtio);
+    let virtio = argv(Network::Nat, None);
+    assert!(virtio.iter().any(|arg| arg.starts_with("virtio-net-pci-non-transitional,id=nic0,netdev=nat0,mac=")));
+    // Placed as the e1000 is, so the fixed slots of the disks and the generator stay where they were.
+    assert!(!virtio.iter().any(|arg| arg.starts_with("virtio-net") && arg.contains("addr=")), "{virtio:?}");
     card.set(boxcraft_model::NetworkCard::E1000);
     assert!(argv(Network::Nat, None).iter().any(|arg| arg.starts_with("e1000,id=nic0,netdev=nat0,mac=")));
     // So does the saved serial port.
