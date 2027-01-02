@@ -891,6 +891,8 @@ pub(super) fn import_archive(
                 meta.disk = new_system_disk.clone();
                 meta.data_disks = new_data_disks[..count].to_vec();
                 meta.secure_boot = secure_boot;
+                // The machine arrives disconnected, and restoring a snapshot must not connect it.
+                meta.hardware.network = Network::Disconnected;
                 let mut file = os::create_new(&tx::saved_meta_path(stage.path(), &name))?;
                 file.write_all(&serde_json::to_vec_pretty(&meta)?)?;
                 file.sync_all()?;
@@ -1313,6 +1315,13 @@ mod tests {
         let (next, imported_id, _) = import_archive(&lib_path, &empty, &good_archive, None).unwrap();
         assert_eq!(next.machines.len(), 1);
         assert_eq!(next.machines[0].id, imported_id);
+        // Going back to an imported snapshot must not connect the machine to a network either.
+        assert_eq!(next.machines[0].config.network, Network::Disconnected);
+        let folder = platform::directory(&lib_path, imported_id).unwrap();
+        for name in ["s1", "s2"] {
+            let saved = tx::read_meta(&folder, name).unwrap().unwrap();
+            assert_eq!(saved.hardware.network, Network::Disconnected, "{name}");
+        }
 
         // Control: delete covered snapshot s2 from data-0.qcow2, update manifest size & SHA-256, repack.
         // Import MUST still refuse because s2's metadata includes data-0!
