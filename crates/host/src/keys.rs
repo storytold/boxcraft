@@ -231,7 +231,7 @@ pub fn typed_keys(text: &str) -> Result<Vec<(u32, bool)>, String> {
             _ => {
                 return Err(format!(
                     "The host clipboard text has a character a US keyboard cannot type ({}) and was not typed",
-                    c.escape_default()
+                    c.escape_debug()
                 ));
             }
         };
@@ -484,7 +484,7 @@ pub fn typed_qcodes(text: &str) -> Result<Vec<(&'static str, bool)>, String> {
                 None => (qcode_of(c), false),
             };
             key.map(|key| (key, shift)).ok_or_else(|| {
-                format!("The text has a character a US keyboard cannot type ({}) and was not typed", c.escape_default())
+                format!("The text has a character a US keyboard cannot type ({}) and was not typed", c.escape_debug())
             })
         })
         .collect()
@@ -507,7 +507,8 @@ fn text_becomes_us_keyboard_keys_or_is_refused_whole() {
         ]
     );
     assert!(typed_qcodes("").is_err());
-    assert!(typed_qcodes("caf\u{e9}").unwrap_err().contains("cannot type"));
+    let refused = typed_qcodes("caf\u{e9}").unwrap_err();
+    assert!(refused.contains("cannot type (\u{e9})"), "{refused}");
     assert!(typed_qcodes(&"a".repeat(TYPE_LIMIT + 1)).unwrap_err().contains("longer"));
     // Everything this accepts, the console's own typing accepts too, so the two paths agree.
     let printable: String = (' '..='~').collect();
