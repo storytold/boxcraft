@@ -7293,6 +7293,12 @@ fn qmp_usb_attach_list_and_detach_and_boot_args_work_on_disk_guests() {
         .spawn()
         .unwrap();
     fs::write(dir.path().join("qemu.pid"), waiter.id().to_string()).unwrap();
+    // Until the new process has started its program, it does not carry the machine's name.
+    let up = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        run.running()
+    });
+    assert!(up);
 
     let expected_name = run.name();
     let server = std::thread::spawn(move || {
