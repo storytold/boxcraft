@@ -131,6 +131,22 @@ fn profiles_include_manual_fallback_and_windows_firmware_warning() {
 }
 
 #[test]
+fn a_recognised_installer_suggests_no_more_hardware_than_this_computer_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Win11_English_x64.iso");
+    fs::write(&path, []).unwrap();
+    let config = plan_install(&path).unwrap().config;
+    assert_eq!(config.guest, "Windows 11");
+    // `create` refuses more than this, so the suggestion could not be saved.
+    if let Some(host) = boxcraft_engine::host_cpu_count() {
+        assert!(usize::from(config.cpus) <= host, "{} CPUs on a computer with {host}", config.cpus);
+    }
+    if let Some(host) = boxcraft_engine::host_memory().total_mib {
+        assert!(u64::from(config.memory_mib) <= host, "{} MiB on a computer with {host}", config.memory_mib);
+    }
+}
+
+#[test]
 fn every_catalog_image_is_recognised_under_its_own_name_and_openbsd_by_its_label() {
     let dir = tempfile::tempdir().unwrap();
     for image in boxcraft_engine::catalog::IMAGES {

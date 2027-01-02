@@ -109,6 +109,32 @@ fn architecture(hint: &str) -> Option<&'static str> {
     }
 }
 
+/// Suggested CPUs and memory held to what this computer has, the bounds `create` applies, so a suggestion can be
+/// saved as proposed. Memory is halved until it fits, which leaves the computer some. An unknown figure holds nothing.
+fn held_to_host(mut cpus: u16, mut memory_mib: u32, host_cpus: Option<usize>, host_mib: Option<u64>) -> (u16, u32) {
+    if let Some(host) = host_cpus {
+        cpus = cpus.min(u16::try_from(host).unwrap_or(u16::MAX).max(1));
+    }
+    // 4 MiB is the least memory a definition may have.
+    while host_mib.is_some_and(|host| u64::from(memory_mib) > host) && memory_mib >= 8 {
+        memory_mib /= 2;
+    }
+    (cpus, memory_mib)
+}
+
+#[cfg(test)]
+#[test]
+fn a_suggestion_larger_than_the_computer_is_lowered_and_any_other_is_kept() {
+    let windows = (4, 8192);
+    // An 8 GB computer reports less than 8192 MiB, as its firmware and graphics keep some.
+    let (cpus, memory) = held_to_host(windows.0, windows.1, Some(2), Some(7680));
+    assert!((1..=2).contains(&cpus));
+    assert!((4096..=7680).contains(&memory), "Windows 11 still gets the 4 GiB it needs: {memory}");
+    for (host_cpus, host_mib) in [(Some(4), Some(8192)), (Some(64), Some(65_536)), (None, None)] {
+        assert_eq!(held_to_host(windows.0, windows.1, host_cpus, host_mib), windows);
+    }
+}
+
 pub fn plan_install(path: &Path) -> Result<SetupPlan, Error> {
     plan_install_with(path, &Definition::default())
 }
@@ -147,6 +173,8 @@ pub fn plan_install_with(path: &Path, new_machine: &Definition) -> Result<SetupP
     let defaults = new_machine.clone();
     let (guest, cpus, memory_mib, disk_gib) =
         preset.unwrap_or(("Other", defaults.cpus, defaults.memory_mib, defaults.disk_gib));
+    let (cpus, memory_mib) =
+        held_to_host(cpus, memory_mib, boxcraft_host::cpu_count(), boxcraft_host::memory().total_mib);
     // On Linux, guided setup installs 64-bit Windows 11: on UEFI with Secure Boot firmware and a TPM when
     // this host has both, which passes Setup's own checks, and otherwise on BIOS with those checks skipped.
     let guided_windows = cfg!(all(target_os = "linux", target_arch = "x86_64"))
