@@ -1556,7 +1556,9 @@ impl Desktop {
                 self.handle_editor_event(action);
             }
         } else {
+            // Each machine's page keeps its own scroll position, so another one opens at its name.
             Stack::new()
+                .id_salt(self.selection)
                 .fill()
                 .pad(Pad::Roomy)
                 .gap(Gap::Stack)

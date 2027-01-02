@@ -633,6 +633,40 @@ fn a_machines_actions_are_one_row_under_its_name_and_wrap_in_a_narrow_window() {
     let _ = std::fs::remove_dir_all(folder);
 }
 
+/// Each machine's page has its own place: scrolling one down does not open the next one below its name.
+#[test]
+fn another_machines_page_opens_at_its_top() {
+    let folder = tempfile::tempdir().expect("scratch folder");
+    let library = folder.path().join("library.json");
+    let mut manager = Manager::open(Some(library.clone())).expect("library");
+    for name in ["Ant", "Bee"] {
+        let definition = boxcraft_engine::Definition { name: name.into(), guest: "Other".into(), ..Default::default() };
+        manager.create(definition).expect("machine");
+    }
+    let app = Rc::new(RefCell::new(Late(None, library, None)));
+    let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
+    fixture.window(egui::vec2(1000., 500.));
+    fixture.settle();
+    let select = |fixture: &mut craft_ui::testing::Fixture, name: &str| {
+        let row = fixture.by_label(&format!("{name}, Other   ·   Powered off")).expect("row");
+        fixture.click(&row);
+        fixture.settle();
+    };
+    let top = |fixture: &craft_ui::testing::Fixture| {
+        let tree = fixture.tree();
+        let caption = tree.keys().into_iter().find(|key| tree.name_of(*key) == Some("Preview"));
+        fixture.target(caption.expect("Preview caption")).expect("on the page").rect.top()
+    };
+    select(&mut fixture, "Ant");
+    let opened = top(&fixture);
+    fixture.frame(vec![egui::Event::PointerMoved(egui::pos2(500., 400.))]);
+    fixture.frame(vec![craft_ui::testing::pointer::wheel(-200.)]);
+    fixture.idle(30).settle();
+    assert!(top(&fixture) < opened, "the page scrolled");
+    select(&mut fixture, "Bee");
+    assert_eq!(top(&fixture), opened, "the next machine starts at its top");
+}
+
 /// Removing a running guest names the folder that stays, as the question for a powered-off one does, and offers
 /// to power off and remove only the definition.
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
