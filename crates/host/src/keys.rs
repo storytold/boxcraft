@@ -321,7 +321,8 @@ pub(crate) fn virtual_key(sym: u32) -> Option<u8> {
         0xffff => 0x2e,
         0xffe1 | 0xffe2 => 0x10,
         0xffe3 | 0xffe4 => 0x11,
-        0xffe9 | 0xffea => 0x12,
+        0xffe9 => 0xa4, // VK_LMENU
+        0xffea => 0xa5, // VK_RMENU
         0xffeb => 0x5b,
         0x2d => 0xbd,
         0x3d => 0xbb,
@@ -458,6 +459,8 @@ fn console_keysyms_map_to_windows_virtual_keys() {
     assert_eq!(virtual_key(0xffc9), Some(0x7b));
     assert_eq!(virtual_key(0xff61), Some(0x2c));
     assert_eq!(virtual_key(0xffe1), Some(0x10));
+    assert_eq!(virtual_key(0xffe9), Some(0xa4));
+    assert_eq!(virtual_key(0xffea), Some(0xa5));
     assert_eq!(virtual_key(0x1f600), None);
 }
 
