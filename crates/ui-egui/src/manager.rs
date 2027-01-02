@@ -414,11 +414,11 @@ impl ToolbarState {
             ("boxcraft.connect", "Reconnect", Connect, reconnect),
             ("boxcraft.console", "Show console", Console, console),
             ("boxcraft.pause", if paused { "Resume" } else { "Pause" }, Pause, connect),
-            // A paused guest cannot answer the ACPI button.
+            // A paused guest cannot answer the ACPI button, and a reset would leave it stopped.
             ("boxcraft.shutdown", "Shut down", Shutdown, connect && !paused),
             // The engine saves the memory of a QEMU disk guest and says why for any other.
             ("boxcraft.suspend", "Suspend", Suspend, (connect || running) && disk),
-            ("boxcraft.reset", "Reset…", Reset, connect),
+            ("boxcraft.reset", "Reset…", Reset, connect && !paused),
             ("boxcraft.power-off", "Power off…", PowerOff, connect || running),
             ("boxcraft.discard-state", "Discard saved state…", DiscardState, idle && suspended),
             ("boxcraft.settings", "Settings…", Settings, settings),
@@ -1623,16 +1623,19 @@ impl Desktop {
                 if background && BACKGROUND_HOST {
                     let toggle = if paused { ("Resume", "play") } else { ("Pause", "pause") };
                     run(ui, toggle.0, toggle.1, Variant::SECONDARY, true, Command::Pause);
-                    // A paused guest cannot answer the request.
-                    if offer(ui, "Shut down", "circle", Variant::SECONDARY, !paused, Some("Resume the guest first.")) {
-                        choice = Some(Choice::Run(Command::Shutdown));
+                    // A paused guest cannot answer either request.
+                    for (label, icon, command) in
+                        [("Shut down", "circle", Command::Shutdown), ("Reset…", "refresh", Command::Reset)]
+                    {
+                        if offer(ui, label, icon, Variant::SECONDARY, !paused, Some("Resume the guest first.")) {
+                            choice = Some(Choice::Run(command));
+                        }
                     }
                     let mut run = |ui: &mut Ui, label, icon, command: Command| {
                         if offer(ui, label, icon, Variant::SECONDARY, true, None) {
                             choice = Some(Choice::Run(command));
                         }
                     };
-                    run(ui, "Reset…", "refresh", Command::Reset);
                     run(ui, "Power off…", "square", Command::PowerOff);
                 }
                 if disk_actions {
@@ -2770,7 +2773,7 @@ fn row_context_lists_only_the_available_machine_actions() {
     );
     let paused = ToolbarState { paused: true, ..background };
     assert!(paused.context_items().any(|item| item == ("Resume", Command::Pause)));
-    assert!(!commands(paused).contains(&Command::Shutdown));
+    assert!(!commands(paused).contains(&Command::Shutdown) && !commands(paused).contains(&Command::Reset));
     for command in [Command::Pause, Command::Shutdown, Command::Reset, Command::PowerOff] {
         assert!(!idle.contains(&command));
     }

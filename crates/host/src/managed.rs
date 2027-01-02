@@ -783,6 +783,13 @@ impl Instance {
     pub fn control(&self, action: Control) -> Result<(), String> {
         let _lock = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
+        // A paused guest cannot act on the power button, and a reset leaves it stopped before its first
+        // instruction. Both would only seem to work.
+        if matches!(action, Control::Shutdown | Control::Reset)
+            && request(&mut stream, "query-status").map_err(channel)?["status"] == "paused"
+        {
+            return Err("The guest is paused. Resume it first, or power it off.".into());
+        }
         let value = match action {
             Control::Link(up) if self.network => qemu::link(up),
             Control::Eject if self.optical && !self.guided => qemu::eject(),
@@ -5532,6 +5539,64 @@ fn a_socket_path_longer_than_sockaddr_un_allows_is_still_reached() {
 #[ignore = "started by a_running_process_is_found_by_its_session_name"]
 fn a_process_that_waits() {
     std::thread::sleep(Duration::from_secs(30));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_paused_guest_is_not_told_to_shut_down_or_reset() {
+    use std::io::BufRead;
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let id = boxcraft_model::MachineId::new_v4();
+    let run = Instance {
+        dir: dir.path().into(),
+        ..serde_json::from_value(json!({"id":id,"token":id,"guided":false,"optical":false})).unwrap()
+    };
+    let mut waiter = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "managed::a_process_that_waits", &run.name()])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    fs::write(dir.path().join("qemu.pid"), waiter.id().to_string()).unwrap();
+    let up = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        run.running()
+    });
+    assert!(up);
+    let listener = std::os::unix::net::UnixListener::bind(dir.path().join("commands")).unwrap();
+    let name = run.name();
+    // Answers one client for each state and returns the commands each of them sent.
+    let server = std::thread::spawn(move || {
+        ["paused", "paused", "running"].map(|state| {
+            let (mut stream, _) = listener.accept().unwrap();
+            writeln!(stream, r#"{{"QMP":{{"version":{{}}}}}}"#).unwrap();
+            let mut sent = Vec::new();
+            for line in BufReader::new(stream.try_clone().unwrap()).lines() {
+                let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let reply = match request["execute"].as_str().unwrap() {
+                    "query-name" => json!({"return":{"name":name}}),
+                    "query-status" => json!({"return":{"status":state}}),
+                    _ => json!({"return":{}}),
+                };
+                writeln!(stream, "{reply}").unwrap();
+                sent.push(request["execute"].as_str().unwrap().to_owned());
+            }
+            sent
+        })
+    });
+    let refused = [Control::Shutdown, Control::Reset].map(|action| run.control(action));
+    let asked = run.control(Control::Shutdown);
+    let [first, second, running] = server.join().unwrap();
+    waiter.kill().unwrap();
+    waiter.wait().unwrap();
+    for refused in refused {
+        assert!(refused.unwrap_err().contains("Resume"));
+    }
+    for sent in first.iter().chain(&second) {
+        assert!(!sent.starts_with("system_"), "{sent}");
+    }
+    asked.unwrap();
+    assert!(running.iter().any(|sent| sent == "system_powerdown"), "{running:?}");
 }
 
 #[cfg(windows)]
