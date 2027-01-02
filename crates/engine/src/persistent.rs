@@ -1241,8 +1241,9 @@ mod qemu {
             let installer = optical.is_some();
             let saved = if installer { None } else { self.optical(id)? };
             let floppy = if setup.is_some() { None } else { self.floppy(id)? };
+            // A resume takes the floppy of the suspended session, so the saved one does not matter yet.
             if let Some(floppy) =
-                floppy.as_ref().filter(|floppy| boxcraft_io::media::check_floppy(&floppy.image).is_err())
+                floppy.as_ref().filter(|floppy| !resume && boxcraft_io::media::check_floppy(&floppy.image).is_err())
             {
                 return Err(format!(
                     "The saved floppy image {} is missing or is not a raw floppy image of a standard size. Choose another or remove it in Settings, Storage.",

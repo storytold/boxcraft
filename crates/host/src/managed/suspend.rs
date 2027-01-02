@@ -37,6 +37,9 @@ pub(super) struct Launch {
     args: Vec<String>,
     /// The disc in the drive at start, which is not always the saved one.
     pub(super) optical: Option<PathBuf>,
+    /// The image in drive A: at start and whether the guest may write to it, which may have been changed since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) floppy: Option<(PathBuf, bool)>,
     pub(super) installer: bool,
     /// The start kept a serial log to answer the disc's key prompt, which is part of its hardware.
     #[serde(default)]
@@ -169,6 +172,7 @@ impl Launch {
                 .map(|arg| arg.to_string_lossy().replace(&name, "BoxCraft-SESSION"))
                 .collect(),
             optical: plan.optical.map(Path::to_path_buf),
+            floppy: plan.floppy.filter(|_| run.floppy).map(|(image, writable)| (image.to_path_buf(), writable)),
             installer: plan.installer,
             disc_prompt: plan.disc_prompt,
             pxe,
@@ -186,6 +190,14 @@ impl Launch {
     }
 
     /// Best effort: a session without this record still runs, and says so when asked to suspend.
+    /// The floppy this start had. A record from before it was kept leaves the one saved now to the arguments' check.
+    pub(super) fn floppy_kept<'a>(&'a self, now: Option<(&'a Path, bool)>) -> Option<(&'a Path, bool)> {
+        match &self.floppy {
+            Some((image, writable)) => Some((image, *writable)),
+            None => now.filter(|_| self.args.iter().any(|arg| arg.starts_with("if=floppy,"))),
+        }
+    }
+
     pub(super) fn record(&self, dir: &Path) {
         if let Err(error) = write(dir, LAUNCH, self) {
             log::record(dir, &[], &format!("This session cannot be suspended to disk. {error}"));
@@ -412,6 +424,7 @@ fn launch(args: &[&str]) -> Launch {
         token: MachineId::new_v4(),
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
         optical: None,
+        floppy: None,
         installer: false,
         disc_prompt: false,
         pxe: false,
@@ -569,6 +582,20 @@ fn the_state_files_are_never_followed_through_a_link() {
     assert!(!saved(dir.path()));
     assert!(discard(dir.path()).is_err());
     assert_eq!(fs::read(&target).unwrap(), b"kept");
+}
+
+#[test]
+fn a_resumed_guest_keeps_the_floppy_it_was_suspended_with() {
+    let (then, now) = (PathBuf::from("/tmp/then.img"), Path::new("/tmp/now.img"));
+    let with = Launch { floppy: Some((then.clone(), true)), ..launch(&["-drive", "if=floppy,file=/tmp/then.img"]) };
+    // Another floppy chosen since then, or none, waits for the next start from the disk.
+    for saved in [Some((now, false)), None] {
+        assert_eq!(with.floppy_kept(saved), Some((then.as_path(), true)));
+    }
+    assert_eq!(launch(&["-S"]).floppy_kept(Some((now, false))), None);
+    // A state from before the floppy was recorded has it in its arguments only, which are compared.
+    let older = launch(&["-drive", "if=floppy,file=/tmp/then.img"]);
+    assert_eq!(older.floppy_kept(Some((now, false))), Some((now, false)));
 }
 
 #[test]

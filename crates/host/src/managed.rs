@@ -3114,15 +3114,23 @@ pub fn start_disposable<'a>(
     Ok(session)
 }
 
-/// Start a suspended guest from its saved state. It gets the disc it was started with, whatever
-/// `plan` names, and is refused when anything else about its hardware or its disk has changed.
+/// Start a suspended guest from its saved state. It gets the disc and the floppy it was started with,
+/// whatever `plan` names, and is refused when anything else about its hardware or its disk has changed.
 /// Until the state is loaded and deleted the guest does not run, so a failure leaves both as they were.
 pub fn resume(plan: Boot<'_>) -> Result<LiveSession, String> {
     let saved = suspend::Saved::load(plan.dir)?;
     let config = saved.launch.agent_kept(plan.config);
+    let floppy = saved.launch.floppy_kept(plan.floppy);
+    if let Some((image, _)) = floppy.filter(|(image, _)| floppy_image(image).is_err()) {
+        return Err(format!(
+            "The floppy image {} was in the drive when this machine was suspended and is now missing or of another size. Put it back, or discard the saved state to start the machine from its disk.",
+            image.display()
+        ));
+    }
     let plan = Boot {
         config: &config,
         optical: saved.launch.optical.as_deref(),
+        floppy,
         installer: saved.launch.installer,
         disc_prompt: saved.launch.disc_prompt,
         ..plan
