@@ -1194,6 +1194,9 @@ impl Instance {
         if !self.running() {
             return Err("Machine is not running".into());
         }
+        if self.is_paused() {
+            return Err("The guest is paused, so its guest agent cannot answer. Resume the guest first.".into());
+        }
         let stream = match socket(&self.dir, "agent") {
             Ok(stream) => stream,
             // QEMU takes one agent client at a time. Until something in the guest opens the port it can miss
@@ -1204,6 +1207,12 @@ impl Instance {
             Err(_) => return Err(NO_AGENT_CHANNEL.into()),
         };
         Ok((lock, BufReader::new(stream)))
+    }
+    /// Whether QEMU says that the guest is paused. A control channel in use or without an answer says nothing.
+    fn is_paused(&self) -> bool {
+        let Ok(_guard) = lock_with_attempts(&self.dir, "command.lock", true, 0) else { return false };
+        let Ok(mut stream) = self.monitor("commands") else { return false };
+        request(&mut stream, "query-status").is_ok_and(|status| status["status"] == "paused")
     }
     /// Whether this QEMU was started with the guest agent's port. A socket left by an earlier start says nothing.
     fn has_agent_port(&self) -> bool {
@@ -5532,6 +5541,57 @@ fn a_socket_path_longer_than_sockaddr_un_allows_is_still_reached() {
 #[ignore = "started by a_running_process_is_found_by_its_session_name"]
 fn a_process_that_waits() {
     std::thread::sleep(Duration::from_secs(30));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_paused_guest_is_named_as_the_reason_its_agent_is_silent() {
+    use std::io::BufRead;
+    use std::os::unix::net::UnixListener;
+    let dir = tempfile::tempdir().unwrap();
+    let id = boxcraft_model::MachineId::new_v4();
+    let run = Instance {
+        dir: dir.path().into(),
+        ..serde_json::from_value(json!({"id":id,"token":id,"guided":false,"optical":false})).unwrap()
+    };
+    let mut waiter = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "managed::a_process_that_waits", &run.name()])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    fs::write(dir.path().join("qemu.pid"), waiter.id().to_string()).unwrap();
+    let up = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        run.running()
+    });
+    assert!(up);
+    // An agent port nothing in the guest has opened, and a QEMU that says whether the guest runs.
+    let agent = UnixListener::bind(dir.path().join("agent")).unwrap();
+    std::thread::spawn(move || while agent.accept().is_ok() {});
+    let commands = UnixListener::bind(dir.path().join("commands")).unwrap();
+    let name = run.name();
+    let server = std::thread::spawn(move || {
+        for state in ["paused", "running"] {
+            let (mut stream, _) = commands.accept().unwrap();
+            writeln!(stream, r#"{{"QMP":{{"version":{{}}}}}}"#).unwrap();
+            for line in BufReader::new(stream.try_clone().unwrap()).lines() {
+                let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let reply = match request["execute"].as_str().unwrap() {
+                    "query-name" => json!({"return":{"name":name}}),
+                    "query-status" => json!({"return":{"status":state}}),
+                    _ => json!({"return":{}}),
+                };
+                writeln!(stream, "{reply}").unwrap();
+            }
+        }
+    });
+    let paused = run.guest_info().unwrap_err();
+    let silent = run.guest_info().unwrap_err();
+    waiter.kill().unwrap();
+    waiter.wait().unwrap();
+    assert!(paused.contains("Resume"), "{paused}");
+    assert_eq!(silent, NO_AGENT);
+    server.join().unwrap();
 }
 
 #[cfg(windows)]
