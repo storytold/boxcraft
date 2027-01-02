@@ -1348,7 +1348,7 @@ impl Machine {
         }
         if self.data_disks.len() > self.data_disk_limit() {
             return Err(Invalid::DataDisk(
-                "This machine has no free drive slot. A 64-bit machine takes 3 data disks and a 32-bit machine 1.",
+                "This machine has no free drive slot. A 64-bit machine takes 3 data disks, or 1 with the IDE disk controller, and a 32-bit machine 1.",
             ));
         }
         if self.data_disks.iter().any(|disk| !(1..=1_048_576).contains(&disk.gib)) {
@@ -1785,6 +1785,12 @@ mod tests {
         assert_eq!(serde_json::from_str::<Machine>(&serde_json::to_string(&machine).unwrap()).unwrap(), machine);
         machine.data_disks.push(data(4));
         assert!(matches!(check(&machine), Err(Invalid::DataDisk(_))));
+        // A 64-bit machine set to IDE has one free slot, and the refusal says so.
+        machine.config.disk_controller = DiskController::Ide;
+        machine.data_disks = vec![data(1), data(2)];
+        let refused = check(&machine).unwrap_err().to_string();
+        assert!(refused.contains("IDE"), "{refused}");
+        machine.config.disk_controller = DiskController::default();
         machine.data_disks = vec![DataDisk { id: disk.id, gib: 1 }];
         assert!(matches!(check(&machine), Err(Invalid::DiskIdentity)));
         machine.data_disks = vec![data(0)];
