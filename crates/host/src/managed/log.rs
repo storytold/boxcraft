@@ -136,6 +136,7 @@ fn log_hides_outside_paths_rotates_and_notes_an_observed_stop() {
         disposable: false,
         emulated: false,
         balloon: false,
+        page_reporting: false,
         confined: false,
         usb_bus: "pointer.0".into(),
     };
