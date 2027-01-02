@@ -1081,8 +1081,8 @@ struct Options {
     /// Boot order on x86 QEMU disk starts: default or optical (try the attached ISO first).
     #[arg(long)]
     boot_order: Option<boxcraft_engine::BootOrder>,
-    /// Network card of a QEMU disk guest on Linux: e1000 (the default) or pcnet (AMD PCnet, for DOS and other
-    /// systems with no e1000 driver).
+    /// Network card of a QEMU disk guest on Linux: e1000 (the default), pcnet (AMD PCnet, for DOS and other
+    /// systems with no e1000 driver) or virtio (faster, needs the guest's VirtIO driver; not for guided setup).
     #[arg(long)]
     network_card: Option<boxcraft_engine::NetworkCard>,
     /// Where a 64-bit x86 QEMU disk guest finds its disks: sata (the default), ide (the legacy PC that 32-bit

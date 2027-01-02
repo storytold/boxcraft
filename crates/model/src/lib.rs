@@ -163,8 +163,9 @@ impl SecureBoot {
 }
 // What the guest's hardware clock reads at boot. UTC is what QEMU gives when nothing is asked.
 choices!(Clock, Utc, Utc => "UTC", Local => "Host local time");
-// The network card of a QEMU guest. Systems older than about 2001 have no driver for the e1000.
-choices!(NetworkCard, E1000, E1000 => "Intel e1000", Pcnet => "AMD PCnet");
+// The network card of a QEMU guest. Systems older than about 2001 have no driver for the e1000. VirtIO
+// needs the guest's driver: every Linux and BSD has one, and Windows gets it from the VirtIO drivers.
+choices!(NetworkCard, E1000, E1000 => "Intel e1000", Pcnet => "AMD PCnet", Virtio => "VirtIO");
 // Where a 64-bit QEMU guest finds its disks. A 32-bit guest always has IDE. The CD stays on SATA with
 // VirtIO block and NVMe, whose labels are also what the Arm board's guests get.
 choices!(DiskController, Sata, Sata => "SATA", Ide => "IDE", Virtio => "VirtIO block", Nvme => "NVMe");
@@ -311,6 +312,8 @@ impl NetworkCard {
         match self {
             Self::E1000 => "e1000",
             Self::Pcnet => "pcnet",
+            // VirtIO 1.0 only, as the PC's other VirtIO devices. The Arm board's adapter is its own.
+            Self::Virtio => "virtio-net-pci-non-transitional",
         }
     }
 }
