@@ -3999,10 +3999,11 @@ impl LinuxOnly {
     }
 }
 
-/// The QEMU invocation for a plan. Building it starts nothing and writes nothing.
+/// The QEMU invocation for a plan. Building it starts nothing and writes nothing. Disks keep QEMU's
+/// thread pool, so the arguments do not depend on whether this computer's QEMU has io_uring.
 #[cfg(test)]
 fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
-    command_with_backing_and_usb(plan, run, None, false, &[], Enlightenments::ForTheGuest)
+    command_with_backing_and_usb(plan, run, None, false, &[], Enlightenments::ForTheGuest, DiskIo::ThreadPool)
 }
 
 /// Whether a start gives a Windows guest under KVM the Hyper-V enlightenments
@@ -4014,6 +4015,16 @@ pub(super) enum Enlightenments {
     Without,
 }
 
+/// How QEMU does a disk's I/O. A VirtIO disk gets io_uring and an I/O thread of its own where this
+/// computer's QEMU can use io_uring ([`crate::sandbox::io_uring`]), QEMU's thread pool and main loop
+/// otherwise, as every other disk does. A resume keeps what the suspended session had, because it
+/// starts only with the same arguments: a guest suspended before BoxCraft did this resumes without it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiskIo {
+    ForTheBus,
+    ThreadPool,
+}
+
 fn command_with_backing_and_usb(
     plan: &Boot<'_>,
     run: &Instance,
@@ -4021,6 +4032,7 @@ fn command_with_backing_and_usb(
     pxe: bool,
     attached_usb: &[AttachedUsb],
     enlightenments: Enlightenments,
+    disk_io: DiskIo,
 ) -> Result<Command, String> {
     let cfg = plan.config;
     let arm = cfg.architecture.resolved() == Architecture::Aarch64;
@@ -4139,6 +4151,12 @@ fn command_with_backing_and_usb(
         };
         cmd.arg("-boot").arg(if optical_first { format!("menu={menu}") } else { format!("{order},menu={menu}") });
     }
+    let bus = DiskBus::of(cfg);
+    // Measured in a Linux guest, a VirtIO disk is faster this way at every test, and a SATA disk reads
+    // a large file a third slower through io_uring, so SATA, IDE and NVMe keep the thread pool.
+    let io_thread = bus == DiskBus::VirtioBlock
+        && disk_io == DiskIo::ForTheBus
+        && crate::sandbox::io_uring(Path::new(cmd.get_program()));
     // QEMU locks the image against a second writer, except on Windows, where it cannot: there the
     // client that started the guest keeps the disk's lease for as long as QEMU runs.
     let file = |image: &Path| -> Result<Value, String> {
@@ -4146,7 +4164,18 @@ fn command_with_backing_and_usb(
         if cfg!(unix) {
             file["locking"] = json!("on");
         }
+        if io_thread {
+            file["aio"] = json!("io_uring");
+        }
         Ok(file)
+    };
+    // Each disk's I/O thread, named after its block node.
+    let with_io_thread = |cmd: &mut Command, node: &str, device: String| {
+        if !io_thread {
+            return device;
+        }
+        cmd.args(["-object", &format!("iothread,id=io-{node}")]);
+        device.replacen(&format!(",drive={node}"), &format!(",drive={node},iothread=io-{node}"), 1)
     };
     let backing_node = |base: &Path| -> Result<Value, String> {
         Ok(json!({"driver":"qcow2","read-only":true,"backing":null,"file":file(base)?}))
@@ -4163,10 +4192,10 @@ fn command_with_backing_and_usb(
         cmd.args(["-object", "secret,id=disk-key,file=/dev/stdin"]);
         system["encrypt"] = json!({"format":"luks","key-secret":"disk-key"});
     }
-    let bus = DiskBus::of(cfg);
     let (pc, first) = (!arm, !(pxe || run.floppy || plan.optical.is_some() && plan.installer));
     let disk_serial = cfg.checked_disk_serial().map_err(text)?;
-    cmd.arg("-blockdev").arg(system.to_string()).arg("-device").arg(bus.system(pc, first, optical_first, disk_serial));
+    let device = with_io_thread(&mut cmd, "system", bus.system(pc, first, optical_first, disk_serial));
+    cmd.arg("-blockdev").arg(system.to_string()).arg("-device").arg(device);
     // Q35 has six one-drive ports and the optical drives use ports 2 and 3. A legacy PC has two
     // two-drive IDE channels, and the optical drives fill the second. VirtIO and NVMe use PCI slots.
     let slots: &[(u8, u8)] = if bus == DiskBus::Ide { &[(0, 1)] } else { &[(1, 0), (4, 0), (5, 0)] };
@@ -4183,13 +4212,12 @@ fn command_with_backing_and_usb(
             Some(Backing::Disposable { data: base_data, .. }) => backing_node(&base_data[index])?,
             _ => Value::Null,
         };
+        let node = format!("data{index}");
+        let device = with_io_thread(&mut cmd, &node, bus.data(index, slot, pc));
         cmd.arg("-blockdev")
-            .arg(
-                json!({"driver":"qcow2","node-name":format!("data{index}"),"backing":data_backing,"file":file(image)?})
-                    .to_string(),
-            )
+            .arg(json!({"driver":"qcow2","node-name":node,"backing":data_backing,"file":file(image)?}).to_string())
             .arg("-device")
-            .arg(bus.data(index, slot, pc));
+            .arg(device);
     }
     if arm {
         cmd.args(["-device", "qemu-xhci,id=pointer", "-device", "usb-kbd,bus=pointer.0"]);
@@ -4371,7 +4399,8 @@ pub fn preview_linked(plan: &Boot<'_>, canonical: &Path) -> Result<Vec<String>, 
 
 fn preview_with_backing(plan: &Boot<'_>, backing: Option<Backing<'_>>) -> Result<Vec<String>, String> {
     let run = unstarted(plan);
-    let cmd = command_with_backing_and_usb(plan, &run, backing, false, &[], Enlightenments::ForTheGuest)?;
+    let cmd =
+        command_with_backing_and_usb(plan, &run, backing, false, &[], Enlightenments::ForTheGuest, DiskIo::ForTheBus)?;
     let token = run.name();
     Ok(std::iter::once(cmd.get_program())
         .chain(cmd.get_args())
@@ -4388,7 +4417,15 @@ pub fn check(plan: &Boot<'_>) -> Result<(), String> {
     }
     let (attached_usb, _) =
         resolve_boot_usb(plan, &crate::devices(), cfg!(all(target_os = "linux", target_arch = "x86_64")))?;
-    command_with_backing_and_usb(plan, &run, None, false, &attached_usb, Enlightenments::ForTheGuest)?;
+    command_with_backing_and_usb(
+        plan,
+        &run,
+        None,
+        false,
+        &attached_usb,
+        Enlightenments::ForTheGuest,
+        DiskIo::ForTheBus,
+    )?;
     let checks_forwards = match plan.config.network {
         Network::Nat | Network::HostOnly => true,
         Network::Named => plan.virtual_network.is_some_and(|n| n.mode != boxcraft_model::VirtualNetworkMode::Internal),
@@ -4526,7 +4563,8 @@ fn launch(
         unavailable_here(&plan, &run)?;
     }
     let enlightenments = saved.map_or(Enlightenments::ForTheGuest, |saved| saved.launch.enlightenments());
-    let mut cmd = command_with_backing_and_usb(&plan, &run, backing, pxe, &attached_usb, enlightenments)?;
+    let disk_io = saved.map_or(DiskIo::ForTheBus, |saved| saved.launch.disk_io());
+    let mut cmd = command_with_backing_and_usb(&plan, &run, backing, pxe, &attached_usb, enlightenments, disk_io)?;
     let record = suspend::Launch::new(&plan, &run, &cmd, pxe);
     if let Some(saved) = saved {
         saved.fits(&record, &suspend::written(plan.image, plan.data, plan.efi))?;
@@ -6050,7 +6088,8 @@ fn a_windows_disk_guest_gets_the_enlightenments_unless_it_resumes_without_them()
             virtual_network: None,
         };
         let run = unstarted(&plan);
-        let cmd = command_with_backing_and_usb(&plan, &run, None, false, &[], enlightenments).unwrap();
+        let cmd =
+            command_with_backing_and_usb(&plan, &run, None, false, &[], enlightenments, DiskIo::ThreadPool).unwrap();
         let args: Vec<String> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         args.windows(2).find(|pair| pair[0] == "-cpu").map(|pair| pair[1].clone()).unwrap()
     };
@@ -6059,6 +6098,63 @@ fn a_windows_disk_guest_gets_the_enlightenments_unless_it_resumes_without_them()
     assert!(started.starts_with(&resumed) && started.contains(",hv-stimer"), "{started}");
     assert!(!resumed.contains("hv-"), "{resumed}");
     assert_eq!(cpu(&linux, Enlightenments::ForTheGuest), resumed);
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn virtio_disks_get_io_uring_and_an_io_thread_each_where_qemu_can() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("disk.qcow2");
+    let data = [dir.path().join("data-0.qcow2")];
+    let virtio = Definition {
+        guest: "Debian 13".into(),
+        architecture: Architecture::X86_64,
+        firmware: boxcraft_model::Firmware::Bios,
+        disk_controller: DiskController::Virtio,
+        network: Network::Nat,
+        ..Default::default()
+    };
+    let sata = Definition { disk_controller: DiskController::Sata, ..virtio.clone() };
+    let args = |cfg: &Definition, disk_io| {
+        let plan = Boot {
+            id: MachineId::nil(),
+            config: cfg,
+            dir: dir.path(),
+            image: &image,
+            key: None,
+            data: &data,
+            forwards: &[],
+            shares: &[],
+            efi: None,
+            devices: &Passthrough::default(),
+            optical: None,
+            installer: false,
+            disc_prompt: false,
+            floppy: None,
+            kernel: None,
+            setup: None,
+            virtual_network: None,
+        };
+        let run = unstarted(&plan);
+        let cmd =
+            command_with_backing_and_usb(&plan, &run, None, false, &[], Enlightenments::ForTheGuest, disk_io).unwrap();
+        let qemu = PathBuf::from(cmd.get_program());
+        (cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>(), qemu)
+    };
+    let uring = |args: &[String]| args.iter().filter(|arg| arg.contains(r#""aio":"io_uring""#)).count();
+    let threads = |args: &[String]| args.iter().filter(|arg| arg.contains(",iothread=io-")).count();
+    let (fast, qemu) = args(&virtio, DiskIo::ForTheBus);
+    if crate::sandbox::io_uring(&qemu) {
+        // The system disk and the data disk, each on a thread of its own.
+        assert_eq!((uring(&fast), threads(&fast)), (2, 2), "{fast:?}");
+        assert!(fast.windows(2).any(|pair| pair[0] == "-object" && pair[1] == "iothread,id=io-data0"), "{fast:?}");
+    } else {
+        assert_eq!((uring(&fast), threads(&fast)), (0, 0), "no io_uring here: {fast:?}");
+    }
+    for (cfg, disk_io) in [(&virtio, DiskIo::ThreadPool), (&sata, DiskIo::ForTheBus)] {
+        let (slow, _) = args(cfg, disk_io);
+        assert_eq!((uring(&slow), threads(&slow)), (0, 0), "{:?} {disk_io:?}: {slow:?}", cfg.disk_controller);
+    }
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -6099,7 +6195,9 @@ fn pxe_uses_one_network_boot_without_changing_the_default_disk_order() {
     check_pxe(&Boot { config: &bridged, setup: None, ..plan }).unwrap();
     let args = |pxe| {
         let run = unstarted(&plan);
-        let cmd = command_with_backing_and_usb(&plan, &run, None, pxe, &[], Enlightenments::ForTheGuest).unwrap();
+        let cmd =
+            command_with_backing_and_usb(&plan, &run, None, pxe, &[], Enlightenments::ForTheGuest, DiskIo::ThreadPool)
+                .unwrap();
         cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
     };
     let disk = args(false);
@@ -6532,6 +6630,7 @@ fn disposable_command_wires_read_only_backing_nodes_and_notice() {
         false,
         &[],
         Enlightenments::ForTheGuest,
+        DiskIo::ThreadPool,
     )
     .unwrap();
     let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -6550,6 +6649,7 @@ fn disposable_command_wires_read_only_backing_nodes_and_notice() {
         false,
         &[],
         Enlightenments::ForTheGuest,
+        DiskIo::ThreadPool,
     )
     .unwrap_err();
     assert!(err.contains("do not match"), "{err}");
@@ -6591,7 +6691,9 @@ fn linked_raw_command_wires_read_only_backing_and_landlock_policy() {
     let run = unstarted(&plan);
     let pinned = Path::new("/proc/self/fd/0");
     let backing = Some(Backing::LinkedRaw { open: pinned, canonical: &raw });
-    let cmd = command_with_backing_and_usb(&plan, &run, backing, false, &[], Enlightenments::ForTheGuest).unwrap();
+    let cmd =
+        command_with_backing_and_usb(&plan, &run, backing, false, &[], Enlightenments::ForTheGuest, DiskIo::ThreadPool)
+            .unwrap();
     let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
     let system = args.windows(2).find(|pair| pair[0] == "-blockdev").map(|pair| &pair[1]).unwrap();
     assert!(system.contains("\"driver\":\"raw\""), "{system}");
@@ -7318,7 +7420,16 @@ fn qmp_usb_attach_list_and_detach_and_boot_args_work_on_disk_guests() {
     assert!(resolve_boot_usb(&conflict_plan, std::slice::from_ref(&ready_dev), true).unwrap_err().contains("Other VM"));
 
     let run = unstarted(&plan);
-    let cmd = command_with_backing_and_usb(&plan, &run, None, false, &attached, Enlightenments::ForTheGuest).unwrap();
+    let cmd = command_with_backing_and_usb(
+        &plan,
+        &run,
+        None,
+        false,
+        &attached,
+        Enlightenments::ForTheGuest,
+        DiskIo::ThreadPool,
+    )
+    .unwrap();
     let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
     assert!(
         args.iter().any(|a| a
@@ -7329,8 +7440,16 @@ fn qmp_usb_attach_list_and_detach_and_boot_args_work_on_disk_guests() {
     // 32-bit x86 (which uses piix3-usb-uhci for its pointer) adds qemu-xhci,id=usb when host USB devices are attached.
     let legacy_cfg = Definition { architecture: Architecture::X86, ..cfg.clone() };
     let legacy_plan = Boot { config: &legacy_cfg, ..plan };
-    let legacy_cmd =
-        command_with_backing_and_usb(&legacy_plan, &run, None, false, &attached, Enlightenments::ForTheGuest).unwrap();
+    let legacy_cmd = command_with_backing_and_usb(
+        &legacy_plan,
+        &run,
+        None,
+        false,
+        &attached,
+        Enlightenments::ForTheGuest,
+        DiskIo::ThreadPool,
+    )
+    .unwrap();
     let legacy_args: Vec<String> = legacy_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
     assert!(legacy_args.iter().any(|a| a == "qemu-xhci,id=usb"));
     assert!(legacy_args.iter().any(|a| a.contains("bus=usb.0,hostbus=1,hostaddr=4")));

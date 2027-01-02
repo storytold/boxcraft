@@ -502,19 +502,44 @@ pub fn wrap_command(cmd: Command, policy: &FsPolicy, tmpdir: Option<&Path>) -> R
 /// cached.
 #[cfg(target_os = "linux")]
 pub fn probe(qemu: &Path) -> bool {
+    starts(qemu, |_| vec!["-sandbox".into(), policy(false, false).into()])
+}
+
+/// Probe whether `qemu` and this kernel can read a file through io_uring (QEMU built with liburing,
+/// io_uring not turned off by `kernel.io_uring_disabled`), under the seccomp filter a disk guest gets
+/// when it has one. Cached as [`probe`] is.
+#[cfg(target_os = "linux")]
+pub fn io_uring(qemu: &Path) -> bool {
+    let sandbox = probe(qemu);
+    starts(qemu, |canonical| {
+        let Some(file) = canonical.to_str() else { return vec!["-no-such-option".into()] };
+        let node = serde_json::json!({"driver":"file","node-name":"probe","filename":file,"aio":"io_uring","read-only":true,"locking":"off"});
+        let mut args = vec!["-blockdev".into(), node.to_string()];
+        if sandbox {
+            args.extend(["-sandbox".into(), policy(true, false).into()]);
+        }
+        args
+    })
+}
+
+/// Whether `qemu` starts with no machine and the arguments `extra` gives for its canonical path, and
+/// quits when asked over QMP. Cached by canonical path, file size, modification time and arguments.
+#[cfg(target_os = "linux")]
+fn starts(qemu: &Path, extra: impl FnOnce(&Path) -> Vec<String>) -> bool {
     use std::collections::HashMap;
     use std::io::Write;
     use std::process::Stdio;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant, SystemTime};
 
-    type CacheKey = (PathBuf, u64, SystemTime);
+    type CacheKey = (PathBuf, u64, SystemTime, Vec<String>);
     static CACHE: OnceLock<Mutex<HashMap<CacheKey, bool>>> = OnceLock::new();
 
     let Ok(canonical) = qemu.canonicalize() else { return false };
     let Ok(meta) = std::fs::metadata(&canonical) else { return false };
     let Ok(modified) = meta.modified() else { return false };
-    let key: CacheKey = (canonical.clone(), meta.len(), modified);
+    let extra = extra(&canonical);
+    let key: CacheKey = (canonical.clone(), meta.len(), modified, extra.clone());
 
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(&supported) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
@@ -522,18 +547,9 @@ pub fn probe(qemu: &Path) -> bool {
     }
 
     let Ok(mut child) = Command::new(&canonical)
-        .args([
-            "-no-user-config",
-            "-nodefaults",
-            "-machine",
-            "none",
-            "-display",
-            "none",
-            "-sandbox",
-            policy(false, false),
-            "-qmp",
-            "stdio",
-        ])
+        .args(["-no-user-config", "-nodefaults", "-machine", "none", "-display", "none"])
+        .args(&extra)
+        .args(["-qmp", "stdio"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -571,6 +587,12 @@ pub fn probe(qemu: &Path) -> bool {
 
 #[cfg(all(test, not(target_os = "linux")))]
 pub fn probe(_qemu: &Path) -> bool {
+    false
+}
+
+/// io_uring is Linux's.
+#[cfg(not(target_os = "linux"))]
+pub fn io_uring(_qemu: &std::path::Path) -> bool {
     false
 }
 

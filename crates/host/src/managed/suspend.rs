@@ -195,6 +195,15 @@ impl Launch {
         }
     }
 
+    /// Whether this start gave its VirtIO disks io_uring and I/O threads, so that its saved state resumes
+    /// with the same arguments. A guest suspended by a BoxCraft that did not resumes without them.
+    pub(super) fn disk_io(&self) -> super::DiskIo {
+        match self.args.iter().any(|arg| arg.starts_with('{') && arg.contains("\"aio\":\"io_uring\"")) {
+            true => super::DiskIo::ForTheBus,
+            false => super::DiskIo::ThreadPool,
+        }
+    }
+
     /// Best effort: a session without this record still runs, and says so when asked to suspend.
     pub(super) fn record(&self, dir: &Path) {
         if let Err(error) = write(dir, LAUNCH, self) {
@@ -600,6 +609,15 @@ fn a_resumed_guest_keeps_the_enlightenments_it_was_suspended_with() {
     // A guest suspended before BoxCraft gave them. Only the processor's value counts.
     assert_eq!(launch(&["qemu", "-name", "x,hv-relaxed", "-cpu", "host,vmx=on"]).enlightenments(), Without);
     assert_eq!(launch(&["qemu"]).enlightenments(), Without);
+}
+
+#[test]
+fn a_resumed_guest_keeps_the_disk_io_it_was_suspended_with() {
+    use super::DiskIo::{ForTheBus, ThreadPool};
+    let node = r#"{"driver":"qcow2","node-name":"system","file":{"driver":"file","aio":"io_uring"}}"#;
+    assert_eq!(launch(&["qemu", "-blockdev", node]).disk_io(), ForTheBus);
+    let before = r#"{"driver":"qcow2","node-name":"system","file":{"driver":"file","locking":"on"}}"#;
+    assert_eq!(launch(&["qemu", "-blockdev", before, "-name", "\"aio\":\"io_uring\""]).disk_io(), ThreadPool);
 }
 
 #[test]
