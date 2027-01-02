@@ -1752,7 +1752,10 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             if cfg!(target_os = "windows") {
                 if manager.disk_engine(id) == Some(boxcraft_engine::DiskEngine::Qemu) {
                     eprintln!(
-                        "Guest running with no window of its own, for as long as this command runs. From another                          terminal, run `boxcraft-cli capture {id} FILE.png` and `boxcraft-cli send-key {id} KEY`,                          and stop it with `boxcraft-cli power {id} shutdown` or `boxcraft-cli power {id} off --confirm`.                          Ctrl+C here cuts its power."
+                        "Guest running with no window of its own, for as long as this command runs. From another \
+                         terminal, run `boxcraft-cli capture {id} FILE.png` and `boxcraft-cli send-key {id} KEY`, \
+                         and stop it with `boxcraft-cli power {id} shutdown` or `boxcraft-cli power {id} off --confirm`. \
+                         Ctrl+C here cuts its power."
                     );
                 }
                 session.wait()?;
