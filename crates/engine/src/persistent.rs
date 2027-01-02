@@ -340,7 +340,8 @@ mod qemu {
             }
             let inventory = crate::devices();
             let held = self.held_usb_by_others(id)?;
-            let device = crate::match_host_usb_excluding(query, &inventory, &held)?;
+            let attached: Vec<String> = instance.attached_usb()?.into_iter().map(|d| d.device_id).collect();
+            let device = crate::match_host_usb_excluding(query, &inventory, &held, &attached)?;
             let saved_id = machine.config.usb_devices.iter().find_map(|rule| {
                 let ids_match = device.vendor.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(&rule.vendor))
                     && device.product.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&rule.product));

@@ -103,15 +103,17 @@ fn device_matches_rule(device: &Device, rule: &UsbDevice) -> bool {
 /// Match a user-supplied USB query (`bus:addr:vid:pid`, `vid:pid`, or `vid:pid@bus-port`) against host inventory,
 /// preserving any protection or permission explanation.
 pub fn match_host_usb<'a>(query: &str, inventory: &'a [Device]) -> Result<&'a Device, String> {
-    match_host_usb_excluding(query, inventory, &[])
+    match_host_usb_excluding(query, inventory, &[], &[])
 }
 
-/// Match a user-supplied USB query while skipping devices already held by other guests for broad
-/// (`vid:pid` / `vid:pid@bus-port`) queries. Exact four-component IDs (`bus:addr:vid:pid`) stay strict.
+/// Match a user-supplied USB query for a running guest while skipping, for broad (`vid:pid` / `vid:pid@bus-port`)
+/// queries, devices held by other guests and the host device IDs this guest has in `attached`. Exact
+/// four-component IDs (`bus:addr:vid:pid`) stay strict.
 pub fn match_host_usb_excluding<'a>(
     query: &str,
     inventory: &'a [Device],
     held_by_others: &[(String, String)],
+    attached: &[String],
 ) -> Result<&'a Device, String> {
     let held_owner = |id: &str| held_by_others.iter().find(|(dev_id, _)| dev_id == id).map(|(_, owner)| owner.as_str());
     let trimmed = query.trim();
@@ -121,6 +123,9 @@ pub fn match_host_usb_excluding<'a>(
         }
         if let Some(owner) = held_owner(&exact.id) {
             return Err(format!("USB device {} is already in use by {owner}.", exact.id));
+        }
+        if attached.contains(&exact.id) {
+            return Err(format!("USB device {} is already attached to this guest.", exact.id));
         }
         return Ok(exact);
     }
@@ -133,8 +138,12 @@ pub fn match_host_usb_excluding<'a>(
     if matches.is_empty() {
         return Err(format!("USB device {trimmed} is unavailable. Refresh the hardware list."));
     }
-    if let Some(ready) = matches.iter().copied().find(|d| d.blocked.is_none() && held_owner(&d.id).is_none()) {
+    let free = |d: &&Device| d.blocked.is_none() && held_owner(&d.id).is_none() && !attached.contains(&d.id);
+    if let Some(ready) = matches.iter().copied().find(free) {
         return Ok(ready);
+    }
+    if let Some(own) = matches.iter().find(|d| attached.contains(&d.id)) {
+        return Err(format!("USB device {} is already attached to this guest.", own.id));
     }
     if let Some(held) = matches.iter().copied().find(|d| d.blocked.is_none())
         && let Some(owner) = held_owner(&held.id)
@@ -1252,8 +1261,15 @@ fn usb_discovery_and_saved_resolution_preserve_permissions_and_warn_without_fail
     second.port = Some("1.4".into());
     two.push(second);
     let held_first = [("1:4:1050:0407".into(), "OtherVM".into())];
-    assert_eq!(match_host_usb_excluding("1050:0407", &two, &held_first).unwrap().id, "1:7:1050:0407");
-    assert!(match_host_usb_excluding("1:4:1050:0407", &two, &held_first).unwrap_err().contains("OtherVM"));
+    assert_eq!(match_host_usb_excluding("1050:0407", &two, &held_first, &[]).unwrap().id, "1:7:1050:0407");
+    assert!(match_host_usb_excluding("1:4:1050:0407", &two, &held_first, &[]).unwrap_err().contains("OtherVM"));
+
+    // It also skips the units this guest has, and says so once every matching unit is attached.
+    let first = ["1:4:1050:0407".to_owned()];
+    assert_eq!(match_host_usb_excluding("1050:0407", &two, &[], &first).unwrap().id, "1:7:1050:0407");
+    let both = two.iter().map(|d| d.id.clone()).collect::<Vec<_>>();
+    assert!(match_host_usb_excluding("1050:0407", &two, &[], &both).unwrap_err().contains("already attached"));
+    assert!(match_host_usb_excluding("1:4:1050:0407", &two, &[], &first).unwrap_err().contains("already attached"));
     assert!(warnings_held[0].contains("already in use by OtherVM"), "{warnings_held:?}");
 }
 
