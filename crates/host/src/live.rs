@@ -1084,9 +1084,14 @@ hv-frequencies,hv-tlbflush,hv-ipi";
 const HYPERV_KERNEL: (u32, u32) = (5, 0);
 
 /// The Hyper-V enlightenments for `config` under KVM, to append to its `-cpu` value: [`HYPERV`] for a
-/// 64-bit Windows guest, with `hv-evmcs` when it has Intel's nested virtualization (`extension` is `vmx`),
-/// and nothing for other guests or on a kernel older than [`HYPERV_KERNEL`], where QEMU would refuse to
-/// start. `kernel` is the release in `/proc/sys/kernel/osrelease`; one that cannot be read counts as new.
+/// 64-bit Windows guest, and nothing for other guests or on a kernel older than [`HYPERV_KERNEL`], where
+/// QEMU would refuse to start. `kernel` is the release in `/proc/sys/kernel/osrelease`; one that cannot be
+/// read counts as new.
+///
+/// A guest whose nested virtualization is turned on (not left to the CPU model) may run Hyper-V, which
+/// uses synthetic timers only in direct mode, so it also gets `hv-stimer-direct` (Linux 5.0), and on
+/// Intel (`extension` is `vmx`) `hv-evmcs`. These stay opt-in because QEMU's enlightened VMCS turns
+/// off some VMX features, such as posted interrupts, for the guest.
 #[cfg(qemu_host)]
 pub(crate) fn hyperv_flags(config: &Definition, extension: Option<&str>, kernel: Option<&str>) -> String {
     let windows = config.architecture.resolved() == Architecture::X86_64 && config.guest.starts_with("Windows");
@@ -1098,8 +1103,11 @@ pub(crate) fn hyperv_flags(config: &Definition, extension: Option<&str>, kernel:
         return String::new();
     }
     let mut flags = HYPERV.to_owned();
-    if config.processor.nested == Some(true) && extension == Some("vmx") {
-        flags.push_str(",hv-evmcs");
+    if config.processor.nested == Some(true) && extension.is_some() {
+        flags.push_str(",hv-stimer-direct");
+        if extension == Some("vmx") {
+            flags.push_str(",hv-evmcs");
+        }
     }
     flags
 }
@@ -1129,11 +1137,16 @@ fn windows_guests_get_the_hyperv_enlightenments_and_others_do_not() {
     {
         assert!(needs.iter().all(|flag| flags.contains(&format!(",{flag}"))), "{needs:?} in {flags}");
     }
-    assert!(!flags.contains("hv-passthrough") && !flags.contains("hv-evmcs"), "{flags}");
+    // Left to the CPU model, nesting gets none of the nested enlightenments.
+    assert!(["hv-passthrough", "hv-evmcs", "hv-stimer-direct"].iter().all(|flag| !flags.contains(flag)), "{flags}");
     let nested = hyperv_flags(&guest("Windows Server 2022", Architecture::X86_64, Some(true)), Some("vmx"), None);
-    assert!(nested.starts_with(&flags) && nested.ends_with(",hv-evmcs"), "{nested}");
-    // Enlightened VMCS is Intel's.
-    assert_eq!(hyperv_flags(&guest("Windows 11", Architecture::X86_64, Some(true)), Some("svm"), None), flags);
+    assert!(
+        nested.starts_with(&flags) && nested.contains(",hv-stimer-direct") && nested.contains(",hv-evmcs"),
+        "{nested}"
+    );
+    // Enlightened VMCS is Intel's; direct synthetic timers are not.
+    let amd = hyperv_flags(&guest("Windows 11", Architecture::X86_64, Some(true)), Some("svm"), None);
+    assert!(amd.starts_with(&flags) && amd.contains(",hv-stimer-direct") && !amd.contains("hv-evmcs"), "{amd}");
     for other in [guest("Debian 13", Architecture::X86_64, None), guest("Windows 98", Architecture::X86, None)] {
         assert_eq!(hyperv_flags(&other, Some("vmx"), None), "", "{}", other.guest);
     }
