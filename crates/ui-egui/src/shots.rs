@@ -855,3 +855,93 @@ fn machine_keys_do_nothing_while_a_text_field_has_the_keys() {
     drop(fixture);
     let _ = std::fs::remove_dir_all(folder);
 }
+
+/// The editor's vertical scroll viewport reaches the footer divider so scrolling text is not clipped mid-line
+/// above a blank padding band.
+#[test]
+fn editor_scroll_reaches_the_footer_divider() {
+    let folder = tempfile::tempdir().expect("scratch folder");
+    let library = folder.path().join("library.json");
+    let app = Rc::new(RefCell::new(Late(None, library, None)));
+    let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
+    fixture.window(egui::vec2(1000., 600.));
+    fixture.settle();
+    let new = fixture.by_label("New").expect("New button");
+    fixture.click(&new);
+    fixture.settle();
+    let cancel_top = fixture.by_label("Cancel").expect("Cancel button").rect.top();
+    let heading_rect = fixture.by_label("New virtual machine").expect("editor heading").rect;
+    fixture.record_paint();
+    fixture.idle(1);
+    let paint = fixture.take_paint().expect("recorded paint");
+    let divider_y = paint
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::LineSegment { points: [a, b], .. }
+                if (a.y - b.y).abs() < 0.5
+                    && (b.x - a.x).abs() > 200.
+                    && a.y > heading_rect.bottom()
+                    && a.y < cancel_top =>
+            {
+                Some(a.y)
+            }
+            _ => None,
+        })
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(divider_y.is_finite(), "editor footer divider not found above Cancel ({cancel_top})");
+    // Controls inside the scrolling body inherit the scroll viewport's clip rect (unlike single labels, which
+    // clip to their own text box). With padding outside the scroll region, this rect stops Pad::Roomy short.
+    let choose_iso = find(&fixture, "Choose ISO", false).expect("Choose ISO button").rect;
+    let scroll_clip = paint
+        .shapes
+        .iter()
+        .find_map(|clipped| {
+            let egui::Shape::Rect(rect) = &clipped.shape else { return None };
+            (rect.rect.height() < 60.0
+                && rect.rect.intersects(choose_iso)
+                && clipped.clip_rect.contains(choose_iso.center())
+                && clipped.clip_rect.max.y <= divider_y + 1.0)
+                .then_some(clipped.clip_rect)
+        })
+        .expect("scroll viewport clip rect for Choose ISO");
+    assert!(
+        (divider_y - scroll_clip.max.y).abs() <= 2.0,
+        "editor scroll clip bottom ({}) stops above footer divider ({divider_y})",
+        scroll_clip.max.y
+    );
+    // Scrolling down moves the bottom caption from below the footer divider to fully above it on Linux x86-64.
+    if crate::PERSISTENT_HOST {
+        let caption_rect = |fixture: &craft_ui::testing::Fixture| {
+            let tree = fixture.tree();
+            let note = tree
+                .keys()
+                .into_iter()
+                .find(|key| tree.name_of(*key).is_some_and(|name| name.starts_with("Intel e1000 by default.")))
+                .expect("Network card caption");
+            fixture.target(note).expect("Network card caption rect").rect
+        };
+        let before = caption_rect(&fixture);
+        assert!(
+            before.bottom() > divider_y,
+            "Network card caption bottom ({}) should start below footer divider ({divider_y})",
+            before.bottom()
+        );
+        let pane = egui::pos2(heading_rect.center().x, (heading_rect.bottom() + divider_y) * 0.5);
+        fixture.frame(vec![egui::Event::PointerMoved(pane)]);
+        fixture.frame(vec![craft_ui::testing::pointer::wheel(-2000.)]);
+        fixture.idle(30).settle();
+        let after = caption_rect(&fixture);
+        assert!(
+            after.top() < before.top(),
+            "Network card caption did not move up on scroll (before top {}, after top {})",
+            before.top(),
+            after.top()
+        );
+        assert!(
+            after.bottom() <= divider_y,
+            "Network card caption bottom ({}) extends past footer divider ({divider_y})",
+            after.bottom()
+        );
+    }
+}

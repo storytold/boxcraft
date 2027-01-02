@@ -266,82 +266,84 @@ impl Page {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui) {
-        Stack::new().fill().pad(Pad::Roomy).scroll(Scroll::vertical()).show(ui, |ui, _| {
-            ui.set_max_width(ui.available_width().min(760.));
-            if action(ui, "Back to this computer", "arrow_left_fixed", Variant::GHOST) {
-                self.close();
-                return;
-            }
-            ui.add_space(space(ui).pad.regular);
-            heading(ui, "Remote host");
-            caption(ui, "View another computer’s machines over SSH: a BoxCraft library, or a node that answers pvesh. Local machines are unchanged.");
-            ui.add_space(gaps(ui).item);
-            let busy = self.pending.is_some();
-            let draining = self.pending.as_ref().is_some_and(|pending| pending.generation != self.generation);
-            let before = self.alias.clone();
-            // The field asks the framework for the keyboard once.
-            let focus = !ui.is_sizing_pass() && self.focus_alias && (!busy || draining);
-            if focus {
-                self.focus_alias = false;
-            }
-            let field = TextField::new("SSH host or alias", Bind::bound(&mut self.alias))
-                .placeholder("user@host or SSH alias")
-                .sizing(Sizing::FillWidth)
-                .enabled(!busy || draining)
-                .submits();
-            let field = if focus { field.request_focus(FocusRequest::Take) } else { field }.show(ui);
-            if before != self.alias {
-                self.connected = None;
-                self.node = None;
-                self.error = None;
-                self.offer_setup = false;
-                self.notice = None;
-            }
-            caption(ui, "Configure SSH and verify the host key before connecting.");
-            ui.add_space(gaps(ui).inline);
-            let enter = field.submitted;
-            let ready = !busy && !self.alias.trim().is_empty();
-            if Button::new(if self.connected.is_some() || self.node.is_some() { "Refresh" } else { "Connect" })
-                .variant(Variant::PRIMARY)
-                .enabled(ready)
-                .show(ui)
-                .clicked()
-                || (enter && ready)
-            {
-                self.connect(ui.ctx());
-            }
-            ui.add_space(gaps(ui).inline);
-            if draining {
-                caption(ui, "The previous connection is closing. You can enter a different host now.");
-            } else if busy {
-                caption(ui, "Waiting for the SSH host… Returning to this computer does not cancel a request.");
-            }
-            if let Some(error) = &self.error {
-                problem(ui, error);
-                if self.offer_setup
-                    && Button::new("Open the setup guide").variant(Variant::SECONDARY).show(ui).clicked()
+        Stack::new().fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
+            Stack::new().fill_width().pad(Pad::Roomy).show(ui, |ui, _| {
+                ui.set_max_width(ui.available_width().min(760.));
+                if action(ui, "Back to this computer", "arrow_left_fixed", Variant::GHOST) {
+                    self.close();
+                    return;
+                }
+                ui.add_space(space(ui).pad.regular);
+                heading(ui, "Remote host");
+                caption(ui, "View another computer’s machines over SSH: a BoxCraft library, or a node that answers pvesh. Local machines are unchanged.");
+                ui.add_space(gaps(ui).item);
+                let busy = self.pending.is_some();
+                let draining = self.pending.as_ref().is_some_and(|pending| pending.generation != self.generation);
+                let before = self.alias.clone();
+                // The field asks the framework for the keyboard once.
+                let focus = !ui.is_sizing_pass() && self.focus_alias && (!busy || draining);
+                if focus {
+                    self.focus_alias = false;
+                }
+                let field = TextField::new("SSH host or alias", Bind::bound(&mut self.alias))
+                    .placeholder("user@host or SSH alias")
+                    .sizing(Sizing::FillWidth)
+                    .enabled(!busy || draining)
+                    .submits();
+                let field = if focus { field.request_focus(FocusRequest::Take) } else { field }.show(ui);
+                if before != self.alias {
+                    self.connected = None;
+                    self.node = None;
+                    self.error = None;
+                    self.offer_setup = false;
+                    self.notice = None;
+                }
+                caption(ui, "Configure SSH and verify the host key before connecting.");
+                ui.add_space(gaps(ui).inline);
+                let enter = field.submitted;
+                let ready = !busy && !self.alias.trim().is_empty();
+                if Button::new(if self.connected.is_some() || self.node.is_some() { "Refresh" } else { "Connect" })
+                    .variant(Variant::PRIMARY)
+                    .enabled(ready)
+                    .show(ui)
+                    .clicked()
+                    || (enter && ready)
                 {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(SETUP));
+                    self.connect(ui.ctx());
                 }
-                if let Some(command) = diagnostics_command(&self.alias) {
-                    caption(ui, &format!("To see what SSH reported, run: {command}"));
+                ui.add_space(gaps(ui).inline);
+                if draining {
+                    caption(ui, "The previous connection is closing. You can enter a different host now.");
+                } else if busy {
+                    caption(ui, "Waiting for the SSH host… Returning to this computer does not cancel a request.");
                 }
-            }
-            if let Some(notice) = &self.notice {
-                Text::new(notice.clone()).show(ui);
-            }
-            if let Some(host) = &self.connected {
-                ui.add_space(space(ui).inset.page_gap);
-                if let Some(intent) = host.show(ui, busy) {
-                    self.dispatch(ui.ctx(), intent);
+                if let Some(error) = &self.error {
+                    problem(ui, error);
+                    if self.offer_setup
+                        && Button::new("Open the setup guide").variant(Variant::SECONDARY).show(ui).clicked()
+                    {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(SETUP));
+                    }
+                    if let Some(command) = diagnostics_command(&self.alias) {
+                        caption(ui, &format!("To see what SSH reported, run: {command}"));
+                    }
                 }
-            }
-            if let Some(host) = &mut self.node {
-                ui.add_space(space(ui).inset.page_gap);
-                if let Some(intent) = host.show(ui, busy) {
-                    self.dispatch(ui.ctx(), intent);
+                if let Some(notice) = &self.notice {
+                    Text::new(notice.clone()).show(ui);
                 }
-            }
+                if let Some(host) = &self.connected {
+                    ui.add_space(space(ui).inset.page_gap);
+                    if let Some(intent) = host.show(ui, busy) {
+                        self.dispatch(ui.ctx(), intent);
+                    }
+                }
+                if let Some(host) = &mut self.node {
+                    ui.add_space(space(ui).inset.page_gap);
+                    if let Some(intent) = host.show(ui, busy) {
+                        self.dispatch(ui.ctx(), intent);
+                    }
+                }
+            });
         });
     }
 }

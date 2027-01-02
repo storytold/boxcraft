@@ -36,26 +36,28 @@ pub fn show(ui: &mut Ui, state: &mut AppState, now_secs: f64) -> Vec<Outgoing> {
     state.was_focused = focused;
 
     let column_max = Env::of(ui).tokens.size.page.column;
-    Stack::new().fill().pad(Pad::Roomy).surface(SurfaceKind::Panel).scroll(Scroll::vertical()).show(ui, |ui, _| {
-        ui.set_max_width(ui.available_width().min(column_max));
-        let sp = space(ui);
-        header(ui, state, &mut outgoing);
-        ui.add_space(sp.gap.item);
-        Divider::horizontal().show(ui);
-        ui.add_space(sp.pad.regular);
-        if let Some(error) = &state.error {
-            Notice::new(Tone::Bad, error.clone()).show(ui);
+    Stack::new().fill().surface(SurfaceKind::Panel).scroll(Scroll::vertical()).show(ui, |ui, _| {
+        Stack::new().fill_width().pad(Pad::Roomy).show(ui, |ui, _| {
+            ui.set_max_width(ui.available_width().min(column_max));
+            let sp = space(ui);
+            header(ui, state, &mut outgoing);
             ui.add_space(sp.gap.item);
-        }
-        if let Some(notice) = &state.notice {
-            Notice::new(Tone::Info, notice.clone()).show(ui);
-            ui.add_space(sp.gap.item);
-        }
-        if state.connected.is_some() {
-            connected_view(ui, state, now_secs, &mut outgoing);
-        } else {
-            connect_view(ui, state, &mut outgoing);
-        }
+            Divider::horizontal().show(ui);
+            ui.add_space(sp.pad.regular);
+            if let Some(error) = &state.error {
+                Notice::new(Tone::Bad, error.clone()).show(ui);
+                ui.add_space(sp.gap.item);
+            }
+            if let Some(notice) = &state.notice {
+                Notice::new(Tone::Info, notice.clone()).show(ui);
+                ui.add_space(sp.gap.item);
+            }
+            if state.connected.is_some() {
+                connected_view(ui, state, now_secs, &mut outgoing);
+            } else {
+                connect_view(ui, state, &mut outgoing);
+            }
+        });
     });
 
     if let Some(poll) = state.tick_live(now_secs) {

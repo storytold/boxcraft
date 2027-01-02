@@ -1514,13 +1514,9 @@ impl Desktop {
             let height = ui.ctx().data(|data| data.get_temp::<f32>(id)).unwrap_or_default();
             let split = (room.bottom() - height).max(room.top());
             ui.scope_builder(egui::UiBuilder::new().max_rect(room.with_max_y(split)), |ui| {
-                Stack::new()
-                    .fill()
-                    .pad(Pad::Roomy)
-                    .gap(Gap::Stack)
-                    .surface(SurfaceKind::Panel)
-                    .scroll(Scroll::vertical())
-                    .show(ui, |ui, _| self.body(ui));
+                Stack::new().fill().surface(SurfaceKind::Panel).scroll(Scroll::vertical()).show(ui, |ui, _| {
+                    Stack::new().fill_width().pad(Pad::Roomy).gap(Gap::Stack).show(ui, |ui, _| self.body(ui));
+                });
             });
             let mut footer_action = None;
             let footer = ui.scope_builder(egui::UiBuilder::new().max_rect(room.with_min_y(split)), |ui| {
@@ -1556,13 +1552,9 @@ impl Desktop {
                 self.handle_editor_event(action);
             }
         } else {
-            Stack::new()
-                .fill()
-                .pad(Pad::Roomy)
-                .gap(Gap::Stack)
-                .surface(SurfaceKind::Panel)
-                .scroll(Scroll::vertical())
-                .show(ui, |ui, _| self.body(ui));
+            Stack::new().fill().surface(SurfaceKind::Panel).scroll(Scroll::vertical()).show(ui, |ui, _| {
+                Stack::new().fill_width().pad(Pad::Roomy).gap(Gap::Stack).show(ui, |ui, _| self.body(ui));
+            });
         }
     }
 }
