@@ -1377,7 +1377,10 @@ impl Running {
                 frame.height as u32,
                 craft_png::Layout::Rgba,
                 &frame.pixels,
-            )?;
+            )
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&dest);
+            })?;
             Ok(dest)
         })();
         self.info = match result {

@@ -368,6 +368,30 @@ fn forwards_and_shares_are_refused_where_no_backend_applies_them() {
     }
 }
 
+// A limit on the size of new files stands in for a full disk.
+#[cfg(unix)]
+#[test]
+fn a_support_bundle_that_cannot_be_saved_leaves_no_part_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("bundle.zip");
+    let save = |limit: &str| {
+        Command::new("sh")
+            .args(["-c", &format!("trap '' XFSZ; ulimit -f {limit}; exec \"$@\""), "sh"])
+            .args([env!("CARGO_BIN_EXE_boxcraft-cli"), "--library"])
+            .arg(dir.path().join("lab.json"))
+            .arg("support-bundle")
+            .arg(&bundle)
+            .output()
+            .unwrap()
+    };
+    let failed = save("1");
+    assert!(!failed.status.success());
+    assert!(!bundle.exists(), "{}", String::from_utf8_lossy(&failed.stderr));
+    // So the same command works once there is room.
+    let saved = save("unlimited");
+    assert!(saved.status.success() && bundle.exists(), "{}", String::from_utf8_lossy(&saved.stderr));
+}
+
 #[test]
 fn a_macos_account_password_is_read_whole_whatever_characters_it_has() {
     let dir = tempfile::tempdir().unwrap();

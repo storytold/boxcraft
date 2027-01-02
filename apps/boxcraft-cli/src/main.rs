@@ -2153,7 +2153,10 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 frame.height as u32,
                 craft_png::Layout::Rgba,
                 &frame.pixels,
-            )?;
+            )
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&file);
+            })?;
             json!({"file":file,"width":frame.width,"height":frame.height})
         }
         Command::WaitDisplay { id, until, timeout, quiet_ms, threshold } => {

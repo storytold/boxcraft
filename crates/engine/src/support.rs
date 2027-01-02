@@ -88,7 +88,13 @@ impl SupportBundle {
             .truncate(replace)
             .open(destination)
             .map_err(|e| format!("Could not create {}. {e}", destination.display()))?;
-        file.write_all(&bytes).and_then(|()| file.sync_all()).map_err(|e| e.to_string())
+        let written = file.write_all(&bytes).and_then(|()| file.sync_all());
+        drop(file);
+        written.map_err(|e| {
+            // Part of a bundle cannot be read, and it would be in the way of the next try.
+            let _ = fs::remove_file(destination);
+            e.to_string()
+        })
     }
 }
 
