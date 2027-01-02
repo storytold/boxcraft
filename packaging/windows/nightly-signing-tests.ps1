@@ -40,6 +40,35 @@ try {
   Write-Output 'PASS: explicit-build-phase-required'
   if ($PhaseGuardOnly) { return }
 
+  # A stable build with any configured signing credential must not silently become unsigned.
+  $savedSignScript = $env:CRAFT_SIGN_SCRIPT
+  $savedDist = $env:DIST
+  try {
+    $env:CRAFT_SIGN_SCRIPT = $null
+    $env:DIST = Join-Path $root 'stable-dist'
+    foreach ($name in $names) {
+      Clear-SigningFixtures
+      [Environment]::SetEnvironmentVariable($name, 'generated-fixture-not-a-secret')
+      Invoke-Refusal { & (Join-Path $PackagingRoot 'package.ps1') -Arch x64 } 'Signing credentials are configured but CRAFT_SIGN_SCRIPT is not set'
+      Assert-Policy ($global:SigningFixtureCargoCalls -eq 0) 'stable compilation without a signer reached Cargo'
+      Assert-Policy (-not (Test-Path $env:DIST)) 'refused stable build created a dist directory'
+    }
+    Write-Output 'PASS: stable-credentials-require-shared-signer'
+    Clear-SigningFixtures
+    Invoke-Refusal { & (Join-Path $PackagingRoot 'package.ps1') -Arch x64 } 'FIXTURE_COMPILER_BOUNDARY'
+    Assert-Policy ($global:SigningFixtureCargoCalls -eq 1) 'unsigned local stable build did not reach the mocked compiler'
+    $env:CRAFT_SIGN_SCRIPT = Join-Path $root 'unused-mock-signer.ps1'
+    $env:AZURE_CLIENT_SECRET = 'generated-fixture-not-a-secret'
+    Invoke-Refusal { & (Join-Path $PackagingRoot 'package.ps1') -Arch x64 } 'FIXTURE_COMPILER_BOUNDARY'
+    Assert-Policy ($global:SigningFixtureCargoCalls -eq 2) 'configured stable build did not reach the mocked compiler'
+    $global:SigningFixtureCargoCalls = 0
+    Write-Output 'PASS: stable-unsigned-and-configured-builds-reach-only-mocked-boundary'
+  } finally {
+    Clear-SigningFixtures
+    $env:CRAFT_SIGN_SCRIPT = $savedSignScript
+    $env:DIST = $savedDist
+  }
+
   foreach ($name in @('WINDOWS_CERTIFICATE','WINDOWS_CERTIFICATE_PASSWORD','AZURE_CLIENT_SECRET')) {
     Clear-SigningFixtures
     [Environment]::SetEnvironmentVariable($name, 'generated-fixture-not-a-secret')

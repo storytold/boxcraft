@@ -9,8 +9,9 @@
 
   The binaries link the C runtime statically (+crt-static), so the MSI needs no Visual C++
   redistributable. Signing is delegated to the suite's shared script, which release.yml and
-  windows-arm64.yml name in CRAFT_SIGN_SCRIPT (craft-common-actions setup-windows-signing);
-  without it, as in a local build, the files stay unsigned.
+  windows-arm64.yml name in CRAFT_SIGN_SCRIPT (craft-common-actions setup-windows-signing),
+  with CRAFT_SIGN_PRODUCT and CRAFT_SIGN_URL metadata. Local builds may stay unsigned only
+  when no signing credentials are configured; otherwise configure the trusted shared signer.
 
   Needs: Rust (MSVC toolchain + the target), the Windows SDK (rc.exe, signtool.exe),
   and WiX v5: dotnet tool install --global wix --version 5.0.2
@@ -28,6 +29,13 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($BuildOnly -and -not $Nightly) { throw '-BuildOnly is only for secret-free nightly compilation' }
+# Stable local builds may be unsigned only when no signing credentials are configured.
+if (-not $Nightly -and -not $env:CRAFT_SIGN_SCRIPT) {
+  $signingNames = 'WINDOWS_CERTIFICATE', 'WINDOWS_CERTIFICATE_PASSWORD', 'AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_SIGNING_ENDPOINT', 'AZURE_SIGNING_ACCOUNT', 'AZURE_CERT_PROFILE'
+  if ($signingNames | Where-Object { [Environment]::GetEnvironmentVariable($_) }) {
+    throw 'Signing credentials are configured but CRAFT_SIGN_SCRIPT is not set; configure the shared signer and CRAFT_SIGN_PRODUCT and CRAFT_SIGN_URL before building'
+  }
+}
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 
 function Invoke-Native([string] $What, [scriptblock] $Block) {
