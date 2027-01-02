@@ -335,6 +335,16 @@ fn password_hash(password: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     Ok(encoded)
 }
 
+/// What to do when xorriso cannot be started.
+fn no_xorriso() -> String {
+    if boxcraft_model::tools::sandboxed() {
+        "Guided setup needs xorriso, which this Flatpak does not include and the sandbox cannot take from the system. Install from the ISO by hand, or use BoxCraft outside Flatpak."
+    } else {
+        "Install xorriso for guided setup."
+    }
+    .into()
+}
+
 pub(crate) fn run_xorriso(dir: &Path, args: &[&str]) -> Result<(), String> {
     let status = boxcraft_model::tools::command(boxcraft_model::tools::Tool::Xorriso)
         .current_dir(dir)
@@ -344,13 +354,7 @@ pub(crate) fn run_xorriso(dir: &Path, args: &[&str]) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map_err(|_| {
-            if boxcraft_model::tools::sandboxed() {
-                "Guided setup needs xorriso, which this Flatpak does not include and the sandbox cannot take from the system. Install from the ISO by hand, or use BoxCraft outside Flatpak."
-            } else {
-                "Install xorriso for guided setup."
-            }
-        })?;
+        .map_err(|_| no_xorriso())?;
     if !status.success() {
         return Err("Cannot prepare installation media. Check temporary storage and xorriso.".into());
     }
@@ -419,10 +423,17 @@ pub fn prepare(
     if !source.metadata().is_ok_and(|m| m.is_file() && m.len() == image.iso_size) {
         return Err(media_error());
     }
+    if !progress(&format!("Verifying {} · 0%", recipe.name())) {
+        return Err("Cancelled".into());
+    }
+    // Copying and checking the installer takes minutes, so say this before reading it.
+    if boxcraft_model::tools::find(boxcraft_model::tools::Tool::Xorriso).is_none() {
+        return Err(no_xorriso());
+    }
     let media = private_dir(Path::new("/var/tmp"))?;
     let iso = media.path().join("source.iso");
     let target = File::create_new(&iso).map_err(|e| format!("Cannot stage installer ({e})"))?;
-    let mut last = None;
+    let mut last = Some(0);
     catalog::transfer(source, target, image.iso_size, image.iso_sha256, "Verifying", &mut |_, done, total| {
         let percent = done * 100 / total;
         if last == Some(percent) {
@@ -652,6 +663,24 @@ mod tests {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn a_missing_xorriso_is_reported_before_the_installer_is_read() {
+        let Some(recipe) = RECIPES.iter().copied().find(|recipe| recipe.host_refusal().is_none()) else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("installer.iso");
+        File::create(&iso).unwrap().set_len(recipe.media().unwrap().iso_size).unwrap();
+        let account = Account { user: "tester", hostname: "lab", password: "memory-only test!" };
+        // The first step is reported before anything is read. A second one means that reading has begun.
+        let mut steps = 0;
+        let refused = prepare(recipe, &iso, &account, &mut |_| {
+            steps += 1;
+            steps < 2
+        });
+        let installed = boxcraft_model::tools::find(boxcraft_model::tools::Tool::Xorriso).is_some();
+        assert_eq!(steps > 1, installed);
+        assert_eq!(refused.err().unwrap().contains("xorriso"), !installed);
+    }
+
     #[test]
     #[ignore = "requires Ubuntu Server 24.04.5 amd64 media, OpenSSL, xorriso and 4 GiB temporary space"]
     fn verified_preparation_roundtrip() {
