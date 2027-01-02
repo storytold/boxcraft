@@ -916,8 +916,14 @@ mod platform {
         })?;
         let spec = read_spec(lock.file(), machine.id)?;
         let reference = validate_linked_spec(&spec, machine)?;
-        let file = std::sync::Arc::new(source_file(&reference.path)?);
-        let base = LinkedBase { reference, file };
+        let file = source_file(&reference.path).map_err(|e| match e {
+            Error::File(e) => Error::Disk(format!(
+                "Cannot open the linked disk {} ({e}). The machine needs the original at that path.",
+                reference.path.display()
+            )),
+            other => other,
+        })?;
+        let base = LinkedBase { reference, file: std::sync::Arc::new(file) };
         base.recheck()?;
         let image = dir.join(IMAGE);
         check_linked_overlay(&image, &spec.disk)?;
@@ -3970,6 +3976,8 @@ mod platform {
             // Replacing a path with the exact same bytes is still a different file.
             let retained = temp.path().join("retained.raw");
             fs::rename(&original, &retained).unwrap();
+            let missing = linked_start(&library, machine).err().unwrap().to_string();
+            assert!(missing.contains("original.raw"), "{missing}");
             fs::write(&original, data).unwrap();
             assert!(linked_start(&library, machine).is_err());
             let empty = super::Library::default();
