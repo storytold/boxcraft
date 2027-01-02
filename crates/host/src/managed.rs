@@ -4002,7 +4002,16 @@ impl LinuxOnly {
 /// The QEMU invocation for a plan. Building it starts nothing and writes nothing.
 #[cfg(test)]
 fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
-    command_with_backing_and_usb(plan, run, None, false, &[])
+    command_with_backing_and_usb(plan, run, None, false, &[], Enlightenments::ForTheGuest)
+}
+
+/// Whether a start gives a Windows guest under KVM the Hyper-V enlightenments
+/// ([`super::live::hyperv_flags`]). A resume keeps what the suspended session had, because the saved
+/// memory needs the same processor: a guest suspended before BoxCraft gave them resumes without them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Enlightenments {
+    ForTheGuest,
+    Without,
 }
 
 fn command_with_backing_and_usb(
@@ -4011,11 +4020,15 @@ fn command_with_backing_and_usb(
     backing: Option<Backing<'_>>,
     pxe: bool,
     attached_usb: &[AttachedUsb],
+    enlightenments: Enlightenments,
 ) -> Result<Command, String> {
     let cfg = plan.config;
     let arm = cfg.architecture.resolved() == Architecture::Aarch64;
     let windows_arm = windows_arm(cfg);
-    let (mut cmd, accel, cpu, smp) = accelerated(cfg)?;
+    let (mut cmd, accel, mut cpu, smp) = accelerated(cfg)?;
+    if accel == "kvm" && enlightenments == Enlightenments::ForTheGuest {
+        cpu.push_str(&super::live::hyperv_flags_here(cfg));
+    }
     // A 3D display draws offscreen on a host GPU and still reaches the console over the display socket.
     let gl = crate::gl::launch_args(cfg)?;
     let mut machine = String::from(match (arm, cfg.legacy_pc(), cfg.secure_boot.is_off()) {
@@ -4358,7 +4371,7 @@ pub fn preview_linked(plan: &Boot<'_>, canonical: &Path) -> Result<Vec<String>, 
 
 fn preview_with_backing(plan: &Boot<'_>, backing: Option<Backing<'_>>) -> Result<Vec<String>, String> {
     let run = unstarted(plan);
-    let cmd = command_with_backing_and_usb(plan, &run, backing, false, &[])?;
+    let cmd = command_with_backing_and_usb(plan, &run, backing, false, &[], Enlightenments::ForTheGuest)?;
     let token = run.name();
     Ok(std::iter::once(cmd.get_program())
         .chain(cmd.get_args())
@@ -4375,7 +4388,7 @@ pub fn check(plan: &Boot<'_>) -> Result<(), String> {
     }
     let (attached_usb, _) =
         resolve_boot_usb(plan, &crate::devices(), cfg!(all(target_os = "linux", target_arch = "x86_64")))?;
-    command_with_backing_and_usb(plan, &run, None, false, &attached_usb)?;
+    command_with_backing_and_usb(plan, &run, None, false, &attached_usb, Enlightenments::ForTheGuest)?;
     let checks_forwards = match plan.config.network {
         Network::Nat | Network::HostOnly => true,
         Network::Named => plan.virtual_network.is_some_and(|n| n.mode != boxcraft_model::VirtualNetworkMode::Internal),
@@ -4512,7 +4525,8 @@ fn launch(
     if !cfg!(target_os = "linux") {
         unavailable_here(&plan, &run)?;
     }
-    let mut cmd = command_with_backing_and_usb(&plan, &run, backing, pxe, &attached_usb)?;
+    let enlightenments = saved.map_or(Enlightenments::ForTheGuest, |saved| saved.launch.enlightenments());
+    let mut cmd = command_with_backing_and_usb(&plan, &run, backing, pxe, &attached_usb, enlightenments)?;
     let record = suspend::Launch::new(&plan, &run, &cmd, pxe);
     if let Some(saved) = saved {
         saved.fits(&record, &suspend::written(plan.image, plan.data, plan.efi))?;
@@ -6004,6 +6018,51 @@ fn a_saved_kernel_is_only_used_for_an_ordinary_bios_boot() {
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 #[test]
+fn a_windows_disk_guest_gets_the_enlightenments_unless_it_resumes_without_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("disk.qcow2");
+    let windows = Definition {
+        guest: "Windows 11".into(),
+        architecture: Architecture::X86_64,
+        firmware: boxcraft_model::Firmware::Bios,
+        network: Network::Nat,
+        ..Default::default()
+    };
+    let linux = Definition { guest: "Debian 13".into(), ..windows.clone() };
+    let cpu = |cfg: &Definition, enlightenments| {
+        let plan = Boot {
+            id: MachineId::nil(),
+            config: cfg,
+            dir: dir.path(),
+            image: &image,
+            key: None,
+            data: &[],
+            forwards: &[],
+            shares: &[],
+            efi: None,
+            devices: &Passthrough::default(),
+            optical: None,
+            installer: false,
+            disc_prompt: false,
+            floppy: None,
+            kernel: None,
+            setup: None,
+            virtual_network: None,
+        };
+        let run = unstarted(&plan);
+        let cmd = command_with_backing_and_usb(&plan, &run, None, false, &[], enlightenments).unwrap();
+        let args: Vec<String> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        args.windows(2).find(|pair| pair[0] == "-cpu").map(|pair| pair[1].clone()).unwrap()
+    };
+    let resumed = cpu(&windows, Enlightenments::Without);
+    let started = cpu(&windows, Enlightenments::ForTheGuest);
+    assert!(started.starts_with(&resumed) && started.contains(",hv-stimer"), "{started}");
+    assert!(!resumed.contains("hv-"), "{resumed}");
+    assert_eq!(cpu(&linux, Enlightenments::ForTheGuest), resumed);
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
 fn pxe_uses_one_network_boot_without_changing_the_default_disk_order() {
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("disk.qcow2");
@@ -6040,7 +6099,7 @@ fn pxe_uses_one_network_boot_without_changing_the_default_disk_order() {
     check_pxe(&Boot { config: &bridged, setup: None, ..plan }).unwrap();
     let args = |pxe| {
         let run = unstarted(&plan);
-        let cmd = command_with_backing_and_usb(&plan, &run, None, pxe, &[]).unwrap();
+        let cmd = command_with_backing_and_usb(&plan, &run, None, pxe, &[], Enlightenments::ForTheGuest).unwrap();
         cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
     };
     let disk = args(false);
@@ -6472,6 +6531,7 @@ fn disposable_command_wires_read_only_backing_nodes_and_notice() {
         Some(Backing::Disposable { system: base_sys, data: &base_data }),
         false,
         &[],
+        Enlightenments::ForTheGuest,
     )
     .unwrap();
     let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -6489,6 +6549,7 @@ fn disposable_command_wires_read_only_backing_nodes_and_notice() {
         Some(Backing::Disposable { system: base_sys, data: &[] }),
         false,
         &[],
+        Enlightenments::ForTheGuest,
     )
     .unwrap_err();
     assert!(err.contains("do not match"), "{err}");
@@ -6530,7 +6591,7 @@ fn linked_raw_command_wires_read_only_backing_and_landlock_policy() {
     let run = unstarted(&plan);
     let pinned = Path::new("/proc/self/fd/0");
     let backing = Some(Backing::LinkedRaw { open: pinned, canonical: &raw });
-    let cmd = command_with_backing_and_usb(&plan, &run, backing, false, &[]).unwrap();
+    let cmd = command_with_backing_and_usb(&plan, &run, backing, false, &[], Enlightenments::ForTheGuest).unwrap();
     let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
     let system = args.windows(2).find(|pair| pair[0] == "-blockdev").map(|pair| &pair[1]).unwrap();
     assert!(system.contains("\"driver\":\"raw\""), "{system}");
@@ -7257,7 +7318,7 @@ fn qmp_usb_attach_list_and_detach_and_boot_args_work_on_disk_guests() {
     assert!(resolve_boot_usb(&conflict_plan, std::slice::from_ref(&ready_dev), true).unwrap_err().contains("Other VM"));
 
     let run = unstarted(&plan);
-    let cmd = command_with_backing_and_usb(&plan, &run, None, false, &attached).unwrap();
+    let cmd = command_with_backing_and_usb(&plan, &run, None, false, &attached, Enlightenments::ForTheGuest).unwrap();
     let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
     assert!(
         args.iter().any(|a| a
@@ -7268,7 +7329,8 @@ fn qmp_usb_attach_list_and_detach_and_boot_args_work_on_disk_guests() {
     // 32-bit x86 (which uses piix3-usb-uhci for its pointer) adds qemu-xhci,id=usb when host USB devices are attached.
     let legacy_cfg = Definition { architecture: Architecture::X86, ..cfg.clone() };
     let legacy_plan = Boot { config: &legacy_cfg, ..plan };
-    let legacy_cmd = command_with_backing_and_usb(&legacy_plan, &run, None, false, &attached).unwrap();
+    let legacy_cmd =
+        command_with_backing_and_usb(&legacy_plan, &run, None, false, &attached, Enlightenments::ForTheGuest).unwrap();
     let legacy_args: Vec<String> = legacy_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
     assert!(legacy_args.iter().any(|a| a == "qemu-xhci,id=usb"));
     assert!(legacy_args.iter().any(|a| a.contains("bus=usb.0,hostbus=1,hostaddr=4")));
