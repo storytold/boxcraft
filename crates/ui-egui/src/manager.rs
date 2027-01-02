@@ -2377,22 +2377,29 @@ fn native_layout(
 /// The host folders the guest may mount, each with its access, and the button that changes them.
 /// The button is on while the machine is powered off, and says why otherwise. Returns whether it was pressed.
 fn shares_section(ui: &mut Ui, shares: &[boxcraft_engine::Share], (on, reason): (bool, Option<&'static str>)) -> bool {
-    let rows: Vec<(String, String)> = shares
+    let rows: Vec<(String, &str, String)> = shares
         .iter()
         .map(|share| {
             let access = if share.read_only { "Read-only" } else { "Read and write" };
-            // The access first, then the host folder on a line of its own: paths are long.
             let home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
             let path = match home.as_deref().and_then(|home| share.path.strip_prefix(home)) {
                 Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
                 _ => share.path.clone(),
             };
-            (share.tag.clone(), format!("{access}\n{path}"))
+            (share.tag.clone(), access, path)
         })
         .collect();
-    let rows: Vec<(&str, &str)> = rows.iter().map(|(tag, what)| (tag.as_str(), what.as_str())).collect();
     let none = [("Folders", "None shared with the guest")];
-    group(ui, "Shared folders", "folder", if rows.is_empty() { &none } else { &rows });
+    group(ui, "Shared folders", "folder", if rows.is_empty() { &none } else { &[] });
+    for (tag, access, path) in rows {
+        fact(ui, &tag, |ui| {
+            // The access first, then the host folder on a line of its own, cut to the column: paths are long.
+            ui.vertical(|ui| {
+                Text::new(access).show(ui);
+                Text::new(path).elide(craft_ui::display::Elide::Path).show(ui);
+            });
+        });
+    }
     let label = if shares.is_empty() { "Add a folder…" } else { "Change shared folders…" };
     let mut button = Button::new(label).icon(IconId::new("folder")).variant(Variant::SECONDARY).enabled(on);
     if let Some(reason) = reason.filter(|_| !on) {
@@ -2408,15 +2415,22 @@ fn group(ui: &mut Ui, name: &'static str, icon: &'static str, items: &[(&str, &s
         Text::new(name).role(TypeRole::Title).show(ui);
     });
     for &(key, value) in items {
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(118.);
-                caption(ui, key);
-            });
+        fact(ui, key, |ui| {
             Text::new(value.to_string()).show(ui);
         });
     }
     ui.add_space(gaps(ui).tight);
+}
+
+/// One row of a section: what it is in the first column and its value beside it.
+fn fact(ui: &mut Ui, key: &str, value: impl FnOnce(&mut Ui)) {
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(118.);
+            caption(ui, key);
+        });
+        value(ui);
+    });
 }
 
 /// The style of the machine preview card on the overview page.

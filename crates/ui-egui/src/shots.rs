@@ -633,6 +633,36 @@ fn a_machines_actions_are_one_row_under_its_name_and_wrap_in_a_narrow_window() {
     let _ = std::fs::remove_dir_all(folder);
 }
 
+/// A long host folder is cut inside its column, so the preview beside the sections keeps its place.
+#[test]
+fn a_long_shared_folder_leaves_the_preview_its_room() {
+    if !crate::SHARES_HOST {
+        return;
+    }
+    let left_of_preview = |deep: usize| {
+        let folder = tempfile::tempdir().expect("scratch folder");
+        let shared = (0..deep).fold(folder.path().join("shared"), |path, _| path.join("a-folder-with-a-long-name"));
+        std::fs::create_dir_all(&shared).expect("shared folder");
+        let library = folder.path().join("library.json");
+        let mut manager = Manager::open(Some(library.clone())).expect("library");
+        let id = manager.create(boxcraft_engine::Definition { name: "Shares".into(), ..Default::default() });
+        let share = boxcraft_engine::Share {
+            tag: "docs".into(),
+            path: shared.to_str().expect("UTF-8 path").into(),
+            read_only: true,
+        };
+        manager.set_shares(id.expect("machine"), vec![share]).expect("share");
+        let app = Rc::new(RefCell::new(Late(None, library, None)));
+        let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
+        fixture.window(egui::vec2(1200., 800.));
+        fixture.settle();
+        let tree = fixture.tree();
+        let caption = tree.keys().into_iter().find(|key| tree.name_of(*key) == Some("Preview"));
+        fixture.target(caption.expect("Preview caption")).expect("on the page").rect.left()
+    };
+    assert_eq!(left_of_preview(0), left_of_preview(8));
+}
+
 /// Removing a running guest names the folder that stays, as the question for a powered-off one does, and offers
 /// to power off and remove only the definition.
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
