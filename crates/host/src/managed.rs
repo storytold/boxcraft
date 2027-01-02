@@ -4021,8 +4021,25 @@ pub(super) enum Enlightenments {
 /// starts only with the same arguments: a guest suspended before BoxCraft did this resumes without it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DiskIo {
+    /// A new start: io_uring for a VirtIO disk where the probe finds it.
     ForTheBus,
+    /// A resume of a session that had io_uring: the same arguments, without probing again, so a probe
+    /// that fails now never turns the saved state away as changed. If io_uring is gone, QEMU says so
+    /// and the saved state is kept.
+    IoUring,
     ThreadPool,
+}
+
+impl DiskIo {
+    /// Whether a disk on `bus` gets io_uring and an I/O thread. `probe` asks QEMU, and only a new start does.
+    fn io_uring(self, bus: DiskBus, probe: impl FnOnce() -> bool) -> bool {
+        bus == DiskBus::VirtioBlock
+            && match self {
+                Self::ForTheBus => probe(),
+                Self::IoUring => true,
+                Self::ThreadPool => false,
+            }
+    }
 }
 
 fn command_with_backing_and_usb(
@@ -4154,9 +4171,7 @@ fn command_with_backing_and_usb(
     let bus = DiskBus::of(cfg);
     // Measured in a Linux guest, a VirtIO disk is faster this way at every test, and a SATA disk reads
     // a large file a third slower through io_uring, so SATA, IDE and NVMe keep the thread pool.
-    let io_thread = bus == DiskBus::VirtioBlock
-        && disk_io == DiskIo::ForTheBus
-        && crate::sandbox::io_uring(Path::new(cmd.get_program()));
+    let io_thread = disk_io.io_uring(bus, || crate::sandbox::io_uring(Path::new(cmd.get_program())));
     // QEMU locks the image against a second writer, except on Windows, where it cannot: there the
     // client that started the guest keeps the disk's lease for as long as QEMU runs.
     let file = |image: &Path| -> Result<Value, String> {
@@ -6151,6 +6166,15 @@ fn virtio_disks_get_io_uring_and_an_io_thread_each_where_qemu_can() {
     } else {
         assert_eq!((uring(&fast), threads(&fast)), (0, 0), "no io_uring here: {fast:?}");
     }
+    // A resume of a session that had them gets them without asking QEMU again, so a probe that fails
+    // now (io_uring turned off since, or a busy host) cannot turn the saved state away.
+    let (resumed, _) = args(&virtio, DiskIo::IoUring);
+    assert_eq!((uring(&resumed), threads(&resumed)), (2, 2), "{resumed:?}");
+    let failing = || false;
+    assert!(DiskIo::IoUring.io_uring(DiskBus::VirtioBlock, failing));
+    assert!(!DiskIo::ForTheBus.io_uring(DiskBus::VirtioBlock, failing));
+    assert!(DiskIo::ForTheBus.io_uring(DiskBus::VirtioBlock, || true));
+    assert!(!DiskIo::ForTheBus.io_uring(DiskBus::Sata, || true));
     for (cfg, disk_io) in [(&virtio, DiskIo::ThreadPool), (&sata, DiskIo::ForTheBus)] {
         let (slow, _) = args(cfg, disk_io);
         assert_eq!((uring(&slow), threads(&slow)), (0, 0), "{:?} {disk_io:?}: {slow:?}", cfg.disk_controller);

@@ -199,7 +199,7 @@ impl Launch {
     /// with the same arguments. A guest suspended by a BoxCraft that did not resumes without them.
     pub(super) fn disk_io(&self) -> super::DiskIo {
         match self.args.iter().any(|arg| arg.starts_with('{') && arg.contains("\"aio\":\"io_uring\"")) {
-            true => super::DiskIo::ForTheBus,
+            true => super::DiskIo::IoUring,
             false => super::DiskIo::ThreadPool,
         }
     }
@@ -613,9 +613,9 @@ fn a_resumed_guest_keeps_the_enlightenments_it_was_suspended_with() {
 
 #[test]
 fn a_resumed_guest_keeps_the_disk_io_it_was_suspended_with() {
-    use super::DiskIo::{ForTheBus, ThreadPool};
+    use super::DiskIo::{IoUring, ThreadPool};
     let node = r#"{"driver":"qcow2","node-name":"system","file":{"driver":"file","aio":"io_uring"}}"#;
-    assert_eq!(launch(&["qemu", "-blockdev", node]).disk_io(), ForTheBus);
+    assert_eq!(launch(&["qemu", "-blockdev", node]).disk_io(), IoUring);
     let before = r#"{"driver":"qcow2","node-name":"system","file":{"driver":"file","locking":"on"}}"#;
     assert_eq!(launch(&["qemu", "-blockdev", before, "-name", "\"aio\":\"io_uring\""]).disk_io(), ThreadPool);
 }
