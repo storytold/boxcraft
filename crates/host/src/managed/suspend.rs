@@ -185,6 +185,25 @@ impl Launch {
         Definition { guest_agent: config.guest_agent.or(Some(had)), ..config.clone() }
     }
 
+    /// Whether this start gave the guest the Hyper-V enlightenments, so that its saved memory resumes on the
+    /// same processor. A guest suspended by a BoxCraft that gave none resumes without them.
+    pub(super) fn enlightenments(&self) -> super::Enlightenments {
+        let cpu = self.args.iter().skip_while(|arg| *arg != "-cpu").nth(1);
+        match cpu.is_some_and(|cpu| cpu.contains(",hv-relaxed")) {
+            true => super::Enlightenments::ForTheGuest,
+            false => super::Enlightenments::Without,
+        }
+    }
+
+    /// Whether this start gave its VirtIO disks io_uring and I/O threads, so that its saved state resumes
+    /// with the same arguments. A guest suspended by a BoxCraft that did not resumes without them.
+    pub(super) fn disk_io(&self) -> super::DiskIo {
+        match self.args.iter().any(|arg| arg.starts_with('{') && arg.contains("\"aio\":\"io_uring\"")) {
+            true => super::DiskIo::IoUring,
+            false => super::DiskIo::ThreadPool,
+        }
+    }
+
     /// Best effort: a session without this record still runs, and says so when asked to suspend.
     pub(super) fn record(&self, dir: &Path) {
         if let Err(error) = write(dir, LAUNCH, self) {
@@ -581,6 +600,24 @@ fn a_resumed_guest_keeps_the_agent_channel_its_label_had_when_it_was_suspended()
         let chosen = Definition { guest_agent: Some(false), ..config };
         assert!(!launch(&super::AGENT).agent_kept(&chosen).agent_channel(), "{guest}");
     }
+}
+
+#[test]
+fn a_resumed_guest_keeps_the_enlightenments_it_was_suspended_with() {
+    use super::Enlightenments::{ForTheGuest, Without};
+    assert_eq!(launch(&["qemu", "-cpu", "host,hv-relaxed,hv-vapic"]).enlightenments(), ForTheGuest);
+    // A guest suspended before BoxCraft gave them. Only the processor's value counts.
+    assert_eq!(launch(&["qemu", "-name", "x,hv-relaxed", "-cpu", "host,vmx=on"]).enlightenments(), Without);
+    assert_eq!(launch(&["qemu"]).enlightenments(), Without);
+}
+
+#[test]
+fn a_resumed_guest_keeps_the_disk_io_it_was_suspended_with() {
+    use super::DiskIo::{IoUring, ThreadPool};
+    let node = r#"{"driver":"qcow2","node-name":"system","file":{"driver":"file","aio":"io_uring"}}"#;
+    assert_eq!(launch(&["qemu", "-blockdev", node]).disk_io(), IoUring);
+    let before = r#"{"driver":"qcow2","node-name":"system","file":{"driver":"file","locking":"on"}}"#;
+    assert_eq!(launch(&["qemu", "-blockdev", before, "-name", "\"aio\":\"io_uring\""]).disk_io(), ThreadPool);
 }
 
 #[test]
