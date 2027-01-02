@@ -2441,6 +2441,7 @@ impl Editor {
             }
             let trimmed = self.named_cpu_model.trim();
             if let Some(report) = &report {
+                cpu_probe_note(ui, report);
                 if let Some(found) = report.models.iter().find(|m| m.name == trimmed)
                     && !found.runnable
                 {
@@ -2458,6 +2459,7 @@ impl Editor {
         } else if self.processor.model == CpuModel::HostModel && !emulated {
             match self.ensure_cpu_report(ui.ctx()) {
                 Some(report) => {
+                    cpu_probe_note(ui, report);
                     if let Some(resolved) = report.host_model.as_deref() {
                         caption(ui, &format!("Resolves to {resolved} on this host."));
                     }
@@ -3101,6 +3103,13 @@ fn render_node_disabled_reason(node: &boxcraft_engine::RenderNode) -> Option<Str
         Some(format!("QEMU egl-headless failed on this node: {why}"))
     } else {
         None
+    }
+}
+
+/// Why this computer's QEMU reported no CPU models, where it did not.
+fn cpu_probe_note(ui: &mut Ui, report: &boxcraft_engine::HostCpuReport) {
+    if let Some(note) = &report.note {
+        caption(ui, &format!("No CPU models could be read. {note}"));
     }
 }
 
@@ -4101,6 +4110,25 @@ mod tests {
         editor.borrow_mut().network = Network::Nat;
         let nat = editor.borrow().checked().expect("valid NAT definition");
         assert!(nat.virtual_network.is_empty());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn a_failed_cpu_probe_says_why_there_are_no_models() {
+        use boxcraft_engine::{Architecture, CpuModel, HostCpuReport};
+        use craft_ui::testing::Fixture;
+
+        for model in [CpuModel::Named(String::new()), CpuModel::HostModel] {
+            let mut editor = Editor::new(
+                Some(super::MachineId::new_v4()),
+                Definition { name: "Lab".into(), architecture: Architecture::X86_64, ..Default::default() },
+            );
+            editor.processor.model = model.clone();
+            editor.cpu_report = Some(HostCpuReport { note: Some("QEMU did not answer.".into()), ..Default::default() });
+            let mut fixture = Fixture::new(move |ui| editor.hardware(ui));
+            fixture.room(egui::vec2(960., 1200.)).settle();
+            assert!(fixture.texts().iter().any(|run| run.text.contains("QEMU did not answer.")), "{model:?}");
+        }
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
