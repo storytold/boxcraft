@@ -2236,6 +2236,9 @@ mod tests {
         assert!(manager.resize_disk(id, 2).unwrap_err().contains("read-only"));
         assert!(manager.add_data_disk(id, 1).unwrap_err().contains("linked disk"));
         assert!(manager.snapshots(id).unwrap_err().contains("read-only"));
+        assert!(manager.set_auto_snapshots(id, 3).unwrap_err().contains("linked disk"));
+        assert_eq!(manager.get(id).unwrap().config.auto_snapshots, 0);
+        manager.set_auto_snapshots(id, 0).unwrap();
         assert!(manager.clone_machine(id, "Copy".into()).unwrap_err().contains("read-only"));
         assert!(
             manager.export_disk(id, &dir.path().join("out.vdi"), Default::default()).unwrap_err().contains("read-only")

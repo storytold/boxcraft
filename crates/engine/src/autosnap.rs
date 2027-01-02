@@ -14,6 +14,9 @@ impl Manager {
     pub fn set_auto_snapshots(&mut self, id: MachineId, keep: u8) -> Result<(), String> {
         let machine = self.get(id).map_err(|e| e.to_string())?;
         if keep > 0 {
+            if self.has_linked_disk(id)? {
+                return Err("A linked disk has no snapshots, so none can be taken before a start.".into());
+            }
             // Hyper-V snapshots are full disk copies and were never tested with this policy. Apple disks have no snapshots.
             self.qemu_disk_feature(id, "Automatic snapshots are")?;
             if machine.disk.is_none() {
